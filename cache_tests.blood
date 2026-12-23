@@ -48,3 +48,31 @@ test "blocks in regular use stay while a scan passes through" {
     // The ten miss once or twice each before they are known.
     assert hits >= 980
 }
+
+/// Blocks of the same size, by number. Tells whether the cache had it.
+priv fn use_block(mut c: BlockCache, n: u8) -> bool {
+    let block = Vec.zeroed_u8(100)
+    block[0] = n
+    let id = ContentId.of(block)
+    if c.find(id) is .Some(_) { return true }
+    c.add(id, block)
+    false
+}
+
+test "a block earns its place by use, and keeps it while it is used" {
+    let c = BlockCache.new(10 * (100 + CACHE_BLOCK_OVERHEAD))
+    // Used again while new, so all of these move to the long queue.
+    for n in 0..10u8 {
+        assert !use_block(mut c, n)
+        assert use_block(mut c, n)
+    }
+    // One of them makes room for the short queue. After that, blocks used once replace each other.
+    for n in 100..130u8 { assert !use_block(mut c, n) }
+    for n in 1..10u8 { if n != 2 { assert use_block(mut c, n) } }
+    // This one was used once, left, and now comes back to stay. That costs the only idle one.
+    assert !use_block(mut c, 128)
+    assert use_block(mut c, 1)
+    assert !use_block(mut c, 2)
+    for n in 130..160u8 { assert !use_block(mut c, n) }
+    assert use_block(mut c, 128)
+}

@@ -313,6 +313,16 @@ test "a snapshot is refused once it is too old, and only then" {
     }
 }
 
+test "closing the store ends its snapshots" {
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        Store.close(move s)
+        assert is_too_old(snapshot)?
+    }
+}
+
 /// The files are gone by the time a read asks for them, because every snapshot has just expired.
 layer ExpiringTables(
     state: std.sync.Shared<std.sync.Mutex<ReadState>>,

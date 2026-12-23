@@ -283,7 +283,6 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
         tables: s.visible.clone(),
     })
 
-    // At once, or a reader would see the cycle's writes twice or not at all.
     s.state.with { mut state =>
         state.show(s.visible, std.mem.take(mut added))
         state.next_cycle()

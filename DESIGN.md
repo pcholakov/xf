@@ -404,8 +404,9 @@ One thread applies records. Any number of others read, each through its own `Sna
   table indexes, the sets of tables that were visible, and which snapshots still need which. Nobody
   reads a file while holding the lock. A reader takes it to look up one key or to copy one batch of
   the memtable, then reads blocks without it. That bounds how long a reader can hold up `apply`.
-- **A reader never sees half a step.** `apply` takes the lock once to add a record, and once to
-  replace a memtable by the table that was made from it.
+- **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
+  was pinned to. Only the thread that applies records takes a new snapshot, so it does that between
+  records.
 - **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A scan
   holds its own share of the snapshot, so the snapshot it came from can be released first. To read
   from another thread, send it a share through a channel.
