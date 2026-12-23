@@ -9,6 +9,7 @@ mod gauge;
 mod report;
 mod rocks;
 mod script;
+mod steps;
 #[cfg(test)]
 mod tests;
 mod workload;
@@ -27,7 +28,9 @@ use script::Kind;
 use workload::{Record, Shape, Workload};
 
 const USAGE: &str = "\
-usage: xf-compare xf|rocksdb DIR [NAME=VALUE]...
+usage: xf-compare xf|rocksdb|steps DIR [NAME=VALUE]...
+
+With `steps`, DIR gets a file of records for each partition, which trial/ can apply.
 
 DIR must not exist, and belongs on the disk to measure.
 
@@ -100,7 +103,7 @@ fn options(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    matches!(engine.as_str(), "xf" | "rocksdb").then_some(o)
+    matches!(engine.as_str(), "xf" | "rocksdb" | "steps").then_some(o)
 }
 
 /// What the timeline needs to know while partitions run.
@@ -560,6 +563,10 @@ fn compare(o: &Options) -> Result<(), Failure> {
         };
         let store = |i| xf::Xf::create(&o.dir.join(format!("{i}")), (cache * MIB) as u64);
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
+        run(o, engines?, &live)?
+    } else if o.engine == "steps" {
+        let steps = |i| steps::Steps::create(&o.dir.join(format!("{i}.steps")));
+        let engines: Result<Vec<_>, _> = (0..o.partitions).map(steps).collect();
         run(o, engines?, &live)?
     } else {
         // By default, the share that these partitions have of a node's 2 GiB for 24 partitions.
