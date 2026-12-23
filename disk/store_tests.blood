@@ -10,14 +10,14 @@ const STORE_PATH: str = "/store"
 const LIVES_MAX: u64 = 12
 
 /// A log, and the roots that an undisturbed store defines for it.
-priv struct Reference {
+pub struct Reference {
     priv log: Vec<(xf.Lsn, xf.Batch)>,
     priv roots: std.BTreeMap<xf.Lsn, xf.Root>,
     priv last: xf.Root,
     priv values: Vec<Option<Vec<u8>>>,
 }
 
-priv fn Reference.new(seed: u64, count: u64) -> Reference
+pub fn Reference.new(seed: u64, count: u64) -> Reference
     fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
     let log = xf.log_of(seed, .Hot, count)
@@ -37,14 +37,14 @@ priv fn Reference.new(seed: u64, count: u64) -> Reference
 
 /// What the caller remembers from one life of the store to the next.
 @derive(Copy)
-priv struct Caller {
+pub struct Caller {
     priv log: LogRange,
     priv lives: u64,
     /// The last record handed to the store.
     priv reached: xf.Lsn,
 }
 
-priv fn Caller.new() -> Caller {
+pub fn Caller.new() -> Caller {
     let zero = xf.Lsn { raw: 0 }
     Caller { log: LogRange { trimmed: zero, highest: zero }, lives: 0, reached: zero }
 }

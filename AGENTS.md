@@ -30,7 +30,8 @@ blood build xf.trial.main -o /tmp/xf-trial/trial
 ```
 
 `DIR` belongs on the disk to measure. `trial/run.sh` does the same with a limit on memory, and says
-how the disk was used. `trial/disk.sh` measures the disk alone.
+how the disk was used. `trial/disk.sh` measures the disk alone. `trial/export.sh` exports the store
+while it runs, and compares what a new process makes from one of the exports.
 
 `embed/host/` is a Rust crate that runs the store with operators written in Rust. In that directory:
 

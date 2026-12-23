@@ -47,6 +47,8 @@ pub enum Fault {
     Halts,
     /// Just before the call that locks it, another process replaces the file by a new one.
     LockReplaced,
+    /// Just before the call that locks a file, another process puts a manifest next to it.
+    DirectoryUsed,
 }
 
 pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced, .BitFlips]
@@ -71,7 +73,7 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
         .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
         .Halts => .Step
-        .LockReplaced => .Lock
+        .LockReplaced | .DirectoryUsed => .Lock
     }
 }
 
@@ -128,6 +130,8 @@ pub shareable service Nemesis {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError }
     /// Makes `fault` strike the `nth` call from now that it can strike. Counts from one.
     fn inject(fault: Fault, nth: u64)
+    /// Faults that have not struck yet never will.
+    fn calm()
     /// The faults that have struck, in order.
     fn fired() -> Vec<Fault>
     /// From now on files may grow by `free` bytes, and by what is deleted. `None` lifts the limit.
@@ -156,6 +160,11 @@ pub layer Nemesis.Fresh(seed: u64): Nemesis {
         std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
             assert nth > 0
             d.injections.push(Injection { fault, remaining: nth })
+        })
+    }
+    fn calm() {
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
+            d.injections.clear()
         })
     }
     fn fired() -> Vec<Fault> {
@@ -483,7 +492,11 @@ priv fn FaultyDisk.rename(mut d: FaultyDisk, from: str, to: str) fails { std.sys
 
 priv fn FaultyDisk.remove(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
     let file = d.find(path)?
-    if d.files[file].is_dir { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    if d.files[file].is_dir {
+        for name in d.names.keys_cloned() {
+            if name.starts_with("$path/") { fail std.sys.io_of(std.os.ENOTEMPTY, path) }
+        }
+    }
     d.step(path)?
     let is_struck = d.strike(.Remove) is .Some(_)
     if !is_struck || d.random.below(2) == 0 {
@@ -515,10 +528,16 @@ priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     fails { std.sys.IoError }
 {
     let h = d.handle(fd)?
-    if d.strike(.Lock) is .Some(_) {
-        let _ = d.names.remove(h.path)
-        d.changes.push(.Unbind { path: h.path.clone() })
-        let _ = d.create(h.path, false)?
+    match d.strike(.Lock) {
+        .None => {}
+        .Some(.DirectoryUsed) => {
+            let _ = d.create(std.path.join(std.path.parent(h.path) ?? "/", MANIFEST_NAME), false)?
+        }
+        .Some(_) => {
+            let _ = d.names.remove(h.path)
+            d.changes.push(.Unbind { path: h.path.clone() })
+            let _ = d.create(h.path, false)?
+        }
     }
     let is_locked: bool = match how {
         .ExclusiveNonBlocking => true

@@ -6,6 +6,9 @@
 ///
 /// Every life also writes the roots it defines, and the last one a hash of all that the store
 /// holds. `crash.sh` compares them with a store that nobody disturbed.
+///
+/// A store exports its roots as it goes, and its trace says which exports were reported. Another
+/// store lives from those exports. It is killed too, and has a trace of its own.
 namespace xf.trial
 
 /// Small, so that a run publishes thousands of roots and uses every level.
@@ -27,6 +30,9 @@ priv fn local() -> xf.LocalOptions {
 }
 
 priv const KEYS: u64 = 5000
+
+/// Often enough that many lives end during an export.
+priv const RECORDS_PER_EXPORT: u64 = 150
 
 priv fn key_of(n: u64) -> Vec<u8> {
     let key: Vec<u8> = []
@@ -80,6 +86,35 @@ priv fn wake(dir: str, log: xf.disk.LogRange) -> xf.disk.Store
     }
 }
 
+/// The exports that were reported to earlier lives, oldest first.
+priv fn exports_of(trace: str) -> Vec<xf.Root> fails { std.Malformed, std.Overflow } {
+    let out: Vec<xf.Root> = []
+    for line in trace.lines() {
+        let words = line.split(" ")
+        // The last line can be cut short.
+        if words.len() < 3 || words[0] != "exported" || words[2].len() != 64 { continue }
+        let raw: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(words[2], mut raw)?
+        let lsn = xf.Lsn { raw: std.num.parse_u64(words[1])? }
+        out.push(xf.Root { id: xf.ContentId { raw }, lsn })
+    }
+    out
+}
+
+/// Opens the store in `dir`, or imports the newest export that was reported.
+priv fn wake_import(dir: str, from: str, exports: Vec<xf.Root>, log: xf.disk.LogRange)
+    -> xf.disk.Store
+    needs { std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, xf.disk.StoreRefused }
+{
+    xf.disk.Store.open(dir, log, local()) catch {
+        xf.disk.StoreRefused.NoManifest => {
+            xf.disk.Store.import(from, exports[exports.len() - 1], dir, log, local())?
+        }
+        e => fail e
+    }
+}
+
 /// A hash of every pair that the store holds.
 priv fn contents(s: xf.disk.Store) -> xf.ContentId
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld }
@@ -105,9 +140,25 @@ priv fn contents(s: xf.disk.Store) -> xf.ContentId
 
 priv fn hex(id: xf.ContentId) -> str { std.enc.hex_32(id.raw) }
 
-priv fn replay(mut s: xf.disk.Store, trace: std.os.Fd, records: u64)
+/// Exports the published root, and says so once that was reported.
+priv fn export_now(s: xf.disk.Store, to: str, trace: std.os.Fd)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, xf.Corrupt, xf.disk.ExportRefused, xf.disk.ExportUnderway }
+{
+    let export = s.export()?
+    defer xf.disk.Export.release(move export)
+    let _ = export.copy_to(to)?
+    let root = export.root()
+    write_line(trace, "exported ${root.lsn.raw} ${hex(root.id)}")?
+}
+
+/// Applies everything up to `records`. Exports go to `exports`, if there is one.
+priv fn replay(mut s: xf.disk.Store, trace: std.os.Fd, records: u64, exports: Option<str>)
     needs { std.sys.Fs, xf.Operators }
-    fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped }
+    fails {
+        std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped,
+        xf.disk.ExportRefused, xf.disk.ExportUnderway,
+    }
 {
     let root = s.root_defined()
     write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
@@ -125,21 +176,42 @@ priv fn replay(mut s: xf.disk.Store, trace: std.os.Fd, records: u64)
             durable = s.lsn_durable()
             write_line(trace, "durable ${durable.raw}")?
         }
+        if lsn % RECORDS_PER_EXPORT == 0 && exports is .Some(to) { export_now(s, to, trace)? }
     }
     write_line(trace, "contents ${hex(contents(s)?)}")?
 }
 
-/// Opens or creates the store in `dir`, then applies everything up to `records`.
-pub fn live(dir: str, trace_path: str, records: u64)
+/// Where a store comes from.
+pub enum Origin {
+    /// It starts empty, and exports to the directory next to it.
+    Empty,
+    /// It starts from the last export that `trace` reports.
+    Exports { from: str, trace: str },
+}
+
+/// Opens or makes the store in `dir`, then applies everything up to `records`.
+pub fn live(dir: str, origin: Origin, trace_path: str, records: u64)
     needs { std.sys.Fs, xf.Operators } fails { Failure }
 {
     try {
         let trace: std.os.Fd = std.sys.Fs.open(trace_path, .Append)?
         defer std.sys.Fs.close_quiet(move trace)
         let log = log_of(std.sys.Fs.read_text(trace_path)?)?
-        let s = wake(dir, log)?
+        let s = match origin {
+            .Empty => wake(dir, log)?
+            .Exports { from, trace } => {
+                let text = std.sys.Fs.read_text(trace)?
+                let exports = exports_of(text)?
+                // Killed before its first export.
+                if exports.len() == 0 { return }
+                // It replays the log of the store that exported, and may be ahead of that by now.
+                let raw = std.num.max(log.highest.raw, log_of(text)?.highest.raw)
+                let handed = xf.disk.LogRange { trimmed: log.trimmed, highest: xf.Lsn { raw } }
+                wake_import(dir, from, exports, handed)?
+            }
+        }
         defer xf.disk.Store.close(move s)
-        replay(mut s, trace, records)?
+        replay(mut s, trace, records, if origin is .Empty { .Some("$dir-exports") } else { .None })?
     } catch {
         std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
         std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
@@ -154,6 +226,35 @@ pub fn live(dir: str, trace_path: str, records: u64)
         xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
             fail Failure { what: "bad configuration" }
         }
+        xf.disk.ExportUnderway {} | xf.disk.ExportRefused.Locked | xf.disk.ExportRefused.Taken
+            | xf.disk.ExportRefused.TargetDamaged | xf.disk.ExportRefused.StoreClosed => {
+            fail Failure { what: "an export was refused" }
+        }
         why => fail Failure { what: "the store refused to open: ${std.text.show(why)}" }
+    }
+}
+
+/// Imports each export in `from` that `trace` reports, to `dir`, which checks every byte of it.
+/// Returns how many there are.
+pub fn import_each(from: str, trace: str, dir: str) -> u64
+    needs { std.sys.Fs, xf.Operators } fails { Failure }
+{
+    try {
+        let exports = exports_of(std.sys.Fs.read_text(trace)?)?
+        for root in exports {
+            let log = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: root.lsn }
+            {
+                let s = xf.disk.Store.import(from, root, dir, log, local())?
+                defer xf.disk.Store.close(move s)
+                if s.root_defined() != root { fail Failure { what: "an import has another root" } }
+            }
+            std.sys.Fs.remove_tree(dir)?
+        }
+        exports.len()
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
+        Failure { what } => fail Failure { what }
+        why => fail Failure { what: "an export was not imported: ${std.text.show(why)}" }
     }
 }

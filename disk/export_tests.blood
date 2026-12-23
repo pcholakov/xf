@@ -1,0 +1,881 @@
+/// Exports and imports, on our faulty disk and on a real file system.
+///
+/// Whatever fails, an export that was reported can be imported, and the store made from it ends
+/// with the roots of an undisturbed one.
+namespace xf.disk
+
+const EXPORT_PATH: str = "/exports"
+const COPY_PATH: str = "/copy"
+
+/// More than any run here needs. A run that uses them all is stuck.
+const ATTEMPTS_MAX: u64 = 8
+
+priv fn whole_log(r: Reference) -> LogRange {
+    LogRange { trimmed: xf.Lsn { raw: 0 }, highest: r.log[r.log.len() - 1].0 }
+}
+
+/// Applies the records up to index `end`, and publishes.
+priv fn apply_until(mut s: Store, r: Reference, end: u64)
+    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    for i in 0..end { if s.applied() < r.log[i].0 { s.apply(r.log[i].0, r.log[i].1)? } }
+    s.publish()?
+}
+
+/// Exports the published root.
+priv fn export_to(s: Store, to: str) -> (xf.Root, ExportCount)
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, xf.Corrupt, ExportRefused, ExportUnderway }
+{
+    let export = s.export()?
+    defer Export.release(move export)
+    assert export.root() == s.engine.root_published()
+    (export.root(), export.copy_to(to)?)
+}
+
+/// Makes a store from an export, or goes on with one that an earlier life made.
+priv fn wake_copy(root: xf.Root, r: Reference) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    Store.open(COPY_PATH, whole_log(r), xf.local()) catch {
+        StoreRefused.NoManifest => {
+            Store.import(EXPORT_PATH, root, COPY_PATH, whole_log(r), xf.local())?
+        }
+        e => fail e
+    }
+}
+
+/// Replays the rest of the log on a copy, and compares every root, all values and the files.
+priv fn finish_copy(mut s: Store, r: Reference)
+    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
+{
+    for record in r.log {
+        if record.0 <= s.applied() { continue }
+        s.apply(record.0, record.1)?
+        if r.roots.get_cloned(s.root_defined().lsn) is .Some(root) {
+            assert s.root_defined() == root
+        }
+    }
+    s.publish()?
+    assert s.root_defined() == r.last
+    assert s.lsn_durable() == r.last.lsn
+    for i in 0..r.values.len() { assert s.get(xf.key_of(i))? == r.values[i] }
+    for entry in std.sys.Fs.list(COPY_PATH)? { assert entry.name != UNFINISHED_NAME }
+}
+
+/// Imports `root` into a new directory, checks it as `finish_copy` does, and deletes it.
+priv fn assert_importable(root: xf.Root, r: Reference)
+    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, StoreRefused }
+{
+    {
+        let copy = Store.import(EXPORT_PATH, root, COPY_PATH, whole_log(r), xf.local())?
+        defer Store.close(move copy)
+        assert copy.root_defined() == root
+        assert copy.lsn_durable() == root.lsn
+        finish_copy(mut copy, r)?
+    }
+    std.sys.Fs.remove_tree(COPY_PATH)?
+}
+
+test "a store made from an export ends in the same roots, and a second export copies little" (
+    seed: u64,
+) {
+    let r = Reference.new(seed, 1400)?
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let before: Set<xf.ContentId> = Set.new()
+        let kept: u64 = 0
+        let roots: Vec<xf.Root> = []
+        // About a cycle apart, so that most tables stay.
+        for part in 1..=5u64 {
+            apply_until(mut s, r, 1000 + part * 40)?
+            let (root, count) = export_to(s, EXPORT_PATH)?
+            // Exactly the tables that the export before did not name.
+            let tables = s.engine.manifest_published().tables.ids()
+            let shared: u64 = 0
+            for id in tables { if before.contains(id) { shared += 1 } }
+            assert count.tables_kept == shared
+            assert count.tables_copied == tables.len() - shared
+            kept += shared
+            before = Set.new()
+            for id in tables { before.insert(id) }
+            if !roots.contains(root) { roots.push(root) }
+
+            let again = export_to(s, EXPORT_PATH)?.1
+            assert again.tables_copied == 0
+            assert again.bytes_kept == count.bytes_copied + count.bytes_kept
+        }
+        assert kept > 0
+        assert exports_in(EXPORT_PATH)? == roots
+        assert roots.len() > 3
+        Nemesis.power_loss()
+        for root in roots { assert_importable(root, r)? }
+    }
+}
+
+test "an export keeps its tables while the store goes on, and only until it is released" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        // Snapshots expire long before the export ends.
+        let options = xf.LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
+        let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
+        defer Store.close(move s)
+        overwrite(mut s, [1, 2])?
+        let tables = s.engine.manifest_published().tables.ids()
+        assert tables.len() > 0
+        let root: xf.Root = s.engine.root_published()
+        {
+            let export = s.export()?
+            defer Export.release(move export)
+            overwrite(mut s, [3, 4, 5, 6, 7, 8, 9])?
+            for id in tables { assert has_file(id)? }
+            // A second one would need as much space again.
+            assert try { let e = s.export()?; Export.release(move e); false } catch {
+                ExportUnderway {} => true
+            }
+            assert export.root() == root
+            let _ = export.copy_to(EXPORT_PATH)?
+        }
+        overwrite(mut s, [10])?
+        for id in tables { assert !has_file(id)? }
+        assert_no_waste(s)?
+        // The next one can begin.
+        let _ = export_to(s, EXPORT_PATH)?
+
+        let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: s.applied() }
+        let copy = Store.import(EXPORT_PATH, root, COPY_PATH, log, options)?
+        defer Store.close(move copy)
+        assert copy.get(xf.key_of(1))? == .Some([2])
+    }
+}
+
+test "closing the store ends its export" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        let export: Export = {
+            errdefer Store.close(move s)
+            overwrite(mut s, [1])?
+            s.export()?
+        }
+        defer Export.release(move export)
+        Store.close(move s)
+        for name in std.sys.Fs.list(STORE_PATH)? {
+            if name.name.ends_with(TABLE_SUFFIX) { std.sys.Fs.remove("$STORE_PATH/${name.name}")? }
+        }
+        assert try { let _ = export.copy_to(EXPORT_PATH)?; false } catch {
+            ExportRefused.StoreClosed => true
+            e => fail e
+        }
+    }
+}
+
+/// Exports a root, for an even `seed` next to an earlier one, and tries again until it succeeds.
+/// Each fault strikes at its own chance. After a failure comes nothing, a restart or a power loss.
+/// In the end the power fails, and every export must be there. Returns how many faults struck.
+priv fn export_through(faults: Vec<(Fault, u64)>, seed: u64, r: Reference) -> u64
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError, xf.Corrupt, ExportRefused, ExportUnderway, StoreRefused, xf.ConfigError,
+        RecordRefused, Stopped,
+    }
+{
+    let struck: u64 = 0
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        c.log.highest = r.log[r.log.len() - 1].0
+        let roots: Vec<xf.Root> = []
+        {
+            let s = wake(c)?
+            defer Store.close(move s)
+            if seed % 2 == 0 {
+                apply_until(mut s, r, r.log.len() / 3)?
+                roots.push(export_to(s, EXPORT_PATH)?.0)
+            }
+            apply_until(mut s, r, r.log.len() / 2)?
+        }
+        for f in faults { Nemesis.inject(f.0, f.1) }
+        let is_done = false
+        for attempt in 0..ATTEMPTS_MAX {
+            let s = wake(c) catch {
+                std.sys.IoError { .. } => { Nemesis.restart(); continue }
+                e => fail e
+            }
+            defer Store.close(move s)
+            let outcome: Result<(xf.Root, ExportCount), std.sys.IoError> = try {
+                .Ok(export_to(s, EXPORT_PATH)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(std.sys.io_of(std.os.EIO, ""))
+                e => fail e
+            }
+            if outcome is .Ok(pair) {
+                roots.push(pair.0)
+                is_done = true
+                break
+            }
+            // Sometimes the same process just tries again.
+            if (seed / 2 + attempt) % 3 == 1 { Nemesis.restart() }
+            if (seed / 2 + attempt) % 3 == 2 { Nemesis.power_loss() }
+        }
+        assert is_done
+        struck = Nemesis.fired().len()
+        Nemesis.calm()
+        Nemesis.power_loss()
+        for root in roots { assert_importable(root, r)? }
+        // All that can be found can be used.
+        for root in exports_in(EXPORT_PATH)? { assert_importable(root, r)? }
+    }
+    struck
+}
+
+test "a reported export survives a fault anywhere, and so do the ones before it" (seed: u64) {
+    let r = Reference.new(seed, 300)?
+    for fault in HONEST {
+        for is_first in [false, true] {
+            let struck: u64 = 0
+            // An even seed has an earlier export.
+            let parity: u64 = if is_first { 1 } else { 0 }
+            while export_through([(fault, struck + 1)], (seed + struck) * 2 + parity, r)? > 0 {
+                struck += 1
+            }
+            assert struck >= if fault == .RemoveFails { 1 } else { 5 }
+        }
+    }
+}
+
+/// The value comes back, and its table with it, after the newest export stopped naming that table.
+test "writing a table of an older export again never loses that export" (seed: u64) {
+    for fault in [Fault.SyncFails, .WriteShort, .Halts] {
+        let struck: u64 = 0
+        loop {
+            let is_over = false
+            provide { Nemesis.Fresh(seed * 100 + struck), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let roots: Vec<xf.Root> = []
+                {
+                    let s = wake(Caller.new())?
+                    defer Store.close(move s)
+                    overwrite(mut s, [1])?
+                    let older = s.engine.manifest_published().tables.ids()
+                    roots.push(export_to(s, EXPORT_PATH)?.0)
+                    // Enough to have the first table merged away.
+                    overwrite(mut s, [2, 3, 4, 5, 6, 7])?
+                    roots.push(export_to(s, EXPORT_PATH)?.0)
+                    for id in s.engine.manifest_published().tables.ids() {
+                        assert id != older[0]
+                    }
+                    overwrite(mut s, [1])?
+                    assert s.engine.manifest_published().tables.ids().contains(older[0])
+                    Nemesis.inject(fault, struck + 1)
+                    let done: Option<(xf.Root, ExportCount)> = try export_to(s, EXPORT_PATH)
+                    is_over = done is .Some(_)
+                }
+                Nemesis.calm()
+                Nemesis.power_loss()
+                let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 8 } }
+                for i in 0..2u64 {
+                    let copy = Store.import(EXPORT_PATH, roots[i], COPY_PATH, log, xf.local())?
+                    defer Store.close(move copy)
+                    assert copy.get(xf.key_of(1))? == .Some([if i == 0 { 1 } else { 7 }])
+                    std.sys.Fs.remove_tree(COPY_PATH)?
+                }
+            }
+            if is_over { break }
+            struck += 1
+        }
+        assert struck >= 2
+    }
+}
+
+test "exports and imports survive many faults" (seed: u64) {
+    let r = Reference.new(seed, 300)?
+    let random = xf.Random { state: seed }
+    let struck: u64 = 0
+    for i in 0..60u64 {
+        let faults: Vec<(Fault, u64)> = []
+        for _ in 0..3 { faults.push((HONEST[random.below(6)], 1 + random.below(20))) }
+        struck += export_through(faults, seed * 1000 + i, r)?
+        struck += import_through(faults, seed * 1000 + i, r)?
+    }
+    assert struck > 100
+}
+
+/// Imports, each fault striking at its own chance, and lives on until the log is replayed. Returns
+/// how many faults struck.
+priv fn import_through(faults: Vec<(Fault, u64)>, seed: u64, r: Reference) -> u64
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError, xf.Corrupt, ExportRefused, ExportUnderway, StoreRefused, xf.ConfigError,
+        RecordRefused, Stopped,
+    }
+{
+    let struck: u64 = 0
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let root: xf.Root = {
+            let s = wake(Caller.new())?
+            defer Store.close(move s)
+            apply_until(mut s, r, r.log.len() / 2)?
+            export_to(s, EXPORT_PATH)?.0
+        }
+        Nemesis.power_loss()
+        for f in faults { Nemesis.inject(f.0, f.1) }
+        let is_done = false
+        for attempt in 0..ATTEMPTS_MAX {
+            is_done = try {
+                let copy = wake_copy(root, r)?
+                defer Store.close(move copy)
+                // From here on the root is durable.
+                assert copy.lsn_durable() >= root.lsn
+                Nemesis.power_loss()
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+                e => fail e
+            }
+            if is_done { break }
+            if (seed / 2 + attempt) % 2 == 1 { Nemesis.restart() } else { Nemesis.power_loss() }
+        }
+        assert is_done
+        struck = Nemesis.fired().len()
+        // A failed sync can forget that the mark was removed. The next `open` removes it again.
+        if !Nemesis.fired().contains(.SyncFails) {
+            assert !std.sys.Fs.exists("$COPY_PATH/$UNFINISHED_NAME")?
+        }
+        Nemesis.calm()
+        // The log was trimmed, so a replay cannot make up for an older root.
+        let log = LogRange { trimmed: root.lsn, highest: whole_log(r).highest }
+        let copy = Store.open(COPY_PATH, log, xf.local())?
+        defer Store.close(move copy)
+        assert copy.root_defined() == root
+        finish_copy(mut copy, r)?
+    }
+    struck
+}
+
+test "an import survives a fault anywhere" (seed: u64) {
+    let r = Reference.new(seed, 300)?
+    for fault in HONEST {
+        let struck: u64 = 0
+        while import_through([(fault, struck + 1)], seed * 1000 + struck, r)? > 0 { struck += 1 }
+        assert struck >= if fault == .RemoveFails { 1 } else { 7 }
+    }
+}
+
+test "a full disk costs an export or an import, and nothing that was reported" (seed: u64) {
+    let r = Reference.new(seed, 300)?
+    for is_import in [false, true] {
+        let full: u64 = 0
+        loop {
+            let is_done = false
+            provide { Nemesis.Fresh(seed * 1000 + full), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let s = wake(Caller.new())?
+                defer Store.close(move s)
+                apply_until(mut s, r, 100)?
+                let root = export_to(s, EXPORT_PATH)?.0
+                apply_until(mut s, r, 200)?
+                Nemesis.limit(.Some(full * 37))
+                is_done = try {
+                    if is_import {
+                        Store.close(wake_copy(root, r)?)
+                    } else {
+                        root = export_to(s, EXPORT_PATH)?.0
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                    e => fail e
+                }
+                Nemesis.limit(.None)
+                if full % 2 == 1 { Nemesis.power_loss() }
+                let copy = wake_copy(root, r)?
+                defer Store.close(move copy)
+                finish_copy(mut copy, r)?
+            }
+            if is_done { break }
+            full += 1
+        }
+        assert full > 10
+    }
+}
+
+test "damage is never exported or imported as good data" (seed: u64) {
+    let r = Reference.new(seed, 400)?
+    for fault in [Fault.ReadStale, .ReadMisplaced, .BitFlips] {
+        let struck: u64 = 0
+        let found: u64 = 0
+        loop {
+            let is_over = false
+            provide { Nemesis.Fresh(seed * 200 + struck), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let s = wake(Caller.new())?
+                defer Store.close(move s)
+                apply_until(mut s, r, 100)?
+                let first = export_to(s, EXPORT_PATH)?.0
+                apply_until(mut s, r, 200)?
+                // Strikes the export, or the import after it.
+                Nemesis.inject(fault, struck + 1)
+                let is_found = try {
+                    let second = export_to(s, EXPORT_PATH)?.0
+                    let log = whole_log(r)
+                    let copy = Store.import(EXPORT_PATH, second, COPY_PATH, log, xf.local())?
+                    Store.close(move copy)
+                    false
+                } catch {
+                    xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => true
+                    ExportRefused.TargetDamaged => true
+                    StoreRefused.Corrupt => true
+                    e => fail e
+                }
+                is_over = Nemesis.fired().len() == 0
+                Nemesis.calm()
+                if is_over { assert !is_found }
+                if is_found {
+                    found += 1
+                } else {
+                    // The bit may have flipped in the new store, after its bytes were checked.
+                    try {
+                        let copy = Store.open(COPY_PATH, whole_log(r), xf.local())?
+                        defer Store.close(move copy)
+                        finish_copy(mut copy, r)?
+                    } catch {
+                        StoreRefused.Corrupt | Stopped { .. } | xf.Corrupt.BadHash => {
+                            assert fault == .BitFlips
+                        }
+                        e => fail e
+                    }
+                }
+                // Only a flipped bit lasts, and nothing made from it is taken for good.
+                if std.sys.Fs.exists(COPY_PATH)? { std.sys.Fs.remove_tree(COPY_PATH)? }
+                for root in exports_in(EXPORT_PATH)? {
+                    try { assert_importable(root, r)? } catch {
+                        StoreRefused.Corrupt => {
+                            assert fault == .BitFlips && is_found
+                            std.sys.Fs.remove_tree(COPY_PATH)?
+                        }
+                        e => fail e
+                    }
+                }
+                assert exports_in(EXPORT_PATH)?[0] == first
+            }
+            if is_over { break }
+            struck += 1
+        }
+        assert found > 10
+    }
+}
+
+/// What happened to a file.
+@derive(Eq, Copy)
+priv enum Harm { Gone, Short, Long }
+
+priv fn Harm.strike(h: Harm, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.sys.Fs.remove(path)?
+    match h {
+        .Gone => {}
+        .Short => write_new(path, bytes[0..bytes.len() - 1])?
+        .Long => {
+            bytes.push(0)
+            write_new(path, bytes)?
+        }
+    }
+}
+
+test "an export with a harmed table takes no new exports, even those that do not need it" {
+    let r = Reference.new(1, 400)?
+    for harm in [Harm.Gone, .Short, .Long] {
+        for is_needed in [true, false] {
+            provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let s = wake(Caller.new())?
+                defer Store.close(move s)
+                apply_until(mut s, r, 100)?
+                let root = export_to(s, EXPORT_PATH)?.0
+                let table = s.engine.manifest_published().tables.ids()[0]
+                if !is_needed { apply_until(mut s, r, r.log.len())? }
+                assert s.engine.manifest_published().tables.ids().contains(table) == is_needed
+                harm.strike(table_path(EXPORT_PATH, table))?
+                let before = contents_of(EXPORT_PATH)?
+                assert try { let _ = export_to(s, EXPORT_PATH)?; false } catch {
+                    ExportRefused.TargetDamaged => true
+                    e => fail e
+                }
+                assert contents_of(EXPORT_PATH)? == before
+                assert import_refusal(root, whole_log(r))? == .Some(.Corrupt)
+                // Another directory will do.
+                let _ = export_to(s, "/elsewhere")?
+            }
+        }
+    }
+}
+
+test "a harmed table of the store is not exported" {
+    let r = Reference.new(1, 200)?
+    for harm in [Harm.Gone, .Short, .Long] {
+        provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let s = wake(Caller.new())?
+            defer Store.close(move s)
+            apply_until(mut s, r, 100)?
+            harm.strike(table_path(STORE_PATH, s.engine.manifest_published().tables.ids()[0]))?
+            assert try { let _ = export_to(s, EXPORT_PATH)?; false } catch {
+                xf.Corrupt.Missing => harm == .Gone
+                xf.Corrupt.BadFormat => harm != .Gone
+                e => fail e
+            }
+        }
+    }
+}
+
+priv fn import_refusal(root: xf.Root, log: LogRange) -> Option<StoreRefused>
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError }
+{
+    try {
+        let copy = Store.import(EXPORT_PATH, root, COPY_PATH, log, xf.local())?
+        Store.close(move copy)
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        why => .Some(why)
+    }
+}
+
+/// An import that the process does not survive. It dies at the `step`th change to the disk.
+priv fn die_importing(root: xf.Root, log: LogRange, step: u64)
+    needs { std.sys.Fs, xf.Operators, Nemesis }
+{
+    Nemesis.inject(.Halts, step)
+    let _: Option<Option<StoreRefused>> = try import_refusal(root, log)
+    Nemesis.calm()
+    Nemesis.restart()
+}
+
+test "an import refuses what does not fit, and leaves nothing behind" {
+    let r = Reference.new(1, 200)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        apply_until(mut s, r, r.log.len() / 2)?
+        let root = export_to(s, EXPORT_PATH)?.0
+        let log = whole_log(r)
+
+        let trimmed = LogRange { trimmed: xf.Lsn { raw: root.lsn.raw + 1 }, highest: log.highest }
+        assert import_refusal(root, trimmed)? == .Some(.LogTrimmed)
+        let behind = LogRange { trimmed: log.trimmed, highest: xf.Lsn { raw: root.lsn.raw - 1 } }
+        assert import_refusal(root, behind)? == .Some(.LogBehind)
+        let other = provide { xf.Counter } { import_refusal(root, log)? }
+        assert other == .Some(.WrongOperators)
+        assert import_refusal(xf.Root { id: xf.ContentId.of([1]), lsn: root.lsn }, log)?
+            == .Some(.NoManifest)
+        assert !std.sys.Fs.exists(COPY_PATH)?
+
+        // Neither replaces a store.
+        let copy = Store.import(EXPORT_PATH, root, COPY_PATH, log, xf.local())?
+        Store.close(move copy)
+        // Not even one that somebody copied a manifest to.
+        let file = std.sys.Fs.read("$EXPORT_PATH/${root_name(root)}")?
+        write_new("$COPY_PATH/${root_name(root)}", file)?
+        for path in [STORE_PATH, COPY_PATH] { assert_left_alone(s, root, path)? }
+    }
+}
+
+/// The name of everything in `path`, with the bytes of the files.
+priv fn contents_of(path: str) -> Vec<(str, Vec<u8>)>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let out: Vec<(str, Vec<u8>)> = []
+    for entry in std.sys.Fs.list(path)? {
+        let is_file = entry.kind is .File
+        let bytes = if is_file { std.sys.Fs.read("$path/${entry.name}")? } else { [] }
+        out.push((entry.name.clone(), bytes))
+    }
+    out
+}
+
+/// Neither an export nor an import touches what is in `path`.
+priv fn assert_left_alone(s: Store, root: xf.Root, path: str)
+    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    fails { std.sys.IoError, xf.Corrupt, ExportUnderway }
+{
+    let before = contents_of(path)?
+    assert try { let _ = export_to(s, path)?; false } catch {
+        ExportRefused.Taken => true
+        ExportRefused.Locked | ExportRefused.TargetDamaged | ExportRefused.StoreClosed => false
+        e => fail e
+    }
+    let log = LogRange { trimmed: root.lsn, highest: root.lsn }
+    assert try {
+        Store.close(Store.import(EXPORT_PATH, root, path, log, xf.local())?)
+        false
+    } catch {
+        StoreRefused.Exists => true
+        std.sys.IoError { .. } | StoreRefused.Locked | StoreRefused.NoManifest => false
+        StoreRefused.Corrupt | StoreRefused.LogTrimmed | StoreRefused.LogBehind => false
+        StoreRefused.WrongOperators => false
+    }
+    assert contents_of(path)? == before
+}
+
+test "a stranger's directory is left alone, even if its files have names like ours" {
+    let r = Reference.new(1, 200)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        apply_until(mut s, r, 100)?
+        let root = export_to(s, EXPORT_PATH)?.0
+        let table = table_name(root.id)
+        let mark = std.bytes.of_str(UNFINISHED_TEXT)
+        // Each with its files, and whether our mark is among them.
+        let strangers: Vec<(Vec<str>, bool)> = [
+            (["file"], false), ([FILE_NAME_NEW], false), ([table.clone()], false),
+            ([UNFINISHED_NAME, table.clone()], false),
+            (["accounts.table"], true), (["$table.old"], true),
+            (["file", root_name(root)], false), (["file", root_name(root)], true),
+        ]
+        for i in 0..strangers.len() {
+            let path = "/stranger$i"
+            std.sys.Fs.create_dir(path)?
+            for name in strangers[i].0 { write_new("$path/$name", [1])? }
+            if strangers[i].1 { write_new("$path/$UNFINISHED_NAME", mark)? }
+            assert_left_alone(s, root, path)?
+        }
+        // A directory is never ours.
+        for name in [LOCK_NAME, FILE_NAME_NEW, table.clone()] {
+            let path = "/nested-$name"
+            std.sys.Fs.create_dir(path)?
+            std.sys.Fs.create_dir("$path/$name")?
+            write_new("$path/$UNFINISHED_NAME", mark)?
+            assert_left_alone(s, root, path)?
+        }
+    }
+}
+
+test "an export of another store at the same LSN is not imported by mistake" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let roots: Vec<xf.Root> = []
+        for value in [1u8, 2] {
+            let c = Caller.new()
+            let s = Store.create("/store$value", c.log, xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            overwrite(mut s, [value])?
+            roots.push(export_to(s, EXPORT_PATH)?.0)
+        }
+        assert roots[0].lsn == roots[1].lsn && roots[0] != roots[1]
+        let other = std.sys.Fs.read("$EXPORT_PATH/${root_name(roots[1])}")?
+        std.sys.Fs.remove("$EXPORT_PATH/${root_name(roots[0])}")?
+        write_new("$EXPORT_PATH/${root_name(roots[0])}", other)?
+        let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: roots[0].lsn }
+        assert import_refusal(roots[0], log)? == .Some(.Corrupt)
+        assert import_refusal(roots[1], log)? is .None
+    }
+}
+
+test "a store that lost its manifest is not taken for an unfinished import" (seed: u64) {
+    let r = Reference.new(1, 200)?
+    for is_import in [true, false] {
+        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let s = wake(Caller.new())?
+            defer Store.close(move s)
+            apply_until(mut s, r, 100)?
+            let root = export_to(s, EXPORT_PATH)?.0
+            die_importing(root, whole_log(r), 20)
+            assert use_of(COPY_PATH)? == .Unfinished
+            // It got as far as the tables, and not yet to the manifest.
+            let table = s.engine.manifest_published().tables.ids()[0]
+            assert std.sys.Fs.exists(table_path(COPY_PATH, table))?
+            // Whichever store takes over the directory, the mark must not come back.
+            {
+                let copy = if is_import {
+                    Store.import(EXPORT_PATH, root, COPY_PATH, whole_log(r), xf.local())?
+                } else {
+                    Store.create(COPY_PATH, Caller.new().log, xf.tiny(), xf.local())?
+                }
+                defer Store.close(move copy)
+                finish_copy(mut copy, r)?
+            }
+            Nemesis.power_loss()
+            std.sys.Fs.remove("$COPY_PATH/manifest")?
+            assert import_refusal(root, whole_log(r))? == .Some(.Exists)
+        }
+    }
+}
+
+test "an export takes over the directory of an unfinished import, whatever comes back of that" (
+    seed: u64,
+) {
+    let r = Reference.new(1, 200)?
+    for step in 1..60u64 {
+        for sync in 1..5u64 {
+            let fresh = seed * 7919 + step * 8 + sync
+            provide { Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let s = wake(Caller.new())?
+                defer Store.close(move s)
+                apply_until(mut s, r, 100)?
+                let root = export_to(s, EXPORT_PATH)?.0
+                die_importing(root, whole_log(r), step)
+                Nemesis.power_loss()
+                // By then it had finished.
+                if has_manifest(COPY_PATH)? { break }
+                // The clearing is seen, and yet forgotten.
+                Nemesis.inject(.SyncFails, sync)
+                let first: Option<(xf.Root, ExportCount)> = try export_to(s, COPY_PATH)
+                Nemesis.calm()
+                if first is .None { let _ = export_to(s, COPY_PATH)? }
+                Nemesis.power_loss()
+                let _ = export_to(s, COPY_PATH)?
+                assert exports_in(COPY_PATH)? == [root]
+            }
+        }
+    }
+}
+
+/// The mark can be visible and yet lost. Whoever trusts it leaves tables that nobody dares delete.
+test "an import that fails and then dies can always start again" (seed: u64) {
+    let r = Reference.new(1, 200)?
+    for sync in 1..6u64 {
+        for step in 1..40u64 {
+            let fresh = seed * 7919 + step * 8 + sync
+            provide { Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let s = wake(Caller.new())?
+                defer Store.close(move s)
+                apply_until(mut s, r, 100)?
+                let root = export_to(s, EXPORT_PATH)?.0
+                Nemesis.inject(.SyncFails, sync)
+                let _: Option<Option<StoreRefused>> = try import_refusal(root, whole_log(r))
+                Nemesis.calm()
+                if !has_manifest(COPY_PATH)? { die_importing(root, whole_log(r), step) }
+                Nemesis.power_loss()
+                let copy = wake_copy(root, r)?
+                defer Store.close(move copy)
+                assert copy.root_defined() == root
+            }
+        }
+    }
+}
+
+test "names of exports read back, and nothing else does" {
+    let root = xf.Root { id: xf.ContentId.of([7]), lsn: xf.Lsn { raw: std.u64.MAX } }
+    let name = root_name(root)
+    assert root_of_name(name) == .Some(root)
+    let hex = std.enc.hex_32(root.id.raw)
+    for other in [
+        "", "lock", "$name.new", "+${name[1..name.len()]}", "99999999999999999999-$hex.root",
+        // As long in bytes, with a character across the place where the LSN ends.
+        "${name[0..19]}é${name[21..name.len()]}",
+    ] { assert root_of_name(other) is .None }
+}
+
+/// Exports each root that it gets, one after the other. Returns how many.
+priv fn keep_exporting(from: std.sync.Channel<Export>, to: str) -> u64 needs { std.sys.Fs } {
+    let done: u64 = 0
+    loop {
+        let export = from.recv() catch { std.sync.ChannelClosed {} => return done }
+        defer Export.release(move export)
+        let count: Option<ExportCount> = try export.copy_to(to)
+        if count is .None { return 0 }
+        done += 1
+    }
+}
+
+test "another thread exports while the store applies records, on a real file system" {
+    let r = Reference.new(1, 400)?
+    provide { std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
+        let t = std.r#test.TempDir.with_prefix("xf-export")?
+        defer std.r#test.TempDir.close(move t)?
+        let to = t.join("exports")?
+        let begun: u64 = 0
+        {
+            let s = Store.create(t.join("store")?, Caller.new().log, xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            let queue: std.sync.Channel<Export> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move queue) { move x => Export.release(move x) }
+            scope {
+                let exporter = fork { keep_exporting(queue, to) }
+                errdefer std.tasks.Task.cancel(move exporter)
+                {
+                    // Also on failure, or the exporter would wait for ever.
+                    defer std.sync.Channel.close(queue)
+                    for record in r.log {
+                        s.apply(record.0, record.1)?
+                        // Whenever the last one is done.
+                        let export = s.export() catch { ExportUnderway {} => continue }
+                        match queue.try_send(move export) {
+                            .Ok(_) => { begun += 1 }
+                            .Err(std.sync.SendError.Full { item }) => Export.release(move item)
+                            .Err(std.sync.SendError.Closed { item }) => Export.release(move item)
+                        }
+                    }
+                }
+                assert std.tasks.Task.join_ok(move exporter) == begun
+            }
+        }
+        assert begun > 3
+        let roots = exports_in(to)?
+        for i in [0u64, roots.len() / 2, roots.len() - 1] {
+            let path = t.join("copy$i")?
+            let copy = Store.import(to, roots[i], path, whole_log(r), xf.local())?
+            defer Store.close(move copy)
+            for record in r.log {
+                if copy.applied() < record.0 { copy.apply(record.0, record.1)? }
+            }
+            assert copy.root_defined() == r.last
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum ExportEnd { Done, StoreClosed, Failed }
+
+/// Copies the one export that it gets.
+priv fn export_once(from: std.sync.Channel<Export>, to: str) -> ExportEnd needs { std.sys.Fs } {
+    let export = from.recv() catch { std.sync.ChannelClosed {} => return .Failed }
+    defer Export.release(move export)
+    try { let _ = export.copy_to(to)?; .Done } catch {
+        ExportRefused.StoreClosed => .StoreClosed
+        std.sys.IoError { .. } | xf.Corrupt.Missing | xf.Corrupt.BadHash => .Failed
+        xf.Corrupt.BadFormat | ExportRefused.Locked | ExportRefused.Taken => .Failed
+        ExportRefused.TargetDamaged => .Failed
+    }
+}
+
+test "closing a store while another thread exports it is never taken for damage" {
+    let r = Reference.new(1, 200)?
+    provide { std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
+        let t = std.r#test.TempDir.with_prefix("xf-close")?
+        defer std.r#test.TempDir.close(move t)?
+        for i in 0..10u64 {
+            let to = t.join("exports$i")?
+            let path = t.join("store$i")?
+            let end = ExportEnd.Failed
+            let queue: std.sync.Channel<Export> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move queue) { move x => Export.release(move x) }
+            scope {
+                let exporter = fork { export_once(queue, to) }
+                errdefer std.tasks.Task.cancel(move exporter)
+                {
+                    // Also on failure, or the exporter would wait for ever.
+                    defer std.sync.Channel.close(queue)
+                    let s = Store.create(path, Caller.new().log, xf.tiny(), xf.local())?
+                    defer Store.close(move s)
+                    apply_until(mut s, r, 100)?
+                    match queue.try_send(s.export()?) {
+                        .Ok(_) => {}
+                        .Err(std.sync.SendError.Full { item }) => Export.release(move item)
+                        .Err(std.sync.SendError.Closed { item }) => Export.release(move item)
+                    }
+                }
+                // Whoever has the directory next deletes what the root no longer needs.
+                {
+                    let s = Store.open(path, whole_log(r), xf.local())?
+                    defer Store.close(move s)
+                    apply_until(mut s, r, r.log.len())?
+                }
+                end = std.tasks.Task.join_ok(move exporter)
+            }
+            assert end != .Failed
+            if end == .Done {
+                let root = exports_in(to)?[0]
+                let copy = Store.import(to, root, t.join("copy$i")?, whole_log(r), xf.local())?
+                defer Store.close(move copy)
+                assert copy.root_defined() == root
+            }
+        }
+    }
+}

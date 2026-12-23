@@ -1,8 +1,13 @@
 /// Runs `xf.disk` on a real file system.
 ///
 /// - `crash DIR TRACE RECORDS` lives one life of a store. `crash.sh` ends most of them early.
+/// - `crash-import DIR TRACE RECORDS FROM TRACE_FROM` does so with a store made from an export.
+/// - `import-each FROM TRACE_FROM DIR` imports every export that was reported.
 /// - `workload MIB` writes a stream of records and reads. `workload.blood` describes it.
 /// - `measure DIR` runs such a stream against a new store, and prints times and sizes as Markdown.
+/// - `export DIR TO MIB` does the same, and exports the store to TO after every MIB of writes.
+/// - `import TO DIR ROOT` makes a store from one of the exports, applies the rest of the same
+///   stream and compares the last root with what `export` printed. `export.sh` runs both.
 namespace xf.trial
 
 /// Stands in for whatever went wrong. The program only prints it.
@@ -23,10 +28,16 @@ priv fn number(args: Vec<str>, at: u64) -> u64 fails { Failure } {
 }
 
 priv fn run(args: Vec<str>)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators }
+    fails { Failure }
 {
     if args.len() == 4 && args[0] == "crash" {
-        live(args[1], args[2], number(args, 3)?)?
+        live(args[1], .Empty, args[2], number(args, 3)?)?
+    } else if args.len() == 6 && args[0] == "crash-import" {
+        let origin = Origin.Exports { from: args[4].clone(), trace: args[5].clone() }
+        live(args[1], origin, args[2], number(args, 3)?)?
+    } else if args.len() == 4 && args[0] == "import-each" {
+        say("${import_each(args[1], args[2], args[3])?}")
     } else if args.len() == 2 && args[0] == "workload" {
         let bytes = number(args, 1)? * 1_048_576
         write_workload(bytes) catch {
@@ -34,13 +45,19 @@ priv fn run(args: Vec<str>)
         }
     } else if args.len() == 2 && args[0] == "measure" {
         measure(args[1])?
+    } else if args.len() == 4 && args[0] == "export" {
+        export_all(args[1], args[2], number(args, 3)? * 1_048_576)?
+    } else if args.len() == 4 && args[0] == "import" {
+        import_midway(args[1], args[2], args[3])?
     } else {
-        fail Failure { what: "usage: crash DIR TRACE RECORDS | workload MIB | measure DIR" }
+        let crashes = "crash DIR TRACE RECORDS | crash-import DIR TRACE RECORDS FROM TRACE_FROM"
+        let streams = "workload MIB | measure DIR | export DIR TO MIB | import TO DIR ROOT"
+        fail Failure { what: "usage: $crashes | import-each FROM TRACE_FROM DIR | $streams" }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, KeepLast } {
+    provide { std.sys.Host, std.tasks.PoolTasks, KeepLast } {
         try { run(std.os.args())?; 0u8 } catch {
             Failure { what } => {
                 std.sys.Stdio.eprintln(what)

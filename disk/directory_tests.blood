@@ -264,6 +264,13 @@ test "a directory has one user at a time" {
         // Whoever comes next would open the new file, and get a lock as well.
         Nemesis.inject(.LockReplaced, 1)
         assert is_locked_out(STORE_DIR)?
+        // A new directory looks like a leftover until it is locked, so somebody else may use it.
+        Nemesis.inject(.DirectoryUsed, 1)
+        assert try { Directory.close(Directory.create("/raced")?); false } catch {
+            DirectoryLocked {} => true
+            e => fail e
+        }
+        assert has_manifest("/raced")?
         // A process that dies gives up its lock.
         let dead = Directory.open(STORE_DIR)?
         defer Directory.close(move dead)

@@ -46,14 +46,14 @@ pub struct Stopped {
     pub cause: StopCause,
 }
 
-/// Why a store was not created or opened. No manifest or table has changed.
+/// Why a store was not created, opened or imported. No manifest or table of a store has changed.
 @derive(Copy, Eq, Show)
 pub enum StoreRefused {
     Locked,
-    /// `open` found no manifest. The store was never created, `create` did not finish, or the
-    /// manifest was lost.
+    /// `open` found no manifest. The store was never created, `create` or `import` did not finish,
+    /// or the manifest was lost. For `import`: the directory does not hold that export.
     NoManifest,
-    /// `create` found a store, or files that are not a store's.
+    /// `create` or `import` found a store, or files that are not a store's.
     Exists,
     /// The log has trimmed records that the store does not have.
     LogTrimmed,
@@ -61,7 +61,7 @@ pub enum StoreRefused {
     /// records.
     LogBehind,
     /// The manifest or a table's index is damaged, or a table is missing. Damage elsewhere in a
-    /// table shows up only when it is read.
+    /// table shows up only when it is read. For `import`: any byte of the export is damaged.
     Corrupt,
     /// The root was written with other operators.
     WrongOperators,
@@ -107,6 +107,8 @@ pub fn Store.create(
     }
     errdefer xf.Store.close(move engine)
     directory.write_manifest(engine.manifest_defined())?
+    // An import may have left the directory.
+    directory.unmark()?
     Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
@@ -153,6 +155,7 @@ pub fn Store.open(
 
     // The root can be visible and yet not durable, so write its name again before relying on it.
     directory.write_manifest_again(manifest)?
+    directory.unmark()?
     // Leftovers may be what filled the disk, so they go before the reserve needs room.
     directory.delete_leftovers(engine.held())?
     directory.reserve_again(manifest)?

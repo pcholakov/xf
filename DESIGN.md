@@ -1,7 +1,8 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-engine (M1) and its files (M2) are built. Shared storage and the Rust binding are not built.
+engine (M1), its files (M2) and exports to a directory are built. Object storage and the Rust
+binding are not built.
 
 ## Summary
 
@@ -43,6 +44,9 @@ One store holds one partition: one ordered key space, one writer, any number of 
 | cycle | The run of records between two roots. Its end depends only on the records. |
 | define, publish | A root is *defined* when its content is fixed, and *published* when it would survive a crash. |
 | `lsn_durable` | The LSN of the newest published root. |
+| export | A copy of a published root in a directory of its own: its manifest, and the tables it names. |
+| import | To make a new store from an export. |
+| hold | What keeps a published root's tables from being deleted while they are exported. |
 | checkpoint record | A record that asks for the cycle to end after it. |
 
 **Out of scope for v1:** transactions, several key spaces in one store, range deletes, values stored
@@ -104,7 +108,7 @@ it.
 - **`xf`,** in the root directory, is the engine: a state machine that takes log records and defines
   roots. It has no clock and no I/O of its own, so nothing outside the log can reach a root.
 - **`xf.disk`,** in `disk/`, keeps that state machine on a disk. It holds the files, the lock, the
-  order of publishing, and recovery. All of [FAULTS.md](FAULTS.md) is about this package.
+  order of publishing, recovery and exports. All of [FAULTS.md](FAULTS.md) is about this package.
 
 They meet in two places:
 
@@ -293,20 +297,61 @@ the same result.
 
 A table may be deleted only when nothing needs it. It is needed while any of these names it: the
 published root, the newest defined root, the cycle in progress (tables visible now, and outputs
-still being built), or a snapshot. Deleting at *define* rather than *publish* would lose data in a
-crash; `root_lifecycle_tests.blood` finds that in 12 steps.
+still being built), a hold, or a snapshot. Deleting at *define* rather than *publish* would lose
+data in a crash; `root_lifecycle_tests.blood` finds that in 12 steps.
 
 This rule covers one store's own directory. Deleting from storage shared by several machines needs a
 protocol of its own. Until it is designed and checked, nothing is deleted from shared storage.
 
+### Exports
+
+`Store.export` takes a hold on the published root. `Export.copy_to` then copies the root to a
+directory: first the tables that the newest export there does not name, then the manifest. It may
+run on another thread while the store goes on. `Store.import` makes a new store from an export, and
+the caller replays the rest of its log. `disk/export.blood` has the code and the layout of the
+directory, and [FAULTS.md](FAULTS.md#exports) has the rules.
+
+- **An export is named by its root.** The caller keeps the root that `copy_to` made durable, and
+  passes it to `import`, which checks every byte against it. So the directory needs no pointer to
+  the newest export, and nothing in it ever changes. `exports_in` lists what is there.
+- **A hold does not expire,** unlike a snapshot, because copying a store takes longer than a few
+  cycles. A store allows one hold at a time. So a slow or forgotten export costs at most the size of
+  one root in disk space. It never changes a root.
+- **Only the newest export vouches for tables that are there.** Another table may be a leftover that
+  never reached the disk. Reading the manifests of all exports would find a few more tables to
+  share, but would take longer with every export.
+- **Nothing is deleted from the directory,** as [Deleting tables](#deleting-tables) says. The caller
+  can delete the whole directory and start another one.
+
+*Considered instead of a hold:*
+
+- *A snapshot.* It expires. Without a maximum age, a reader that forgets one would hold any number
+  of old tables.
+- *Hard links to the tables in a directory of their own,* as RocksDB's checkpoints do, and Restate
+  with them. The store would not need to know about exports, and a hold would survive a restart.
+  But a crash leaves the links behind, to be found and deleted, and the target could still not be
+  another file system.
+- *No protection, and starting again when a table is gone.* Tables that were copied would not be
+  copied again. But a store that is busy enough would never finish an export.
+
+*Considered instead of one directory with many exports:*
+
+- *A directory for each export.* Deleting one is simple, but nothing is shared, and sharing is the
+  point.
+- *One manifest that each export replaces.* The tables of the one before could then go. But they
+  could go while somebody imports them.
+
+How much a second export copies depends on how much compaction rewrote in between: see
+[Sizing](#sizing).
+
 ### Object storage and sharing
 
-To export a root, upload the tables the target does not have, then its manifest. The target is any
-store of named blobs: a directory first, object storage later.
+[Exports](#exports) to a directory are the first step. Object storage takes the place of the
+directory later.
 
-To open an exported root, fetch the manifest and the upper levels. Other tables are fetched when
-first read, verified against their name, and kept in a local cache. The cache never affects what
-compaction produces, only how long it takes.
+To open an exported root without copying all of it, fetch the manifest and the upper levels. Other
+tables are fetched when first read, verified against their name, and kept in a local cache. The
+cache never affects what compaction produces, only how long it takes.
 
 **Overflow.** The same mechanism lets a running store keep its deepest levels in object storage and
 only a cache of them locally. Two problems need an early answer, because they could change the
@@ -360,7 +405,7 @@ and how much memory the block cache may take. Replicas may differ in them.
 The caller's operators are a service, `Operators`, that every call which may need them takes from
 its surroundings. This is the engine, `xf.Store`. A caller that wants files uses `xf.disk.Store`,
 whose `create` and `open` also take a path and the range of LSNs that the caller's log has held, and
-which adds `publish`, `lsn_durable` and `close`.
+which adds `publish`, `lsn_durable`, `close` and what is needed for [exports](#exports).
 
 ```blood
 pub fn Store.create(config: Config, options: LocalOptions) -> Store
@@ -372,6 +417,7 @@ pub fn Store.root_defined(s: Store) -> Root
 pub fn Store.root_published(s: Store) -> Root
 pub fn Store.unpublished(s: Store) -> Option<Manifest>
 pub fn Store.mark_published(mut s: Store, root: Root)
+pub fn Store.hold_published(s: Store) -> Option<RootHold>
 
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
 pub fn Store.snapshot(s: Store) -> Snapshot
@@ -385,6 +431,19 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
 pub fn Scan.close(move s: Scan)
 pub fn Snapshot.release(move s: Snapshot)
 pub fn Store.close(move s: Store)
+```
+
+In `xf.disk`:
+
+```blood
+pub fn Store.export(s: Store) -> Export fails { ExportUnderway }
+pub fn Export.root(e: Export) -> Root
+pub fn Export.copy_to(e: Export, to: str) -> ExportCount fails { ExportRefused }
+pub fn Export.release(move e: Export)
+
+pub fn exports_in(path: str) -> Vec<Root>
+pub fn Store.import(from: str, root: Root, path: str, log: LogRange, options: LocalOptions) -> Store
+    fails { StoreRefused }
 ```
 
 Every call that compacts or reads also `needs { TableFiles, Operators }`, and can fail with
@@ -548,6 +607,26 @@ Preset `Config.small_partition()`:
   writes the whole manifest. Above that size the manifest should be split; see [Open
   questions](#open-questions).
 
+- **Exports.** Each copies what compaction rewrote since the one before.
+  - *Measured* with `trial/export.sh` on a gp3 volume of EBS that other programs were using. Another
+    thread exported the root while the store took records. Figures are for the last quarter of each
+    run. The second workload is that of [`compare/`](compare/README.md): 5.6 million records, about
+    5 GiB of writes.
+
+    | | even keys | what Restate does |
+    |---|---|---|
+    | the store at the end | 3.1 GiB | 1.7 GiB |
+    | writes between two exports | 32 to 40 MiB | 64 MiB |
+    | bytes that each export copied, in the middle | 392 MiB | 262 MiB |
+    | the same as a share of the root | 7 to 19%, 14% on average | 14 to 19%, 17% on average |
+    | time for an export, in the middle | 5.2 s | 3.3 and 4.2 s, in two runs |
+    | time to import the root halfway | 1.8 GiB in 52 s | 0.9 GiB in 18 and 12 s |
+
+    After both imports, replaying the rest of the log gave the root of the store that exported.
+  - **A small store shares almost nothing.** Until about 150 to 200 MiB, each export copied
+    everything, since level 1 was rewritten in between. The gain grows with the levels below it.
+  - Exporting the same root again copies no table.
+
 ### Pauses
 
 Pacing counts bytes, never time, because a clock would break determinism. Time is a target that the
@@ -628,6 +707,8 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 | The caller never trims a record it still needs | exhaustive check of a model | same, plus conformance with the store | logs of up to 6 records |
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
 | A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 109 states |
+| A reported export survives later exports, failed syncs, restarts and power loss | exhaustive check of a model; random tests with faults | same, plus steps 5 and 6 of `FAULTS.md` | one export on top of two, 3 faults, 4,854 states; every fault at every step of an export and of an import; kills on LazyFS |
+| A store made from an export gets the same roots | random tests | same, on large stores of a real workload | logs of 1,400 records; two workloads of 4 and 5 GiB |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
@@ -675,7 +756,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
 | **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [Pauses](#pauses) and [FAULTS.md](FAULTS.md). | done; checkpoints miss their target |
 | **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | |
-| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | |
+| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
 | **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. The configuration and the operator version change through a log record. Every write Restate makes to the store is in the log. | |
 
 A throughput target comes later. For pauses, see [Pauses](#pauses).

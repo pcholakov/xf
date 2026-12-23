@@ -2,6 +2,6 @@
 Package {
     name: "xf.disk"
     caps: [.Fs]
-    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [Dep { name: "xf", source: .Path { path: ".." } }]
 }

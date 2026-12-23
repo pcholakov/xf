@@ -14,6 +14,18 @@ priv const MANIFEST_NAME_NEW: str = "manifest.new"
 priv const LOCK_NAME: str = "lock"
 priv const RESERVE_NAME: str = "reserve"
 priv const TABLE_SUFFIX: str = ".table"
+/// A file on its way to its name: see `Directory.write_renamed`.
+priv const FILE_NAME_NEW: str = "new"
+/// Marks a directory that is being filled with copies, until its first root is durable.
+priv const UNFINISHED_NAME: str = "unfinished"
+priv const UNFINISHED_NAME_NEW: str = "unfinished.new"
+/// What the mark says. A file with other contents is not our mark.
+priv const UNFINISHED_TEXT: str = "xf: an unfinished copy. Everything here can be deleted.\n"
+/// All that can be in a directory without a mark or a root. The lock is last, because deleting
+/// them in this order keeps everybody else out for longest.
+priv const FIRST_FILES: [str; 4] = [
+    MANIFEST_NAME_NEW, RESERVE_NAME, UNFINISHED_NAME_NEW, LOCK_NAME,
+]
 
 /// Another process, or another part of this one, has the directory open. Retry once it is closed.
 @derive(Copy)
@@ -30,33 +42,125 @@ pub struct DirectoryTaken {}
 ///
 /// A directory left by a `create` that did not finish is deleted and made again, not reused. Its
 /// name can be visible and yet lost to a failed sync, and only a new name is sure to be written.
+/// The exception is one that `create_to_fill` left: its mark shows that the name is durable. That
+/// directory is emptied, except for the mark.
 pub fn Directory.create(path: str) -> Directory
     needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
 {
     if std.sys.Fs.exists(path)? {
         // Before locking, so that a stranger's directory does not even gain a lock file.
-        if is_taken(path)? { fail DirectoryTaken {} }
-        let old = Directory.open(path)?
-        defer Directory.close(move old)
-        if is_taken(path)? { fail DirectoryTaken {} }
-        std.sys.Fs.remove_tree(path)?
+        if use_of(path)? == .Taken { fail DirectoryTaken {} }
+        if Directory.reclaim(path)? is .Some(d) { return d }
+        // Fails if there is anything else, such as files of somebody who came in between.
+        std.sys.Fs.remove(path)?
     }
     std.sys.Fs.create_dir(path)?
     let d = Directory.open(path)?
     errdefer Directory.close(move d)
+    // Before we had the lock, somebody else may have taken the new directory for a leftover, and
+    // used it.
+    for entry in std.sys.Fs.list(path)? { if entry.name != LOCK_NAME { fail DirectoryLocked {} } }
     let parent = std.path.parent(path) ?? ""
     sync_names(if parent == "" { "." } else { parent })?
     d
 }
 
-/// Whether `path` is anything but a directory that an unfinished `create` left.
-priv fn is_taken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !(std.sys.Fs.stat(path)?.kind is .Dir) { return true }
-    for entry in std.sys.Fs.list(path)? {
-        let is_unfinished = entry.name == MANIFEST_NAME_NEW || entry.name == RESERVE_NAME
-        if entry.name != LOCK_NAME && !is_unfinished { return true }
+/// Locks a directory that was left unfinished, and empties it. Returns it if it has a mark, which
+/// stays. If not, the caller has to make the directory again.
+priv fn Directory.reclaim(path: str) -> Option<Directory>
+    needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
+{
+    let old = Directory.open(path)?
+    errdefer Directory.close(move old)
+    // Looked at once, since a second look could see something else.
+    match use_of(path)? {
+        .Taken => fail DirectoryTaken {}
+        .Unfinished => {
+            old.clear_unfinished()?
+            return .Some(old)
+        }
+        .Begun => {}
     }
+    for name in FIRST_FILES { remove_if_there(std.path.join(path, name))? }
+    Directory.close(move old)
+    .None
+}
+
+/// The same, for a directory that gets tables before it has a root. Until it has one, both this and
+/// `create` may empty it.
+///
+/// The mark that says so is durable before this returns, so there is never a table without it. Once
+/// there is a durable root, `unmark` takes it away.
+pub fn Directory.create_to_fill(path: str) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
+{
+    let d = Directory.create(path)?
+    errdefer Directory.close(move d)
+    // Also if there is one, which may be visible and yet lost. A rename leaves no moment without.
+    d.write_renamed(UNFINISHED_NAME_NEW, UNFINISHED_NAME, std.bytes.of_str(UNFINISHED_TEXT))?
+    sync_names(path)?
+    d
+}
+
+/// Takes the mark away, durably. Nothing in the directory may be deleted as unfinished after this.
+/// The root must be durable.
+pub fn Directory.unmark(d: Directory) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Without reading it: a bad read would leave the mark for good.
+    let path = std.path.join(d.path, UNFINISHED_NAME)
+    if !std.sys.Fs.exists(path)? { return }
+    std.sys.Fs.remove(path)?
+    sync_names(d.path)?
+}
+
+priv fn is_marked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = std.sys.Fs.read(std.path.join(path, UNFINISHED_NAME)) catch {
+        e => if e.kind is .NotFound { return false } else { fail e }
+    }
+    mark == std.bytes.of_str(UNFINISHED_TEXT)
+}
+
+/// What a directory without a root is.
+@derive(Eq, Copy)
+priv enum DirectoryUse {
+    /// Somebody else's, or a store that lost its manifest.
+    Taken,
+    /// Left by a `create` that did not finish, or empty. It has no tables.
+    Begun,
+    /// Left by a copy that did not finish, whose mark says so.
+    Unfinished,
+}
+
+/// How `path` is used, judging by its mark and the names of its files.
+priv fn use_of(path: str) -> DirectoryUse needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { return .Taken }
+    let has_copies = false
+    for entry in std.sys.Fs.list(path)? {
+        if !(entry.kind is .File) { return .Taken }
+        if is_table_name(entry.name) || is_copy_name(entry.name) {
+            has_copies = true
+        } else if !is_first_name(entry.name) {
+            return .Taken
+        }
+    }
+    if !has_copies { return .Begun }
+    // Without the mark, tables belong to a store that lost its manifest.
+    if is_marked(path)? { .Unfinished } else { .Taken }
+}
+
+priv fn is_first_name(name: str) -> bool {
+    for first in FIRST_FILES { if name == first { return true } }
     false
+}
+
+/// Deletes what an unfinished copy wrote, but not its mark. The deletions need not be durable: with
+/// the mark still there, whatever comes back after a crash is deleted again.
+priv fn Directory.clear_unfinished(d: Directory)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for entry in std.sys.Fs.list(d.path)? {
+        if entry.name == LOCK_NAME || entry.name == UNFINISHED_NAME { continue }
+        std.sys.Fs.remove(std.path.join(d.path, entry.name))?
+    }
 }
 
 /// Locks a directory that exists. Changes nothing in it, except that a missing lock file is made.
@@ -85,6 +189,29 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
 }
 
 priv fn table_name(id: xf.ContentId) -> str { "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX" }
+
+/// Whether `name` is that of some table, as `table_name` writes it.
+priv fn is_table_name(name: str) -> bool {
+    let digits = 2 * 32
+    if name.len() != digits + TABLE_SUFFIX.len() || !name.ends_with(TABLE_SUFFIX) { return false }
+    for byte in std.bytes.of_str(name).view_range(0, digits) {
+        if !(byte >= '0' && byte <= '9') && !(byte >= 'a' && byte <= 'f') { return false }
+    }
+    true
+}
+
+/// Whether `name` is that of a file which only a copy in progress has, or the mark.
+priv fn is_copy_name(name: str) -> bool { name == UNFINISHED_NAME || name == FILE_NAME_NEW }
+
+/// The length of a table's file. `None` if there is no such file.
+priv fn table_len(dir: str, id: xf.ContentId) -> Option<u64>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let found = std.sys.Fs.stat(table_path(dir, id)) catch {
+        e => if e.kind is .NotFound { return .None } else { fail e }
+    }
+    if found.kind is .File { .Some(found.len) } else { .None }
+}
 
 priv fn table_path(dir: str, id: xf.ContentId) -> str { std.path.join(dir, table_name(id)) }
 
@@ -122,6 +249,17 @@ priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.I
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes)?
     std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Writes a file under the name `temporary` first, so that `name` never leads to unfinished
+/// contents, even after a crash. The name is durable only after `sync_names`.
+pub fn Directory.write_renamed(d: Directory, temporary: str, name: str, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let path_new = std.path.join(d.path, temporary)
+    remove_if_there(path_new)?
+    write_new(path_new, bytes)?
+    std.sys.Fs.rename(path_new, std.path.join(d.path, name))?
 }
 
 /// Makes the names of all tables written so far durable.
@@ -205,7 +343,14 @@ pub fn has_manifest(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoEr
 pub fn Directory.read_manifest(d: Directory) -> xf.Manifest
     needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
 {
-    let file = std.sys.Fs.read(std.path.join(d.path, MANIFEST_NAME)) catch {
+    read_manifest_file(std.path.join(d.path, MANIFEST_NAME))?
+}
+
+/// The manifest in the file at `path`, verified against the hash that the file starts with.
+priv fn read_manifest_file(path: str) -> xf.Manifest
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    let file = std.sys.Fs.read(path) catch {
         e => if e.kind is .NotFound { fail xf.Corrupt.Missing } else { fail e }
     }
     let r = xf.ByteReader.new(file)
@@ -214,8 +359,8 @@ pub fn Directory.read_manifest(d: Directory) -> xf.Manifest
     xf.Manifest.decode(file[32..file.len()], id)?
 }
 
-/// Deletes every table not in `held`, and a manifest that was never renamed. Leaves files that are
-/// not the store's alone.
+/// Deletes every table not in `held`, and a manifest or a mark that was never renamed. Leaves files
+/// that are not the store's alone. The root must be durable.
 ///
 /// The deletions are not made durable: a file that comes back after a crash is a leftover.
 pub fn Directory.delete_leftovers(d: Directory, held: Set<xf.ContentId>)
@@ -224,8 +369,9 @@ pub fn Directory.delete_leftovers(d: Directory, held: Set<xf.ContentId>)
     let kept: Set<str> = Set.new()
     for id in held.items_view() { kept.insert(table_name(id)) }
     for entry in std.sys.Fs.list(d.path)? {
-        let is_table = entry.name.ends_with(TABLE_SUFFIX) && !kept.contains(entry.name)
-        if is_table || entry.name == MANIFEST_NAME_NEW {
+        let is_table = is_table_name(entry.name) && !kept.contains(entry.name)
+        let is_leftover = entry.name == MANIFEST_NAME_NEW || entry.name == UNFINISHED_NAME_NEW
+        if is_table || is_leftover {
             std.sys.Fs.remove(std.path.join(d.path, entry.name))?
         }
     }

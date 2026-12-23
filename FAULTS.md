@@ -1,7 +1,8 @@
 # Storage faults: what `xf` promises, and against what
 
-This is the contract for files on disk. `disk/store.blood` and `disk/directory.blood` carry it out. A
-change to publishing, recovery or file handling must keep this file true.
+This is the contract for files on disk. `disk/store.blood`, `disk/directory.blood` and
+`disk/export.blood` carry it out. A change to publishing, recovery, exports or file handling must
+keep this file true.
 
 ## The promise
 
@@ -58,9 +59,13 @@ breaks the rule, and the model catches it.
    it returns. `open` refuses a directory without a manifest, so a lost manifest never looks like a
    new store. A crash during `create` leaves a directory that only `create` accepts, and only if the
    log was never trimmed. `create` does not reuse that directory: it deletes it and makes it again.
-   Rule 3 holds for the directory's own name too. If syncing the name failed before the crash, the
-   directory is visible, a second sync succeeds, and a power loss takes the whole store. So `create`
-   refuses a directory that it did not make itself, since it would have to delete it.
+   It deletes the files that an unfinished `create` can leave, one by one, and then the directory,
+   which fails if there is anything else. Rule 3 holds for the directory's own name too. If syncing
+   the name failed before the crash, the directory is visible, a second sync succeeds, and a power
+   loss takes the whole store. So `create` refuses a directory that it did not make itself, since it
+   would have to delete it. An import leaves tables without a manifest, so it marks its directory
+   first: see [Exports](#exports). Until a new directory is locked, somebody else can take it for a
+   leftover and use it. So once it is locked, it must hold nothing but the lock.
 9. **Check on open that every table the root names is there** and not cut short, by reading its
    index from the end of the file. Blocks are checked when they are read.
 10. **Keep room for a manifest.** Opening a store writes its manifest again (rule 3) before it may
@@ -75,6 +80,59 @@ power loss can leave the store ahead of its own log.
 
 Rule 3 has a limit. The tables a visible manifest names were synced before it was written, so
 republishing only has to make the name durable. If that ever changes, the tables must be rewritten.
+
+## Exports
+
+An export has a promise of its own: **once `copy_to` returns, the export survives a crash or power
+loss, and so do those that were reported before it.** `import` makes the same store from it, or
+refuses. "Model" now means a planted bug in `export_order_tests.blood`.
+
+11. **Hold the root while copying it.** Its tables stay in the store's directory until the hold is
+    released, whatever the store publishes meanwhile. The hold is in memory only, so a crash leaves
+    nothing of it. Closing the store ends it, and an export that then finds a table gone reports
+    `StoreClosed`, not corruption.
+12. **Export in this order:** write each table to a temporary name, sync it, rename it; sync the
+    directory; write the manifest in the same way; sync the directory again; only then report. So a
+    manifest that is there always has its tables. The temporary name matters for tables too: one
+    that an older export names may be written again, and must not be lost on the way.
+    (Model: `write_in_place`, `skip_table_names`, `rename_manifest_early`, `report_export_early`.)
+13. **Keep only tables that the newest export names.** Its manifest was written after its tables
+    were durable, and none of them is written again while it is the newest. Any other table is
+    written again, as rule 4 says of leftovers. The manifest is always written again, as rule 3
+    says. After a failed sync, an export starts again from the beginning. (Model: `trust_leftovers`,
+    `trust_visible_manifest`, `retry_sync`.)
+14. **Refuse to add to a damaged directory.** If the newest manifest is damaged, or a table it names
+    is missing or has the wrong length, `copy_to` fails with `TargetDamaged` and changes nothing,
+    except to make a missing lock file, even if the new root does not need that table. Replacing the
+    table would make rule 13 unsafe: after another crash, the replacement would look as if it could
+    be trusted. If there is a file that no export writes, `copy_to` fails with `Taken`.
+15. **Check every byte that is copied,** on export and on import, against the root's hash, and the
+    length of its file. Tables that an export keeps are not read again.
+16. **Mark a directory before filling it,** and make the mark durable before the first table. Until
+    there is a manifest, the mark says that everything in the directory can be deleted. Without it,
+    tables without a manifest are a store that lost its manifest, and are left alone. An unfinished
+    directory is emptied and used again, not deleted: a deletion can reach the disk in any order, so
+    a power loss could bring back the tables without the mark. Its name is durable, because the mark
+    was written after it. The mark is a file with a text of ours, and next to it only files with
+    names of ours may be deleted. Once there is a durable manifest, the mark is removed, and that is
+    made durable before anything is reported. Otherwise a store that later lost its manifest would
+    look unfinished. `open` and `create` remove a mark that they find. [Known gaps](#known-gaps)
+    has the one case in which it can come back.
+17. **An import publishes like a new store:** tables, their names, manifest, name. Rules 1, 3, 5, 6
+    and 10 hold. It compares the root with the caller's log before it makes anything.
+
+What a crash leaves behind:
+
+| crash during | left in the store | left in the target | then |
+|---|---|---|---|
+| an export | nothing | tables that no manifest names, and the file `new` | Export again. Tables that the new root needs are written again. The others stay. |
+| the first export to a directory | nothing | the same, and the mark | The next export empties the directory. |
+| an import | | a directory with the mark and without a manifest | `open` refuses with `NoManifest`. `import` empties the directory and starts again. |
+| the end of an import | | a whole store, perhaps with the mark | `open` works, and removes the mark. |
+
+**Not covered:** several machines that export to one directory at the same time, since the lock may
+not reach across a network file system; and damage in tables that an export keeps, which only an
+import finds.
 
 ## Faults
 
@@ -98,7 +156,9 @@ republishing only has to make the name durable. If that ever changes, the tables
 | A table or manifest is missing | refuses to open | rules 8 and 9 |
 | **Disk reports a sync it did not do** | stops, if the surviving root is too old or a table it names is lost; otherwise tolerated | rules 5, 6 and 9 |
 | Second process opens the directory | the second is refused | rule 7 |
-| Data nobody reads goes bad | not detected yet | a background check is later work |
+| A table of the store is damaged | the export fails with `Corrupt`; the store goes on until it reads that table | rule 15 |
+| An export is damaged, or a file of it is missing | `import` refuses with `Corrupt`; `copy_to` refuses if it notices | rules 14 and 15 |
+| Data nobody reads goes bad | detected by an export that copies it; otherwise not yet | a background check is later work |
 | Memory errors, or a bug in the kernel, Blood or BLAKE3 | not covered | comparing root hashes between replicas catches some |
 | Someone edits the files on purpose | not covered | |
 
@@ -114,16 +174,29 @@ If the process dies in that moment and something else fills the disk, the store 
 there is room again. Nothing is lost. A file system that never writes in place may also need space
 to delete a file, and a reserve does not help there.
 
+**A failed sync can hit a neighbour.** Creating a store, an import or a first export syncs the
+directory above. If two processes make directories in the same place at the same time, or both make
+the same one, and the sync of one fails, the kernel may forget both names, and the sync of the other
+succeeds. A power loss then takes a directory that was reported. So until this is closed, whoever
+makes several stores or exports in one directory must make them one at a time, and that directory
+must itself be durable. The same happens if another program syncs that directory and fails. Holding
+an advisory lock on the directory above, from making the name until it is synced, would close the
+gap among users of `xf`.
+
+**A mark can come back.** If the sync that removes a mark fails, the next `open` no longer sees it,
+and a power loss can bring it back. The `open` after that removes it. Only if the manifest is lost
+before then are the tables taken for unfinished ones.
+
 ## How we test it
 
 Each step fakes less than the one before, and finds different bugs.
 
 | | method | finds | status |
 |---|---|---|---|
-| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
+| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
-| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood` |
-| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 kills, and unsynced data dropped after 135 of them |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
+| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 80 were killed, and unsynced data dropped after 135 of them. 33 stores were made from exports, and all 880 exports that were reported could be imported |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
@@ -143,6 +216,10 @@ rule 5, it does.
 
 It assumes that a rename is atomic and that a completed sync is permanent. It does not cover the
 engine's code, more than two roots, creating a store, corruption or running out of space.
+
+The model of exports puts one export on top of two, under the same three faults: 4,854 states. The
+new export may also be older than those two. The seven planted bugs named above break it. It does not
+cover making the directory, the mark, or imports.
 
 ### Why we need our own faulty disk
 
@@ -171,10 +248,15 @@ interrupt calls.
 
 LazyFS loses the contents of files that were not synced, but not their names, and it never fails a
 sync. So it adds a check of the real system calls, and does not replace our own disk. To see that it
-bites, we built the store without syncing its tables: it refused to open after the first crash.
+bites, we built the store without syncing its tables: it refused to open after the first crash. We
+also built it without syncing the files of exports: the next export was refused after the first one.
 
 We also broke rules 1 to 8 and 10 in the code, 24 bugs one at a time, and each made a test fail. Rule
 9 cannot be left out: the engine needs the index of every table to read anything.
+
+We did the same with the rules for exports: 32 bugs, of which tests caught 31. The last one deletes a
+whole tree where `create` removes an empty directory. It only matters if another process comes in at
+that very moment, which our disk does not simulate.
 
 `disk/faulty_writer_tests.blood` checks the disk itself:
 

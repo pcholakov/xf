@@ -142,6 +142,10 @@ priv fn release_all(move held: Vec<Snapshot>) {
     Vec.drain_with(move held) { move snapshot => Snapshot.release(move snapshot) }
 }
 
+priv fn release_holds(move all: Vec<RootHold>) {
+    Vec.drain_with(move all) { move hold => RootHold.release(move hold) }
+}
+
 /// Runs the log on a store that crashes, compacts early and serves readers, all at random.
 /// Returns the root at each LSN where one was defined, and how many times it crashed.
 priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
@@ -153,6 +157,8 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
     let by_lsn: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
     let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
     defer release_all(move held)
+    let holds: Vec<RootHold> = Vec.new_linear<RootHold>()
+    defer release_holds(move holds)
     let crashes: u64 = 0
     let last = s.root_defined()
     let at: u64 = 0
@@ -186,12 +192,19 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
             assert last == root
             at = 0
             while at < log.len() && log[at].0 <= root.lsn { at += 1 }
+        } else if event >= 34 && event < 37 {
+            // A hold may outlive the store that it was taken from.
+            if holds.len_linear() > 0 {
+                RootHold.release(move holds.pop_linear()?)
+            } else if s.hold_published() is .Some(hold) {
+                holds.push_linear(hold)
+            }
         }
     }
     ([pair.1 for pair in by_lsn.entries_cloned()], crashes)
 }
 
-test "crashes, early work and readers never change a root" (seed: u64) {
+test "crashes, early work, readers and holds never change a root" (seed: u64) {
     provide { MemoryTables, Tail } {
         for keys in KEYS_ALL {
             let log = log_of(seed, keys, 1500)

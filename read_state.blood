@@ -32,6 +32,8 @@ pub struct ReadState {
     /// Snapshots that are neither released nor expired.
     priv pins: Map<u64, Pin>,
     priv pin_next: u64,
+    /// The tables of the root that a `RootHold` keeps, if there is one.
+    priv root_held: Option<Vec<ContentId>>,
 }
 
 /// A counted reference to a `ReadState`. Each one must be released.
@@ -56,6 +58,7 @@ pub fn ReadHandle.new(
         tables,
         pins: Map.new(),
         pin_next: 0,
+        root_held: .None,
     }
     state.memtables.insert(cycle, Memtable.new())
     state.sets.insert(0, manifest.tables.clone())
@@ -147,8 +150,8 @@ pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: Vec<u8>) 
     found
 }
 
-/// Expires every snapshot and lets go of everything, for a store that is closed. Handles that are
-/// still held keep only the empty state.
+/// Expires every snapshot and the hold, and lets go of everything, for a store that is closed.
+/// Handles that are still held keep only the empty state.
 pub fn ReadHandle.clear(h: ReadHandle) {
     h.with { mut s =>
         s.memtables = Map.new()
@@ -156,6 +159,7 @@ pub fn ReadHandle.clear(h: ReadHandle) {
         s.sets = Map.new()
         s.tables = Map.new()
         s.pins = Map.new()
+        s.release_root()
     }
     std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
@@ -201,7 +205,7 @@ pub fn ReadState.next_cycle(mut s: ReadState) {
 }
 
 /// Expires snapshots taken before `cycle_oldest`. Then drops everything that neither they, the
-/// visible set nor `roots` needs.
+/// visible set, the root on hold nor `roots` needs.
 pub fn ReadState.drop_unused(mut s: ReadState, cycle_oldest: u64, roots: Vec<ContentId>) {
     let points: Vec<ReadPoint> = [s.now]
     for id in s.pins.keys_view().to_vec() {
@@ -221,6 +225,7 @@ pub fn ReadState.drop_unused(mut s: ReadState, cycle_oldest: u64, roots: Vec<Con
     }
     let needed: Set<ContentId> = Set.new()
     for id in roots { needed.insert(id) }
+    if s.root_held is .Some(ids) { for id in ids { needed.insert(id) } }
     for number in s.sets.keys_view().to_vec() {
         if !sets.contains(number) {
             let _ = s.sets.remove(number)
@@ -260,6 +265,20 @@ pub fn ReadState.pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
     let .Some(pin) = s.pins.get_view(id) else { return .None }
     .Some(pin.point)
 }
+
+/// Keeps `tables`, which are held now, until `release_root`. Returns whether it could: only one
+/// root can be on hold.
+pub fn ReadState.hold_root(mut s: ReadState, move tables: Vec<ContentId>) -> bool {
+    if s.root_held is .Some(_) { return false }
+    for id in tables { assert s.tables.contains(id) }
+    s.root_held = .Some(tables)
+    true
+}
+
+/// What only the hold needed goes with the next `drop_unused`. Does nothing if there is none.
+pub fn ReadState.release_root(mut s: ReadState) { s.root_held = .None }
+
+pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
 /// Where to look for one key.
 pub struct Lookup {

@@ -39,6 +39,20 @@ pub fn Table.open(info: TableInfo) -> Table
     Table { info: info.clone(), blocks: tail_blocks(tail, info)? }
 }
 
+/// The whole file of the table that `info` describes, with every byte checked.
+pub fn table_file(info: TableInfo) -> Vec<u8>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
+    let file = read_checked(info.id, 0, info.file_bytes)?
+    if file.len() != info.file_bytes { fail Corrupt.BadFormat }
+    // The blocks fill the file up to the tail, and the tail has the hash of each.
+    for block in tail_blocks(file[info.file_bytes - info.tail_bytes..file.len()], info)? {
+        if ContentId.of(file[block.start..block.end]) != block.id { fail Corrupt.BadHash }
+    }
+    file
+}
+
 /// Everything needed to read one block.
 pub struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
 

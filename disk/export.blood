@@ -1,0 +1,280 @@
+/// Exports: copies of published roots in a directory of their own, from which another process can
+/// make the same store.
+///
+/// ```text
+/// <hash>.table         a table, as in a store's directory
+/// <lsn>-<hash>.root    the manifest of one export, named by its root
+/// new                  a file that has no name yet
+/// lock, unfinished     as in the directory of a store that is being imported
+/// ```
+///
+/// A directory can hold many exports, which share their tables. Files with these names never change
+/// and are never deleted, so importing needs no lock. FAULTS.md "Exports" says why each step is
+/// there, and `export_order_tests.blood` checks their order.
+namespace xf.disk
+
+priv const ROOT_SUFFIX: str = ".root"
+/// As many digits as the largest `u64` has, so that names sort by LSN.
+priv const LSN_DIGITS: u64 = 20
+
+/// Why an export was not made. The exports that were in the directory are as they were.
+@derive(Copy, Eq, Show)
+pub enum ExportRefused {
+    /// Another export is being written to this directory. Try again when it is done.
+    Locked,
+    /// The directory holds a store, or files that are not an export's.
+    Taken,
+    /// The newest export in the directory is damaged, or one of its tables is missing or cut short.
+    /// New exports would share the damage. Use another directory.
+    TargetDamaged,
+    /// The store was closed, so its tables may be gone. Open it and begin again.
+    StoreClosed,
+}
+
+/// An earlier `Export` of this store is not released yet.
+@derive(Copy)
+pub struct ExportUnderway {}
+
+/// What an export wrote, and what was there already.
+@derive(Copy, Eq, Show)
+pub struct ExportCount {
+    pub tables_copied: u64,
+    pub bytes_copied: u64,
+    pub tables_kept: u64,
+    pub bytes_kept: u64,
+}
+
+/// The published root, on its way to another directory. Release it when done.
+///
+/// Its tables stay on the store's disk until then, even if the store has long replaced them. So an
+/// export that is never released can cost as much space again as the store takes.
+pub linear struct Export { priv hold: xf.RootHold, priv dir: str }
+
+/// Begins an export of the published root. Copies nothing yet, so it returns at once. It works
+/// after the store has stopped, too.
+pub fn Store.export(s: Store) -> Export fails { ExportUnderway } {
+    let .Some(hold) = s.engine.hold_published() else { fail ExportUnderway {} }
+    Export { hold, dir: s.directory.path.clone() }
+}
+
+/// The root that is exported. Whoever imports it has to name it.
+pub fn Export.root(e: Export) -> xf.Root {
+    let manifest = e.hold.manifest()
+    xf.Root { id: xf.ContentId.of(manifest.encode()), lsn: manifest.lsn }
+}
+
+pub fn Export.release(move e: Export) {
+    let Export { hold, .. } = move e
+    xf.RootHold.release(move hold)
+}
+
+/// Copies the root to the directory `to`. The export is durable once this returns, and not before.
+/// The directory above `to` must exist, and `to` must hold exports or not exist.
+///
+/// It may run on another thread than the store. It copies only tables that the newest export in
+/// `to` does not name. Every byte copied is checked, so `xf.Corrupt` means that the store itself is
+/// damaged. Bytes that are there already are not read again.
+///
+/// After any other failure, call it again: that is safe, but copies the same tables again. What an
+/// unfinished export wrote stays until then.
+pub fn Export.copy_to(e: Export, to: str) -> ExportCount
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt, ExportRefused }
+{
+    let target = open_exports(to)?
+    defer Directory.close(move target)
+    let vouched = target.newest_tables()?
+    let count = ExportCount { tables_copied: 0, bytes_copied: 0, tables_kept: 0, bytes_kept: 0 }
+    let manifest = e.hold.manifest()
+    for info in manifest.tables.all() {
+        if vouched.contains(info.id) {
+            count.tables_kept += 1
+            count.bytes_kept += info.file_bytes
+        } else {
+            let file = e.table_file(info)?
+            target.write_renamed(FILE_NAME_NEW, table_name(info.id), file)?
+            count.tables_copied += 1
+            count.bytes_copied += info.file_bytes
+        }
+    }
+    sync_names(to)?
+    // Also when it is there: it can be visible and yet lost to a failed sync.
+    target.write_renamed(FILE_NAME_NEW, root_name(e.root()), manifest_file(manifest))?
+    sync_names(to)?
+    target.unmark()?
+    count
+}
+
+/// Reads a table of the store, and tells damage from a store that was closed.
+priv fn Export.table_file(e: Export, info: xf.TableInfo) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt, ExportRefused }
+{
+    read_table(e.dir, info) catch {
+        error => {
+            if !e.hold.is_kept() { fail ExportRefused.StoreClosed }
+            fail error
+        }
+    }
+}
+
+/// The whole file of a table in the directory `dir`, with every byte checked, and none too many.
+priv fn read_table(dir: str, info: xf.TableInfo) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    let len = table_len(dir, info.id)? ?? { fail xf.Corrupt.Missing }
+    if len != info.file_bytes { fail xf.Corrupt.BadFormat }
+    provide { DirectoryTables(dir) } { xf.table_file(info)? }
+}
+
+/// Locks the directory for exports at `path`, and makes it if there is none.
+priv fn open_exports(path: str) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, ExportRefused }
+{
+    try {
+        if std.sys.Fs.exists(path)? && exports_in(path)?.len() > 0 {
+            // Before locking, so that a stranger's directory does not even gain a lock file.
+            if !has_only_exports(path)? { fail ExportRefused.Taken }
+            // The first export made the directory's name durable before it wrote anything.
+            let d = Directory.open(path)?
+            errdefer Directory.close(move d)
+            if !has_only_exports(path)? { fail ExportRefused.Taken }
+            return d
+        }
+        Directory.create_to_fill(path)?
+    } catch {
+        DirectoryLocked {} => fail ExportRefused.Locked
+        DirectoryTaken {} => fail ExportRefused.Taken
+        e => fail e
+    }
+}
+
+/// Whether every file in `path` is one that exports leave there, or an import that never finished:
+/// what was deleted of that can come back after a crash.
+priv fn has_only_exports(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(path)? {
+        let is_export = is_table_name(entry.name) || root_of_name(entry.name) is .Some(_)
+        let is_other = is_copy_name(entry.name) || is_first_name(entry.name)
+        if !(entry.kind is .File) || !(is_export || is_other) { return false }
+    }
+    true
+}
+
+/// The tables that the newest export names, which must all be there. They are durable, because an
+/// export writes its manifest only after its tables, and nothing writes a table again while the
+/// newest export names it.
+///
+/// Any other table that is there may be a leftover that never reached the disk, or belong to an
+/// older export. Reading all of those to find out would take longer with each export.
+priv fn Directory.newest_tables(d: Directory) -> Set<xf.ContentId>
+    needs { std.sys.Fs } fails { std.sys.IoError, ExportRefused }
+{
+    let out: Set<xf.ContentId> = Set.new()
+    let roots = exports_in(d.path)?
+    if roots.len() == 0 { return out }
+    let manifest = read_export(d.path, roots[roots.len() - 1]) catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+            fail ExportRefused.TargetDamaged
+        }
+        e => fail e
+    }
+    for info in manifest.tables.all() {
+        if table_len(d.path, info.id)? != .Some(info.file_bytes) {
+            fail ExportRefused.TargetDamaged
+        }
+        out.insert(info.id)
+    }
+    out
+}
+
+priv fn root_name(root: xf.Root) -> str {
+    let name = ""
+    std.text.push_u64_pad_start(mut name, root.lsn.raw, LSN_DIGITS, std.text.Char('0'))
+    "$name-${std.enc.hex_32(root.id.raw)}$ROOT_SUFFIX"
+}
+
+/// The root that a file is named after. `None` if it is not the manifest of an export.
+priv fn root_of_name(name: str) -> Option<xf.Root> {
+    if name.len() != LSN_DIGITS + 1 + 64 + ROOT_SUFFIX.len() { return .None }
+    // Slicing would trap inside a longer character.
+    for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }
+    let root = try {
+        let lsn = std.num.parse_u64(name[0..LSN_DIGITS])?
+        let raw: [u8; 32] = [0; 32]
+        let _ = std.enc.hex_decode(name[LSN_DIGITS + 1..LSN_DIGITS + 65], mut raw)?
+        xf.Root { id: xf.ContentId { raw }, lsn: xf.Lsn { raw: lsn } }
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    // There is one way to write a name.
+    if root_name(root) == name { .Some(root) } else { .None }
+}
+
+/// The exports in a directory, oldest first. Reads names only, so one may turn out to be damaged.
+///
+/// One that no `copy_to` has reported can be here too. It is whole, but may be gone after a crash.
+/// So trim a log by what `copy_to` reported, never by this.
+pub fn exports_in(path: str) -> Vec<xf.Root> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = [entry.name.clone() for entry in std.sys.Fs.list(path)?]
+    names.sort()
+    let out: Vec<xf.Root> = []
+    for name in names { if root_of_name(name) is .Some(root) { out.push(root) } }
+    out
+}
+
+/// The manifest of one export, checked against its root.
+priv fn read_export(path: str, root: xf.Root) -> xf.Manifest
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    let manifest = read_manifest_file(std.path.join(path, root_name(root)))?
+    if xf.ContentId.of(manifest.encode()) != root.id { fail xf.Corrupt.BadHash }
+    if manifest.lsn != root.lsn { fail xf.Corrupt.BadFormat }
+    manifest
+}
+
+/// Makes a store in `path` from the export of `root` in the directory `from`. The caller then
+/// replays the records after `lsn_durable`, which is the root's LSN.
+///
+/// Every byte is checked against `root`. So if the caller has that from a source it trusts, such as
+/// another replica, it need not trust the export. `path` is as for `Store.create`.
+///
+/// After a crash or a failure, call `open`. If that finds no manifest, call this again. It starts
+/// from the beginning.
+pub fn Store.import(
+    from: str,
+    root: xf.Root,
+    path: str,
+    log: LogRange,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    if root.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
+    if log.highest < root.lsn { fail StoreRefused.LogBehind }
+    let manifest = read_export(from, root) catch {
+        xf.Corrupt.Missing => fail StoreRefused.NoManifest
+        xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        e => fail e
+    }
+    if manifest.operators_id != xf.Operators.id() { fail StoreRefused.WrongOperators }
+    let directory = Directory.create_to_fill(path) catch {
+        DirectoryLocked {} => fail StoreRefused.Locked
+        DirectoryTaken {} => fail StoreRefused.Exists
+        e => fail e
+    }
+    errdefer Directory.close(move directory)
+    let engine = try {
+        for info in manifest.tables.all() {
+            let file = read_table(from, info)?
+            provide { DirectoryTables(path) } { xf.TableFiles.write(info.id, file)? }
+        }
+        provide { DirectoryTables(path) } { xf.Store.open(manifest.clone(), options)? }
+    } catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        xf.WrongOperators {} => fail StoreRefused.WrongOperators
+        e => fail e
+    }
+    errdefer xf.Store.close(move engine)
+    directory.sync_tables()?
+    directory.write_manifest(manifest)?
+    directory.unmark()?
+    Store { engine, directory, stopped: .None, has_leftovers: false }
+}

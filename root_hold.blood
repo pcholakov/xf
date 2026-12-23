@@ -1,0 +1,31 @@
+namespace xf
+
+/// The published root as it was when the hold was taken. Its tables stay until the hold is
+/// released, however long that takes, while the store goes on applying records.
+///
+/// A snapshot would not do: it expires after a few cycles, and copying a store takes longer. The
+/// price is disk space, at most the size of that root, because a store allows one hold at a time.
+/// It never changes what the store writes, and it can move to another thread.
+pub linear struct RootHold {
+    priv state: ReadHandle,
+    priv manifest: Manifest,
+}
+
+/// Holds the root of `manifest`, whose tables are all held now. `None` if another root is on hold.
+pub fn RootHold.new(state: ReadHandle, manifest: Manifest) -> Option<RootHold> {
+    let is_held = state.with { mut s => s.hold_root(manifest.tables.ids()) }
+    if !is_held { return .None }
+    .Some(RootHold { state: state.share(), manifest: manifest.clone() })
+}
+
+pub fn RootHold.manifest(h: RootHold) -> Manifest { h.manifest.clone() }
+
+/// Whether the store still keeps the tables. It does not once it is closed. A table that cannot be
+/// read is damaged only if this still holds afterwards.
+pub fn RootHold.is_kept(h: RootHold) -> bool { h.state.with { mut s => s.is_root_held() } }
+
+pub fn RootHold.release(move h: RootHold) {
+    let RootHold { state, .. } = move h
+    state.with { mut s => s.release_root() }
+    ReadHandle.release(move state)
+}

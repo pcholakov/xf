@@ -1,0 +1,160 @@
+/// Exports a store again and again while it takes records, and imports one of the exports in
+/// another process.
+///
+/// Both programs read the same workload from standard input: see `workload.blood`. It stands in for
+/// the caller's log, so `import_midway` replays from it what the export lacks.
+namespace xf.trial
+
+priv const LSN_ZERO: xf.Lsn = xf.Lsn { raw: 0 }
+
+/// What `export_all` prints about each export.
+@derive(Copy)
+priv struct ExportLine {
+    priv lsn: u64,
+    /// `None` if it failed.
+    priv count: Option<xf.disk.ExportCount>,
+    priv took_ns: u64,
+}
+
+/// Runs until there are no more exports to do.
+priv fn keep_exporting(jobs: std.sync.Channel<xf.disk.Export>, to: str) -> Vec<ExportLine>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let lines: Vec<ExportLine> = []
+    loop {
+        let export = jobs.recv() catch { std.sync.ChannelClosed {} => return lines }
+        defer xf.disk.Export.release(move export)
+        let timer = std.time.Timer.start()
+        let count: Option<xf.disk.ExportCount> = (try export.copy_to(to)).ok()
+        lines.push(ExportLine { lsn: export.root().lsn.raw, count, took_ns: timer.elapsed_ns() })
+    }
+}
+
+/// Exports the published root on the other thread. Returns false if that still has one to do.
+priv fn begin_export(s: xf.disk.Store, jobs: std.sync.Channel<xf.disk.Export>) -> bool {
+    let export = s.export() catch { xf.disk.ExportUnderway {} => return false }
+    match jobs.try_send(move export) {
+        .Ok(_) => true
+        .Err(std.sync.SendError.Full { item }) => {
+            xf.disk.Export.release(move item)
+            false
+        }
+        .Err(std.sync.SendError.Closed { item }) => {
+            xf.disk.Export.release(move item)
+            false
+        }
+    }
+}
+
+/// Applies the next record of the workload that the store lacks, or a checkpoint record at the end,
+/// and publishes the root if that defines one. Returns the bytes received, or `None` at the end.
+priv fn apply_next(mut s: xf.disk.Store, mut steps: StepReader, mut lsn: u64) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, xf.Operators }
+    fails { std.sys.IoError, xf.Corrupt, xf.disk.RecordRefused, xf.disk.Stopped }
+{
+    let received = s.traffic().received
+    let next: Option<xf.Batch> = .None
+    while next is .None {
+        let step = steps.next()? ?? {
+            s.apply(xf.Lsn { raw: lsn + 1 }, xf.Batch { writes: [], is_checkpoint: true })?
+            s.publish()?
+            return .None
+        }
+        let .Record { batch } = move step else { continue }
+        lsn += 1
+        if lsn > s.applied().raw { next = .Some(batch) }
+    }
+    if next is .Some(batch) { s.apply(xf.Lsn { raw: lsn }, batch)? }
+    s.publish()?
+    .Some(s.traffic().received - received)
+}
+
+priv fn export_during(dir: str, to: str, interval: u64) -> Vec<ExportLine>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators }
+    fails {
+        std.sys.IoError, xf.Corrupt, xf.ConfigError, xf.disk.StoreRefused, xf.disk.RecordRefused,
+        xf.disk.Stopped,
+    }
+{
+    let log = xf.disk.LogRange { trimmed: LSN_ZERO, highest: LSN_ZERO }
+    let options = xf.LocalOptions.small_partition()
+    let s = xf.disk.Store.create(dir, log, xf.Config.small_partition(), options)?
+    defer xf.disk.Store.close(move s)
+    let jobs: std.sync.Channel<xf.disk.Export> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move jobs) { move x => xf.disk.Export.release(move x) }
+    let lines: Vec<ExportLine> = []
+    scope {
+        let exporter = fork { keep_exporting(jobs, to) }
+        errdefer std.tasks.Task.cancel(move exporter)
+        {
+            // Also on failure, or the exporter would wait for ever.
+            defer std.sync.Channel.close(jobs)
+            let steps = StepReader.new()
+            let lsn: u64 = 0
+            let since: u64 = 0
+            let durable = s.lsn_durable()
+            while apply_next(mut s, mut steps, mut lsn)? is .Some(received) {
+                since += received
+                if s.lsn_durable() == durable { continue }
+                // Just after a root was published, so that each export has a new one.
+                durable = s.lsn_durable()
+                if since >= interval && begin_export(s, jobs) { since = 0 }
+            }
+        }
+        lines = std.tasks.Task.join_ok(move exporter)
+    }
+    say("root ${hex(s.root_defined().id)}")
+    lines
+}
+
+/// Applies the workload to a new store in `dir`. On another thread, exports it to `to` after every
+/// `interval` bytes of writes, or when the last export is done if that comes later. Prints the hash
+/// of the last root, and a line for each export.
+pub fn export_all(dir: str, to: str, interval: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators }
+    fails { Failure }
+{
+    let lines = export_during(dir, to, interval) catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        _ => fail Failure { what: "the store failed" }
+    }
+    say("| LSN | tables copied | kept | MiB copied | kept | milliseconds |")
+    say("|---|---|---|---|---|---|")
+    for line in lines {
+        let .Some(c) = line.count else {
+            fail Failure { what: "the export of LSN ${line.lsn} failed" }
+        }
+        let tables = "${c.tables_copied} | ${c.tables_kept}"
+        let sizes = "${c.bytes_copied / 1_048_576} | ${c.bytes_kept / 1_048_576}"
+        say("| ${line.lsn} | $tables | $sizes | ${ms(line.took_ns)} |")
+    }
+}
+
+/// Makes a store in `dir` from the export in the middle of those in `from`, and applies the rest of
+/// the workload. Fails unless the last root has the hash `expected`.
+pub fn import_midway(from: str, dir: str, expected: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
+{
+    let found = try {
+        let roots = xf.disk.exports_in(from)?
+        if roots.len() == 0 { fail Failure { what: "there are no exports" } }
+        let root = roots[roots.len() / 2]
+        let log = xf.disk.LogRange { trimmed: LSN_ZERO, highest: root.lsn }
+        let timer = std.time.Timer.start()
+        let options = xf.LocalOptions.small_partition()
+        let s = xf.disk.Store.import(from, root, dir, log, options)?
+        defer xf.disk.Store.close(move s)
+        say("imported LSN ${root.lsn.raw}, ${mib(bytes_in(dir)?)}, in ${ms(timer.elapsed_ns())} ms")
+        let steps = StepReader.new()
+        let lsn: u64 = 0
+        while apply_next(mut s, mut steps, mut lsn)? is .Some(_) {}
+        say("replayed up to LSN ${s.applied().raw}")
+        hex(s.root_defined().id)
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        Failure { what } => fail Failure { what }
+        _ => fail Failure { what: "the store failed" }
+    }
+    if found != expected { fail Failure { what: "the last root is $found" } }
+    say("the same root $found")
+}

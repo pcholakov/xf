@@ -2,7 +2,7 @@
 Package {
     name: "xf.trial"
     entry: "xf.trial.main"
-    caps: [.Clock, .Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "xf", source: .Path { path: ".." } }
         Dep { name: "xf.disk", source: .Path { path: "../disk" }, caps: [.Fs] }

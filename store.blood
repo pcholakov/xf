@@ -63,7 +63,7 @@ pub struct Traffic { pub received: u64, pub written: u64 }
 
 priv struct DefinedRoot { priv root: Root, priv manifest: Manifest }
 
-/// A store. Close it when done, which also ends its snapshots.
+/// A store. Close it when done, which also ends its snapshots and a `RootHold`.
 pub linear struct Store {
     priv config: Config,
     priv options: LocalOptions,
@@ -160,7 +160,7 @@ pub fn Store.open(
     Store.start(options, manifest, tables)?
 }
 
-/// Gives everything back. Snapshots that are still held expire.
+/// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
 pub fn Store.close(move s: Store) {
     let Store { state, .. } = move s
     state.clear()
@@ -382,8 +382,8 @@ pub fn Store.mark_published(mut s: Store, root: Root) {
     s.drop_unused()
 }
 
-/// Every table that a root, the cycle in progress or a snapshot needs. The files of all others may
-/// be deleted.
+/// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all
+/// others may be deleted.
 pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
     let ids = s.state.with { mut state => state.table_ids() }
@@ -405,6 +405,12 @@ pub fn Store.root_published(s: Store) -> Root { s.published.root }
 /// The manifest of the published root. With the files of its tables, it is all that another machine
 /// needs to open the same store.
 pub fn Store.manifest_published(s: Store) -> Manifest { s.published.manifest.clone() }
+
+/// Keeps the tables of the published root until the hold is released, so that they can be copied.
+/// `None` if another hold is not released yet.
+pub fn Store.hold_published(s: Store) -> Option<RootHold> {
+    RootHold.new(s.state, s.published.manifest)
+}
 
 pub fn Store.applied(s: Store) -> Lsn { s.applied }
 
