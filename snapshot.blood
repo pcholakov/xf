@@ -73,13 +73,10 @@ pub fn Lookup.finish(
     let found = l.found.clone()
     for place in l.blocks {
         if found is .Some(entry) && !(entry.kind is .Operand) { break }
-        for older in state.block(place)? {
-            if older.key != key { continue }
-            found = match move found {
-                .Some(newer) => .Some(entry_combine(older, move newer))
-                .None => .Some(older.clone())
-            }
-            break
+        let .Some(older) = state.find_in_block(place, key)? else { continue }
+        found = match move found {
+            .Some(newer) => .Some(entry_combine(older, move newer))
+            .None => .Some(older)
         }
     }
     let .Some(entry) = move found else { return .None }
@@ -187,10 +184,9 @@ priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
     let key: Option<Vec<u8>> = .None
     if s.at < s.recent.len() { key = .Some(s.recent[s.at].key.clone()) }
     for r in s.runs {
-        let .Some(entry) = r.current() else { continue }
-        if !is_key_before(entry.key, s.to) { continue }
-        if key is .Some(lowest) && !is_key_before(entry.key, lowest) { continue }
-        key = .Some(entry.key.clone())
+        if r.is_end() || !is_key_before(r.key(), s.to) { continue }
+        if key is .Some(lowest) && !is_key_before(r.key(), lowest) { continue }
+        key = .Some(bytes_copy(r.key()))
     }
     let .Some(lowest) = key else { return .None }
     let found: Option<Entry> = .None
@@ -199,15 +195,15 @@ priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
         s.at += 1
     }
     for i in 0..s.runs.len() {
-        let older: Option<Entry> = .None
-        if s.runs[i].current() is .Some(entry) && entry.key == lowest {
-            older = .Some(entry.to_owned())
+        if s.runs[i].is_end() || !std.bytes.eq(s.runs[i].key(), lowest) { continue }
+        if found is .Some(newer) && !(newer.kind is .Operand) {
+            s.runs[i].skip() // Nothing older counts.
+            continue
         }
-        let .Some(entry) = move older else { continue }
-        s.runs[i].skip()
+        let older = s.runs[i].take()
         found = match move found {
-            .Some(newer) => .Some(entry_combine(entry, move newer))
-            .None => .Some(entry)
+            .Some(newer) => .Some(entry_combine(older, move newer))
+            .None => .Some(older)
         }
     }
     found

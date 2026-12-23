@@ -126,7 +126,8 @@ pub fn Job.advance(
         if !j.is_started {
             if j.parts[j.part].after is .Some(key) {
                 j.source = RunReader.starting_at(j.parts[j.part].sources, key)
-                if j.source.peek(state)? is .Some(entry) && entry.key == key { j.source.skip() }
+                j.source.load(state)?
+                if !j.source.is_end() && std.bytes.eq(j.source.key(), key) { j.source.skip() }
             } else {
                 j.source = RunReader.new(j.parts[j.part].sources)
             }
@@ -152,36 +153,30 @@ priv fn Job.merge_next(
 ) -> bool
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let newer = j.source.peek(state)?
-    if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && is_key_before(until, entry.key) {
-        newer = .None
+    j.source.load(state)?
+    j.target.load(state)?
+    let has_newer = !j.source.is_end()
+    if has_newer && j.parts[j.part].until is .Some(until) {
+        has_newer = !is_key_before(until, j.source.key())
     }
-    let older = j.target.peek(state)?
-    let order: std.Ordering = match (newer, older) {
-        (.None, .None) => { return false }
-        (.Some(_), .None) => .Less
-        (.None, .Some(_)) => .Greater
-        (.Some(n), .Some(o)) => key_cmp(n.key, o.key)
+    let has_older = !j.target.is_end()
+    if !has_newer && !has_older { return false }
+    let order: std.Ordering = if !has_older {
+        .Less
+    } else if !has_newer {
+        .Greater
+    } else {
+        key_cmp(j.source.key(), j.target.key())
     }
-    if !(order is .Greater) {
-        if newer is .Some(entry) { j.work_done += entry.bytes_len() }
-        j.source.skip()
-    }
-    if !(order is .Less) {
-        if older is .Some(entry) { j.work_done += entry.bytes_len() }
-        j.target.skip()
-    }
-    let merged: Option<Entry> = match order {
-        .Less => newer
-        .Greater => older
-        .Equal => match (move newer, move older) {
-            (.Some(n), .Some(o)) => .Some(entry_combine(o, move n))
-            _ => .None
+    if !(order is .Greater) { j.work_done += j.source.bytes_len() }
+    if !(order is .Less) { j.work_done += j.target.bytes_len() }
+    let entry = if order is .Greater { j.target.take() } else { j.source.take() }
+    if order is .Equal {
+        if entry.kind is .Operand {
+            entry = entry_combine(j.target.take(), move entry)
+        } else {
+            j.target.skip() // The newer entry replaces it.
         }
-    }
-    let .Some(entry) = move merged else {
-        assert false
-        return false
     }
     if !j.parts[j.part].is_bottom {
         j.cutter.push(entry, c, state)?

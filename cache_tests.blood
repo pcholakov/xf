@@ -8,6 +8,9 @@ priv fn block_of(n: u64) -> Vec<u8> {
     bytes
 }
 
+/// The cache looks at no more of a block than its length.
+priv fn unchecked(bytes: Vec<u8>) -> Block { Block { bytes: bytes.clone(), entries_end: 0 } }
+
 test "the cache returns what was added, and never outgrows its budget" (seed: u64) {
     let r = Random { state: seed }
     for budget in [0u64, 1000, 10_000] {
@@ -17,15 +20,15 @@ test "the cache returns what was added, and never outgrows its budget" (seed: u6
             // Low numbers come up more often.
             let block = block_of(r.below(1 + r.below(200)))
             let id = ContentId.of(block)
-            if c.find(id) is .Some(bytes) {
-                assert bytes == block
+            if c.find(id) is .Some(held) {
+                assert held.bytes == block
                 found += 1
             } else {
-                c.add(id, block)
+                c.add(id, unchecked(block))
             }
             assert c.bytes() <= budget
             let held: u64 = 0
-            for b in c.blocks.values_view() { held += b.bytes.len() + CACHE_BLOCK_OVERHEAD }
+            for b in c.blocks.values_view() { held += b.block.bytes_len() + CACHE_BLOCK_OVERHEAD }
             assert c.bytes() == held
             assert c.new.len() + c.proven.len() == c.blocks.len()
             assert c.gone.len() <= c.blocks.len()
@@ -42,7 +45,7 @@ test "blocks in regular use stay while a scan passes through" {
         // Ten blocks in turn, each followed by one that is never used again.
         for block in [block_of(n % 10), block_of(1000 + n)] {
             let id = ContentId.of(block)
-            if c.find(id) is .Some(_) { hits += 1 } else { c.add(id, block.clone()) }
+            if c.find(id) is .Some(_) { hits += 1 } else { c.add(id, unchecked(block)) }
         }
     }
     // The ten miss once or twice each before they are known.
@@ -55,7 +58,7 @@ priv fn use_block(mut c: BlockCache, n: u8) -> bool {
     block[0] = n
     let id = ContentId.of(block)
     if c.find(id) is .Some(_) { return true }
-    c.add(id, block)
+    c.add(id, unchecked(block))
     false
 }
 

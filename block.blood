@@ -63,36 +63,177 @@ pub fn BlockBuilder.finish(move b: BlockBuilder) -> Vec<u8> {
     bytes
 }
 
-/// The entries of a block, at least one. It does not check that they are spelled the way
-/// `BlockBuilder` would.
-pub fn block_entries(bytes: [u8]) -> Vec<Entry> fails { Corrupt } {
-    if bytes.len() < 4 { fail Corrupt.BadFormat }
-    let end = ByteReader.new(bytes[bytes.len() - 4..bytes.len()])
-    let restarts = end.u32()?.to_u64()
-    if restarts == 0 || restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
-    let r = ByteReader.new(bytes[0..bytes.len() - 4 * (restarts + 1)])
-    let entries: Vec<Entry> = []
-    let key_last: Vec<u8> = []
-    // Bounded: every pass reads at least three bytes.
-    while !r.is_done() {
-        let shared = r.varint()?
-        let rest = r.varint()?
-        let body = r.varint()?
-        let kind: EntryKind = match body % 4 {
-            0 => .Value
-            1 => .Delete
-            2 => .Operand
-            _ => { fail Corrupt.BadFormat }
-        }
-        if shared > key_last.len() { fail Corrupt.BadFormat }
-        let key = bytes_copy(key_last.view_range(0, shared))
-        key.push_bytes(r.bytes(rest)?)
-        if entries.len() > 0 && !is_key_before(key_last, key) { fail Corrupt.BadFormat }
-        key_last = key.clone()
-        let length = body / 4 // Rounds down: the remainder is the kind.
-        if kind is .Delete && length > 0 { fail Corrupt.BadFormat }
-        entries.push(Entry { key, kind, body: r.bytes(length)? })
+/// A block that was checked from end to end, so that parts of it can be read without looking at
+/// the rest. It holds at least one entry, and its keys increase.
+pub struct Block {
+    priv bytes: Vec<u8>,
+    /// Where the entries end and the restarts begin.
+    priv entries_end: u64,
+}
+
+/// Where a reader is in a block. It belongs to the block that made it.
+pub struct BlockPosition {
+    /// `None` after the last entry.
+    priv at: Option<EntryLayout>,
+    priv key: Vec<u8>,
+}
+
+/// The parts of an entry: how much of the key it shares with the one before, and where in the block
+/// the rest of the key and the body are. The body goes on to `end`, where the next entry starts.
+@derive(Copy)
+priv struct EntryLayout {
+    priv shared: u64,
+    priv kind: EntryKind,
+    priv key_start: u64,
+    priv body_start: u64,
+    priv end: u64,
+}
+
+/// Reads what `push_varint` wrote at `at`, and moves `at` past it.
+priv fn varint_at(bytes: [u8], mut at: u64) -> u64 fails { Corrupt } {
+    let value: u64 = 0
+    for i in 0..VARINT_BYTES_MAX {
+        if at >= bytes.len() { fail Corrupt.BadFormat }
+        let byte = bytes[at].to_u64()
+        at += 1
+        value = value | ((byte % 128) << (7 * i))
+        if byte < 128 { return value }
     }
+    fail Corrupt.BadFormat
+}
+
+/// The layout of the entry at `start`. `entries` ends where the block's entries do.
+priv fn entry_layout(entries: [u8], start: u64) -> EntryLayout fails { Corrupt } {
+    let at = start
+    let shared = varint_at(entries, mut at)?
+    let rest = varint_at(entries, mut at)?
+    let body = varint_at(entries, mut at)?
+    let kind: EntryKind = match body % 4 {
+        0 => .Value
+        1 => .Delete
+        2 => .Operand
+        _ => { fail Corrupt.BadFormat }
+    }
+    // Neither sum can overflow: a varint is below 2^35.
+    let body_start = at + rest
+    let end = body_start + body / 4 // Rounds down: the remainder is the kind.
+    if end > entries.len() { fail Corrupt.BadFormat }
+    EntryLayout { shared, kind, key_start: at, body_start, end }
+}
+
+/// Checks everything that a reader of the block relies on. It does not check that the entries are
+/// spelled the way `BlockBuilder` would.
+pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
+    if bytes.len() < 4 { fail Corrupt.BadFormat }
+    let restarts = std.bytes.load_u32_le(bytes, bytes.len() - 4).to_u64()
+    if restarts == 0 || restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
+    let block = Block { entries_end: bytes.len() - 4 * (restarts + 1), bytes }
+    let entries = block.bytes[0..block.entries_end]
     if entries.len() == 0 { fail Corrupt.BadFormat }
-    entries
+    let key: Vec<u8> = []
+    let start: u64 = 0
+    let restart: u64 = 0
+    // Bounded: every pass reads at least three bytes.
+    while start < entries.len() {
+        let e = entry_layout(entries, start)?
+        if restart < restarts && block.restart(restart) == start {
+            if e.shared > 0 { fail Corrupt.BadFormat }
+            restart += 1
+        }
+        if e.shared > key.len() { fail Corrupt.BadFormat }
+        if e.kind is .Delete && e.end > e.body_start { fail Corrupt.BadFormat }
+        let rest = entries[e.key_start..e.body_start]
+        // Both keys start with the shared part, so the order of what follows decides.
+        if start > 0 && !is_key_before(key.view_range(e.shared, key.len()), rest) {
+            fail Corrupt.BadFormat
+        }
+        key.truncate(e.shared)
+        key.push_bytes(rest)
+        start = e.end
+    }
+    // Each was met in turn, so they increase. A search needs the first to be the first entry.
+    if restart != restarts || block.restart(0) != 0 { fail Corrupt.BadFormat }
+    block
+}
+
+pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
+
+/// Where the entry of a restart begins.
+priv fn Block.restart(b: Block, i: u64) -> u64 {
+    std.bytes.load_u32_le(b.bytes, b.entries_end + 4 * i).to_u64()
+}
+
+/// Moves to the entry at `start`, which must be a restart or follow the position's entry.
+priv fn Block.enter(b: Block, mut p: BlockPosition, start: u64) {
+    if start == b.entries_end {
+        p.at = .None
+        return
+    }
+    let entries = b.bytes[0..b.entries_end]
+    let e = entry_layout(entries, start) catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => {
+            assert false // `check` has read this entry.
+            return
+        }
+    }
+    p.key.truncate(e.shared)
+    p.key.push_bytes(entries[e.key_start..e.body_start])
+    p.at = .Some(e)
+}
+
+/// The first entry whose key is at or after `key`.
+pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
+    let restarts = (b.bytes.len() - b.entries_end) / 4 - 1 // Exact.
+    let p = BlockPosition { at: .None, key: [] }
+    // The last restart before `key`, or the first one.
+    let low: u64 = 0
+    let high = restarts
+    while high - low > 1 {
+        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
+        b.enter(mut p, b.restart(middle))
+        if is_key_before(p.key, key) { low = middle } else { high = middle }
+    }
+    b.enter(mut p, b.restart(low))
+    while p.at is .Some(_) && is_key_before(p.key, key) { b.advance(mut p) }
+    p
+}
+
+/// Moves to the next entry. The position must not be at the end.
+pub fn Block.advance(b: Block, mut p: BlockPosition) {
+    let .Some(e) = p.at else { assert false; return }
+    b.enter(mut p, e.end)
+}
+
+/// A position at the end of any block.
+pub fn BlockPosition.end() -> BlockPosition { BlockPosition { at: .None, key: [] } }
+
+pub fn BlockPosition.is_end(p: BlockPosition) -> bool { p.at is .None }
+
+/// The key of the position's entry, which must not be at the end.
+pub fn BlockPosition.key(p: BlockPosition) -> [u8] {
+    assert p.at is .Some(_)
+    p.key
+}
+
+/// `Entry.bytes_len` of the position's entry.
+pub fn BlockPosition.bytes_len(p: BlockPosition) -> u64 {
+    let .Some(e) = p.at else { assert false; return 0 }
+    ENTRY_HEADER_BYTES + p.key.len() + e.end - e.body_start
+}
+
+/// A copy of the position's entry, which must not be at the end.
+pub fn Block.entry(b: Block, p: BlockPosition) -> Entry {
+    let .Some(e) = p.at else {
+        assert false
+        return Entry { key: [], kind: .Delete, body: [] }
+    }
+    let body = bytes_copy(b.bytes[e.body_start..e.end])
+    Entry { key: p.key.clone(), kind: e.kind, body }
+}
+
+/// The entry for `key`, if there is one.
+pub fn Block.find(b: Block, key: [u8]) -> Option<Entry> {
+    let p = b.seek(key)
+    if p.is_end() || !std.bytes.eq(p.key, key) { return .None }
+    .Some(b.entry(p))
 }

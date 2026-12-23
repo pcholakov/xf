@@ -245,6 +245,8 @@ and a footer.
   begin there.
 - **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
   file. Bounds then depend on the records alone, and not on how well keys compress.
+- **A block is checked from end to end once,** when it is read from the file, and is kept as it is
+  in the file. A read then goes to the right restart and decodes only the entries it needs.
 - **There is one way to write a run of entries,** so equal contents have equal names.
 
 *Considered instead:* naming a table by the hash of its bytes, and checking a block with BLAKE3's

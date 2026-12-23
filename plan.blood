@@ -72,11 +72,14 @@ priv fn plan_flush(
         let bytes: u64 = 0
         let first: Option<Vec<u8>> = .None
         let last: Vec<u8> = []
-        while flush.peek(state)? is .Some(entry) {
-            if !is_last && is_key_before(level_1[owner].key_last, entry.key) { break }
-            bytes += entry.bytes_len()
-            if first is .None { first = .Some(entry.key.clone()) }
-            last = entry.key.clone()
+        loop {
+            flush.load(state)?
+            if flush.is_end() { break }
+            if !is_last && is_key_before(level_1[owner].key_last, flush.key()) { break }
+            bytes += flush.bytes_len()
+            if first is .None { first = .Some(bytes_copy(flush.key())) }
+            last.clear()
+            last.push_bytes(flush.key())
             flush.skip()
         }
         let .Some(key_first) = move first else { continue }

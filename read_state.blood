@@ -79,26 +79,68 @@ pub fn ReadHandle.with<R>(h: ReadHandle, f: |mut ReadState| -> R from { f }) -> 
     std.sync.Shared.with_mutex<ReadState, R>(h.shared, f)
 }
 
-/// The index of a table that is held.
-pub fn ReadHandle.table(h: ReadHandle, id: ContentId) -> Option<Table> {
-    let found: Option<Table> = .None
-    h.with { mut s => { found = s.tables.lookup(id) } }
+/// The place of a block. `None` if the table is not held.
+pub fn ReadHandle.place(h: ReadHandle, table: ContentId, block: u64) -> Option<BlockPlace> {
+    let found: Option<BlockPlace> = .None
+    h.with { mut s =>
+        if s.tables.get_view(table) is .Some(t) { found = .Some(t.place(block)) }
+    }
     found
 }
 
-/// The entries of a block, from memory if it is there. A block that is read is kept for the next
-/// reader, but only once it is known to be sound.
-pub fn ReadHandle.block(h: ReadHandle, place: BlockPlace) -> Vec<Entry>
+/// Where to start in a table, and how many blocks it has.
+@derive(Copy)
+pub struct TableStart { pub block: u64, pub blocks: u64 }
+
+/// The first block that may hold `key` or one after it. `None` if the table is not held.
+pub fn ReadHandle.table_seek(h: ReadHandle, id: ContentId, key: Vec<u8>) -> Option<TableStart> {
+    let found: Option<TableStart> = .None
+    h.with { mut s =>
+        if s.tables.get_view(id) is .Some(t) {
+            found = .Some(TableStart { block: t.block_for(key), blocks: t.blocks.len() })
+        }
+    }
+    found
+}
+
+/// A copy of a block, from memory if it is there. A block that is read is kept for the next reader,
+/// but only once it is known to be sound.
+pub fn ReadHandle.block(h: ReadHandle, place: BlockPlace) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let id = place.block.id
-    let held: Option<Vec<u8>> = .None
-    std.sync.Shared.with_mutex(h.cache) { mut cache => { held = cache.find(id) } }
-    if held is .Some(bytes) { return block_entries(bytes)? }
-    let bytes = place.bytes()?
-    let entries = block_entries(bytes)?
-    std.sync.Shared.with_mutex(h.cache) { mut cache => cache.add(id, std.mem.take(mut bytes)) }
-    entries
+    let held: Option<Block> = .None
+    std.sync.Shared.with_mutex(h.cache) { mut cache =>
+        if cache.find(id) is .Some(block) { held = .Some(block.to_owned()) }
+    }
+    if held is .Some(block) { return block }
+    let block = place.read()?
+    std.sync.Shared.with_mutex(h.cache) { mut cache => cache.add(id, block.clone()) }
+    block
+}
+
+/// The entry for `key` in a block, if it has one. The same as looking in `ReadHandle.block`, but
+/// copies only the entry.
+pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: Vec<u8>) -> Option<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let id = place.block.id
+    let is_held = false
+    let found: Option<Entry> = .None
+    std.sync.Shared.with_mutex(h.cache) { mut cache =>
+        if cache.find(id) is .Some(block) {
+            is_held = true
+            found = block.find(key)
+        }
+    }
+    if is_held { return found }
+    let block = place.read()?
+    found = block.find(key)
+    let read: Option<Block> = .Some(block)
+    std.sync.Shared.with_mutex(h.cache) { mut cache =>
+        if std.mem.take(mut read) is .Some(sound) { cache.add(id, sound) }
+    }
+    found
 }
 
 /// Expires every snapshot and lets go of all blocks. Handles that are still held keep little else.

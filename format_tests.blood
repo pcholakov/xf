@@ -129,7 +129,7 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 let opened: Option<Table> = try Table.open(damaged)
             let .Some(table) = opened else { continue }
                 for i in 0..table.blocks.len() {
-                    let _read: Option<Vec<Entry>> = try table.place(i).read()
+                    let _read: Option<Block> = try table.place(i).read()
                 }
             }
         }

@@ -18,7 +18,7 @@ priv const CACHE_NEW_SHARE: u64 = 10
 /// Further uses do not count. It bounds how often a block can go round before it leaves.
 priv const CACHE_USES_MAX: u8 = 3
 
-priv struct CachedBlock { priv bytes: Vec<u8>, priv uses: u8 }
+priv struct CachedBlock { priv block: Block, priv uses: u8 }
 
 pub struct BlockCache {
     priv bytes_max: u64,
@@ -52,22 +52,22 @@ pub fn BlockCache.new(bytes_max: u64) -> BlockCache {
 /// What the cache takes now, counting `CACHE_BLOCK_OVERHEAD` for each block.
 pub fn BlockCache.bytes(c: BlockCache) -> u64 { c.new_bytes + c.proven_bytes }
 
-/// A copy of the block, if it is held.
-pub fn BlockCache.find(mut c: BlockCache, id: ContentId) -> Option<Vec<u8>> {
-    let found: Option<Vec<u8>> = .None
-    let _ = c.blocks.modify(id) { mut block =>
-        block.uses = std.num.min(block.uses + 1, CACHE_USES_MAX)
-        found = .Some(block.bytes.clone())
+/// The block, if it is held. This counts as a use.
+pub fn BlockCache.find(mut c: BlockCache, id: ContentId) -> Option<view Block> {
+    let is_held = c.blocks.modify(id) { mut held =>
+        held.uses = std.num.min(held.uses + 1, CACHE_USES_MAX)
     }
-    found
+    if !is_held { return .None }
+    let .Some(held) = c.blocks.get_view(id) else { return .None }
+    .Some(held.block)
 }
 
 /// Holds on to a block, and lets go of others to stay within the budget. `id` is the hash of
-/// `bytes`.
-pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move bytes: Vec<u8>) {
+/// its bytes.
+pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move block: Block) {
     // Two readers can miss the same block at once.
     if c.blocks.contains(id) { return }
-    let size = bytes.len() + CACHE_BLOCK_OVERHEAD
+    let size = block.bytes_len() + CACHE_BLOCK_OVERHEAD
     if size > c.bytes_max { return }
     if c.gone_names.remove(id) {
         c.proven.push_back(id)
@@ -76,7 +76,7 @@ pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move bytes: Vec<u8>) {
         c.new.push_back(id)
         c.new_bytes += size
     }
-    c.blocks.insert(id, CachedBlock { bytes, uses: 0 })
+    c.blocks.insert(id, CachedBlock { block, uses: 0 })
     // Bounded: a pass drops a block, moves one out of `new`, or uses up one of its uses.
     while c.bytes() > c.bytes_max {
         if c.new_bytes > c.bytes_max / CACHE_NEW_SHARE || c.proven.is_empty() {
@@ -93,15 +93,15 @@ pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move bytes: Vec<u8>) {
 /// Takes the oldest new block. It becomes a proven one if it was used again, or leaves.
 priv fn BlockCache.shrink_new(mut c: BlockCache) {
     let .Some(id) = c.new.pop_front() else { assert false; return }
-    let .Some(block) = c.blocks.remove(id) else { assert false; return }
-    let size = block.bytes.len() + CACHE_BLOCK_OVERHEAD
+    let .Some(held) = c.blocks.remove(id) else { assert false; return }
+    let size = held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
     c.new_bytes -= size
-    if block.uses == 0 {
+    if held.uses == 0 {
         c.gone.push_back(id)
         c.gone_names.insert(id)
         return
     }
-    c.blocks.insert(id, CachedBlock { bytes: block.bytes, uses: 0 })
+    c.blocks.insert(id, CachedBlock { block: held.block, uses: 0 })
     c.proven.push_back(id)
     c.proven_bytes += size
 }
@@ -109,11 +109,11 @@ priv fn BlockCache.shrink_new(mut c: BlockCache) {
 /// Takes the oldest proven block. It goes to the back of the queue if it was used, or leaves.
 priv fn BlockCache.shrink_proven(mut c: BlockCache) {
     let .Some(id) = c.proven.pop_front() else { assert false; return }
-    let .Some(block) = c.blocks.remove(id) else { assert false; return }
-    if block.uses == 0 {
-        c.proven_bytes -= block.bytes.len() + CACHE_BLOCK_OVERHEAD
+    let .Some(held) = c.blocks.remove(id) else { assert false; return }
+    if held.uses == 0 {
+        c.proven_bytes -= held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
         return
     }
-    c.blocks.insert(id, CachedBlock { bytes: block.bytes, uses: block.uses - 1 })
+    c.blocks.insert(id, CachedBlock { block: held.block, uses: held.uses - 1 })
     c.proven.push_back(id)
 }

@@ -42,20 +42,13 @@ pub fn Table.open(info: TableInfo) -> Table
 /// Everything needed to read one block.
 pub struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
 
-/// The block as it is in the file, checked against the index.
-pub fn BlockPlace.bytes(p: BlockPlace) -> Vec<u8>
+/// The block, straight from the file and checked against the index.
+pub fn BlockPlace.read(p: BlockPlace) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let bytes = read_checked(p.table, p.block.start, p.block.end)?
     if ContentId.of(bytes) != p.block.id { fail Corrupt.BadHash }
-    bytes
-}
-
-/// The entries of the block, straight from the file.
-pub fn BlockPlace.read(p: BlockPlace) -> Vec<Entry>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    block_entries(p.bytes()?)?
+    Block.check(move bytes)?
 }
 
 pub fn Table.place(t: Table, block: u64) -> BlockPlace {
@@ -73,19 +66,19 @@ pub fn Table.block_for(t: Table, key: Vec<u8>) -> u64 {
     }
 }
 
-/// Reads a sorted run of tables in key order. Holds one block, and the index of one table.
+/// Reads a sorted run of tables in key order. Holds one block.
 ///
 /// Every call takes the same `state`, which must hold each table of the run.
 pub struct RunReader {
     priv run: Vec<TableInfo>,
-    /// The number of tables of the run opened so far. The last of them is `table`.
+    /// The number of tables of the run opened so far.
     priv opened: u64,
-    priv table: Option<Table>,
-    /// The next block of that table to read.
-    priv block: u64,
-    /// The entries of the last block read, and the position among them.
-    priv entries: Vec<Entry>,
-    priv at: u64,
+    /// The next block to read of the table opened last, and how many it has.
+    priv block_next: u64,
+    priv blocks: u64,
+    /// The last block read, and the position in it. `None` before the first.
+    priv block: Option<Block>,
+    priv position: BlockPosition,
     /// Entries before this key are passed over.
     priv from: Vec<u8>,
     /// Whether blocks come from the cache and go into it.
@@ -101,10 +94,10 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     RunReader {
         run: run.to_vec(),
         opened: run_seek(run, from),
-        table: .None,
-        block: 0,
-        entries: [],
-        at: 0,
+        block_next: 0,
+        blocks: 0,
+        block: .None,
+        position: BlockPosition.end(),
         from: from.clone(),
         is_cached: false,
     }
@@ -117,45 +110,56 @@ pub fn RunReader.cached(run: [TableInfo], from: Vec<u8>) -> RunReader {
     r
 }
 
-/// Makes `current` return the entry at the reader's position. Reads a block if it has to. After a
+/// Moves to the reader's next entry if it is not in memory yet. Reads a block if it has to. After a
 /// failure the reader is where it was.
 pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    // Bounded: each pass opens a table, finishes one, or reads a block, and none is empty.
-    loop {
-        while r.at < r.entries.len() && is_key_before(r.entries[r.at].key, r.from) { r.at += 1 }
-        if r.at < r.entries.len() { return }
-        if r.table is .Some(table) && r.block < table.blocks.len() {
-            let place = table.place(r.block)
-            r.entries = if r.is_cached { state.block(place)? } else { place.read()? }
-            r.at = 0
-            r.block += 1
+    // Bounded: each pass opens a table or reads a block.
+    while r.position.is_end() {
+        if r.block_next < r.blocks {
+            let id = r.run[r.opened - 1].id
+            let .Some(place) = state.place(id, r.block_next) else { fail Corrupt.Missing }
+            let block = if r.is_cached { state.block(place)? } else { place.read()? }
+            r.position = block.seek(r.from)
+            r.block = .Some(block)
+            r.block_next += 1
             continue
         }
         if r.opened == r.run.len() { return }
-        let .Some(table) = state.table(r.run[r.opened].id) else { fail Corrupt.Missing }
         // Only the first table can hold keys before `from`. For the others this is block zero.
-        r.block = table.block_for(r.from)
-        r.table = .Some(table)
+        let .Some(start) = state.table_seek(r.run[r.opened].id, r.from) else {
+            fail Corrupt.Missing
+        }
+        r.block_next = start.block
+        r.blocks = start.blocks
         r.opened += 1
     }
 }
 
-/// The entry at the reader's position, or `None` at the end of the run. `load` must have succeeded
-/// since the last `skip`.
-pub fn RunReader.current(r: RunReader) -> Option<view Entry> { r.entries.get_view(r.at) }
+/// Whether the run has no more entries. `load` must have succeeded since the last `skip`. So it
+/// must for the calls below, which must not be made at the end.
+pub fn RunReader.is_end(r: RunReader) -> bool { r.position.is_end() }
 
-/// Moves past the current entry.
+/// The key of the entry at the reader's position.
+pub fn RunReader.key(r: RunReader) -> [u8] { r.position.key() }
+
+/// `Entry.bytes_len` of the entry at the reader's position.
+pub fn RunReader.bytes_len(r: RunReader) -> u64 { r.position.bytes_len() }
+
+/// Moves past the entry at the reader's position.
 pub fn RunReader.skip(mut r: RunReader) {
-    assert r.at < r.entries.len()
-    r.at += 1
+    let .Some(block) = r.block else { assert false; return }
+    block.advance(mut r.position)
 }
 
-/// Loads the entry at the reader's position and copies it.
-pub fn RunReader.peek(mut r: RunReader, state: ReadHandle) -> Option<Entry>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    r.load(state)?
-    if r.current() is .Some(entry) { .Some(entry.to_owned()) } else { .None }
+/// A copy of the entry at the reader's position. Moves past it.
+pub fn RunReader.take(mut r: RunReader) -> Entry {
+    let .Some(block) = r.block else {
+        assert false
+        return Entry { key: [], kind: .Delete, body: [] }
+    }
+    let entry = block.entry(r.position)
+    block.advance(mut r.position)
+    entry
 }
