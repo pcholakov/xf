@@ -581,6 +581,27 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
     }
 }
 
+test "a scan of an empty range reads no table" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        // One table, with keys on both sides of every bound below.
+        let writes: Vec<xf.Write> = [
+            .Put { key: xf.key_of(1), value: [1] },
+            .Put { key: xf.key_of(9), value: [9] },
+        ]
+        s.apply(xf.Lsn { raw: 1 }, xf.Batch { writes, is_checkpoint: true })?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        Nemesis.inject(.ReadFails, 1)
+        for to in [xf.key_of(3), xf.key_of(5)] {
+            let scan = snapshot.scan(xf.key_of(5), to)?
+            defer Scan.close(move scan)
+            assert scan.next(100)?.len() == 0
+        }
+    }
+}
+
 test "the files of an expired snapshot go, and it says that it is too old" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
         let options = xf.LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }

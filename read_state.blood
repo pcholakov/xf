@@ -225,7 +225,8 @@ pub fn ReadState.find<O: Operators>(
     Lookup { found, blocks }
 }
 
-/// For each run of a point, newest first, the tables that may have keys in `from..to`.
+/// For each run of a point, newest first, the tables that may have keys in `from..to`. Nothing if
+/// that range is empty.
 pub fn ReadState.runs_between(
     s: ReadState,
     point: ReadPoint,
@@ -233,6 +234,7 @@ pub fn ReadState.runs_between(
     to: Vec<u8>,
 ) -> Vec<Vec<TableInfo>> {
     let out: Vec<Vec<TableInfo>> = []
+    if to <= from { return out }
     let .Some(set) = s.sets.get_view(point.set) else {
         assert false
         return out
