@@ -80,7 +80,7 @@ priv fn is_run_valid(run: [TableInfo], c: Config) -> bool {
 
 /// Whether the set could stand at the end of a cycle: it is valid, and the job that merges the
 /// flush into level 1 fits its budget.
-priv fn TableSet.is_valid_root(s: TableSet, c: Config) -> bool {
+pub fn TableSet.is_valid_root(s: TableSet, c: Config) -> bool {
     s.is_valid(c)
         && tables_bytes(s.flush) <= c.memtable_bytes_max + c.record_bytes_max
         && tables_bytes(s.level(1)) <= c.level_1_bytes_max

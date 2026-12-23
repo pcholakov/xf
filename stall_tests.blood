@@ -113,3 +113,46 @@ test "work and backlog stay bounded for every key order" (seed: u64) {
         }
     }
 }
+
+/// Puts `count` entries of 16 bytes at the keys from `first` on.
+priv fn puts(first: u64, count: u64) -> Vec<Write> {
+    [.Put { key: key_of(i), value: [1, 2, 3] } for i in first..first + count]
+}
+
+test "a record that follows a large one works ahead no more than allowed" {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        c.memtable_bytes_max = 1 << 20
+        c.cycle_records_max = 65_536
+        c.record_bytes_max = 1 << 19
+        c.table_bytes_target = 1 << 20
+        c.block_bytes_target = 4096
+        c.level_1_bytes_max = 1 << 20
+        c.level_growth = 2
+        c.levels = 2
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let lsn: u64 = 0
+        let key: u64 = 0
+        // The third cycle's compaction then has work in both halves.
+        for count in [32_768u64, 32_768, 16_384, 32_768, 32_768, 16_384, 32_704] {
+            lsn += 1
+            let batch = Batch { writes: puts(key, count), is_checkpoint: count == 16_384 }
+            apply(mut s, Lsn { raw: lsn }, batch)?
+            key = if lsn == 3 { 0 } else { key + count } // So that the second round overlaps.
+        }
+        let most: u64 = 0
+        // The first of these takes the cycle exactly to its half.
+        for _ in 0..200 {
+            lsn += 1
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: puts(key, 64), is_checkpoint: false })?
+            key += 64
+            let share = 64 * 16 * PROGRESS_FULL / c.memtable_bytes_max
+            let due = 2 * share * c.cycle_work_max() / PROGRESS_FULL
+            // Each half may overshoot by the two entries it merges last.
+            assert s.work().record <= std.num.max(due, c.record_ahead_max()) + 4 * 16
+            most = std.num.max(most, s.work().record)
+        }
+        assert most >= c.record_ahead_max()
+    }
+}

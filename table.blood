@@ -57,8 +57,8 @@ pub struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// Builds the table that holds the first `count` of `entries`, which are sorted by key and distinct.
-/// A block ends once it has `block_bytes_target` bytes.
+/// Builds the table that holds the first `count` of `entries`, which are sorted by key and
+/// distinct. A block ends once it has `block_bytes_target` bytes.
 pub fn Table.build(entries: EntryList, count: u64, block_bytes_target: u64) -> BuiltTable {
     assert count > 0
     let entry_bytes = entries.bytes_between(0, count)

@@ -27,9 +27,21 @@ pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
     m.versions.insert(key, all)
 }
 
-/// Frees up to `count` keys. For a memtable that nobody will read again.
-pub fn Memtable.shrink(mut m: Memtable, count: u64) {
-    for _ in 0..std.num.min(count, m.versions.len()) { let _ = m.versions.pop_last() }
+/// Frees `count` writes, or all if there are fewer. For a memtable that nobody will read again.
+/// Returns how many more it could have freed.
+pub fn Memtable.shrink(mut m: Memtable, count: u64) -> u64 {
+    let left = count
+    while left > 0 {
+        let .Some(last) = m.versions.pop_last() else { break }
+        let (key, versions) = move last
+        if versions.len() > left {
+            versions.truncate(versions.len() - left)
+            m.versions.insert(key, versions)
+            return 0
+        }
+        left -= versions.len()
+    }
+    left
 }
 
 /// Whether nothing was written, or `shrink` has freed it all.
@@ -55,7 +67,8 @@ priv fn collapse(
 
 /// The single entry that stands for every write to `key` at or below `lsn`.
 pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs { Operators } {
-    let .Some(versions) = m.versions.get_view(MemtableKey { raw: key.clone() }) else { return .None }
+    let wanted = MemtableKey { raw: key.clone() }
+    let .Some(versions) = m.versions.get_view(wanted) else { return .None }
     collapse(key, versions, lsn)
 }
 

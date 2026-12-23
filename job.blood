@@ -15,9 +15,15 @@ priv fn Cutter.pending_bytes(cutter: Cutter) -> u64 {
 
 /// Adds an entry. Call `cut_full` before adding many more.
 priv fn Cutter.push(mut cutter: Cutter, key: [u8], kind: EntryKind, body: [u8], c: Config) {
-    // Only operators that break their laws make an entry larger than a record.
-    assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max
     cutter.pending.push(key, kind, body)
+    cutter.check_sizes(cutter.pending.len() - 1, c)
+}
+
+/// Only operators that break their laws make an entry larger than a record.
+priv fn Cutter.check_sizes(cutter: Cutter, from: u64, c: Config) {
+    for i in from..cutter.pending.len() {
+        assert cutter.pending.bytes_between(i, i + 1) <= c.record_bytes_max
+    }
 }
 
 /// Builds the tables that no later entry can change. When it is called does not matter to them.
@@ -103,11 +109,9 @@ pub fn Job.advance(
     // Bounded: each pass reads an entry, starts a part or finishes one.
     while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
         if !j.is_started {
-            if j.parts[j.part].after is .Some(key) {
-                j.source = RunReader.starting_at(j.parts[j.part].sources, key)
-                j.source.load(state)?
-                if !j.source.is_end() && std.bytes.eq(j.source.key(), key) { j.source.skip() }
-            } else {
+            // The parts of a flush share one reader, so that each block is read once. It is where
+            // the part before stopped.
+            if j.parts[j.part].source_level > 0 || j.part == 0 {
                 j.source = RunReader.new(j.parts[j.part].sources)
             }
             j.target = RunReader.new(j.parts[j.part].targets)
@@ -250,6 +254,7 @@ pub fn write_flush(c: Config, level_1: [TableInfo], state: ReadHandle) -> Flush
         state.with { mut s =>
             rest = s.chunk(s.now(), key, .None, c.table_bytes_target, mut cutter.pending)
         }
+        cutter.check_sizes(count, c)
         divided.add(cutter.pending, count)
         cutter.cut_full(c, state)?
         from = rest

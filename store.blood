@@ -75,8 +75,8 @@ pub linear struct Store {
     /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
     priv state: ReadHandle,
-    /// The visible tables with the first half's outputs in place. `None` until they are written, and
-    /// again once they are visible.
+    /// The visible tables with the first half's outputs in place. `None` until those are written,
+    /// and again once they are visible.
     priv halfway: Option<TableSet>,
     /// The half being compacted. It may be the second before the first is visible.
     priv job: Job,
@@ -218,6 +218,7 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
     s.work.record = 0
 
     s.is_compacting = true
+    let before = s.work.total
     let is_first = s.job.half is .First || s.halfway is .Some(_)
     if is_first && (is_ending || progress >= PROGRESS_HALF) { s.show_first()? }
     if is_ending {
@@ -225,7 +226,7 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
         s.end_cycle()?
     } else {
         let lead = std.num.min(progress * LEAD, PROGRESS_FULL)
-        s.compact(progress, lead, s.config.record_ahead_max())?
+        s.compact(progress, lead, before + s.config.record_ahead_max())?
     }
     s.is_compacting = false
 }
@@ -238,7 +239,7 @@ pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     assert !s.is_compacting
     assert Operators.id() == s.defined.manifest.operators_id
     s.is_compacting = true
-    s.compact(0, PROGRESS_FULL, bytes)?
+    s.compact(0, PROGRESS_FULL, s.work.total + std.num.min(bytes, s.config.cycle_work_max()))?
     s.is_compacting = false
 }
 
@@ -250,14 +251,13 @@ priv fn Store.work_due(s: Store, progress: u64) -> u64 {
     (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
 }
 
-/// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as this call
-/// has then read at most `ahead_max` bytes. Goes from the first half into the second.
-priv fn Store.compact(mut s: Store, progress: u64, lead: u64, ahead_max: u64)
+/// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as
+/// `work.total` stays at or below `total_max`. Goes from the first half into the second.
+priv fn Store.compact(mut s: Store, progress: u64, lead: u64, total_max: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let before = s.work.total
     loop {
-        let left = ahead_max.saturating_sub(s.work.total - before)
+        let left = total_max.saturating_sub(s.work.total)
         let ahead = std.num.min(s.work_due(lead), s.job.work_done + left)
         s.advance(std.num.max(s.work_due(progress), ahead))?
         if s.job.half is .Second || !s.job.is_done() { break }
@@ -333,6 +333,8 @@ priv fn Store.end_cycle(mut s: Store)
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
     }
+    // Opening the root would refuse it otherwise. See DESIGN.md "Sizing" for when this happens.
+    assert s.visible.is_valid_root(s.config)
     s.defined = DefinedRoot.new(Manifest {
         config: s.config,
         operators_id: Operators.id(),

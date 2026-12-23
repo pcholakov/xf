@@ -15,9 +15,8 @@ pub struct Part {
     pub sources: Vec<TableInfo>,
     /// Older inputs: neighbours in `target_level`.
     pub targets: Vec<TableInfo>,
-    /// The flush's entries after this key belong to the part. `None` starts at the first.
-    pub after: Option<Vec<u8>>,
-    /// The flush's entries up to and including this key belong to it. `None` runs to the last.
+    /// The flush's entries up to and including this key belong to the part, unless they belong to
+    /// one before it. `None` runs to the last.
     pub until: Option<Vec<u8>>,
     /// No deeper level holds any of the part's keys, so deletes and operands are resolved.
     pub is_bottom: bool,
@@ -117,6 +116,9 @@ pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushSha
         out.add(entries, 0)
         entries.drop_front(entries.len())
     }
+    let bytes: u64 = 0
+    for share in out.shares { bytes += share.bytes }
+    if bytes != tables_bytes(set.flush) { fail Corrupt.BadFormat }
     out
 }
 
@@ -143,7 +145,6 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
             target_level: 1,
             sources: set.flush.clone(),
             targets: targets.clone(),
-            after: if owner == 0 { .None } else { .Some(level_1[owner - 1].key_last.clone()) },
             until: if is_last { .None } else { .Some(level_1[owner].key_last.clone()) },
             is_bottom: is_bottom(set, 1, first, last),
             is_move: false,
@@ -282,7 +283,6 @@ priv fn push_level_part(
         target_level: level + 1,
         sources,
         targets,
-        after: .None,
         until: .None,
         is_bottom: bottom,
         is_move,

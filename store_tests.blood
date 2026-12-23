@@ -214,13 +214,15 @@ test "idle time can take all compaction off a checkpoint" (seed: u64) {
         defer Store.close(move s)
         let idle = Store.create(tiny(), local())?
         defer Store.close(move idle)
+        let r = Random { state: seed }
         let work_most: u64 = 0
         for (lsn, batch) in log {
             let visible = idle.tables_visible().ids()
-            idle.compact_ahead(tiny().cycle_work_max())?
-            assert idle.tables_visible().ids() == visible
+            idle.compact_ahead(r.below(tiny().cycle_work_max()))?
             // Must keep the tables that only the second half needs.
             publish(mut idle)
+            idle.compact_ahead(std.u64.MAX)?
+            assert idle.tables_visible().ids() == visible
             apply(mut s, lsn, batch)?
             apply(mut idle, lsn, batch)?
             assert idle.work().record == 0
@@ -336,16 +338,109 @@ test "a snapshot is refused once it is too old, and only then" {
         }
         // What only the snapshot needed went with it.
         assert s.state.with { mut state => state.memtables.len() } == 1
+        assert s.state.with { mut state => state.retired.len() } == 0
     }
 }
 
-test "closing the store ends its snapshots" {
+test "memtables that snapshots kept are freed a part at a time" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move held)
+        let lsn: u64 = 0
+        for _ in 0..3 {
+            for i in 0..20 {
+                lsn += 1
+                let write: Write = .Put { key: key_of(i / 4), value: [1] }
+                apply(mut s, Lsn { raw: lsn }, Batch { writes: [write], is_checkpoint: i == 19 })?
+            }
+            held.push_linear(s.snapshot())
+        }
+        while held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
+        publish(mut s)
+        assert s.state.with { mut state => state.retired.len() } > 1
+        for is_checkpoint in [false, true, false] {
+            lsn += 1
+            let before = s.state.with { mut state => state.retired.len() }
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint })?
+            let after = s.state.with { mut state => state.retired.len() }
+            assert after > 0 && after + 2 > before
+        }
+        for _ in 0..20 {
+            lsn += 1
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: false })?
+        }
+        assert s.state.with { mut state => state.retired.len() } == 0
+    }
+}
+
+test "closing the store ends its snapshots, which then keep nothing" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        for i in 1..4 {
+            let batch = Batch {
+                writes: [.Put { key: key_of(i), value: [1] }],
+                is_checkpoint: i == 2,
+            }
+            apply(mut s, Lsn { raw: i }, batch) catch { _ => assert false }
+        }
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
         Store.close(move s)
         assert is_too_old(snapshot)?
+        assert snapshot.state.with { mut state => state.memtables.len() } == 0
+        assert snapshot.state.with { mut state => state.table_ids().len() } == 0
+    }
+}
+
+priv fn large_value(size: u64) -> Vec<u8> {
+    let value = Vec.zeroed_u8(size)
+    value[0] = 1
+    value
+}
+
+/// Counts the bytes that are read from tables.
+layer CountedTables(count: std.sync.Shared<std.sync.Mutex<u64>>): TableFiles needs { TableFiles } {
+    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError } { TableFiles.write(id, bytes)? }
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(count) { mut c => { c += end - start } }
+        TableFiles.read(id, start, end)?
+    }
+}
+
+test "compaction reads each input once, even a block that many parts need" {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        c.memtable_bytes_max = 65_536
+        c.cycle_records_max = 10_000
+        c.record_bytes_max = 65_536
+        c.level_1_bytes_max = 65_536
+        c.table_bytes_target = 1024
+        c.block_bytes_target = 1024
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let large: Vec<Write> = []
+        let small: Vec<Write> = []
+        for i in 0..40 {
+            large.push(.Put { key: key_of(i), value: large_value(1000) })
+            small.push(.Put { key: key_of(i), value: [2] })
+        }
+        apply(mut s, Lsn { raw: 1 }, Batch { writes: large, is_checkpoint: true })?
+        apply(mut s, Lsn { raw: 2 }, Batch { writes: small, is_checkpoint: false })?
+        // Shares a block with all the small entries.
+        let last: Write = .Put { key: key_of(40), value: large_value(50_000) }
+        apply(mut s, Lsn { raw: 3 }, Batch { writes: [last], is_checkpoint: true })?
+        let inputs: u64 = 0
+        for info in s.tables_visible().all() { inputs += info.file_bytes }
+        assert s.tables_visible().level(1).len() > 20
+
+        let count = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move count)
+        provide { CountedTables(count) } { s.compact_ahead(std.u64.MAX)? }
+        let bytes = std.sync.Shared.with_mutex(count) { mut c => c }
+        assert bytes > 50_000
+        assert bytes <= inputs
     }
 }
 

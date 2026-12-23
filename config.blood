@@ -131,5 +131,6 @@ pub fn Config.cycle_work_max(c: Config) -> u64 {
     c.flush_work_max() + (c.levels.to_u64() - 1) * c.level_work_max()
 }
 
-/// The most input bytes one record may read before they are due.
+/// The most input bytes one record may merge before they are due, except that it finishes the
+/// entries it has begun.
 pub fn Config.record_ahead_max(c: Config) -> u64 { c.table_bytes_target / 8 }

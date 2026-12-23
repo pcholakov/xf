@@ -59,9 +59,10 @@ apart from keys, compression, custom key order, and any write that is not in the
    records after `lsn_durable` gives the state an uninterrupted store would have.
 4. **Snapshots.** A snapshot's contents never change, and holding one never changes a root.
 5. **Corruption is reported.** A read never returns data whose checksum does not match.
-6. **Bounded work.** No cycle reads more than `Config.cycle_work_max` bytes for compaction, and no
-   record causes more than its share of that or `Config.record_ahead_max` bytes, whichever is more,
-   unless it is a checkpoint record.
+6. **Bounded work.** No cycle merges more than `Config.cycle_work_max` bytes in compaction, and it
+   reads each input once. No record causes more than its share of that or `Config.record_ahead_max`
+   bytes, whichever is more, unless it is a checkpoint record. Entries are merged whole, so each
+   half may add the last two: at most twice `record_bytes_max`.
 7. **Progress.** If the caller supplies a checkpoint record, every record up to it becomes durable
    without further writes, provided storage keeps working.
 
@@ -533,8 +534,14 @@ Preset `Config.small_partition()`:
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
 - **Memory.** At most two memtables (64 MiB): the active one, and the last one, which is freed a
-  part at a time while the active one fills. The block cache adds 64 MiB in the preset. Table
+  part at a time while the active one fills. Those that snapshots kept wait their turn to be freed
+  in the same way. The block cache adds 64 MiB in the preset. Table
   indexes and snapshots add to this.
+- **Size.** The deepest level has no limit, but it must not grow to many times its planned size. One
+  table of the level above it may then overlap more than a cycle's budget, so that nothing moves
+  down and the levels above fill up. Once level 1 cannot get back within its limit, `open` would
+  refuse the next root, so the record that would define it traps. The last published root stays
+  good. See [Open questions](#open-questions).
 - **Replay.** At most the current cycle and one unpublished root: 64 MiB of writes.
 - **Manifest.** About 200 bytes per table. A 100 GiB store has about 12,800 tables and a 2.6 MB
   manifest, or about 0.08 bytes per byte received in a full cycle. A cycle that ends early still
@@ -749,4 +756,7 @@ because its output is stored bytes.
 4. **Range deletes.** Restate uses a few. Can the caller scan and delete instead?
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
-6. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.
+6. **A store that outgrows its levels.** It stops for good, since replay reaches the same record.
+   Should it instead divide a wide table into jobs that fit the budget, or let the budget grow with
+   the deepest level? Either changes which roots a store reaches.
+7. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.

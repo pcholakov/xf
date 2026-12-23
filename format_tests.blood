@@ -107,6 +107,17 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
     info.id = ContentId.of(bytes[tail_start..bytes.len()])
 }
 
+/// Opens a store that may be nonsense, if it can be opened.
+priv fn open_nonsense(move manifest: Manifest) needs { TableFiles, Operators } {
+    if manifest.operators_id != Operators.id() { return }
+    let s = Store.open(move manifest, local()) catch {
+        WrongOperators {} => return
+        std.sys.IoError { .. } => return
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => return
+    }
+    Store.close(move s)
+}
+
 /// Bytes whose hash is right but whose content makes no sense must fail, not trap.
 test "nonsense with a valid name is refused" (seed: u64) {
     provide { MemoryTables, Tail } {
@@ -120,7 +131,8 @@ test "nonsense with a valid name is refused" (seed: u64) {
             }
             if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
             // Either outcome is allowed: some changes leave a valid manifest. A trap is not.
-            let _ = try Manifest.decode(bytes, ContentId.of(bytes))
+            let decoded: Option<Manifest> = try Manifest.decode(bytes, ContentId.of(bytes))
+            if decoded is .Some(manifest) { open_nonsense(move manifest) }
             for info in sound.tables.all() {
                 let file = TableFiles.read(info.id, 0, info.file_bytes)?
                 let damaged = info.clone()
@@ -129,7 +141,14 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 let opened: Option<Table> = try Table.open(damaged)
             let .Some(table) = opened else { continue }
                 for i in 0..table.blocks.len() {
-                    let _read: Option<Block> = try table.place(i).read()
+                    let read: Option<Block> = try table.place(i).read()
+                    let .Some(block) = read else { continue }
+                    let at = block.seek([])
+                    // Bounded: moves forward by at least three bytes.
+                    while !at.is_end() {
+                        let _ = block.entry(at)
+                        block.advance(mut at)
+                    }
                 }
             }
         }
