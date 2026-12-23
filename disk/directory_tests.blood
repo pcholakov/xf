@@ -1,0 +1,273 @@
+/// The store's files, on our faulty disk, on Blood's simulated one and on a real file system.
+namespace xf.disk
+
+const STORE_DIR: str = "/store"
+
+/// The first `count` roots of a small store, each with the tables that the one before lacks.
+priv fn rooted(count: u64) -> Vec<xf.Publication> fails { xf.ConfigError, xf.ApplyError } {
+    let s = xf.Store.create(xf.tiny(), xf.local(), xf.Tail {})?
+    let out: Vec<xf.Publication> = []
+    for record in xf.log_of(1, .Uniform, 400) {
+        s.apply(record.0, record.1)?
+        let .Some(root) = s.unpublished() else { continue }
+        s.mark_published(s.root_defined())
+        out.push(root)
+        if out.len() == count { break }
+    }
+    assert out.len() == count
+    out
+}
+
+priv fn write_root(d: Directory, root: xf.Publication)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    d.write_tables(root.tables)?
+    let _ = d.write_manifest(root.manifest)?
+}
+
+@derive(Eq, Copy, Show)
+priv enum Seen { First, Second, Missing, Damaged, Unreadable, Wrong }
+
+/// Which root the directory holds. `Wrong` means that something was returned that was never
+/// written, which must not happen.
+priv fn seen(d: Directory, roots: Vec<xf.Publication>) -> Seen needs { std.sys.Fs } {
+    try {
+        let manifest = d.read_manifest()?
+        for i in 0..roots.len() {
+            if manifest.encode() != roots[i].manifest.encode() { continue }
+            for info in manifest.tables.all() {
+                d.check_table(info)?
+                let _ = d.read_table(manifest.config, info)?
+            }
+            return if i == 0 { .First } else { .Second }
+        }
+        Seen.Wrong
+    } catch {
+        xf.Corrupt.Missing => .Missing
+        xf.Corrupt.BadHash | xf.Corrupt.BadFormat => .Damaged
+        std.sys.IoError { .. } => .Unreadable
+    }
+}
+
+priv fn seen_in(path: str, roots: Vec<xf.Publication>) -> Seen
+    needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked }
+{
+    let d = Directory.open(path)?
+    defer Directory.close(move d)
+    seen(d, roots)
+}
+
+test "written roots survive a power loss" (seed: u64) {
+    let roots = rooted(2)?
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        let d = Directory.create(STORE_DIR)?
+        defer Directory.close(move d)
+        assert seen(d, roots) == .Missing
+        write_root(d, roots[0])?
+        Nemesis.power_loss()
+        assert seen_in(STORE_DIR, roots)? == .First
+        let again = Directory.open(STORE_DIR)?
+        defer Directory.close(move again)
+        write_root(again, roots[1])?
+        Nemesis.power_loss()
+        assert seen_in(STORE_DIR, roots)? == .Second
+    }
+}
+
+/// The sweep below lets its target fail in no other way than with an I/O error.
+priv fn two_roots() -> Vec<xf.Publication> { (try rooted(2)).ok() ?? [] }
+
+/// Publishes the second root over the first, for `std.sim.sim_fs_cut_sweep`.
+priv layer SecondRoot: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let d = Directory.create(STORE_DIR) catch {
+            DirectoryLocked {} => { assert false; return }
+            e => fail e
+        }
+        defer Directory.close(move d)
+        write_root(d, two_roots()[0])?
+    }
+    fn run() fails { std.sys.IoError } {
+        let d = Directory.open(STORE_DIR) catch {
+            DirectoryLocked {} => { assert false; return }
+            e => fail e
+        }
+        defer Directory.close(move d)
+        write_root(d, two_roots()[1])?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let found = seen_in(STORE_DIR, two_roots()) catch {
+            DirectoryLocked {} => return false
+            e => fail e
+        }
+        found == .First || found == .Second
+    }
+}
+
+test "a crash at any step of writing a root leaves the old root or the new one" {
+    provide { std.sim.SimDisk, std.sys.SimFs, SecondRoot } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.passed()
+        // At least a create, a write and a sync for a table and for the manifest, and three more.
+        assert sweep.edges() >= 9
+    }
+}
+
+/// Our disk may save a rename and lose the tables written before it. Blood's never does.
+test "a crash at any step leaves a whole root, which can be written again" (seed: u64) {
+    let roots = rooted(2)?
+    let crashes: u64 = 0
+    for step in 1..40u64 {
+        provide { Nemesis.Fresh(seed * 40 + step), Nemesis.Disk, std.sys.SimFs } {
+            let d = Directory.create(STORE_DIR)?
+            defer Directory.close(move d)
+            write_root(d, roots[0])?
+            Nemesis.inject(.Halts, step)
+            let is_whole = (try write_root(d, roots[1])) is .Ok(_)
+            // The halt would strike a later call instead.
+            if is_whole { break }
+            Nemesis.power_loss()
+            let found = seen_in(STORE_DIR, roots)?
+            assert found == .Second || found == .First
+            crashes += 1
+            let again = Directory.open(STORE_DIR)?
+            defer Directory.close(move again)
+            let _ = again.write_manifest(again.read_manifest()?)?
+            Nemesis.power_loss()
+            assert seen_in(STORE_DIR, roots)? == found
+        }
+    }
+    assert crashes >= 9
+    assert crashes < 39
+}
+
+priv fn is_table_refused(d: Directory, c: xf.Config, info: xf.TableInfo) -> bool
+    needs { std.sys.Fs }
+{
+    let checked: Option<()> = try d.check_table(info)
+    let read: Option<xf.Table> = try d.read_table(c, info)
+    checked is .None && read is .None
+}
+
+test "a table must be what the manifest says it is" {
+    let roots = rooted(1)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let d = Directory.create(STORE_DIR)?
+        defer Directory.close(move d)
+        write_root(d, roots[0])?
+        let c = roots[0].manifest.config
+        let info = roots[0].tables[0].info.clone()
+        d.check_table(info)?
+        let _ = d.read_table(c, info)?
+        let longer = info.clone()
+        longer.file_bytes += 1
+        assert is_table_refused(d, c, longer)
+        // Only reading the table can tell that the manifest describes another one.
+        info.deletes += 1
+        d.check_table(info)?
+        let read: Option<xf.Table> = try d.read_table(c, info)
+        assert read is .None
+    }
+}
+
+test "damaged, misplaced and stale files are never taken for good ones" (seed: u64) {
+    let roots = rooted(2)?
+    for fault in CORRUPTIONS {
+        // Reading the second root takes one read for the manifest and one for each table.
+        for nth in 1..roots[1].tables.len() + 2 {
+            provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+                let d = Directory.create(STORE_DIR)?
+                defer Directory.close(move d)
+                write_root(d, roots[0])?
+                if fault.point() == .Sync { Nemesis.inject(fault, nth) }
+                write_root(d, roots[1])?
+                if fault.point() == .Sync {
+                    Nemesis.power_loss()
+                } else {
+                    Nemesis.restart()
+                    Nemesis.inject(fault, nth)
+                }
+                let found = seen_in(STORE_DIR, roots)?
+                if Nemesis.fired().len() == 0 { continue }
+                // An old manifest is whole, so only the caller's log can show that it is old.
+                let is_old_manifest = fault == .ReadStale && nth == 1
+                if is_old_manifest { assert found == .First }
+                if fault.point() == .Read && !is_old_manifest { assert found == .Damaged }
+                assert found != .Wrong
+            }
+        }
+    }
+}
+
+test "a failed read is not reported as corruption" {
+    let roots = rooted(1)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let d = Directory.create(STORE_DIR)?
+        defer Directory.close(move d)
+        write_root(d, roots[0])?
+        for nth in 1..roots[0].tables.len() + 2 {
+            Nemesis.inject(.ReadFails, nth)
+            assert seen(d, roots) == .Unreadable
+        }
+        assert seen(d, roots) == .First
+    }
+}
+
+test "a leftover table is not written over or trusted" {
+    let roots = rooted(1)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let d = Directory.create(STORE_DIR)?
+        defer Directory.close(move d)
+        d.write_tables(roots[0].tables)?
+        let is_refused = try { d.write_tables(roots[0].tables)?; false } catch {
+            std.sys.IoError { kind, .. } => kind is .Exists
+        }
+        assert is_refused
+    }
+}
+
+priv fn is_locked_out(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let d = Directory.open(path)?
+        Directory.close(move d)
+        false
+    } catch {
+        DirectoryLocked {} => true
+        e => fail e
+    }
+}
+
+test "a directory has one user at a time" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        {
+            let d = Directory.create(STORE_DIR)?
+            defer Directory.close(move d)
+            assert is_locked_out(STORE_DIR)?
+        }
+        assert !is_locked_out(STORE_DIR)?
+        // A process that dies gives up its lock.
+        let dead = Directory.open(STORE_DIR)?
+        defer Directory.close(move dead)
+        Nemesis.restart()
+        assert !is_locked_out(STORE_DIR)?
+    }
+}
+
+test "the same files work on a real file system" {
+    let roots = rooted(2)?
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("xf-directory")?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("store")?
+        {
+            let d = Directory.create(path)?
+            defer Directory.close(move d)
+            write_root(d, roots[0])?
+            assert seen(d, roots) == .First
+            assert is_locked_out(path)?
+            write_root(d, roots[1])?
+        }
+        assert seen_in(path, roots)? == .Second
+    }
+}

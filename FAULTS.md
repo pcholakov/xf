@@ -75,7 +75,7 @@ republishing only has to make the name durable. If that ever changes, the tables
 | A name is lost although its file was synced | tolerated | rule 1 |
 | Sync of a file or directory fails | stops; reopen and replay | rules 2, 3 and 4 |
 | Write fails, or is short and cannot be finished | stops; reopen and replay | the file is a leftover (rule 4) |
-| Interrupted system call | tolerated | retry the call; treat an interrupted sync as failed |
+| Interrupted system call | tolerated, with a gap for syncs | retry the call; see [Known gap](#known-gap) |
 | Disk full | refuses new records before using the space that recovery needs | reserved space |
 | Read fails | stops | reported as a read error, not as corruption |
 | Bits change on disk | stops, when the data is read | rule 6 |
@@ -88,6 +88,13 @@ republishing only has to make the name durable. If that ever changes, the tables
 | Memory errors, or a bug in the kernel, Blood or BLAKE3 | not covered | comparing root hashes between replicas catches some |
 | Someone edits the files on purpose | not covered | |
 
+### Known gap
+
+**An interrupted sync is retried.** An interrupted sync should count as failed, since rule 2 forbids
+a second one. But Blood's `std.os.sync` (0.0.19) calls `fsync` again after `EINTR` and does not tell
+us. Avoiding that takes a foreign function call of our own. We have not checked which file systems
+can be interrupted after they have dropped data.
+
 ## How we test it
 
 Each step fakes less than the one before, and finds different bugs.
@@ -95,7 +102,7 @@ Each step fakes less than the one before, and finds different bugs.
 | | method | finds | status |
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
-| 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | M2 |
+| 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | writing one root over another is **done**: `disk/directory_tests.blood`; the rest is M2 |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | disk **done**: `disk/faulty_disk_tests.blood`; the store is M2 |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |

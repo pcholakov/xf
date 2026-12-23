@@ -1,0 +1,138 @@
+/// The files of one store: how they are named, written, made durable, locked and verified.
+///
+/// A directory holds one file per table, named as the table is, one manifest, and a lock.
+/// FAULTS.md "Rules" says why each step is there. This file provides the steps. Whoever publishes
+/// or opens a root puts them in order.
+///
+/// After any `std.sys.IoError` from a call that writes or syncs, what reached the disk is unknown.
+/// Do not call again: close the directory, open it afresh and replay.
+namespace xf.disk
+
+priv const MANIFEST_NAME: str = "manifest"
+priv const MANIFEST_NAME_NEW: str = "manifest.new"
+priv const LOCK_NAME: str = "lock"
+priv const TABLE_SUFFIX: str = ".table"
+
+/// Another process, or another part of this one, has the directory open. Retry once it is closed.
+@derive(Copy)
+pub struct DirectoryLocked {}
+
+/// A store's directory, locked against every other user until it is closed.
+pub linear struct Directory { priv path: str, priv lock: std.os.Fd }
+
+/// Makes the directory if it is missing, makes its name durable and locks it. The directory that
+/// contains it must exist.
+///
+/// Accepts a directory that is already there, because an earlier `create` may have crashed.
+pub fn Directory.create(path: str) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked }
+{
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir(path)? }
+    let parent = std.path.parent(path) ?? ""
+    sync_names(if parent == "" { "." } else { parent })?
+    Directory.open(path)?
+}
+
+/// Locks a directory that exists. Changes nothing in it, except that a missing lock file is made.
+pub fn Directory.open(path: str) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked }
+{
+    let lock: std.os.Fd = std.sys.Fs.open(std.path.join(path, LOCK_NAME), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
+        e => if e.kind is .WouldBlock { fail DirectoryLocked {} } else { fail e }
+    }
+    Directory { path: path.clone(), lock }
+}
+
+/// Releases the lock.
+pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
+    let Directory { path: _, lock } = move d
+    std.sys.Fs.close_quiet(move lock)
+}
+
+priv fn Directory.table_path(d: Directory, id: xf.ContentId) -> str {
+    std.path.join(d.path, "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX")
+}
+
+/// Makes every name created, replaced or removed in `dir` so far durable.
+priv fn sync_names(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Writes a file that must not exist yet, and makes its contents durable, but not its name.
+priv fn write_new(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// Writes tables and makes them durable, names included. Fails with `Exists` if one of them is
+/// already there: a leftover file is never trusted, so delete it first.
+pub fn Directory.write_tables(d: Directory, tables: Vec<xf.Table>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    for table in tables {
+        write_new(d.table_path(table.info.id), table.bytes)?
+    }
+    if tables.len() > 0 { sync_names(d.path)? }
+}
+
+/// Makes `manifest` the one that `read_manifest` returns, durably. A crash leaves either this one
+/// or the one before it. Its tables must already be durable.
+pub fn Directory.write_manifest(d: Directory, manifest: xf.Manifest) -> xf.ContentId
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let bytes = manifest.encode()
+    let id = xf.ContentId.of(bytes)
+    // The file starts with the hash of the rest, because its name says nothing about its content.
+    let file = id.raw.to_vec()
+    file.push_bytes(bytes)
+    let path_new = std.path.join(d.path, MANIFEST_NAME_NEW)
+    // Left by a crash. It is never read, so deleting it loses nothing.
+    if std.sys.Fs.exists(path_new)? { std.sys.Fs.remove(path_new)? }
+    write_new(path_new, file)?
+    std.sys.Fs.rename(path_new, std.path.join(d.path, MANIFEST_NAME))?
+    sync_names(d.path)?
+    id
+}
+
+priv fn Directory.read_file(d: Directory, path: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    std.sys.Fs.read(path) catch {
+        e => if e.kind is .NotFound { fail xf.Corrupt.Missing } else { fail e }
+    }
+}
+
+/// The visible manifest, verified. It may not be durable, even though it can be read: a sync may
+/// have failed before a restart.
+pub fn Directory.read_manifest(d: Directory) -> xf.Manifest
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    let file = d.read_file(std.path.join(d.path, MANIFEST_NAME))?
+    let r = xf.ByteReader.new(file)
+    let id = r.content_id()?
+    // `id` took the first 32 bytes.
+    xf.Manifest.decode(file[32..file.len()], id)?
+}
+
+/// Checks that a table's file is there with the right size. Does not read its contents.
+pub fn Directory.check_table(d: Directory, info: xf.TableInfo)
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    let stat = std.sys.Fs.stat(d.table_path(info.id)) catch {
+        e => if e.kind is .NotFound { fail xf.Corrupt.Missing } else { fail e }
+    }
+    if !(stat.kind is .File) || stat.len != info.file_bytes { fail xf.Corrupt.BadFormat }
+}
+
+/// The table that `info` describes, verified against it. `c` is the configuration in the manifest.
+pub fn Directory.read_table(d: Directory, c: xf.Config, info: xf.TableInfo) -> xf.Table
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    xf.Table.decode(d.read_file(d.table_path(info.id))?, info, c.block_bytes_target)?
+}
