@@ -4,18 +4,18 @@
 namespace xf
 
 /// The specification of the store: a sorted map, with every write applied at once.
-pub struct Reference<O> { pub ops: O, pub values: std.BTreeMap<Vec<u8>, Vec<u8>> }
+pub struct Reference { pub values: std.BTreeMap<Vec<u8>, Vec<u8>> }
 
-priv fn Reference.apply<O: Operators>(mut m: Reference<O>, batch: Batch) {
+priv fn Reference.apply(mut m: Reference, batch: Batch) needs { Operators } {
     for w in batch.writes {
         match w {
             .Put { key, value } => m.set(key, value.clone())
             .Delete { key } => { let _ = m.values.remove(key) }
             .Merge { key, operand } => {
                 let next = if m.values.get_view(key) is .Some(v) {
-                    Operators.apply(m.ops, key, .Some(v.view_of()), operand)
+                    Operators.apply(key, .Some(v.view_of()), operand)
                 } else {
-                    Operators.apply(m.ops, key, .None, operand)
+                    Operators.apply(key, .None, operand)
                 }
                 m.set(key, next)
             }
@@ -23,28 +23,28 @@ priv fn Reference.apply<O: Operators>(mut m: Reference<O>, batch: Batch) {
     }
 }
 
-priv fn Reference.set<O: Operators>(mut m: Reference<O>, key: Vec<u8>, move value: Vec<u8>) {
-    if Operators.keep(m.ops, key, value) {
+priv fn Reference.set(mut m: Reference, key: Vec<u8>, move value: Vec<u8>) needs { Operators } {
+    if Operators.keep(key, value) {
         m.values.insert(key.clone(), value)
     } else {
         let _ = m.values.remove(key)
     }
 }
 
-pub fn reference_of(log: Vec<(Lsn, Batch)>) -> Reference<Tail> {
-    let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
+pub fn reference_of(log: Vec<(Lsn, Batch)>) -> Reference needs { Operators } {
+    let m = Reference { values: std.BTreeMap.new() }
     for record in log { m.apply(record.1) }
     m
 }
 
 /// Every pair that a scan returns, in batches of random size.
-pub fn scanned<O: Operators + std.Clone>(
-    snapshot: Snapshot<O>,
+pub fn scanned(
+    snapshot: Snapshot,
     from: Vec<u8>,
     to: Vec<u8>,
     mut r: Random,
 ) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     let scan = snapshot.scan(from, to)?
     defer Scan.close(move scan)
@@ -57,12 +57,12 @@ pub fn scanned<O: Operators + std.Clone>(
 }
 
 /// Whether point reads, a full scan and a partial one all match what the snapshot should hold.
-pub fn holds<O: Operators + std.Clone>(
-    snapshot: Snapshot<O>,
+pub fn holds(
+    snapshot: Snapshot,
     values: std.BTreeMap<Vec<u8>, Vec<u8>>,
     mut r: Random,
 ) -> bool
-    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     for _ in 0..50 {
         let key = key_of(r.below(KEY_SPACE))
@@ -80,8 +80,8 @@ pub fn holds<O: Operators + std.Clone>(
 }
 
 /// Checks reads of the current state against the reference.
-pub fn assert_same_reads<O: Operators + std.Clone>(s: Store<O>, m: Reference<O>)
-    needs { TableFiles, std.test.Asserts }
+pub fn assert_same_reads(s: Store, m: Reference)
+    needs { TableFiles, std.test.Asserts, Operators }
     fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     for n in 0..KEY_SPACE {
@@ -94,14 +94,14 @@ pub fn assert_same_reads<O: Operators + std.Clone>(s: Store<O>, m: Reference<O>)
     assert holds(snapshot, m.values, mut r)?
 }
 
-priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64)
-    needs { TableFiles, std.test.Asserts }
+priv fn check_reads(seed: u64)
+    needs { TableFiles, std.test.Asserts, Operators }
     fails { ConfigError, ApplyError, SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     for keys in KEYS_ALL {
-        let s = Store.create(tiny(), local(), ops.clone())?
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
-        let m = Reference { ops: ops.clone(), values: std.BTreeMap.new() }
+        let m = Reference { values: std.BTreeMap.new() }
         let log = log_of(seed, keys, 1500)
         for i in 0..log.len() {
             apply(mut s, log[i].0, log[i].1)?
@@ -113,18 +113,18 @@ priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64)
 }
 
 test "reads match a sorted map, with an order-sensitive operator" (seed: u64) {
-    provide { MemoryTables } {
-        check_reads(Tail {}, seed)?
+    provide { MemoryTables, Tail } {
+        check_reads(seed)?
     }
 }
 
 test "reads match a sorted map, with a counter" (seed: u64) {
-    provide { MemoryTables } { check_reads(Counter {}, seed)? }
+    provide { MemoryTables, Counter } { check_reads(seed)? }
 }
 
 /// The roots a store defines, one for each cycle.
-priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<Root>
-    needs { TableFiles, std.test.Asserts }
+priv fn roots_of(mut s: Store, log: Vec<(Lsn, Batch)>) -> Vec<Root>
+    needs { TableFiles, std.test.Asserts, Operators }
 {
     let roots: Vec<Root> = []
     let last = s.root_defined()
@@ -138,20 +138,20 @@ priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<R
     roots
 }
 
-priv fn release_all(move held: Vec<Snapshot<Tail>>) {
+priv fn release_all(move held: Vec<Snapshot>) {
     Vec.drain_with(move held) { move snapshot => Snapshot.release(move snapshot) }
 }
 
 /// Runs the log on a store that crashes, compacts early and serves readers, all at random.
 /// Returns the root at each LSN where one was defined, and how many times it crashed.
 priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
-    needs { TableFiles, std.test.Asserts }
+    needs { TableFiles, std.test.Asserts, Operators }
     fails { ConfigError, ApplyError, std.sys.IoError, Corrupt, NotFound }
 {
-    let s = Store.create(tiny(), local(), Tail {})?
+    let s = Store.create(tiny(), local())?
     defer Store.close(move s)
     let by_lsn: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
-    let held: Vec<Snapshot<Tail>> = Vec.new_linear<Snapshot<Tail>>()
+    let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
     defer release_all(move held)
     let crashes: u64 = 0
     let last = s.root_defined()
@@ -177,7 +177,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
         } else if event == 33 && crashes < 25 {
             crashes += 1
             let root = s.root_published()
-            let next = Store.open(s.manifest_published(), local(), Tail {}) catch {
+            let next = Store.open(s.manifest_published(), local()) catch {
                 WrongOperators {} => { assert false; return ([], 0) }
                 e => fail e
             }
@@ -192,10 +192,10 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
 }
 
 test "crashes, early work and readers never change a root" (seed: u64) {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         for keys in KEYS_ALL {
             let log = log_of(seed, keys, 1500)
-            let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
+            let s = Store.create(tiny(), local()) catch { _ => { assert false; return } }
             defer Store.close(move s)
             let undisturbed = roots_of(mut s, log)
             let r = Random { state: seed + 1000 }
@@ -208,7 +208,7 @@ test "crashes, early work and readers never change a root" (seed: u64) {
 }
 
 /// Hands a share of `snapshot` to whichever thread takes it.
-priv fn hand_over(to: std.sync.Channel<Snapshot<Tail>>, snapshot: Snapshot<Tail>) -> bool {
+priv fn hand_over(to: std.sync.Channel<Snapshot>, snapshot: Snapshot) -> bool {
     match to.try_send(snapshot.share()) {
         .Ok(_) => true
         .Err(std.sync.SendError.Full { item }) => {
@@ -225,11 +225,11 @@ priv fn hand_over(to: std.sync.Channel<Snapshot<Tail>>, snapshot: Snapshot<Tail>
 /// What a reader on another thread does: takes one snapshot and reads it again and again. Returns
 /// whether it always held `values`.
 priv fn keep_reading(
-    from: std.sync.Channel<Snapshot<Tail>>,
+    from: std.sync.Channel<Snapshot>,
     values: std.BTreeMap<Vec<u8>, Vec<u8>>,
     seed: u64,
 ) -> bool
-    needs { TableFiles }
+    needs { TableFiles, Operators }
 {
     let snapshot = from.recv() catch { std.sync.ChannelClosed {} => return false }
     defer Snapshot.release(move snapshot)
@@ -246,13 +246,13 @@ priv fn keep_reading(
 }
 
 test "snapshots keep their contents while other threads read them" (seed: u64) {
-    provide { MemoryTables, std.tasks.PoolTasks } {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
         let r = Random { state: seed }
-        let s = Store.create(tiny(), local(), Tail {})?
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
-        let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
+        let m = Reference { values: std.BTreeMap.new() }
         let log = log_of(seed, .Uniform, 1500)
-        let handles: std.sync.Channel<Snapshot<Tail>> = std.sync.Channel.new(2)
+        let handles: std.sync.Channel<Snapshot> = std.sync.Channel.new(2)
         defer std.sync.Channel.close_drain(move handles) { move x => Snapshot.release(move x) }
         let at: u64 = 0
         while at < log.len() {
@@ -280,8 +280,8 @@ test "snapshots keep their contents while other threads read them" (seed: u64) {
     }
 }
 
-priv fn is_too_old(s: Snapshot<Tail>) -> bool
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+priv fn is_too_old(s: Snapshot) -> bool
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     try { let _ = s.get(key_of(1))?; false } catch {
         SnapshotTooOld {} => true
@@ -290,9 +290,9 @@ priv fn is_too_old(s: Snapshot<Tail>) -> bool
 }
 
 test "a snapshot is refused once it is too old, and only then" {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let options = LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
-        let s = Store.create(tiny(), options, Tail {})?
+        let s = Store.create(tiny(), options)?
         defer Store.close(move s)
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
@@ -314,8 +314,8 @@ test "a snapshot is refused once it is too old, and only then" {
 }
 
 test "closing the store ends its snapshots" {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
         Store.close(move s)
@@ -335,8 +335,8 @@ layer ExpiringTables(
 }
 
 test "a read that loses its file to expiry says that the snapshot is too old" {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
         apply(mut s, Lsn { raw: 1 }, write)?
@@ -358,8 +358,8 @@ test "a read that loses its file to expiry says that the snapshot is too old" {
 }
 
 test "a record that ends a cycle waits until the last root is published" {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
         s.apply(Lsn { raw: 1 }, write)?
@@ -387,15 +387,15 @@ test "a record that ends a cycle waits until the last root is published" {
 }
 
 test "a root that waits to be published can be opened already" (seed: u64) {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         let publications: u64 = 0
         for record in log_of(seed, .Hot, 3000) {
             apply(mut s, record.0, record.1)?
             let .Some(manifest) = s.unpublished() else { continue }
             // So the files of its tables are all written.
-            let opened = Store.open(manifest, local(), Tail {})?
+            let opened = Store.open(manifest, local())?
             defer Store.close(move opened)
             assert opened.root_defined() == s.root_defined()
             publish(mut s)

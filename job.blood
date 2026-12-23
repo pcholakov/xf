@@ -113,14 +113,13 @@ pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
 
 /// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
 /// overshoot by the two entries it merges last. After a failure, the job is of no more use.
-pub fn Job.advance<O: Operators>(
+pub fn Job.advance(
     mut j: Job,
     c: Config,
-    ops: O,
     state: ReadHandle,
     work_wanted: u64,
 )
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     // Bounded: each pass reads an entry, starts a part or finishes one.
     while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
@@ -134,7 +133,7 @@ pub fn Job.advance<O: Operators>(
             j.target = RunReader.new(j.parts[j.part].targets)
             j.is_started = true
         }
-        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, state)?
+        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, state)?
         if is_finished {
             j.cutter.finish(c, state)?
             j.outputs.push(std.mem.take(mut j.cutter.tables))
@@ -146,13 +145,12 @@ pub fn Job.advance<O: Operators>(
 }
 
 /// Merges the next key of the current part. Returns false when the part has no more input.
-priv fn Job.merge_next<O: Operators>(
+priv fn Job.merge_next(
     mut j: Job,
     c: Config,
-    ops: O,
     state: ReadHandle,
 ) -> bool
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let newer = j.source.peek(state)?
     if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && until < entry.key {
@@ -177,7 +175,7 @@ priv fn Job.merge_next<O: Operators>(
         .Less => newer
         .Greater => older
         .Equal => match (move newer, move older) {
-            (.Some(n), .Some(o)) => .Some(entry_combine(ops, o, move n))
+            (.Some(n), .Some(o)) => .Some(entry_combine(o, move n))
             _ => .None
         }
     }
@@ -187,7 +185,7 @@ priv fn Job.merge_next<O: Operators>(
     }
     if !j.parts[j.part].is_bottom {
         j.cutter.push(entry, c, state)?
-    } else if entry_resolve(ops, move entry) is .Some(resolved) {
+    } else if entry_resolve(move entry) is .Some(resolved) {
         j.cutter.push(resolved, c, state)?
     }
     true
@@ -236,15 +234,15 @@ pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
 }
 
 /// Writes a cycle's memtable as tables, cut the way compaction does.
-pub fn write_flush<O: Operators>(c: Config, ops: O, state: ReadHandle) -> Vec<Table>
-    needs { TableFiles } fails { std.sys.IoError }
+pub fn write_flush(c: Config, state: ReadHandle) -> Vec<Table>
+    needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     let cutter = Cutter.new()
     let rest: Option<Vec<u8>> = .Some([])
     while rest is .Some(from) {
         // In chunks, so that readers get the lock in between.
         let chunk = state.with { mut s =>
-            s.chunk(s.now(), ops, from, .None, c.table_bytes_target)
+            s.chunk(s.now(), from, .None, c.table_bytes_target)
         }
         for entry in move chunk.entries { cutter.push(entry, c, state)? }
         rest = chunk.rest.clone()

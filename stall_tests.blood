@@ -32,7 +32,7 @@ priv fn stall_key(mut r: Random, keys: Keys, i: u64) -> u64 {
 
 /// `checkpoint_one_in` of zero sends no checkpoint records.
 priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -> Extremes
-    needs { TableFiles, std.test.Asserts }
+    needs { TableFiles, std.test.Asserts, Operators }
 {
     let c = tiny()
     let r = Random { state: seed }
@@ -45,7 +45,7 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         cycles: 0,
         depth: 0,
     }
-    let s = Store.create(c, local(), Tail {}) catch { _ => { assert false; return worst } }
+    let s = Store.create(c, local()) catch { _ => { assert false; return worst } }
     defer Store.close(move s)
     let last = s.root_defined()
     for i in 0..count {
@@ -102,7 +102,7 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
 }
 
 test "work and backlog stay bounded for every key order" (seed: u64) {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         for keys in KEYS_ALL {
             let steady = extremes_of(seed, keys, 12_000, 0)
             assert steady.depth == 4

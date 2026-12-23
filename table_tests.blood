@@ -27,7 +27,7 @@ priv fn assorted_entries(mut r: Random, count: u64) -> Vec<Entry> {
 }
 
 test "a table's tail leads to the one block that may hold a key" (seed: u64) {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let r = Random { state: seed }
         for _ in 0..200 {
             let entries = assorted_entries(mut r, 1 + r.below(120))
@@ -77,7 +77,7 @@ priv fn empty_manifest() -> Manifest {
 }
 
 test "a reader finds its place in a run from any key" (seed: u64) {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let r = Random { state: seed }
         for _ in 0..60 {
             let entries = assorted_entries(mut r, 1 + r.below(120))

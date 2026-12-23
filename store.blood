@@ -64,8 +64,7 @@ pub struct Traffic { pub received: u64, pub written: u64 }
 priv struct DefinedRoot { priv root: Root, priv manifest: Manifest }
 
 /// A store. Close it when done, which also ends its snapshots.
-pub linear struct Store<O> {
-    priv operators: O,
+pub linear struct Store {
     priv config: Config,
     priv options: LocalOptions,
     priv applied: Lsn,
@@ -90,12 +89,11 @@ priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
     DefinedRoot { root, manifest }
 }
 
-priv fn Store.start<O: Operators>(
+priv fn Store.start(
     options: LocalOptions,
-    move operators: O,
     move manifest: Manifest,
     move tables: Map<ContentId, Table>,
-) -> Store<O>
+) -> Store
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let config = manifest.config
@@ -104,7 +102,6 @@ priv fn Store.start<O: Operators>(
     errdefer ReadHandle.release(move state)
     let job = Job.new(.First, plan(config, .First, manifest.tables, state)?)
     Store {
-        operators,
         config,
         options,
         applied: manifest.lsn,
@@ -123,41 +120,39 @@ priv fn Store.start<O: Operators>(
 }
 
 /// An empty store.
-pub fn Store.create<O: Operators>(
+pub fn Store.create(
     config: Config,
     options: LocalOptions,
-    move operators: O,
-) -> Store<O>
-    needs { TableFiles } fails { ConfigError, std.sys.IoError, Corrupt }
+) -> Store
+    needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
 {
     config.validate()?
     let manifest = Manifest {
         config,
-        operators_id: Operators.id(operators),
+        operators_id: Operators.id(),
         lsn: Lsn { raw: 0 },
         cycle: 0,
         tables: TableSet.new(config.levels),
     }
-    Store.start(options, operators, manifest, Map.new())?
+    Store.start(options, manifest, Map.new())?
 }
 
 /// The store as of a root that was published before. Checks the index of every table, but a block
 /// only when it is read. The caller replays the records after the manifest's LSN.
-pub fn Store.open<O: Operators>(
+pub fn Store.open(
     move manifest: Manifest,
     options: LocalOptions,
-    move operators: O,
-) -> Store<O>
-    needs { TableFiles } fails { WrongOperators, std.sys.IoError, Corrupt }
+) -> Store
+    needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
 {
-    if manifest.operators_id != Operators.id(operators) { fail WrongOperators {} }
+    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
     let tables: Map<ContentId, Table> = Map.new()
     for info in manifest.tables.all() { tables.insert(info.id, Table.open(info)?) }
-    Store.start(options, operators, manifest, tables)?
+    Store.start(options, manifest, tables)?
 }
 
 /// Gives everything back. Snapshots that are still held expire.
-pub fn Store.close<O>(move s: Store<O>) {
+pub fn Store.close(move s: Store) {
     let Store { state, .. } = move s
     state.clear()
     ReadHandle.release(move state)
@@ -175,7 +170,7 @@ priv fn Write.entry(w: Write) -> Entry {
 
 /// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
 /// Depends only on the cycle's records.
-priv fn Store.progress_after<O>(s: Store<O>, bytes: u64) -> u64 {
+priv fn Store.progress_after(s: Store, bytes: u64) -> u64 {
     // Both divisions round down.
     let by_bytes = (s.cycle_bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
     let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
@@ -186,10 +181,12 @@ priv fn Store.progress_after<O>(s: Store<O>, bytes: u64) -> u64 {
 ///
 /// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root,
 /// which waits to be published. After an `ApplyError` the store is as it was before the call.
-pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
-    needs { TableFiles } fails { ApplyError, std.sys.IoError, Corrupt }
+/// The operators must be the ones that the store was opened with.
+pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
     assert !s.is_compacting
+    assert Operators.id() == s.defined.manifest.operators_id
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
     let entries: Vec<Entry> = []
     let bytes: u64 = 0
@@ -226,21 +223,22 @@ pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
 }
 
 /// Does up to about `bytes` of the current half's work early, for example while the store is idle.
-/// It never changes a root.
-pub fn Store.compact_ahead<O: Operators>(mut s: Store<O>, bytes: u64)
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+/// It never changes a root. The operators must be the ones that the store was opened with.
+pub fn Store.compact_ahead(mut s: Store, bytes: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert !s.is_compacting
+    assert Operators.id() == s.defined.manifest.operators_id
     s.is_compacting = true
     s.advance(std.num.min(s.job.work_done + bytes, s.job.work))?
     s.is_compacting = false
 }
 
-priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64)
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+priv fn Store.advance(mut s: Store, work_wanted: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let before = s.job.work_done
-    s.job.advance(s.config, s.operators, s.state, work_wanted)?
+    s.job.advance(s.config, s.state, work_wanted)?
     let done = s.job.work_done - before
     s.work.record += done
     s.work.cycle += done
@@ -248,8 +246,8 @@ priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64)
 }
 
 /// Completes the current half, makes its output visible and plans the next one.
-priv fn Store.finish_half<O: Operators>(mut s: Store<O>)
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+priv fn Store.finish_half(mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     s.advance(s.job.work)?
     let next: Half = if s.job.half is .First { .Second } else { .First }
@@ -264,20 +262,20 @@ priv fn Store.finish_half<O: Operators>(mut s: Store<O>)
 }
 
 /// Turns the memtable into tables, defines the root and starts the next cycle.
-priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+priv fn Store.end_cycle(mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert s.published.root == s.defined.root
     assert s.visible.flush.len() == 0
     // Every table is written before the store changes, so that a failure leaves it readable.
-    let added = write_flush(s.config, s.operators, s.state)?
+    let added = write_flush(s.config, s.state)?
     for table in added {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
     }
     s.defined = DefinedRoot.new(Manifest {
         config: s.config,
-        operators_id: Operators.id(s.operators),
+        operators_id: Operators.id(),
         lsn: s.applied,
         cycle: s.cycle,
         tables: s.visible.clone(),
@@ -298,7 +296,7 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
 }
 
 /// Drops snapshots past their age, then every table and memtable that nothing needs.
-priv fn Store.drop_unused<O>(mut s: Store<O>) {
+priv fn Store.drop_unused(mut s: Store) {
     // Stops at zero, where every snapshot is young enough.
     let cycle_oldest = s.cycle.saturating_sub(s.options.snapshot_cycles_max)
     let roots = s.published.manifest.tables.ids()
@@ -308,14 +306,14 @@ priv fn Store.drop_unused<O>(mut s: Store<O>) {
 
 /// The defined root's manifest, if it still waits to be published. The files of all its tables are
 /// written.
-pub fn Store.unpublished<O>(s: Store<O>) -> Option<Manifest> {
+pub fn Store.unpublished(s: Store) -> Option<Manifest> {
     if s.published.root == s.defined.root { return .None }
     .Some(s.defined.manifest.clone())
 }
 
 /// Records that the defined root, which must be `root`, now survives a crash. Then drops what only
 /// the root before it needed, so `held` may change.
-pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
+pub fn Store.mark_published(mut s: Store, root: Root) {
     assert root == s.defined.root
     s.published = s.defined.clone()
     s.drop_unused()
@@ -323,7 +321,7 @@ pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
 
 /// Every table that a root, the cycle in progress or a snapshot needs. The files of all others may
 /// be deleted.
-pub fn Store.held<O>(s: Store<O>) -> Set<ContentId> {
+pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
     let ids = s.state.with { mut state => state.table_ids() }
     for id in ids { out.insert(id) }
@@ -333,37 +331,37 @@ pub fn Store.held<O>(s: Store<O>) -> Set<ContentId> {
 }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
-pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }
+pub fn Store.root_defined(s: Store) -> Root { s.defined.root }
 
 /// The manifest of the newest defined root.
-pub fn Store.manifest_defined<O>(s: Store<O>) -> Manifest { s.defined.manifest.clone() }
+pub fn Store.manifest_defined(s: Store) -> Manifest { s.defined.manifest.clone() }
 
 /// The newest root that survives a crash. The caller keeps every record after its LSN.
-pub fn Store.root_published<O>(s: Store<O>) -> Root { s.published.root }
+pub fn Store.root_published(s: Store) -> Root { s.published.root }
 
 /// The manifest of the published root. With the files of its tables, it is all that another machine
 /// needs to open the same store.
-pub fn Store.manifest_published<O>(s: Store<O>) -> Manifest { s.published.manifest.clone() }
+pub fn Store.manifest_published(s: Store) -> Manifest { s.published.manifest.clone() }
 
-pub fn Store.applied<O>(s: Store<O>) -> Lsn { s.applied }
+pub fn Store.applied(s: Store) -> Lsn { s.applied }
 
-pub fn Store.work<O>(s: Store<O>) -> Work { s.work }
+pub fn Store.work(s: Store) -> Work { s.work }
 
-pub fn Store.traffic<O>(s: Store<O>) -> Traffic { s.traffic }
+pub fn Store.traffic(s: Store) -> Traffic { s.traffic }
 
 /// The tables reads use now.
-pub fn Store.tables_visible<O>(s: Store<O>) -> TableSet { s.visible.clone() }
+pub fn Store.tables_visible(s: Store) -> TableSet { s.visible.clone() }
 
 /// The store after the last applied record. Release it when done.
-pub fn Store.snapshot<O: Operators + std.Clone>(s: Store<O>) -> Snapshot<O> {
-    Snapshot.new(s.state, s.operators)
+pub fn Store.snapshot(s: Store) -> Snapshot {
+    Snapshot.new(s.state)
 }
 
 /// The value of `key` now.
-pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let lookup = Lookup { found: .None, blocks: [] }
-    s.state.with { mut state => { lookup = state.find(state.now(), s.operators, key) } }
-    lookup.finish(s.state, s.operators, key)?
+    s.state.with { mut state => { lookup = state.find(state.now(), key) } }
+    lookup.finish(s.state, key)?
 }

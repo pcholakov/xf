@@ -9,9 +9,10 @@ priv fn hex(id: ContentId) -> str {
 
 /// The manifest of a small store that has a flush and at least one level.
 priv fn small_root() -> Manifest
-    needs { TableFiles, std.test.Asserts } fails { ConfigError, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ConfigError, std.sys.IoError, Corrupt }
 {
-    let s = Store.create(tiny(), local(), Tail {})?
+    let s = Store.create(tiny(), local())?
     defer Store.close(move s)
     apply_log(mut s, log_of(1, .Uniform, 130))
     publish(mut s)
@@ -20,8 +21,8 @@ priv fn small_root() -> Manifest
     s.manifest_published()
 }
 
-priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>)
-    needs { TableFiles, std.test.Asserts }
+priv fn apply_log(mut s: Store, log: Vec<(Lsn, Batch)>)
+    needs { TableFiles, std.test.Asserts, Operators }
 {
     for record in log { apply(mut s, record.0, record.1) catch { _ => assert false } }
 }
@@ -29,8 +30,8 @@ priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>)
 /// If this hash changes, stores written before and after the change no longer agree. That needs a
 /// new format version, not a new expected value.
 test "the root of a fixed log is pinned" {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
         let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
@@ -47,7 +48,7 @@ pub fn read_root(m: Manifest) needs { TableFiles } fails { std.sys.IoError, Corr
 }
 
 test "every damaged byte is noticed" {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let root = small_root()?
         read_root(root)?
         let bytes = root.encode()
@@ -108,7 +109,7 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
 
 /// Bytes whose hash is right but whose content makes no sense must fail, not trap.
 test "nonsense with a valid name is refused" (seed: u64) {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let r = Random { state: seed }
         let sound = small_root()?
         for _ in 0..3000 {
@@ -137,7 +138,7 @@ test "nonsense with a valid name is refused" (seed: u64) {
 
 /// The first limit each change breaks is one that planning or installing would trap on later.
 test "a manifest that breaks a limit is refused" {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let sound = small_root()?
         let c = sound.config
         let bottom = sound.tables.levels.len() - 1
@@ -182,10 +183,13 @@ priv fn is_manifest_refused(m: Manifest) -> bool {
 }
 
 test "a store refuses roots written with other operators" {
-    provide { MemoryTables } {
+    provide { MemoryTables, Tail } {
         let refused = try {
-            let s = Store.open(small_root()?, local(), Counter {})?
-            Store.close(move s)
+            let root = small_root()?
+            provide { Counter } {
+                let s = Store.open(root, local())?
+                Store.close(move s)
+            }
             false
         } catch {
             WrongOperators {} => true
@@ -196,8 +200,8 @@ test "a store refuses roots written with other operators" {
 }
 
 test "a refused record leaves the store unchanged" {
-    provide { MemoryTables } {
-        let s = Store.create(tiny(), local(), Tail {})?
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         let key = key_of(1)
         let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
@@ -235,26 +239,23 @@ test "presets are valid" {
 }
 
 /// Appends a byte that no input accounts for.
-@derive(Copy)
-priv struct Growing {}
-
-impl Operators for Growing {
-    fn id(_ops: Self) -> u64 { 3 }
-    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+priv layer Growing: Operators {
+    fn id() -> u64 { 3 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         let out: Vec<u8> = if value is .Some(v) { v.to_vec() } else { [0] }
         out.push_bytes(operand)
         out
     }
-    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         let out = older.to_vec()
         out.push_bytes(newer)
         out
     }
-    fn keep(_ops: Self, _key: [u8], _value: [u8]) -> bool { true }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
 }
 
 test "operators whose results outgrow their inputs break the laws" {
-    assert !operators_obey(Growing {}, [], [1], [2], [3], [4])
+    provide { Growing } { assert !operators_obey([], [1], [2], [3], [4]) }
 }
 
 test "the test operators obey the laws" {
@@ -263,6 +264,8 @@ test "the test operators obey the laws" {
         let a = t.bytes(TAIL_BYTES)
         let b = t.bytes(TAIL_BYTES)
         let c = t.bytes(TAIL_BYTES)
-        operators_obey(Tail {}, [], v, a, b, c) && operators_obey(Counter {}, [], v, a, b, c)
+        let is_tail_lawful = provide { Tail } { operators_obey([], v, a, b, c) }
+        let is_counter_lawful = provide { Counter } { operators_obey([], v, a, b, c) }
+        is_tail_lawful && is_counter_lawful
     }
 }

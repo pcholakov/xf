@@ -67,8 +67,8 @@ pub enum StoreRefused {
     WrongOperators,
 }
 
-pub linear struct Store<O> {
-    priv engine: xf.Store<O>,
+pub linear struct Store {
+    priv engine: xf.Store,
     priv directory: Directory,
     /// Set once a record or a root has met a failure.
     priv stopped: Option<StopCause>,
@@ -80,14 +80,13 @@ pub linear struct Store<O> {
 /// itself must not, unless an earlier `create` left it.
 ///
 /// After a crash or a failure, call `open`. If that finds no manifest, call this again.
-pub fn Store.create<O: xf.Operators>(
+pub fn Store.create(
     path: str,
     log: LogRange,
     config: xf.Config,
     options: xf.LocalOptions,
-    move operators: O,
-) -> Store<O>
-    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
 {
     config.validate()?
     // An empty store lacks every record that was trimmed.
@@ -99,7 +98,7 @@ pub fn Store.create<O: xf.Operators>(
     }
     errdefer Directory.close(move directory)
     let engine = provide { DirectoryTables(path) } {
-        xf.Store.create(config, options, operators) catch {
+        xf.Store.create(config, options) catch {
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
                 fail StoreRefused.Corrupt
             }
@@ -116,13 +115,12 @@ pub fn Store.create<O: xf.Operators>(
 ///
 /// The order of the steps matters: nothing changes before every reason to refuse is ruled out, and
 /// nothing is deleted before the root is durable (rules 3, 4 and 5).
-pub fn Store.open<O: xf.Operators>(
+pub fn Store.open(
     path: str,
     log: LogRange,
     options: xf.LocalOptions,
-    move operators: O,
-) -> Store<O>
-    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
     // Also when there is no directory.
     if !has_manifest(path)? { fail StoreRefused.NoManifest }
@@ -138,12 +136,12 @@ pub fn Store.open<O: xf.Operators>(
     if manifest.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
     if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
     // `xf.Store.open` checks this too, but the tables should not have to be there first.
-    if manifest.operators_id != xf.Operators.id(operators) { fail StoreRefused.WrongOperators }
+    if manifest.operators_id != xf.Operators.id() { fail StoreRefused.WrongOperators }
 
     let engine = try {
         // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
         provide { DirectoryTables(path) } {
-            xf.Store.open(manifest.clone(), options, operators)?
+            xf.Store.open(manifest.clone(), options)?
         }
     } catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
@@ -163,7 +161,7 @@ pub fn Store.open<O: xf.Operators>(
 
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time. Snapshots
 /// that are still held expire.
-pub fn Store.close<O>(move s: Store<O>) needs { std.sys.Fs } {
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { engine, directory, .. } = move s
     xf.Store.close(move engine)
     Directory.close(move directory)
@@ -173,8 +171,8 @@ pub fn Store.close<O>(move s: Store<O>) needs { std.sys.Fs } {
 /// publishes that root first.
 ///
 /// Compaction reads and writes tables here, so a failing disk can stop the store.
-pub fn Store.apply<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batch)
-    needs { std.sys.Fs } fails { RecordRefused, Stopped }
+pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
+    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     if s.apply_once(lsn, batch)? { return }
@@ -184,8 +182,8 @@ pub fn Store.apply<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batc
 }
 
 /// Applies a record, unless it has to wait until a root is published. Returns whether it did.
-priv fn Store.apply_once<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batch) -> bool
-    needs { std.sys.Fs } fails { RecordRefused, Stopped }
+priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, batch: xf.Batch) -> bool
+    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
         provide { DirectoryTables(s.directory.path) } { s.engine.apply(lsn, batch)? }
@@ -203,7 +201,7 @@ priv fn Store.apply_once<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: x
 
 /// Takes no more records or roots. What reached the disk is unknown, and trying again could hide
 /// that (rule 2).
-priv fn Store.stop<O>(mut s: Store<O>, move cause: StopCause) -> Stopped {
+priv fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
     s.stopped = .Some(cause.clone())
     Stopped { cause }
 }
@@ -211,7 +209,7 @@ priv fn Store.stop<O>(mut s: Store<O>, move cause: StopCause) -> Stopped {
 /// Makes the newest defined root durable. Does nothing if it already is.
 ///
 /// Call it whenever a cycle has ended, to keep the pause out of a later `apply`.
-pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } {
+pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let .Some(manifest) = s.engine.unpublished() else { return }
     try {
@@ -229,72 +227,72 @@ pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } 
 }
 
 /// Every record up to this one survives a crash. The caller may trim them from its log.
-pub fn Store.lsn_durable<O>(s: Store<O>) -> xf.Lsn { s.engine.root_published().lsn }
+pub fn Store.lsn_durable(s: Store) -> xf.Lsn { s.engine.root_published().lsn }
 
 /// The last record applied. Replay continues after it.
-pub fn Store.applied<O>(s: Store<O>) -> xf.Lsn { s.engine.applied() }
+pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
-pub fn Store.root_defined<O>(s: Store<O>) -> xf.Root { s.engine.root_defined() }
+pub fn Store.root_defined(s: Store) -> xf.Root { s.engine.root_defined() }
 
 /// What the store received and wrote since it was opened, less the manifests.
-pub fn Store.traffic<O>(s: Store<O>) -> xf.Traffic { s.engine.traffic() }
+pub fn Store.traffic(s: Store) -> xf.Traffic { s.engine.traffic() }
 
 /// The value of `key` now. Still answers after the store has stopped, as far as the disk does. A
 /// failure here does not stop the store.
-pub fn Store.get<O: xf.Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
-    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.directory.path) } { s.engine.get(key)? }
 }
 
 /// The store after the last applied record. Release it when done.
-pub fn Store.snapshot<O: xf.Operators + std.Clone>(s: Store<O>) -> Snapshot<O> {
+pub fn Store.snapshot(s: Store) -> Snapshot {
     Snapshot { inner: s.engine.snapshot(), dir: s.directory.path.clone() }
 }
 
 /// An `xf.Snapshot` with the place of its files. See there for what the calls do.
 ///
 /// It can outlive the store, but only to find that it has expired.
-pub linear struct Snapshot<O> { priv inner: xf.Snapshot<O>, priv dir: str }
+pub linear struct Snapshot { priv inner: xf.Snapshot, priv dir: str }
 
-pub fn Snapshot.lsn<O>(s: Snapshot<O>) -> xf.Lsn { s.inner.lsn }
+pub fn Snapshot.lsn(s: Snapshot) -> xf.Lsn { s.inner.lsn }
 
-pub fn Snapshot.share<O: xf.Operators + std.Clone>(s: Snapshot<O>) -> Snapshot<O> {
+pub fn Snapshot.share(s: Snapshot) -> Snapshot {
     Snapshot { inner: s.inner.share(), dir: s.dir.clone() }
 }
 
-pub fn Snapshot.release<O>(move s: Snapshot<O>) {
+pub fn Snapshot.release(move s: Snapshot) {
     let Snapshot { inner, .. } = move s
     xf.Snapshot.release(move inner)
 }
 
-pub fn Snapshot.get<O: xf.Operators>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8>>
-    needs { std.sys.Fs } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.dir) } { s.inner.get(key)? }
 }
 
-pub fn Snapshot.scan<O: xf.Operators + std.Clone>(
-    s: Snapshot<O>,
+pub fn Snapshot.scan(
+    s: Snapshot,
     from: Vec<u8>,
     to: Vec<u8>,
-) -> Scan<O>
+) -> Scan
     fails { xf.SnapshotTooOld }
 {
     Scan { inner: s.inner.scan(from, to)?, dir: s.dir.clone() }
 }
 
 /// An `xf.Scan` with the place of its files. See there for what the calls do.
-pub linear struct Scan<O> { priv inner: xf.Scan<O>, priv dir: str }
+pub linear struct Scan { priv inner: xf.Scan, priv dir: str }
 
-pub fn Scan.next<O: xf.Operators>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { std.sys.Fs } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.dir) } { s.inner.next(bytes_max)? }
 }
 
-pub fn Scan.close<O>(move s: Scan<O>) {
+pub fn Scan.close(move s: Scan) {
     let Scan { inner, .. } = move s
     xf.Scan.close(move inner)
 }

@@ -21,7 +21,9 @@ priv fn number(args: Vec<str>, at: u64) -> u64 fails { Failure } {
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+priv fn run(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
+{
     if args.len() == 4 && args[0] == "crash" {
         live(args[1], args[2], number(args, 3)?)?
     } else if args.len() == 3 && args[0] == "measure" {
@@ -32,7 +34,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } f
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, KeepLast } {
         try { run(std.os.args())?; 0u8 } catch {
             Failure { what } => {
                 std.sys.Stdio.eprintln(what)
@@ -42,25 +44,22 @@ pub fn main() -> u8 {
     }
 }
 
-/// The merge operator of both trials. It keeps the last bytes, so a wrong order shows.
-@derive(Copy)
-pub struct KeepLast {}
-
 priv const KEEP_BYTES: u64 = 64
 
-impl xf.Operators for KeepLast {
-    fn id(_ops: Self) -> u64 { 1 }
-    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+/// The merge operator of both trials. It keeps the last bytes, so a wrong order shows.
+pub layer KeepLast: xf.Operators {
+    fn id() -> u64 { 1 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         let joined = if value is .Some(old) { old.to_vec() } else { [] }
         joined.push_bytes(operand)
         last_of(joined)
     }
-    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         let joined = older.to_vec()
         joined.push_bytes(newer)
         last_of(joined)
     }
-    fn keep(_ops: Self, _key: [u8], _value: [u8]) -> bool { true }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
 }
 
 priv fn last_of(bytes: Vec<u8>) -> Vec<u8> {

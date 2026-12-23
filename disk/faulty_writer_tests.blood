@@ -180,7 +180,7 @@ priv fn writer_sweep(rule: WriterRule, fault: Fault) -> WriterTally needs { std.
                     let faults: Vec<(Fault, u64)> = []
                     if sync > 0 { faults.push((fault, sync)) }
                     if step > 0 { faults.push((.Halts, step)) }
-                    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+                    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                         match writer_run(rule, faults, loses_power) {
                             .Kept => tally.kept += 1
                             .Refused => tally.refused += 1
@@ -225,7 +225,7 @@ priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.s
 
 test "each corruption changes what is read, once" (seed: u64) {
     for fault in CORRUPTIONS {
-        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             write_file("/other", writer_table(8))?
             if fault == .SyncMisplaced { Nemesis.inject(fault, 1) }
             write_file("/file", writer_table(9))?
@@ -244,7 +244,7 @@ test "each corruption changes what is read, once" (seed: u64) {
 }
 
 test "after a failed sync, only the cache has the data" (seed: u64) {
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let fd: std.os.Fd = std.sys.Fs.open("/file", .CreateNew)?
         defer std.sys.Fs.close_quiet(move fd)
         writer_sync_dir(.Sound, "/")?
@@ -260,7 +260,7 @@ test "after a failed sync, only the cache has the data" (seed: u64) {
 }
 
 test "a dead process can do nothing until it restarts" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         Nemesis.inject(.Halts, 2)
         std.sys.Fs.create_dir("/a")?
         assert (try std.sys.Fs.create_dir("/b")) is .Err(_)
@@ -274,7 +274,7 @@ test "a dead process can do nothing until it restarts" {
 test "a file is lost with the directory that holds it" {
     let lost: u64 = 0
     for seed in 0..32u64 {
-        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             std.sys.Fs.create_dir("/a")?
             write_file("/a/file", writer_table(1))?
             writer_sync_dir(.Sound, "/a")?
@@ -289,7 +289,7 @@ test "a file is lost with the directory that holds it" {
 }
 
 test "writes and reads fail as asked" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         Nemesis.inject(.WriteShort, 1)
         assert (try write_file("/file", writer_table(1))) is .Err(_)
         assert std.sys.Fs.read("/file")?.len() == writer_table(1).len() / 2
@@ -341,8 +341,10 @@ priv fn disk_transcript(seed: u64) -> Vec<str>
 test "without faults, it agrees with Blood's simulated disk" (seed: u64) {
     let ours: Vec<str> = []
     let theirs: Vec<str> = []
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } { ours = disk_transcript(seed)? }
-    provide { std.sim.SimDisk, std.sys.SimFs } { theirs = disk_transcript(seed)? }
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        ours = disk_transcript(seed)?
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs, xf.Tail } { theirs = disk_transcript(seed)? }
     assert ours.len() > 300
     assert ours == theirs
 }

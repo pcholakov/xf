@@ -19,18 +19,17 @@ pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
 }
 
 /// Combines a key's versions at or below `lsn`, oldest first.
-priv fn collapse<O: Operators>(
-    ops: O,
+priv fn collapse(
     key: Vec<u8>,
     versions: Vec<Version>,
     lsn: Lsn,
-) -> Option<Entry> {
+) -> Option<Entry> needs { Operators } {
     let result: Option<Entry> = .None
     for v in versions {
         if v.lsn > lsn { break }
         let next = Entry { key: key.clone(), kind: v.kind, body: v.body.clone() }
         result = match move result {
-            .Some(older) => .Some(entry_combine(ops, older, move next))
+            .Some(older) => .Some(entry_combine(older, move next))
             .None => .Some(next)
         }
     }
@@ -38,9 +37,9 @@ priv fn collapse<O: Operators>(
 }
 
 /// The single entry that stands for every write to `key` at or below `lsn`.
-pub fn Memtable.find<O: Operators>(m: Memtable, ops: O, key: Vec<u8>, lsn: Lsn) -> Option<Entry> {
+pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs { Operators } {
     let .Some(versions) = m.versions.get_view(key) else { return .None }
-    collapse(ops, key, versions, lsn)
+    collapse(key, versions, lsn)
 }
 
 /// Part of a memtable, in key order.
@@ -56,14 +55,13 @@ priv struct ChunkFull { priv key: Vec<u8> }
 /// One entry for each key in `from..to` written at or below `lsn`, until it has looked at about
 /// `bytes_max` bytes, and at least at one key. So it takes little time even if there is nothing to
 /// find. Without `to`, it goes on to the end.
-pub fn Memtable.chunk<O: Operators>(
+pub fn Memtable.chunk(
     m: Memtable,
-    ops: O,
     lsn: Lsn,
     from: Vec<u8>,
     to: Option<Vec<u8>>,
     bytes_max: u64,
-) -> Chunk {
+) -> Chunk needs { Operators } {
     let entries: Vec<Entry> = []
     let bytes: u64 = 0
     let until: std.Bound<Vec<u8>> = if to is .Some(key) {
@@ -75,7 +73,7 @@ pub fn Memtable.chunk<O: Operators>(
         m.versions.for_each_range(.Included { value: from.clone() }, until) { key, versions =>
             if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
             for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
-            if collapse(ops, key, versions, lsn) is .Some(entry) { entries.push(entry) }
+            if collapse(key, versions, lsn) is .Some(entry) { entries.push(entry) }
         }
         .None
     } catch { ChunkFull { key } => .Some(key) }

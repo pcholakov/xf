@@ -16,10 +16,6 @@ pub fn Random.next(mut r: Random) -> u64 {
 
 pub fn Random.below(mut r: Random, limit: u64) -> u64 { r.next() % limit }
 
-/// Keeps the last `TAIL_BYTES` bytes ever merged. Unlike a counter, it exposes a wrong order.
-@derive(Copy)
-pub struct Tail {}
-
 pub const TAIL_BYTES: u64 = 12
 
 pub fn tail_of(older: [u8], newer: [u8]) -> Vec<u8> {
@@ -29,21 +25,19 @@ pub fn tail_of(older: [u8], newer: [u8]) -> Vec<u8> {
     all.view_range(from, all.len()).to_vec()
 }
 
+/// Keeps the last `TAIL_BYTES` bytes ever merged. Unlike a counter, it exposes a wrong order.
+///
 /// Rejects empty values, so an empty put is garbage for the filter to drop.
-impl Operators for Tail {
-    fn id(_ops: Self) -> u64 { 1 }
-    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+pub layer Tail: Operators {
+    fn id() -> u64 { 1 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         if value is .Some(v) { tail_of(v, operand) } else { tail_of([], operand) }
     }
-    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         tail_of(older, newer)
     }
-    fn keep(_ops: Self, _key: [u8], value: [u8]) -> bool { value.len() > 0 }
+    fn keep(_key: [u8], value: [u8]) -> bool { value.len() > 0 }
 }
-
-/// Adds little-endian integers. Rejects zero, like Restate's aggregated statistics.
-@derive(Copy)
-pub struct Counter {}
 
 pub fn count_of(bytes: [u8]) -> u64 {
     let n: u64 = 0
@@ -62,18 +56,19 @@ pub fn count_bytes(n: u64) -> Vec<u8> {
     out
 }
 
-impl Operators for Counter {
-    fn id(_ops: Self) -> u64 { 2 }
-    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+/// Adds little-endian integers. Rejects zero, like Restate's aggregated statistics.
+pub layer Counter: Operators {
+    fn id() -> u64 { 2 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         let base = if value is .Some(v) { count_of(v) } else { 0 }
         // Wraps: a negative change is a large addend.
         count_bytes(base.wrapping_add(count_of(operand)))
     }
-    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         // Wraps, as above.
         count_bytes(count_of(older).wrapping_add(count_of(newer)))
     }
-    fn keep(_ops: Self, _key: [u8], value: [u8]) -> bool { count_of(value) != 0 }
+    fn keep(_key: [u8], value: [u8]) -> bool { count_of(value) != 0 }
 }
 
 /// Small enough that a few thousand records fill every level.
@@ -123,11 +118,11 @@ pub layer MemoryTables: TableFiles {
 }
 
 /// Makes the defined root the published one, as if it had been stored.
-pub fn publish<O>(mut s: Store<O>) { s.mark_published(s.root_defined()) }
+pub fn publish(mut s: Store) { s.mark_published(s.root_defined()) }
 
 /// Applies a record as the layer outside the store does, which publishes when it has to.
-pub fn apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
-    needs { TableFiles } fails { ApplyError, std.sys.IoError, Corrupt }
+pub fn apply(mut s: Store, lsn: Lsn, batch: Batch)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
     s.apply(lsn, batch) catch {
         ApplyError.RootWaiting => {

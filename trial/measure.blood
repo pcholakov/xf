@@ -76,7 +76,7 @@ priv struct Seen {
 }
 
 priv fn apply_all(dir: str, bytes: u64) -> Seen
-    needs { std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Clock, xf.Operators }
     fails {
         std.sys.IoError, xf.disk.StoreRefused, xf.ConfigError, xf.disk.RecordRefused,
         xf.disk.Stopped, xf.Corrupt,
@@ -85,7 +85,7 @@ priv fn apply_all(dir: str, bytes: u64) -> Seen
     let log = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
     let options = xf.LocalOptions.small_partition()
     let config = xf.Config.small_partition()
-    let s = xf.disk.Store.create(dir, log, config, options, KeepLast {})?
+    let s = xf.disk.Store.create(dir, log, config, options)?
     defer xf.disk.Store.close(move s)
     let ordinary: Vec<u64> = []
     let checkpoints: Vec<u64> = []
@@ -125,7 +125,7 @@ priv fn apply_all(dir: str, bytes: u64) -> Seen
 
 /// Applies `size_mib` MiB to a new store in `dir`, and prints what that took.
 pub fn measure(dir: str, size_mib: u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure }
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
 {
     try {
         let seen = apply_all(dir, size_mib * 1_048_576)?

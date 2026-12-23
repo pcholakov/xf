@@ -28,35 +28,37 @@ pub fn Entry.bytes_len(e: Entry) -> u64 { ENTRY_HEADER_BYTES + e.key.len() + e.b
 /// - Every call returns, and no result is longer than the value and operand it was made from
 ///   together. Otherwise a few small records could fill a level, and no work bound would hold.
 /// - No key with its result takes more bytes than a record may write.
+/// - A result depends on nothing but the arguments. The compiler cannot check this, because a layer
+///   may call code in another language.
 ///
 /// All replicas run the same operators on the same bytes. One that traps stops all of them.
-pub trait Operators {
+pub shareable service Operators {
     /// Identifies the operators and their version. A change to what they return needs a new one.
-    fn id(ops: Self) -> u64
+    fn id() -> u64
     /// The value after merging `operand` into `value`, which is `None` for an absent key.
-    fn apply(ops: Self, key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> from {}
+    fn apply(key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8>
     /// One operand with the effect of `older` followed by `newer`.
-    fn combine(ops: Self, key: [u8], older: [u8], newer: [u8]) -> Vec<u8> from {}
+    fn combine(key: [u8], older: [u8], newer: [u8]) -> Vec<u8>
     /// Whether `value` still counts. A rejected value reads as absent, and compaction may drop it.
-    fn keep(ops: Self, key: [u8], value: [u8]) -> bool
+    fn keep(key: [u8], value: [u8]) -> bool
 }
 
 /// The single entry that has the effect of `older` followed by `newer`.
-pub fn entry_combine<O: Operators>(ops: O, older: Entry, move newer: Entry) -> Entry {
+pub fn entry_combine(older: Entry, move newer: Entry) -> Entry needs { Operators } {
     assert older.key == newer.key
     if !(newer.kind is .Operand) { return newer }
     let Entry { key, kind: _, body: operand } = move newer
     let combined = match older.kind {
         .Value => {
-            let body = Operators.apply(ops, key, .Some(older.body.view_of()), operand)
+            let body = Operators.apply(key, .Some(older.body.view_of()), operand)
             Entry { key, kind: .Value, body }
         }
         .Delete => {
-            let body = Operators.apply(ops, key, .None, operand)
+            let body = Operators.apply(key, .None, operand)
             Entry { key, kind: .Value, body }
         }
         .Operand => {
-            let body = Operators.combine(ops, key, older.body, operand)
+            let body = Operators.combine(key, older.body, operand)
             Entry { key, kind: .Operand, body }
         }
     }
@@ -65,35 +67,35 @@ pub fn entry_combine<O: Operators>(ops: O, older: Entry, move newer: Entry) -> E
 }
 
 /// What `entry` reads as when nothing older exists for its key: a value, or nothing.
-pub fn entry_resolve<O: Operators>(ops: O, move entry: Entry) -> Option<Entry> {
+pub fn entry_resolve(move entry: Entry) -> Option<Entry> needs { Operators } {
     let Entry { key, kind, body } = move entry
     let value = match kind {
         .Delete => { return .None }
         .Value => body
         .Operand => {
-            let applied = Operators.apply(ops, key, .None, body)
+            let applied = Operators.apply(key, .None, body)
             assert applied.len() <= body.len()
             applied
         }
     }
-    if !Operators.keep(ops, key, value) { return .None }
+    if !Operators.keep(key, value) { return .None }
     .Some(Entry { key, kind: .Value, body: value })
 }
 
 /// Whether operators obey their laws for these inputs: a value and three operands.
 ///
 /// Test any operators with generated inputs before installing them.
-pub fn operators_obey<O: Operators>(ops: O, key: [u8], v: [u8], a: [u8], b: [u8], c: [u8]) -> bool {
-    let ab = Operators.combine(ops, key, a, b)
-    let bc = Operators.combine(ops, key, b, c)
-    let v_a = Operators.apply(ops, key, .Some(v), a)
-    let none_a = Operators.apply(ops, key, .None, a)
-    let is_combinable = Operators.apply(ops, key, .Some(v_a.view_of()), b)
-        == Operators.apply(ops, key, .Some(v), ab)
-        && Operators.apply(ops, key, .Some(none_a.view_of()), b)
-            == Operators.apply(ops, key, .None, ab)
-    let is_associative = Operators.combine(ops, key, ab, c) == Operators.combine(ops, key, a, bc)
-    let is_filter_sound = Operators.keep(ops, key, v) || v_a == none_a
+pub fn operators_obey(key: [u8], v: [u8], a: [u8], b: [u8], c: [u8]) -> bool needs { Operators } {
+    let ab = Operators.combine(key, a, b)
+    let bc = Operators.combine(key, b, c)
+    let v_a = Operators.apply(key, .Some(v), a)
+    let none_a = Operators.apply(key, .None, a)
+    let is_combinable = Operators.apply(key, .Some(v_a.view_of()), b)
+        == Operators.apply(key, .Some(v), ab)
+        && Operators.apply(key, .Some(none_a.view_of()), b)
+            == Operators.apply(key, .None, ab)
+    let is_associative = Operators.combine(key, ab, c) == Operators.combine(key, a, bc)
+    let is_filter_sound = Operators.keep(key, v) || v_a == none_a
     let is_growth_bounded = ab.len() <= a.len() + b.len()
         && v_a.len() <= v.len() + a.len()
         && none_a.len() <= a.len()

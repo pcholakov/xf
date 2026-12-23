@@ -198,15 +198,14 @@ pub struct Lookup {
     pub blocks: Vec<BlockPlace>,
 }
 
-pub fn ReadState.find<O: Operators>(
+pub fn ReadState.find(
     s: ReadState,
     point: ReadPoint,
-    ops: O,
     key: Vec<u8>,
-) -> Lookup {
+) -> Lookup needs { Operators } {
     let blocks: Vec<BlockPlace> = []
     let found: Option<Entry> = .None
-    if s.memtables.get_view(point.cycle) is .Some(m) { found = m.find(ops, key, point.lsn) }
+    if s.memtables.get_view(point.cycle) is .Some(m) { found = m.find(key, point.lsn) }
     if found is .Some(entry) && !(entry.kind is .Operand) { return Lookup { found, blocks } }
     let .Some(set) = s.sets.get_view(point.set) else {
         assert false
@@ -252,19 +251,18 @@ pub fn ReadState.runs_between(
 }
 
 /// A part of what a point's memtable holds: see `Memtable.chunk`.
-pub fn ReadState.chunk<O: Operators>(
+pub fn ReadState.chunk(
     s: ReadState,
     point: ReadPoint,
-    ops: O,
     from: Vec<u8>,
     to: Option<Vec<u8>>,
     bytes_max: u64,
-) -> Chunk {
+) -> Chunk needs { Operators } {
     let .Some(m) = s.memtables.get_view(point.cycle) else {
         assert false
         return Chunk { entries: [], rest: .None }
     }
-    m.chunk(ops, point.lsn, from, to, bytes_max)
+    m.chunk(point.lsn, from, to, bytes_max)
 }
 
 pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
