@@ -1,0 +1,152 @@
+/// What `measure` does to a store, as a stream of bytes that it reads from standard input. Anything
+/// that writes this format can replace `workload`, and another engine can be given the same stream.
+///
+/// Integers are little-endian. The stream is a sequence of steps, each a `u32` length and that many
+/// bytes, and ends after any step. A step starts with one byte that says what it is:
+///
+/// - 1, a record: a byte that is 1 for a checkpoint record, then its writes to the end of the step.
+///   Each write is a byte (1 put, 2 delete, 3 merge), a `u32` length and the key, then a `u32`
+///   length and the value or operand, which is empty for a delete. Records have LSNs 1, 2, 3...
+/// - 2, a read: the key, to the end of the step.
+namespace xf.trial
+
+pub enum Step { Record { batch: xf.Batch }, Read { key: Vec<u8> } }
+
+priv const STEP_RECORD: u8 = 1
+priv const STEP_READ: u8 = 2
+
+/// A step holds one record, so this is well above `record_bytes_max` of the preset.
+priv const STEP_BYTES_MAX: u64 = 67_108_864
+
+/// Bytes collected before each write to standard output.
+priv const OUT_BYTES: u64 = 262_144
+
+/// Scrambled, so that neighbours in the key space are unrelated.
+priv fn key_at(n: u64) -> Vec<u8> {
+    let r = Random.of(n)
+    r.bytes(24)
+}
+
+/// About 2 KiB a record: four writes of 24-byte keys with values of 1 to 1,000 bytes, spread evenly
+/// over `keys` keys.
+priv fn mixed_record(lsn: u64, keys: u64) -> xf.Batch {
+    let r = Random.of(lsn)
+    let writes: Vec<xf.Write> = []
+    for _ in 0..4 {
+        writes.push(.Put { key: key_at(r.below(keys)), value: r.bytes(1 + r.below(1000)) })
+    }
+    xf.Batch { writes, is_checkpoint: r.below(20_000) == 0 }
+}
+
+priv fn push_part(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_u32_le(bytes.len().to_u32()) // Fits: keys and values are far below 4 GiB.
+    out.push_bytes(bytes)
+}
+
+/// Appends a step and returns how many bytes its keys and values have.
+priv fn push_step(mut out: Vec<u8>, step: Step) -> u64 {
+    let body: Vec<u8> = []
+    let bytes: u64 = 0
+    match step {
+        .Read { key } => {
+            body.push_byte(STEP_READ)
+            body.push_bytes(key)
+        }
+        .Record { batch } => {
+            body.push_byte(STEP_RECORD)
+            body.push_byte(if batch.is_checkpoint { 1 } else { 0 })
+            for write in batch.writes {
+                let none: Vec<u8> = []
+                let (kind, key, value) = match write {
+                    .Put { key, value } => (1u8, key.clone(), value.clone())
+                    .Delete { key } => (2u8, key.clone(), none)
+                    .Merge { key, operand } => (3u8, key.clone(), operand.clone())
+                }
+                bytes += key.len() + value.len()
+                body.push_byte(kind)
+                push_part(mut body, key)
+                push_part(mut body, value)
+            }
+        }
+    }
+    push_part(mut out, body)
+    bytes
+}
+
+/// Writes steps until the records have `bytes` bytes of keys and values. One read follows every
+/// sixteenth record.
+pub fn write_workload(bytes: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // About as many keys as writes, so that most of the store stays live.
+    let keys = std.num.max(bytes / 512, 1)
+    let out: Vec<u8> = []
+    let sent: u64 = 0
+    let lsn: u64 = 0
+    while sent < bytes {
+        lsn += 1
+        sent += push_step(mut out, .Record { batch: mixed_record(lsn, keys) })
+        // Any key: some are there, some are not.
+        if lsn % 16 == 0 {
+            let _ = push_step(mut out, .Read { key: key_at(lsn.wrapping_mul(7919) % keys) })
+        }
+        if out.len() >= OUT_BYTES {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Reads steps from standard input.
+pub struct StepReader { priv held: std.bytes.Bytes, priv at: u64 }
+
+pub fn StepReader.new() -> StepReader { StepReader { held: std.bytes.Bytes.new(), at: 0 } }
+
+/// The next `count` bytes, or `None` if the stream ends before them.
+priv fn StepReader.take(mut r: StepReader, count: u64) -> Option<Vec<u8>>
+    needs { std.sys.Stdio } fails { std.sys.IoError }
+{
+    while r.held.len() - r.at < count {
+        if r.at > 0 {
+            let rest = r.held.view_of()[r.at..r.held.len()].to_vec()
+            r.held.clear()
+            r.held.push_bytes(rest)
+            r.at = 0
+        }
+        if std.sys.Stdio.read_in(mut r.held)? == 0 { return .None }
+    }
+    let out = r.held.view_of()[r.at..r.at + count].to_vec()
+    r.at += count
+    .Some(out)
+}
+
+/// The next step, or `None` at the end of the stream.
+pub fn StepReader.next(mut r: StepReader) -> Option<Step>
+    needs { std.sys.Stdio } fails { std.sys.IoError, xf.Corrupt }
+{
+    let .Some(head) = r.take(4)? else {
+        if r.held.len() > r.at { fail xf.Corrupt.BadFormat }
+        return .None
+    }
+    let length = xf.ByteReader.new(head)
+    let count = length.u32()?.to_u64()
+    if count == 0 || count > STEP_BYTES_MAX { fail xf.Corrupt.BadFormat }
+    let .Some(body) = r.take(count)? else { fail xf.Corrupt.BadFormat }
+    if body[0] == STEP_READ { return .Some(.Read { key: body[1..count].to_vec() }) }
+    if body[0] != STEP_RECORD || count < 2 { fail xf.Corrupt.BadFormat }
+    let parts = xf.ByteReader.new(body[2..count])
+    let writes: Vec<xf.Write> = []
+    while !parts.is_done() {
+        let kind = parts.u8()?
+        let key_len = parts.u32()?.to_u64()
+        let key = parts.bytes(key_len)?
+        let value_len = parts.u32()?.to_u64()
+        let value = parts.bytes(value_len)?
+        writes.push(match kind {
+            1 => .Put { key, value }
+            2 => .Delete { key }
+            3 => .Merge { key, operand: value }
+            _ => fail xf.Corrupt.BadFormat
+        })
+    }
+    .Some(.Record { batch: xf.Batch { writes, is_checkpoint: body[1] == 1 } })
+}

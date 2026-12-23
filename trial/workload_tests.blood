@@ -1,0 +1,32 @@
+namespace xf.trial
+
+test "a workload reads back as it was written, and a cut one is refused" {
+    provide { std.sys.Stdio.Capture } {
+        let writes: Vec<xf.Write> = [
+            .Put { key: [7], value: [8, 9] },
+            .Delete { key: [7] },
+            .Merge { key: [7], operand: [8, 9] },
+        ]
+        let out: Vec<u8> = []
+        let bytes = push_step(mut out, .Record { batch: xf.Batch { writes, is_checkpoint: true } })
+        assert bytes == 7
+        let _ = push_step(mut out, .Read { key: [7] })
+        std.sys.Stdio.Capture.feed(out)
+        std.sys.Stdio.Capture.feed(out[0..out.len() - 1])
+
+        let steps = StepReader.new()
+        let again: Vec<u8> = []
+        for _ in 0..2 {
+            let .Some(step) = steps.next()? else { break }
+            let _ = push_step(mut again, step)
+        }
+        assert again == out
+        let record = steps.next()?
+        assert record is .Some(_)
+        let is_refused = try { let _ = steps.next()?; false } catch {
+            xf.Corrupt.BadFormat => true
+            e => fail e
+        }
+        assert is_refused
+    }
+}

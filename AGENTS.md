@@ -26,8 +26,11 @@ this measures it:
 
 ```sh
 blood build xf.trial.main -o /tmp/xf-trial/trial
-/tmp/xf-trial/trial measure DIR MIB    # DIR must not exist, and belongs on the disk to measure
+/tmp/xf-trial/trial workload MIB | /tmp/xf-trial/trial measure DIR    # DIR must not exist
 ```
+
+`DIR` belongs on the disk to measure. `trial/run.sh` does the same with a limit on memory, and says
+how the disk was used. `trial/disk.sh` measures the disk alone.
 
 `embed/host/` is a Rust crate that runs the store with operators written in Rust. In that directory:
 
