@@ -569,6 +569,13 @@ If the checkpoint misses its target, try these in order. The first two leave the
 4. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
    so it comes last.
 
+The rare slow ordinary record has a cause of its own: `apply` writes and syncs each finished table
+before it goes on. Those syncs could wait until `publish`, which would still finish them before it
+syncs the names and writes the manifest. That changes neither the protocol nor rule 1 of
+[FAULTS.md](FAULTS.md). Two things to settle first: `publish` would have up to a whole cycle's tables
+to sync, so the pause may only move there. And each file would have to stay open until its sync,
+since Linux can forget a failed write once a file is closed, which rule 2 relies on seeing.
+
 ## Assurance
 
 | claim | now | required before production | coverage today |
