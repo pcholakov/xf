@@ -53,8 +53,10 @@ pub enum StoreRefused {
 pub linear struct Store<O> {
     priv engine: xf.Store<O>,
     priv directory: Directory,
-    /// Tables whose files this store wrote or found named by its root.
+    /// Tables whose files are durable: this store wrote them, or found them named by its root.
     priv stored: Set<xf.ContentId>,
+    /// Tables whose files could not be deleted. They may be there or not.
+    priv undeleted: Set<xf.ContentId>,
     /// Set once a write or a sync has failed.
     priv stopped: Option<std.sys.IoError>,
 }
@@ -82,7 +84,7 @@ pub fn Store.create<O: xf.Operators>(
     }
     errdefer Directory.close(move directory)
     let _ = directory.write_manifest(engine.manifest_defined())?
-    Store { engine, directory, stored: Set.new(), stopped: .None }
+    Store { engine, directory, stored: Set.new(), undeleted: Set.new(), stopped: .None }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -126,12 +128,12 @@ pub fn Store.open<O: xf.Operators>(
     // The root can be visible and yet not durable, so write its name again before relying on it.
     let _ = directory.write_manifest(manifest)?
     directory.delete_leftovers(manifest.tables)?
-    Store { engine, directory, stored, stopped: .None }
+    Store { engine, directory, stored, undeleted: Set.new(), stopped: .None }
 }
 
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time.
 pub fn Store.close<O>(move s: Store<O>) needs { std.sys.Fs } {
-    let Store { engine: _, directory, stored: _, stopped: _ } = move s
+    let Store { directory, .. } = move s
     Directory.close(move directory)
 }
 
@@ -163,6 +165,11 @@ pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } 
     let fresh: Vec<xf.Table> = []
     for table in root.tables { if !s.stored.contains(table.info.id) { fresh.push(table.clone()) } }
     try {
+        for table in fresh {
+            // Never reuse such a file, even though it would read back correctly (rule 4).
+            let id = table.info.id
+            if s.undeleted.contains(id) { s.directory.delete_table(id)? }
+        }
         s.directory.write_tables(fresh)?
         let _ = s.directory.write_manifest(root.manifest)?
     } catch {
@@ -172,8 +179,25 @@ pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } 
             fail Stopped { cause }
         }
     }
-    for table in fresh { s.stored.insert(table.info.id) }
+    for table in fresh {
+        s.stored.insert(table.info.id)
+        let _ = s.undeleted.remove(table.info.id)
+    }
     s.engine.mark_published(s.engine.root_defined())
+    s.delete_unused()
+}
+
+/// Deletes the files of tables that nothing needs. The root that replaced them must be durable.
+///
+/// A failure costs only space, so it does not stop the store. The next `open` deletes the file.
+priv fn Store.delete_unused<O>(mut s: Store<O>) needs { std.sys.Fs } {
+    for id in s.stored.items() {
+        if s.engine.holds(id) { continue }
+        let _ = s.stored.remove(id)
+        s.directory.delete_table(id) catch {
+            std.sys.IoError { .. } => { let _ = s.undeleted.insert(id) }
+        }
+    }
 }
 
 /// Every record up to this one survives a crash. The caller may trim them from its log.

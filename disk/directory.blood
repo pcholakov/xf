@@ -156,6 +156,16 @@ pub fn Directory.read_manifest(d: Directory) -> xf.Manifest
     xf.Manifest.decode(file[32..file.len()], id)?
 }
 
+/// Deletes a table's file, if it is there. The deletion is not made durable: a file that comes back
+/// after a crash is a leftover.
+pub fn Directory.delete_table(d: Directory, id: xf.ContentId)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    std.sys.Fs.remove(d.table_path(id)) catch {
+        e => if !(e.kind is .NotFound) { fail e }
+    }
+}
+
 /// Deletes what `keep` does not name: tables, and a manifest that was never renamed. A leftover can
 /// read back correctly and still be missing from the disk, so none may be reused. Leaves files that
 /// are not the store's alone.

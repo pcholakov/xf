@@ -82,9 +82,25 @@ priv fn replay(mut s: Store<xf.Tail>, mut c: Caller, r: Reference)
     }
     s.publish()?
     c.log.trimmed = s.lsn_durable()
+    assert_no_waste(s)
     assert s.root_defined() == r.last
     assert s.lsn_durable() == r.last.lsn
     for i in 0..r.values.len() { assert s.get(xf.key_of(i)) == r.values[i] }
+}
+
+/// Each file belongs to a table that something needs, unless deleting it failed.
+priv fn assert_no_waste(s: Store<xf.Tail>) needs { std.sys.Fs, std.test.Asserts } {
+    // A fault may strike the listing. Then there is nothing to compare.
+    let entries = std.sys.Fs.list(STORE_PATH) catch { std.sys.IoError { .. } => return }
+    let tables: u64 = 0
+    for entry in entries { if entry.name.ends_with(TABLE_SUFFIX) { tables += 1 } }
+    assert tables >= s.stored.len()
+    assert tables <= s.stored.len() + s.undeleted.len()
+    for id in s.stored.items_view() { assert s.engine.holds(id) }
+}
+
+priv fn has_file(id: xf.ContentId) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$STORE_PATH/${std.enc.hex_32(id.raw)}$TABLE_SUFFIX")?
 }
 
 /// One life of the process.
@@ -120,7 +136,9 @@ priv fn live_on(mut c: Caller, r: Reference) -> LifeEnd
 }
 
 /// The faults that an honest disk can have.
-const HONEST: [Fault; 5] = [.SyncFails, .WriteFails, .WriteShort, .ReadFails, .Halts]
+const HONEST: [Fault; 6] = [
+    .SyncFails, .WriteFails, .WriteShort, .RemoveFails, .ReadFails, .Halts,
+]
 
 test "one honest fault anywhere ends in the same roots" (seed: u64) {
     let r = Reference.new(seed, 160)?
@@ -143,7 +161,8 @@ test "one honest fault anywhere ends in the same roots" (seed: u64) {
             if is_over { break }
             struck += 1
         }
-        assert struck >= if needs_death { 2 } else { 10 }
+        // Few tables are deleted.
+        assert struck >= if needs_death { 2 } else if fault == .RemoveFails { 5 } else { 10 }
     }
 }
 
@@ -153,7 +172,7 @@ test "many honest faults end in the same roots" (seed: u64) {
     for _ in 0..40 {
         provide { Nemesis.Fresh(random.next()), Nemesis.Disk, std.sys.SimFs } {
             let c = Caller.new()
-            for _ in 0..6 { Nemesis.inject(HONEST[random.below(5)], 1 + random.below(150)) }
+            for _ in 0..6 { Nemesis.inject(HONEST[random.below(6)], 1 + random.below(150)) }
             assert live_on(mut c, r) == .Finished
             Nemesis.power_loss()
             assert live_on(mut c, r) == .Finished
@@ -325,8 +344,15 @@ test "dying again while opening after a failed sync loses nothing" (seed: u64) {
     assert deaths > 50
 }
 
-test "a table that comes back after it was dropped is stored again" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+/// Writes a value, replaces it and writes it again, so that its table is dropped and comes back.
+/// The `nth` deletion fails. Returns whether there were that many.
+priv fn bring_table_back(seed: u64, nth: u64) -> bool
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let was_struck = false
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        Nemesis.inject(.RemoveFails, nth)
         let c = Caller.new()
         let last = xf.Lsn { raw: 0 }
         {
@@ -339,13 +365,54 @@ test "a table that comes back after it was dropped is stored again" {
                 if value > 0 { writes.push(.Put { key: xf.key_of(1), value: [value] }) }
                 s.apply(last, xf.Batch { writes, is_checkpoint: true })?
                 s.publish()?
+                assert_no_waste(s)
             }
         }
+        was_struck = Nemesis.fired().len() > 0
         Nemesis.power_loss()
         c.log = LogRange { trimmed: last, highest: last }
         let s = wake(c)?
         defer Store.close(move s)
         assert s.get(xf.key_of(1)) == .Some([1])
+        // Opening deletes what the last life could not.
+        assert_no_waste(s)
+    }
+    was_struck
+}
+
+test "a table that comes back after it was dropped is stored again" {
+    // The seed decides whether the file of a failed deletion is gone.
+    for seed in 0..8u64 {
+        let failed: u64 = 0
+        while bring_table_back(seed, failed + 1)? { failed += 1 }
+        assert failed >= 2
+    }
+}
+
+test "the tables of a snapshot keep their files until it is released" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let last = xf.Lsn { raw: 0 }
+        let kept: Vec<xf.ContentId> = []
+        let snapshot = s.engine.snapshot()
+        for value in 1..=12u8 {
+            last.raw += 1
+            let writes: Vec<xf.Write> = [.Put { key: xf.key_of(1), value: [value] }]
+            s.apply(last, xf.Batch { writes, is_checkpoint: true })?
+            s.publish()?
+            if value == 2 {
+                snapshot = s.engine.snapshot()
+                kept = s.stored.items()
+            }
+        }
+        assert kept.len() > 0
+        for id in kept { assert has_file(id)? }
+        s.engine.release(snapshot)
+        last.raw += 1
+        s.apply(last, xf.Batch { writes: [], is_checkpoint: true })?
+        s.publish()?
+        for id in kept { assert !has_file(id)? }
     }
 }
 

@@ -27,6 +27,9 @@ breaks the rule, and the model catches it.
    to a temporary name, sync it; rename it; sync the directory; only then report `lsn_durable`, and
    only after that delete tables the new root does not need. When creating a store, also sync the
    directory that contains it.
+   A failed delete does not stop the store, but nobody knows whether the file is still there. So the
+   store counts the table as not stored. If the same table is needed again, the store first deletes
+   the file, then writes it afresh (rule 4).
    (Model: `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
@@ -108,7 +111,7 @@ Each step fakes less than the one before, and finds different bugs.
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | writing one root over another is **done**: `disk/directory_tests.blood`; the rest is M2 |
-| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing and opening: `disk/store_tests.blood`; deleting and a full disk are M2 |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting: `disk/store_tests.blood`; a full disk is M2 |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |

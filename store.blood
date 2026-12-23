@@ -362,11 +362,17 @@ pub fn Store.unpublished<O>(s: Store<O>) -> Option<Publication> {
     .Some(Publication { manifest: s.defined.manifest.clone(), tables })
 }
 
-/// Records that the defined root, which must be `root`, now survives a crash.
+/// Records that the defined root, which must be `root`, now survives a crash. Then drops what only
+/// the root before it needed, so `holds` may change.
 pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
     assert root == s.defined.root
     s.published = s.defined.clone()
+    s.drop_unused()
 }
+
+/// Whether a root, the cycle in progress or a snapshot still needs the table. If not, its file may
+/// be deleted.
+pub fn Store.holds<O>(s: Store<O>, id: ContentId) -> bool { s.tables.contains(id) }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }

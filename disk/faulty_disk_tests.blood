@@ -34,6 +34,8 @@ pub enum Fault {
     WriteFails,
     /// Half of the bytes are written, then the call fails.
     WriteShort,
+    /// The call fails, but the file may be gone all the same.
+    RemoveFails,
     ReadFails,
     /// The read returns what the name held before, or zeros if it is new.
     ReadStale,
@@ -52,6 +54,8 @@ pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced,
 pub enum FaultPoint {
     Sync,
     Write,
+    /// Removing one file. Removing a tree does not count.
+    Remove,
     Read,
     /// Any call that changes something, syncs included.
     Step,
@@ -61,6 +65,7 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
     match f {
         .SyncFails | .SyncLies | .SyncMisplaced => .Sync
         .WriteFails | .WriteShort => .Write
+        .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
         .Halts => .Step
     }
@@ -442,9 +447,13 @@ priv fn FaultyDisk.remove(mut d: FaultyDisk, path: str) fails { std.sys.IoError 
     let file = d.find(path)?
     if d.files[file].is_dir { fail std.sys.io_of(std.os.ENOTSUP, path) }
     d.step(path)?
-    let change: NameChange = .Unbind { path: path.clone() }
-    change.land(mut d.names)
-    d.changes.push(change)
+    let is_struck = d.strike(.Remove) is .Some(_)
+    if !is_struck || d.random.below(2) == 0 {
+        let change: NameChange = .Unbind { path: path.clone() }
+        change.land(mut d.names)
+        d.changes.push(change)
+    }
+    if is_struck { fail eio(path) }
 }
 
 /// Like `rm -r`. Each name is a step of its own, and a directory goes after what it holds.
