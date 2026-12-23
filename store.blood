@@ -246,7 +246,7 @@ priv fn Store.finish_half<O: Operators>(mut s: Store<O>) {
     let job = std.mem.replace(mut s.job, Job.new(next, []))
     s.traffic.written += job.output_bytes()
     job.install(mut s.visible, mut s.tables)
-    s.visible.assert_valid(s.config)
+    assert s.visible.is_valid(s.config)
     if next is .Second {
         s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.tables))
     }
@@ -257,8 +257,7 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
     // At most one root may wait to be published.
     if s.published.root != s.defined.root { s.publish() }
     assert s.visible.flush.len() == 0
-    let target = s.config.table_bytes_target
-    for table in cut_tables(s.memtable.entries(s.operators, s.applied), target) {
+    for table in cut_tables(s.memtable.entries(s.operators, s.applied), s.config) {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
         s.tables.insert(table.info.id, table.clone())

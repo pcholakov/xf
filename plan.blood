@@ -134,6 +134,13 @@ priv fn overlaps_of(sources: [TableInfo], targets: [TableInfo]) -> Vec<Overlap> 
     out
 }
 
+/// Whether `a / b < c / d`, for `b` and `d` above zero. Exact, even where the products pass 2^64.
+priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && d > 0 {
+    let left = a.mul_wide(d)
+    let right = c.mul_wide(b)
+    if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }
+}
+
 /// Chooses tables until `level` is within its limits or the job's budget is spent.
 priv fn choose(c: Config, level: u8, sources: [TableInfo], overlaps: Vec<Overlap>) -> Vec<bool> {
     let chosen: Vec<bool> = []
@@ -158,7 +165,7 @@ priv fn choose(c: Config, level: u8, sources: [TableInfo], overlaps: Vec<Overlap
             let cost = overlaps[i].bytes
             let cost_best = overlaps[b].bytes
             let is_better = if is_over_bytes {
-                cost * sources[b].entry_bytes < cost_best * sources[i].entry_bytes
+                is_ratio_less(cost, sources[i].entry_bytes, cost_best, sources[b].entry_bytes)
             } else {
                 cost < cost_best
             }

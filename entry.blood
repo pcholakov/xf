@@ -25,7 +25,9 @@ pub fn Entry.bytes_len(e: Entry) -> u64 { ENTRY_HEADER_BYTES + e.key.len() + e.b
 /// - `apply(apply(v, a), b) == apply(v, combine(a, b))`
 /// - `combine` is associative.
 /// - If `keep` rejects `v`, then `apply(v, a) == apply(none, a)`.
-/// - Every call returns, and no result is larger than a record may be.
+/// - Every call returns, and no result is longer than the value and operand it was made from
+///   together. Otherwise a few small records could fill a level, and no work bound would hold.
+/// - No key with its result takes more bytes than a record may write.
 ///
 /// All replicas run the same operators on the same bytes. One that traps stops all of them.
 pub trait Operators {
@@ -44,7 +46,7 @@ pub fn entry_combine<O: Operators>(ops: O, older: Entry, move newer: Entry) -> E
     assert older.key == newer.key
     if !(newer.kind is .Operand) { return newer }
     let Entry { key, kind: _, body: operand } = move newer
-    match older.kind {
+    let combined = match older.kind {
         .Value => {
             let body = Operators.apply(ops, key, .Some(older.body.view_of()), operand)
             Entry { key, kind: .Value, body }
@@ -58,6 +60,8 @@ pub fn entry_combine<O: Operators>(ops: O, older: Entry, move newer: Entry) -> E
             Entry { key, kind: .Operand, body }
         }
     }
+    assert combined.body.len() <= older.body.len() + operand.len()
+    combined
 }
 
 /// What `entry` reads as when nothing older exists for its key: a value, or nothing.
@@ -66,7 +70,11 @@ pub fn entry_resolve<O: Operators>(ops: O, move entry: Entry) -> Option<Entry> {
     let value = match kind {
         .Delete => { return .None }
         .Value => body
-        .Operand => Operators.apply(ops, key, .None, body)
+        .Operand => {
+            let applied = Operators.apply(ops, key, .None, body)
+            assert applied.len() <= body.len()
+            applied
+        }
     }
     if !Operators.keep(ops, key, value) { return .None }
     .Some(Entry { key, kind: .Value, body: value })
@@ -86,5 +94,8 @@ pub fn operators_obey<O: Operators>(ops: O, key: [u8], v: [u8], a: [u8], b: [u8]
             == Operators.apply(ops, key, .None, ab)
     let is_associative = Operators.combine(ops, key, ab, c) == Operators.combine(ops, key, a, bc)
     let is_filter_sound = Operators.keep(ops, key, v) || v_a == none_a
-    is_combinable && is_associative && is_filter_sound
+    let is_growth_bounded = ab.len() <= a.len() + b.len()
+        && v_a.len() <= v.len() + a.len()
+        && none_a.len() <= a.len()
+    is_combinable && is_associative && is_filter_sound && is_growth_bounded
 }

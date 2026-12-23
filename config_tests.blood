@@ -47,3 +47,84 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
         assert_same_reads(mut s, reference_of(log))
     }
 }
+
+priv fn is_accepted(c: Config) -> bool {
+    try { c.validate()?; true } catch {
+        ConfigError.TooSmall => false
+        ConfigError.TooLarge => false
+        ConfigError.TooFewLevels => false
+    }
+}
+
+/// A configuration with the largest value each limit allows, or one that is turned away.
+priv fn extreme_config(mut r: Random) -> Config {
+    Config {
+        memtable_bytes_max: 1 << r.below(42),
+        cycle_records_max: 1 << r.below(34),
+        record_bytes_max: 1 << r.below(42),
+        table_bytes_target: 1 << r.below(26),
+        level_1_bytes_max: 1 << r.below(42),
+        level_growth: 2 + r.below(16),
+        levels: (2 + r.below(8)).to_u8(), // Fits: at most 9.
+        snapshot_cycles_max: 1,
+    }
+}
+
+test "limits derived from any valid configuration can be computed" (seed: u64) {
+    let r = Random { state: seed }
+    let accepted: u64 = 0
+    for _ in 0..20_000 {
+        let c = extreme_config(mut r)
+        if !is_accepted(c) { continue }
+        accepted += 1
+        // Overflow traps, so reaching the end is most of the test.
+        for level in 1..c.levels { assert c.level_tables_max(level) >= 1 }
+        assert c.cycle_work_max() * PROGRESS_HALF >= c.cycle_work_max()
+        assert (c.memtable_bytes_max + c.record_bytes_max) * PROGRESS_FULL > 0
+    }
+    assert accepted > 100
+}
+
+test "a configuration whose limits would overflow is refused" {
+    let c = Config.small_partition()
+    c.level_1_bytes_max = 1_099_511_627_776
+    c.level_growth = 16
+    c.validate()?
+    c.levels = 8
+    assert !is_accepted(c)
+    // Every level fits here, but one cycle could read more than pacing can multiply.
+    c.levels = 6
+    c.memtable_bytes_max = c.level_1_bytes_max
+    c.record_bytes_max = c.level_1_bytes_max
+    assert !is_accepted(c)
+}
+
+test "ratios compare exactly where their products pass 2^64" {
+    let huge: u64 = 1 << 60
+    assert is_ratio_less(huge, 64, huge, 32)
+    assert !is_ratio_less(huge, 32, huge, 64)
+    assert !is_ratio_less(huge, 32, huge, 32)
+    // Only the low halves of these products differ.
+    assert is_ratio_less(huge, 32, huge + 1, 32)
+    // Only the high halves differ, and the low half alone would say the opposite.
+    assert is_ratio_less(3, 16, huge, 16)
+}
+
+test "records may be larger than the target size of a table" (seed: u64) {
+    let r = Random { state: seed }
+    let c = tiny()
+    c.record_bytes_max = 512
+    c.table_bytes_target = 128
+    c.level_growth = 8
+    for size_min in [1u64, 200, 480] {
+        let s = Store.create(c, Tail {})?
+        for i in 0..2000 {
+            let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
+            value[0] = 1
+            let writes: Vec<Write> = [.Put { key: key_of(r.below(KEY_SPACE)), value }]
+            // Every half checks that no table is larger than `table_bytes_max`.
+            s.apply(Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
+            assert s.work().cycle_last <= c.cycle_work_max()
+        }
+    }
+}

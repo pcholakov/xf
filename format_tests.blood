@@ -87,6 +87,51 @@ test "nonsense with a valid name is refused" (seed: u64) {
     }
 }
 
+/// The first limit each change breaks is one that planning or installing would trap on later.
+test "a manifest that breaks a limit is refused" {
+    let image = small_image()
+    let sound = Manifest.decode(image.manifest, image.root.id)?
+    let c = sound.config
+    let bottom = sound.tables.levels.len() - 1
+    assert !is_manifest_refused(sound)
+    for broken in 0..7u64 {
+        let m = sound.clone()
+        let t = m.tables.flush[0].clone()
+        t.deletes = 0
+        t.operands = 0
+        match broken {
+            0 => { t.entry_bytes = c.table_bytes_max() + 1 }
+            1 => { t.deletes = 1 }
+            2 => { t.operands = 1 }
+            3 => { t.entries = t.entry_bytes }
+            4 => { t.key_last = [] }
+            5 => { t.entries = 0 }
+            _ => { t.entry_bytes = std.u64.MAX }
+        }
+        m.tables.levels[bottom] = [t]
+        assert is_manifest_refused(m)
+    }
+    let full = sound.clone()
+    let t = full.tables.levels[0][0].clone()
+    t.entry_bytes = c.table_bytes_max()
+    full.tables.levels[0] = []
+    for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
+        t.key_first = key_of(i)
+        t.key_last = key_of(i)
+        full.tables.levels[0].push(t.clone())
+    }
+    assert is_manifest_refused(full)
+}
+
+priv fn is_manifest_refused(m: Manifest) -> bool {
+    let bytes = m.encode()
+    try { let _ = Manifest.decode(bytes, ContentId.of(bytes))?; false } catch {
+        Corrupt.BadFormat => true
+        Corrupt.BadHash => false
+        Corrupt.Missing => false
+    }
+}
+
 test "a store refuses roots written with other operators" {
     let refused = try { let _ = Store.open(small_image(), Counter {})?; false } catch {
         OpenError.WrongOperators => true
@@ -125,6 +170,29 @@ test "a refused record leaves the store unchanged" {
 test "presets are valid" {
     tiny().validate()?
     Config.small_partition().validate()?
+}
+
+/// Appends a byte that no input accounts for.
+@derive(Copy)
+priv struct Growing {}
+
+impl Operators for Growing {
+    fn id(_ops: Self) -> u64 { 3 }
+    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = if value is .Some(v) { v.to_vec() } else { [0] }
+        out.push_bytes(operand)
+        out
+    }
+    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        let out = older.to_vec()
+        out.push_bytes(newer)
+        out
+    }
+    fn keep(_ops: Self, _key: [u8], _value: [u8]) -> bool { true }
+}
+
+test "operators whose results outgrow their inputs break the laws" {
+    assert !operators_obey(Growing {}, [], [1], [2], [3], [4])
 }
 
 test "the test operators obey the laws" {

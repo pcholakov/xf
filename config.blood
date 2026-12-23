@@ -51,6 +51,11 @@ pub fn Config.small_partition() -> Config {
     }
 }
 
+/// The largest limit a level may have, and the most one cycle may be allowed to read. Both leave
+/// room to multiply by `PROGRESS_FULL` or a small count without passing 2^64.
+priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
+priv const CYCLE_WORK_LIMIT: u64 = 281_474_976_710_656 - 1
+
 /// Checks the limits the rest of the store relies on.
 pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.levels < 2 { fail ConfigError.TooFewLevels }
@@ -59,13 +64,19 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.table_bytes_target < 32 || c.level_growth < 2 { fail ConfigError.TooSmall }
     if c.record_bytes_max > c.memtable_bytes_max { fail ConfigError.TooLarge }
     if c.memtable_bytes_max > c.level_1_bytes_max { fail ConfigError.TooSmall }
-    // These keep every product in `plan` and in pacing below 2^64.
+    // These keep the products below from overflowing.
     if c.level_1_bytes_max > 1_099_511_627_776 { fail ConfigError.TooLarge }
     if c.table_bytes_target > 16_777_216 || c.level_growth > 16 { fail ConfigError.TooLarge }
     if c.cycle_records_max > 4_294_967_296 { fail ConfigError.TooLarge }
+    // The deepest level has no limit, so its share of the growth does not count.
+    for level in 1..c.levels {
+        if c.level_bytes_max(level) > LEVEL_BYTES_LIMIT { fail ConfigError.TooLarge }
+    }
+    if c.cycle_work_max() > CYCLE_WORK_LIMIT { fail ConfigError.TooLarge }
 }
 
-/// The most bytes `level` holds at the end of a cycle. Level 1 is the newest.
+/// The most bytes `level` holds at the end of a cycle. Level 1 is the newest. The deepest level has
+/// no limit, and what this returns for it is not one.
 pub fn Config.level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
     let limit = c.level_1_bytes_max
     for _ in 1..level { limit = limit * c.level_growth }

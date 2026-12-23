@@ -34,24 +34,34 @@ pub fn tables_bytes(tables: [TableInfo]) -> u64 {
     total
 }
 
-/// Traps unless every run of tables is sorted and free of overlaps, no table is too large, and the
-/// deepest level holds only values.
-pub fn TableSet.assert_valid(s: TableSet, c: Config) {
-    assert s.levels.len() == c.levels.to_u64()
-    assert_run_valid(s.flush, c)
-    for level in s.levels { assert_run_valid(level, c) }
-    for t in s.levels[s.levels.len() - 1] {
-        assert t.deletes == 0
-        assert t.operands == 0
-    }
+/// Whether every run of tables is sorted and free of overlaps, no table is empty or too large, and
+/// the deepest level holds only values.
+pub fn TableSet.is_valid(s: TableSet, c: Config) -> bool {
+    if s.levels.len() != c.levels.to_u64() || !is_run_valid(s.flush, c) { return false }
+    for level in s.levels { if !is_run_valid(level, c) { return false } }
+    for t in s.levels[s.levels.len() - 1] { if t.deletes + t.operands > 0 { return false } }
+    true
 }
 
-priv fn assert_run_valid(run: [TableInfo], c: Config) {
+priv fn is_run_valid(run: [TableInfo], c: Config) -> bool {
     for i in 0..run.len() {
-        assert run[i].entry_bytes <= c.table_bytes_max()
-        assert run[i].key_first <= run[i].key_last
-        if i > 0 { assert run[i - 1].key_last < run[i].key_first }
+        let t = run[i]
+        if t.entry_bytes == 0 || t.entry_bytes > c.table_bytes_max() { return false }
+        // Every entry takes at least its header, which also keeps the sum below from overflowing.
+        if t.entries == 0 || t.entries > t.entry_bytes / ENTRY_HEADER_BYTES { return false }
+        if t.deletes > t.entries || t.operands > t.entries - t.deletes { return false }
+        if t.key_last < t.key_first { return false }
+        if i > 0 && t.key_first <= run[i - 1].key_last { return false }
     }
+    true
+}
+
+/// Whether the set could stand at the end of a cycle: it is valid, and the job that merges the
+/// flush into level 1 fits its budget.
+priv fn TableSet.is_valid_root(s: TableSet, c: Config) -> bool {
+    s.is_valid(c)
+        && tables_bytes(s.flush) <= c.memtable_bytes_max + c.record_bytes_max
+        && tables_bytes(s.level(1)) <= c.level_1_bytes_max
 }
 
 /// Everything needed to rebuild a store's state from its tables.
@@ -121,11 +131,7 @@ priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
 priv fn read_run(mut r: ByteReader) -> Vec<TableInfo> fails { Corrupt } {
     let count = r.u64()?
     let run: Vec<TableInfo> = []
-    for i in 0..count {
-        run.push(read_table(mut r)?)
-        if !(run[i].key_first <= run[i].key_last) { fail Corrupt.BadFormat }
-        if i > 0 && !(run[i - 1].key_last < run[i].key_first) { fail Corrupt.BadFormat }
-    }
+    for _ in 0..count { run.push(read_table(mut r)?) }
     run
 }
 
@@ -152,5 +158,7 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
     let levels: Vec<Vec<TableInfo>> = []
     for _ in 0..config.levels { levels.push(read_run(mut r)?) }
     if !r.is_done() { fail Corrupt.BadFormat }
-    Manifest { config, operators_id, lsn, cycle, tables: TableSet { flush, levels } }
+    let tables = TableSet { flush, levels }
+    if !tables.is_valid_root(config) { fail Corrupt.BadFormat }
+    Manifest { config, operators_id, lsn, cycle, tables }
 }

@@ -314,10 +314,15 @@ The store decides when to call these, so each has a law to obey:
 - **`combine` is associative:** `combine(combine(a, b), c) == combine(a, combine(b, c))`.
 - **A dropped value must act as absent:** if `keep` rejects `v`, then `apply(v, a)` must equal
   `apply(none, a)`.
+- **Results do not outgrow their inputs:** a result is no longer than the value and operand it was
+  made from together. Work bounds count input bytes, so an operator that turned small operands into
+  large values could fill a level faster than the budget empties it. An operator that needs room,
+  such as a counter, uses fixed-size operands or the shortest encoding.
 - **Always return, within the size limit.** Operators have no `fails`. All replicas run the same
   operator on the same bytes, so one that traps stops all of them, and replay stops them again.
 
-`operators_obey` checks these laws for given inputs. Test every operator with it, on generated
+The store traps on a result that breaks either size rule. `operators_obey` checks the laws, except
+for the record size limit, for given inputs. Test every operator with it, on generated
 inputs, before use.
 
 ## Sizing

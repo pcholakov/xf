@@ -51,9 +51,14 @@ pub fn count_of(bytes: [u8]) -> u64 {
     n
 }
 
+/// The shortest encoding, so that a sum is never longer than its two addends together.
 pub fn count_bytes(n: u64) -> Vec<u8> {
     let out: Vec<u8> = []
-    out.push_u64_le(n)
+    let rest = n
+    while rest > 0 {
+        out.push_byte((rest % 256).to_u8()) // Fits: % 256.
+        rest = rest >> 8
+    }
     out
 }
 
