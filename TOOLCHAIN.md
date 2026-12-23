@@ -1,0 +1,75 @@
+# Toolchain
+
+Which language and tools carry out [STYLE.md](STYLE.md) today, and how its rules are written in
+them. Replacing a tool changes this file, not the style. A replacement must reach the same
+technique, or a stronger one, for every claim it covers.
+
+## Blessed tools
+
+| tool | use it for | status |
+|---|---|---|
+| Blood 0.0.19 | the whole system | chosen |
+| `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
+| Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
+| Lean | deductive proof of an algorithm or a model | when needed |
+
+Blood is pre-alpha and part of the trusted computing base. `package.blood` pins its version. An
+upgrade gets its own change, with every quality gate passing.
+
+### Choosing a verification tool
+
+1. **Start with `pkg/verify`.** The model is written in the implementation's language, and `conform`
+   and `refine` check it against the real code.
+2. **Move a model to Quint** when people who do not read Blood must review it, when it needs a
+   second, independent checker, or when its state space is too large to enumerate.
+3. **Use Lean** when a claim must hold for all inputs and bounded checking cannot establish it.
+
+Each claim has one authoritative specification. When a model moves, the old one is deleted or
+becomes a named cross-check, so that two versions cannot drift apart.
+
+**Quint and Lean verify a model, not the Blood code.** A result from either counts for the
+implementation only with a conformance check beside it: replayed traces, or outputs compared with
+the model's on generated inputs. The assurance table names both.
+
+### Techniques
+
+In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-strongest-first).
+
+| technique | tool |
+|---|---|
+| Impossible by construction | Blood's types, `linear`, `needs`, `caps: []`, `const` assertions |
+| Deductive proof | Lean, for models and algorithms. Nothing proves Blood code directly. |
+| Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
+| Conformance between model and code | `pkg/verify`: `conform`, `refine` and `linearizable` |
+| Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz` |
+| Example tests | `blood test`; golden vectors for disk formats |
+
+## The rules in Blood
+
+| rule | in Blood |
+|---|---|
+| No clock, randomness or I/O | The function has no `needs`, and its package sets `caps: []`. |
+| Swappable time, disk and network | Services in `needs`. Only `main` and tests use `provide`. |
+| Typed failures | `fails`. |
+| Release cannot be forgotten; results cannot be ignored | `linear`, paired with `defer` or `errdefer`. |
+| Checked narrowing | `to_*` silently drops high bits when narrowing, so assert the bound first. |
+| Explicit wrapping | `wrapping_*` or `@overflow(wrap)`. Plain arithmetic traps, in release builds too. |
+| Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
+| Compile-time checks | A `const` whose initializer asserts. Only `blood build` evaluates it, and only if it is used. |
+| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`. |
+| No defaults | No struct field defaults and no `default()` for such options. |
+| Fallback values | `??`. |
+| Narrow visibility | Items are public unless marked, so write `pub` or `priv` on every one. |
+| Hidden copies | `m.get(k)` clones on a hit; `m.get_view(k)` borrows. |
+| Unsafe and foreign code | `std.Unsafe` and `extern service`, in packages that declare `ffi`. |
+| Failure crossing into another language | A trap in a Blood library returns zero. Check `blood_last_trap_code()` after every call. |
+| Naming | `blood guide naming`. `as_*` views, `to_*` copies, `into_*` consumes. |
+| Interface comments | `///`. |
+
+## Enforcement
+
+| enforced by | rules |
+|---|---|
+| Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
+| Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
+| Review only, for now | formatting (Blood has no formatter), function and line length, public docs, recursion, narrowing comments |
