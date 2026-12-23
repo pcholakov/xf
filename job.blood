@@ -153,7 +153,7 @@ priv fn Job.merge_next(
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let newer = j.source.peek(state)?
-    if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && until < entry.key {
+    if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && is_key_before(until, entry.key) {
         newer = .None
     }
     let older = j.target.peek(state)?
@@ -161,7 +161,7 @@ priv fn Job.merge_next(
         (.None, .None) => { return false }
         (.Some(_), .None) => .Less
         (.None, .Some(_)) => .Greater
-        (.Some(n), .Some(o)) => n.key.cmp(o.key)
+        (.Some(n), .Some(o)) => key_cmp(n.key, o.key)
     }
     if !(order is .Greater) {
         if newer is .Some(entry) { j.work_done += entry.bytes_len() }

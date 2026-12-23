@@ -68,7 +68,7 @@ pub fn Table.block_for(t: Table, key: Vec<u8>) -> u64 {
     loop (low: u64 = 0, high: u64 = t.blocks.len()) {
         if high - low == 1 { break low }
         let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
-        if t.blocks[middle].lower <= key { continue(middle, high) }
+        if !is_key_before(key, t.blocks[middle].lower) { continue(middle, high) }
         continue(low, middle)
     }
 }
@@ -124,7 +124,7 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
 {
     // Bounded: each pass opens a table, finishes one, or reads a block, and none is empty.
     loop {
-        while r.at < r.entries.len() && r.entries[r.at].key < r.from { r.at += 1 }
+        while r.at < r.entries.len() && is_key_before(r.entries[r.at].key, r.from) { r.at += 1 }
         if r.at < r.entries.len() { return }
         if r.table is .Some(table) && r.block < table.blocks.len() {
             let place = table.place(r.block)

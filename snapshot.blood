@@ -188,8 +188,8 @@ priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
     if s.at < s.recent.len() { key = .Some(s.recent[s.at].key.clone()) }
     for r in s.runs {
         let .Some(entry) = r.current() else { continue }
-        if entry.key >= s.to { continue }
-        if key is .Some(lowest) && lowest <= entry.key { continue }
+        if !is_key_before(entry.key, s.to) { continue }
+        if key is .Some(lowest) && !is_key_before(entry.key, lowest) { continue }
         key = .Some(entry.key.clone())
     }
     let .Some(lowest) = key else { return .None }

@@ -1,6 +1,18 @@
 /// Integers and byte strings as stored: little-endian, or in as few bytes as they need.
 namespace xf
 
+/// The order of two keys. `Vec<u8>` has the same order, but compares one byte at a time.
+pub fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }
+
+pub fn is_key_before(a: [u8], b: [u8]) -> bool { key_cmp(a, b) is .Less }
+
+/// A copy of `bytes`. `to_vec` gives the same, but copies one byte at a time.
+pub fn bytes_copy(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
 /// The most bytes `push_varint` writes.
 priv const VARINT_BYTES_MAX: u64 = 5
 
@@ -17,13 +29,13 @@ pub fn push_varint(mut out: Vec<u8>, value: u64) requires value < 34_359_738_368
 /// Reads integers and byte strings from untrusted bytes.
 pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
 
-pub fn ByteReader.new(bytes: [u8]) -> ByteReader { ByteReader { source: bytes.to_vec(), at: 0 } }
+pub fn ByteReader.new(bytes: [u8]) -> ByteReader { ByteReader { source: bytes_copy(bytes), at: 0 } }
 
 pub fn ByteReader.is_done(r: ByteReader) -> bool { r.at == r.source.len() }
 
 pub fn ByteReader.bytes(mut r: ByteReader, count: u64) -> Vec<u8> fails { Corrupt } {
     if count > r.source.len() - r.at { fail Corrupt.BadFormat }
-    let out = r.source.view_range(r.at, r.at + count).to_vec()
+    let out = bytes_copy(r.source.view_range(r.at, r.at + count))
     r.at += count
     out
 }

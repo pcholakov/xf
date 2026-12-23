@@ -28,21 +28,14 @@ pub fn BlockBuilder.new() -> BlockBuilder {
 
 pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() }
 
-/// The length of the longest prefix that both keys start with.
-pub fn shared_prefix(a: [u8], b: [u8]) -> u64 {
-    let limit = std.num.min(a.len(), b.len())
-    for i in 0..limit { if a[i] != b[i] { return i } }
-    limit
-}
-
 /// Adds an entry, whose key is after the last one added.
 pub fn BlockBuilder.push(mut b: BlockBuilder, entry: Entry) {
-    assert b.entries == 0 || b.key_last < entry.key
+    assert b.entries == 0 || is_key_before(b.key_last, entry.key)
     let shared: u64 = 0
     if b.entries % RESTART_INTERVAL == 0 {
         b.restarts.push(b.bytes.len())
     } else {
-        shared = shared_prefix(b.key_last, entry.key)
+        shared = std.bytes.common_prefix_len(b.key_last, entry.key)
     }
     let kind: u64 = match entry.kind {
         .Value => 0
@@ -55,7 +48,8 @@ pub fn BlockBuilder.push(mut b: BlockBuilder, entry: Entry) {
     b.bytes.push_bytes(entry.key.view_range(shared, entry.key.len()))
     b.bytes.push_bytes(entry.body)
     b.entries += 1
-    b.key_last = entry.key.clone()
+    b.key_last.clear()
+    b.key_last.push_bytes(entry.key)
 }
 
 /// The finished block.
@@ -91,9 +85,9 @@ pub fn block_entries(bytes: [u8]) -> Vec<Entry> fails { Corrupt } {
             _ => { fail Corrupt.BadFormat }
         }
         if shared > key_last.len() { fail Corrupt.BadFormat }
-        let key = key_last.view_range(0, shared).to_vec()
+        let key = bytes_copy(key_last.view_range(0, shared))
         key.push_bytes(r.bytes(rest)?)
-        if entries.len() > 0 && key <= key_last { fail Corrupt.BadFormat }
+        if entries.len() > 0 && !is_key_before(key_last, key) { fail Corrupt.BadFormat }
         key_last = key.clone()
         let length = body / 4 // Rounds down: the remainder is the kind.
         if kind is .Delete && length > 0 { fail Corrupt.BadFormat }

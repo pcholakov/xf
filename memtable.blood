@@ -3,16 +3,25 @@ namespace xf
 /// One write to a key. A key's versions are in the order they were applied.
 priv struct Version { priv lsn: Lsn, priv kind: EntryKind, priv body: Vec<u8> }
 
+/// A key in the order of `key_cmp`.
+priv struct MemtableKey { priv raw: Vec<u8> }
+
+impl std.Ord for MemtableKey {
+    fn cmp(a: Self, b: Self) -> std.Ordering { key_cmp(a.raw, b.raw) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
 /// The writes of one cycle, sorted by key.
 ///
 /// It keeps every version until the cycle ends, whether or not a snapshot needs them, so its size
 /// depends only on the records.
-pub struct Memtable { priv versions: std.BTreeMap<Vec<u8>, Vec<Version>> }
+pub struct Memtable { priv versions: std.BTreeMap<MemtableKey, Vec<Version>> }
 
 pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new() } }
 
 pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
     let Entry { key, kind, body } = move entry
+    let key = MemtableKey { raw: key }
     let all = m.versions.remove(key) ?? []
     all.push(Version { lsn, kind, body })
     m.versions.insert(key, all)
@@ -38,7 +47,7 @@ priv fn collapse(
 
 /// The single entry that stands for every write to `key` at or below `lsn`.
 pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs { Operators } {
-    let .Some(versions) = m.versions.get_view(key) else { return .None }
+    let .Some(versions) = m.versions.get_view(MemtableKey { raw: key.clone() }) else { return .None }
     collapse(key, versions, lsn)
 }
 
@@ -64,13 +73,15 @@ pub fn Memtable.chunk(
 ) -> Chunk needs { Operators } {
     let entries: Vec<Entry> = []
     let bytes: u64 = 0
-    let until: std.Bound<Vec<u8>> = if to is .Some(key) {
-        .Excluded { value: key.clone() }
+    let until: std.Bound<MemtableKey> = if to is .Some(key) {
+        .Excluded { value: MemtableKey { raw: key.clone() } }
     } else {
         .Unbounded
     }
     let rest: Option<Vec<u8>> = try {
-        m.versions.for_each_range(.Included { value: from.clone() }, until) { key, versions =>
+        let first = MemtableKey { raw: from.clone() }
+        m.versions.for_each_range(.Included { value: first }, until) { held, versions =>
+            let key = held.raw
             if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
             for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
             if collapse(key, versions, lsn) is .Some(entry) { entries.push(entry) }

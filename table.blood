@@ -71,7 +71,7 @@ pub fn Table.build(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
     let operands: u64 = 0
     for i in 0..entries.len() {
         let entry = entries[i]
-        if i > 0 { assert entries[i - 1].key < entry.key }
+        if i > 0 { assert is_key_before(entries[i - 1].key, entry.key) }
         if entry.kind is .Delete { deletes += 1 }
         if entry.kind is .Operand { operands += 1 }
         entry_bytes += entry.bytes_len()
@@ -90,7 +90,8 @@ pub fn Table.build(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
         index.push_bytes(lower)
         if !is_last {
             let next = entries[i + 1].key
-            lower = next.view_range(0, shared_prefix(entry.key, next) + 1).to_vec()
+            let shared = std.bytes.common_prefix_len(entry.key, next)
+            lower = bytes_copy(next.view_range(0, shared + 1))
         }
     }
     let tail = move index
