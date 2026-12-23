@@ -340,12 +340,15 @@ Preset `Config.small_partition()`:
 
     | bytes written per byte received | even keys | skewed keys |
     |---|---|---|
-    | RocksDB | 6.9 | 4.3 |
+    | RocksDB, with Restate's memtable settings | 6.1 | 2.5 |
     | `xf` | 9.9 | 5.5 |
     | `xf`, memtable twice as large | 7.4 | 3.5 |
 
-  - RocksDB merges two flushes into level 1 at once, so it rewrites level 1 half as often. A larger
-    memtable has the same effect. The preset keeps its values until M2 measures real files.
+  - Restate gives RocksDB at least three memtables, merges two of them into each flush, and merges
+    two flushes at a time into level 1. So RocksDB rewrites level 1 less often, and drops
+    overwritten keys before they reach disk. A larger memtable narrows the gap but does not close
+    it.
+  - **Decision:** no tuning until we have a real workload. The preset keeps its values.
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
@@ -406,7 +409,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 |---|---|---|---|
 | **M0** | This note and the two protocol models | The design is reviewed. | written, review pending |
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
-| **M2** | Files, publishing, recovery | It survives simulated power loss at every step. Bytes written match RocksDB's on a realistic workload. | next |
+| **M2** | Files, publishing, recovery | It survives simulated power loss at every step. Bytes written are measured on real files. | next |
 | **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results. | |
 | **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. | |
 
@@ -419,8 +422,8 @@ must be pinned, because its output is stored bytes.
 
 1. **Size limits.** How large may a key and a value be? A single record must fit well inside a
    memtable. Restate's real sizes should decide this.
-2. **Memtable size or a second flush?** Matching RocksDB's write cost needs either a larger memtable
-   or merging two flushes at once. The first costs memory, the second costs reads.
+2. **How should write cost be tuned?** Deferred until there is a real workload. The options are a
+   larger memtable, several memtables merged into one flush, or merging two flushes at once.
 3. **Can level sizes follow the data?** RocksDB sizes levels from the deepest one up, which avoids
    half-empty levels. It would stay deterministic here, because it depends only on what is stored.
 4. **Range deletes.** Restate uses a few. Can the caller scan and delete instead?
