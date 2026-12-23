@@ -27,7 +27,7 @@ breaks the rule, and the model catches it.
    to a temporary name, sync it; rename it; sync the directory; only then report `lsn_durable`, and
    only after that delete tables the new root does not need. When creating a store, also sync the
    directory that contains it.
-   (Model: `rename_early`, `report_early`.)
+   (Model: `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
    (Model: `retry_sync`.)
@@ -45,7 +45,7 @@ breaks the rule, and the model catches it.
    fully trimmed. Refuse if the root is older than the trimmed LSN or newer than the highest. Check
    this **before changing any file**, so that a refusal destroys nothing. The first LSN still in the
    log would not do: LSNs may have gaps, so an ordinary gap would look like a missing record.
-   (Model: `IgnoreLogStart` covers the first half. The second is not modelled.)
+   (Model: `IgnoreLogStart`, `ignore_log_end`.)
 6. **Verify the hash of everything read from disk,** including which table it is supposed to be. A
    table's name is its hash, so a valid table in the wrong place is still caught.
 7. **One process per directory.** Hold an exclusive lock from open to close.
@@ -116,8 +116,9 @@ is a bug.
 ### What the model covers
 
 It publishes one root with one table, under up to three faults of any kind at any step: a failed
-sync, a restart that keeps the page cache, or a power loss that drops it. That is 91 states, all
-checked. The six planted bugs above break it on an honest disk. A second version adds syncs that
+sync, a restart that keeps the page cache, a power loss that drops it, or a log that loses its end.
+A table's contents and its name in the directory are synced, lost and saved apart. That is 109
+states, all checked. The eight planted bugs above break it on an honest disk. A second version adds syncs that
 report success and do nothing. There, the store may refuse to open, but never serves a gap; without
 rule 5, it does.
 

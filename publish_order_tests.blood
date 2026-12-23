@@ -1,13 +1,14 @@
 /// Publishing one root on a file system that fails, forgets and lies.
 ///
 /// The store holds root 1, which is durable, and publishes root 2. That takes a table, a manifest
-/// and a name that points at the manifest. Each lives in the operating system's cache and on the
-/// disk, and the two can disagree. After a failed sync, Linux marks the data clean: programs still
-/// see it, a second sync reports success, and a power loss destroys it.
+/// and a name that points at the manifest. A table is its contents and its name in the directory,
+/// which are synced apart. Each lives in the operating system's cache and on the disk, and the two
+/// can disagree. After a failed sync, Linux marks the data clean: programs still see it, a second
+/// sync reports success, and a power loss destroys it.
 ///
 /// Fault model: `FAULTS_MAX` faults of any kind, at any step: a failed sync, a process restart that
-/// keeps the cache, or a power loss that drops it. `Disk.Lying` adds syncs that report success and
-/// do nothing.
+/// keeps the cache, or a power loss that drops it. The caller's log may also lose its end, which
+/// breaks the caller's duty to it. `Disk.Lying` adds syncs that report success and do nothing.
 /// Assumed: a rename is atomic, and data that reached the disk stays there.
 /// Bound: one publication with one table. The results are exhaustive within that bound only.
 namespace xf
@@ -31,6 +32,8 @@ pub enum Place {
 pub enum PublishStep {
     WriteTable,
     SyncTable,
+    /// Syncs the directory, so that the table's name survives.
+    SyncTableName,
     WriteManifest,
     SyncManifest,
     Rename,
@@ -48,6 +51,7 @@ pub enum PublishStep {
 @derive(Eq, Hash, Show, Copy)
 pub struct PublishState {
     pub table: Place,
+    pub table_name: Place,
     pub manifest: Place,
     pub name: Place,
     /// Whether root 1's tables are still there. A deletion may reach the disk at once.
@@ -57,6 +61,8 @@ pub struct PublishState {
     pub reported: u8,
     /// The root the store serves, plus what it can replay.
     pub serving: u8,
+    /// The newest root whose records the caller's log still holds, or has trimmed.
+    pub log_end: u8,
     pub faults: u8,
 }
 
@@ -68,7 +74,14 @@ pub enum PublishAction {
     SyncLies,
     Restart,
     /// Each dirty item either reached the disk in time or did not.
-    PowerLoss { table_landed: bool, manifest_landed: bool, name_landed: bool },
+    PowerLoss {
+        table_landed: bool,
+        table_name_landed: bool,
+        manifest_landed: bool,
+        name_landed: bool,
+    },
+    /// The process restarts, and the log has lost the records between roots 1 and 2.
+    LogLosesEnd,
 }
 
 @derive(Eq, Copy)
@@ -92,6 +105,10 @@ pub enum PublishRule {
     DeleteOldFirst,
     /// Opens without comparing its root with the start of the caller's log.
     IgnoreLogStart,
+    /// Opens without comparing its root with the end of the caller's log.
+    IgnoreLogEnd,
+    /// Writes the manifest before the directory that names the table is synced.
+    SkipTableName,
 }
 
 @derive(Copy)
@@ -100,7 +117,10 @@ pub struct Publish { pub rule: PublishRule, pub disk: Disk }
 priv fn is_seen(c: Place) -> bool { !(c is .None) }
 
 priv fn is_sync(step: PublishStep) -> bool {
-    step is .SyncTable || step is .SyncManifest || step is .SyncName
+    match step {
+        .SyncTable | .SyncTableName | .SyncManifest | .SyncName => true
+        _ => false
+    }
 }
 
 priv fn after_sync(c: Place) -> Place { if c is .Dirty { .OnDisk } else { c } }
@@ -117,7 +137,11 @@ priv fn after_loss(c: Place, landed: bool) -> Place {
 priv fn reopen(m: Publish, s: PublishState) -> PublishState {
     if is_seen(s.name) {
         // Hashes catch a manifest or table that the name needs and that is not there.
-        if !is_seen(s.table) || !is_seen(s.manifest) {
+        if !is_seen(s.table) || !is_seen(s.table_name) || !is_seen(s.manifest) {
+            return PublishState { step: .Refused, serving: 0, ..s }
+        }
+        // The store is ahead of its log. Replay would give new records to LSNs it has applied.
+        if s.log_end == 1 && m.rule != .IgnoreLogEnd {
             return PublishState { step: .Refused, serving: 0, ..s }
         }
         if m.rule == .TrustVisibleRoot { return PublishState { step: .Report, serving: 2, ..s } }
@@ -134,21 +158,44 @@ priv fn reopen(m: Publish, s: PublishState) -> PublishState {
     if m.rule == .ReuseLeftovers {
         let step: PublishStep = if is_seen(s.manifest) {
             .SyncManifest
-        } else if is_seen(s.table) {
+        } else if is_seen(s.table) && is_seen(s.table_name) {
             .SyncTable
         } else {
             .WriteTable
         }
         return PublishState { step, serving: 1, ..s }
     }
-    PublishState { table: .None, manifest: .None, step: .WriteTable, serving: 1, ..s }
+    PublishState {
+        table: .None,
+        table_name: .None,
+        manifest: .None,
+        step: .WriteTable,
+        serving: 1,
+        ..s
+    }
 }
 
 priv fn advance(m: Publish, s: PublishState) -> Option<PublishState> {
     match s.step {
-        .WriteTable => .Some(PublishState { table: .Dirty, step: .SyncTable, ..s })
+        // Records up to root 2 were applied by now, so the log has them, perhaps as new ones.
+        .WriteTable => .Some(PublishState {
+            table: .Dirty,
+            table_name: .Dirty,
+            log_end: 2,
+            step: .SyncTable,
+            ..s
+        })
         .SyncTable => {
-            .Some(PublishState { table: after_sync(s.table), step: .WriteManifest, ..s })
+            let step: PublishStep = if m.rule == .SkipTableName {
+                .WriteManifest
+            } else {
+                .SyncTableName
+            }
+            .Some(PublishState { table: after_sync(s.table), step, ..s })
+        }
+        .SyncTableName => {
+            let table_name = after_sync(s.table_name)
+            .Some(PublishState { table_name, step: .WriteManifest, ..s })
         }
         .WriteManifest => {
             let step: PublishStep = if m.rule == .RenameEarly { .Rename } else { .SyncManifest }
@@ -169,7 +216,13 @@ priv fn advance(m: Publish, s: PublishState) -> Option<PublishState> {
             }
             .Some(PublishState { name, step, ..s })
         }
-        .SyncName => .Some(PublishState { name: after_sync(s.name), step: .Report, ..s })
+        // Both names are in one directory.
+        .SyncName => .Some(PublishState {
+            name: after_sync(s.name),
+            table_name: after_sync(s.table_name),
+            step: .Report,
+            ..s
+        })
         .Report => .Some(PublishState { reported: 2, serving: 2, step: .DeleteOld, ..s })
         .DeleteOld => .Some(PublishState { old_kept: false, step: .Done, ..s })
         .Done | .Stopped | .Refused => .None
@@ -179,7 +232,13 @@ priv fn advance(m: Publish, s: PublishState) -> Option<PublishState> {
 /// The same step without its effect: what a sync that lies does.
 priv fn advance_without_writing(m: Publish, s: PublishState) -> Option<PublishState> {
     let .Some(next) = advance(m, s) else { return .None }
-    .Some(PublishState { table: s.table, manifest: s.manifest, name: s.name, ..next })
+    .Some(PublishState {
+        table: s.table,
+        table_name: s.table_name,
+        manifest: s.manifest,
+        name: s.name,
+        ..next
+    })
 }
 
 priv fn after_failure(c: Place) -> Place { if c is .Dirty { .Forgotten } else { c } }
@@ -189,7 +248,11 @@ priv fn forget(s: PublishState) -> PublishState {
     match s.step {
         .SyncTable => PublishState { table: after_failure(s.table), ..s }
         .SyncManifest => PublishState { manifest: after_failure(s.manifest), ..s }
-        .SyncName => PublishState { name: after_failure(s.name), ..s }
+        .SyncTableName | .SyncName => PublishState {
+            name: after_failure(s.name),
+            table_name: after_failure(s.table_name),
+            ..s
+        }
         _ => s
     }
 }
@@ -198,12 +261,14 @@ impl verify.Model<PublishState, PublishAction> for Publish {
     fn init(_m: Self, mut out: Vec<PublishState>) {
         out.push(PublishState {
             table: .None,
+            table_name: .None,
             manifest: .None,
             name: .None,
             old_kept: true,
             step: .WriteTable,
             reported: 1,
             serving: 1,
+            log_end: 2,
             faults: 0,
         })
     }
@@ -213,12 +278,14 @@ impl verify.Model<PublishState, PublishAction> for Publish {
         out.push(.SyncFails)
         out.push(.SyncLies)
         out.push(.Restart)
-        for table_landed in [false, true] {
-            for manifest_landed in [false, true] {
-                for name_landed in [false, true] {
-                    out.push(.PowerLoss { table_landed, manifest_landed, name_landed })
-                }
-            }
+        out.push(.LogLosesEnd)
+        for landed in 0..16u64 {
+            out.push(.PowerLoss {
+                table_landed: landed % 2 == 1,
+                table_name_landed: landed / 2 % 2 == 1,
+                manifest_landed: landed / 4 % 2 == 1,
+                name_landed: landed / 8 == 1,
+            })
         }
     }
 
@@ -242,9 +309,16 @@ impl verify.Model<PublishState, PublishAction> for Publish {
                 .None
             }
             .Restart => .Some(reopen(m, faulted))
-            .PowerLoss { table_landed, manifest_landed, name_landed } => {
+            // Trimmed records are not lost: they were trimmed because root 2 was reported.
+            .LogLosesEnd => if s.reported == 2 || s.log_end == 1 {
+                .None
+            } else {
+                .Some(reopen(m, PublishState { log_end: 1, ..faulted }))
+            }
+            .PowerLoss { table_landed, table_name_landed, manifest_landed, name_landed } => {
                 .Some(reopen(m, PublishState {
                     table: after_loss(s.table, table_landed),
+                    table_name: after_loss(s.table_name, table_name_landed),
                     manifest: after_loss(s.manifest, manifest_landed),
                     name: after_loss(s.name, name_landed),
                     ..faulted
@@ -254,19 +328,24 @@ impl verify.Model<PublishState, PublishAction> for Publish {
     }
 
     fn check(m: Self, s: PublishState, mut broken: Vec<verify.FailureId>) {
-        let has_all = s.table is .OnDisk && s.manifest is .OnDisk && s.name is .OnDisk
+        let has_table = s.table is .OnDisk && s.table_name is .OnDisk
+        let has_all = has_table && s.manifest is .OnDisk && s.name is .OnDisk
         // The promise. A disk that lies can break it, so it is only claimed for an honest one.
         if m.disk == .Honest {
             if s.reported == 2 && !has_all {
                 broken.push(verify.FailureId.invariant("promise", .Custom("reported_not_durable")))
             }
-            if s.step is .Refused {
+            // Unless the caller broke its own promise first.
+            if s.step is .Refused && s.log_end == 2 {
                 broken.push(verify.FailureId.invariant("promise", .Custom("refused_to_open")))
             }
         }
         // The last line of defence, claimed even for a disk that lies: never serve a gap.
         if s.serving == 1 && s.reported == 2 {
             broken.push(verify.FailureId.invariant("gap", .Custom("served_missing_records")))
+        }
+        if s.serving == 2 && s.log_end == 1 {
+            broken.push(verify.FailureId.invariant("gap", .Custom("served_ahead_of_the_log")))
         }
     }
 }
@@ -305,6 +384,8 @@ test "each planted publishing bug is caught" {
         publish_caught("rename_early", .RenameEarly),
         publish_caught("report_early", .ReportEarly),
         publish_caught("delete_old_first", .DeleteOldFirst),
+        publish_caught("ignore_log_end", .IgnoreLogEnd),
+        publish_caught("skip_table_name", .SkipTableName),
     ])
 }
 

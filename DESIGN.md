@@ -471,7 +471,7 @@ If the checkpoint misses its target, try these in order. The first two leave the
 |---|---|---|---|
 | The caller never trims a record it still needs | exhaustive check of a model | same, plus conformance with the store | logs of up to 6 records |
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
-| A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 91 states |
+| A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 109 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
