@@ -26,55 +26,80 @@ priv fn assorted_entries(mut r: Random, count: u64) -> Vec<Entry> {
     entries
 }
 
-/// The block a reader fetches for `key`: the last whose lower bound is at or before it.
-priv fn block_for(blocks: Vec<BlockInfo>, key: Vec<u8>) -> u64 {
-    let found: u64 = 0
-    for i in 0..blocks.len() { if blocks[i].lower <= key { found = i } }
-    found
-}
-
 test "a table's tail leads to the one block that may hold a key" (seed: u64) {
-    let r = Random { state: seed }
-    for _ in 0..200 {
-        let entries = assorted_entries(mut r, 1 + r.below(120))
-        let target = 32 + r.below(400)
-        let table = Table.build(entries.clone(), target)
-        let info = table.info.clone()
-        let tail_start = info.file_bytes - info.tail_bytes
-        let blocks = tail_blocks(table.bytes[tail_start..table.bytes.len()], info)?
-        let at: u64 = 0
-        for i in 0..blocks.len() {
-            let content = table.bytes[blocks[i].start..blocks[i].end]
-            assert ContentId.of(content) == blocks[i].id
-            let held = block_entries(content)?
-            // Only the last may be small, and one entry is all that a block goes over by.
-            let restarts = (held.len() + 15) / 16 // Rounds up.
-            let entries_bytes = content.len() - 4 * (restarts + 1)
-            assert i + 1 == blocks.len() || entries_bytes >= target
-            assert entries_bytes < target + 220 + 150 + 5
-            for entry in held {
-                assert entry.key == entries[at].key
-                assert entry.body == entries[at].body
-                assert entry.kind == entries[at].kind
-                assert block_for(blocks, entry.key) == i
-                at += 1
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        for _ in 0..200 {
+            let entries = assorted_entries(mut r, 1 + r.below(120))
+            let target = 32 + r.below(400)
+            let built = Table.build(entries, target)
+            TableFiles.write(built.table.info.id, built.bytes)?
+            let table = Table.open(built.table.info)?
+            let blocks = table.blocks.clone()
+            let at: u64 = 0
+            for i in 0..blocks.len() {
+                let content = built.bytes[blocks[i].start..blocks[i].end]
+                let held = table.read_block(i)?
+                // Only the last may be small, and one entry is all that a block goes over by.
+                let restarts = (held.len() + 15) / 16 // Rounds up.
+                let entries_bytes = content.len() - 4 * (restarts + 1)
+                assert i + 1 == blocks.len() || entries_bytes >= target
+                assert entries_bytes < target + 220 + 150 + 5
+                for entry in held {
+                    assert entry.key == entries[at].key
+                    assert entry.body == entries[at].body
+                    assert entry.kind == entries[at].kind
+                    assert table.block_for(entry.key) == i
+                    at += 1
+                }
+                // A shorter bound would not tell the two blocks apart.
+                if i > 0 {
+                    let bound = blocks[i].lower
+                    let before = entries[at - held.len() - 1].key
+                    assert before < bound
+                    assert bound.view_range(0, bound.len() - 1).to_vec() <= before
+                }
             }
-            // A shorter bound would not tell the two blocks apart.
-            if i > 0 {
-                let bound = blocks[i].lower
-                let before = entries[at - held.len() - 1].key
-                assert before < bound
-                assert bound.view_range(0, bound.len() - 1).to_vec() <= before
+            assert at == entries.len()
+            // The tables in memory are the same, whether they were just built or read back.
+            assert blocks == built.table.blocks
+            // The same entries in blocks of another size are another table.
+            if blocks.len() > 1 {
+                assert Table.build(entries, 1 << 20).table.info.id != table.info.id
             }
         }
-        assert at == entries.len()
-        assert Table.decode(table.bytes, info, target)?.info == info
-        // The same entries in blocks of another size are another table.
-        if blocks.len() > 1 {
-            assert try { let _ = Table.decode(table.bytes, info, 1 << 20)?; false } catch {
-                Corrupt.BadFormat => true
-                Corrupt.BadHash => false
-                Corrupt.Missing => false
+    }
+}
+
+test "a reader finds its place in a run from any key" (seed: u64) {
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        for _ in 0..60 {
+            let entries = assorted_entries(mut r, 1 + r.below(120))
+            let run: Vec<TableInfo> = []
+            let tables: Map<ContentId, Table> = Map.new()
+            let start: u64 = 0
+            while start < entries.len() {
+                let end = std.num.min(start + 1 + r.below(50), entries.len())
+                let built = Table.build(entries[start..end], 32 + r.below(400))
+                TableFiles.write(built.table.info.id, built.bytes)?
+                run.push(built.table.info.clone())
+                tables.insert(built.table.info.id, built.table)
+                start = end
+            }
+            let keys = [e.key.clone() for e in assorted_entries(mut r, 40)]
+            for e in entries { keys.push(e.key.clone()) }
+            let reader = RunReader.new(run)
+            for key in keys {
+                reader.seek(tables, key)?
+                for e in entries {
+                    if e.key < key { continue }
+                    let .Some(seen) = reader.peek(tables)? else { assert false; return }
+                    assert seen.key == e.key
+                    assert seen.body == e.body
+                    reader.skip()
+                }
+                assert reader.peek(tables)? is .None
             }
         }
     }
@@ -117,7 +142,7 @@ priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
     let index_bytes = tail.len()
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
-    let whole = Table.build([Entry { key: [1], kind: .Value, body: [] }], 64)
+    let whole = Table.build([Entry { key: [1], kind: .Value, body: [] }], 64).table
     let info = TableInfo {
         id: ContentId.of(tail), file_bytes: file_bytes + tail.len(), tail_bytes: tail.len(),
         ..whole.info

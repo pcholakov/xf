@@ -48,8 +48,8 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 
 | rule | in Blood |
 |---|---|
-| No clock, randomness or I/O | The function has no `needs`, and a test calls it without `provide`. `caps: []` only stops the package from providing I/O itself; a function may still ask for it. |
-| Swappable time, disk and network | Services in `needs`. Only `main` and tests use `provide`. |
+| No clock, randomness or I/O | The function has no `needs`, and a test calls it without `provide`. For the engine: it needs `TableFiles` and nothing else, and its tests provide only that. `caps: []` only stops the package from providing I/O itself; a function may still ask for it. |
+| Swappable time, disk and network | Services in `needs`. Only `main` and tests use `provide`, except that `xf.disk` provides `TableFiles` to the engine. |
 | Typed failures | `fails`. |
 | Release cannot be forgotten; results cannot be ignored | `linear`, paired with `defer` or `errdefer`. |
 | Checked narrowing | `to_*` silently drops high bits when narrowing, so assert the bound first. |

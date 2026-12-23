@@ -1,0 +1,138 @@
+/// How the engine reaches the tables it has written: whole files out, one block at a time back in.
+namespace xf
+
+/// Keeps the files of tables. This is all that the engine asks of the world outside it.
+///
+/// The engine checks every byte that it gets back against hashes it already has. So an
+/// implementation can fail, but it cannot change a result.
+pub shareable service TableFiles {
+    /// Keeps `bytes` as the file of table `id`. The engine writes only tables that it does not
+    /// hold, so a file that is already there is a leftover, to be replaced and never reused.
+    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError }
+    /// The bytes `start..end` of a table's file. Fails with `NotFound` if there is no such file,
+    /// and with `UnexpectedEof` if it ends too early.
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError }
+}
+
+/// Tells a damaged file from a failed read.
+priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    TableFiles.read(id, start, end) catch {
+        e => match e.kind {
+            .NotFound => fail Corrupt.Missing
+            .UnexpectedEof => fail Corrupt.BadFormat
+            _ => fail e
+        }
+    }
+}
+
+/// A table whose blocks stay in its file. Only the index is in memory.
+pub struct Table { pub info: TableInfo, pub blocks: Vec<BlockInfo> }
+
+/// The table that `info` describes. Reads and checks its tail, but no block.
+pub fn Table.open(info: TableInfo) -> Table
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
+    let tail = read_checked(info.id, info.file_bytes - info.tail_bytes, info.file_bytes)?
+    Table { info: info.clone(), blocks: tail_blocks(tail, info)? }
+}
+
+/// The entries of a block, checked against the index.
+pub fn Table.read_block(t: Table, block: u64) -> Vec<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let info = t.blocks[block]
+    let bytes = read_checked(t.info.id, info.start, info.end)?
+    if ContentId.of(bytes) != info.id { fail Corrupt.BadHash }
+    block_entries(bytes)?
+}
+
+/// The one block that may hold `key`: the last whose lower bound is at or before it.
+pub fn Table.block_for(t: Table, key: Vec<u8>) -> u64 {
+    // The first block's bound is empty, so it is at or before any key.
+    loop (low: u64 = 0, high: u64 = t.blocks.len()) {
+        if high - low == 1 { break low }
+        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
+        if t.blocks[middle].lower <= key { continue(middle, high) }
+        continue(low, middle)
+    }
+}
+
+/// The table's entry for `key`.
+pub fn Table.find(t: Table, key: Vec<u8>) -> Option<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    for entry in t.read_block(t.block_for(key))? {
+        if entry.key == key { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+/// Reads a sorted run of tables in key order. Holds one block at a time.
+///
+/// Every call takes the same `tables`, which must have each table of the run.
+pub struct RunReader {
+    priv run: Vec<TableInfo>,
+    priv table: u64,
+    /// The next block of that table to read.
+    priv block: u64,
+    /// The entries of the last block read, and the position among them.
+    priv entries: Vec<Entry>,
+    priv at: u64,
+}
+
+/// A reader at the run's first entry.
+pub fn RunReader.new(run: [TableInfo]) -> RunReader {
+    RunReader { run: run.to_vec(), table: 0, block: 0, entries: [], at: 0 }
+}
+
+/// The entry at the reader's position, or `None` at the end of the run.
+pub fn RunReader.peek(mut r: RunReader, tables: Map<ContentId, Table>) -> Option<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    while r.at == r.entries.len() {
+        if r.table == r.run.len() { return .None }
+        let .Some(table) = tables.get_view(r.run[r.table].id) else {
+            assert false
+            return .None
+        }
+        if r.block == table.blocks.len() {
+            r.table += 1
+            r.block = 0
+            continue
+        }
+        r.entries = table.read_block(r.block)?
+        r.at = 0
+        r.block += 1
+    }
+    .Some(r.entries[r.at].clone())
+}
+
+/// Moves past the entry that `peek` returned.
+pub fn RunReader.skip(mut r: RunReader) {
+    assert r.at < r.entries.len()
+    r.at += 1
+}
+
+/// Moves to the first entry whose key is at or after `key`, from anywhere.
+pub fn RunReader.seek(mut r: RunReader, tables: Map<ContentId, Table>, key: Vec<u8>)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    r.table = 0
+    r.block = 0
+    r.entries = []
+    r.at = 0
+    while r.table < r.run.len() && r.run[r.table].key_last < key { r.table += 1 }
+    if r.table == r.run.len() { return }
+    let .Some(table) = tables.get_view(r.run[r.table].id) else {
+        assert false
+        return
+    }
+    r.block = table.block_for(key)
+    while r.peek(tables)? is .Some(entry) {
+        if entry.key >= key { break }
+        r.skip()
+    }
+}

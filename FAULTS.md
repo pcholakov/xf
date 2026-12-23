@@ -27,9 +27,9 @@ breaks the rule, and the model catches it.
    to a temporary name, sync it; rename it; sync the directory; only then report `lsn_durable`, and
    only after that delete tables the new root does not need. When creating a store, also sync the
    directory that contains it.
-   A failed delete does not stop the store, but nobody knows whether the file is still there. So the
-   store counts the table as not stored. If the same table is needed again, the store first deletes
-   the file, then writes it afresh (rule 4).
+   Tables may be written and synced long before the root that names them, since nothing reads them
+   after a crash. A failed delete does not stop the store. The file is a leftover, and the next root
+   tries again.
    (Model: `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
@@ -39,10 +39,10 @@ breaks the rule, and the model catches it.
    the manifest to a new temporary file, sync it, rename it and sync the directory. Only then report
    the root. (Model: `trust_visible_root`.)
 4. **Never reuse a leftover file.** It can read back correctly from the cache and still be missing
-   from the disk. On open, delete every table and temporary file that the root does not name, and
-   write what is needed afresh. Do this after rule 3, not before: until the visible root is on disk,
-   the previous root may be the only one that survives, and it needs its tables. Leave the lock
-   file alone. (Model: `reuse_leftovers`, `delete_old_first`.)
+   from the disk. Before writing a table, delete any file that has its name. On open, delete every
+   table and temporary file that the root does not name. Do this after rule 3, not before: until the
+   visible root is on disk, the previous root may be the only one that survives, and it needs its
+   tables. Leave the lock file alone. (Model: `reuse_leftovers`, `delete_old_first`.)
 5. **Compare the root with the caller's log on open.** The caller passes the highest LSN it has
    trimmed, and the highest it has ever held; both are zero for a new log, and equal for one that is
    fully trimmed. Refuse if the root is older than the trimmed LSN or newer than the highest. Check
@@ -61,8 +61,8 @@ breaks the rule, and the model catches it.
    Rule 3 holds for the directory's own name too. If syncing the name failed before the crash, the
    directory is visible, a second sync succeeds, and a power loss takes the whole store. So `create`
    refuses a directory that it did not make itself, since it would have to delete it.
-9. **Check on open that every table the root names is there,** with the right size. Contents are
-   checked when they are read.
+9. **Check on open that every table the root names is there** and not cut short, by reading its
+   index from the end of the file. Blocks are checked when they are read.
 
 The caller has one matching duty: **make a record durable in the log before applying it.** Otherwise a
 power loss can leave the store ahead of its own log.

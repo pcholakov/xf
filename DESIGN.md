@@ -101,17 +101,26 @@ it.
 ### Two packages
 
 - **`xf`,** in the root directory, is the engine: a state machine that takes log records and defines
-  roots. It does no I/O and has no clock, so nothing outside the log can reach a root.
+  roots. It has no clock and no I/O of its own, so nothing outside the log can reach a root.
 - **`xf.disk`,** in `disk/`, keeps that state machine on a disk. It holds the files, the lock, the
   order of publishing, and recovery. All of [FAULTS.md](FAULTS.md) is about this package.
 
-They meet at the root. After a cycle ends, `Store.unpublished` returns what has to be stored. Once
-it is durable, `Store.mark_published` says so. A record that would end the next cycle before that
-fails with `RootWaiting` and changes nothing, so the engine never waits and never calls out.
+They meet in two places:
 
-*Considered instead:* giving the engine a storage service to call when a root is ready. It would
-save the caller a step, but every function on the way would then be able to do I/O, and the compiler
-could no longer show that a root depends on the log alone.
+- **Tables.** The engine writes a table as soon as it is built, and reads it back one block at a
+  time, through the service `TableFiles`. It has two calls: write a table, and read part of one. The
+  engine names tables by their hash and checks every byte it reads, so the service can fail but
+  cannot change a result. The signatures show that the engine asks for nothing else.
+- **The root.** After a cycle ends, `Store.unpublished` returns the manifest to store. Once it is
+  durable, `Store.mark_published` says so. A record that would end the next cycle before that fails
+  with `RootWaiting` and changes nothing, so the engine never waits.
+
+*Considered instead:* an engine that hands finished tables over with the root, and does no I/O at
+all. We built that first. But a cycle can rewrite gigabytes, and all of it stayed in memory until
+the root was published.
+
+*Also considered:* a service to call when a root is ready. It would save the caller a step, but
+publishing is where durability is decided, and it is easier to check when it stays in one place.
 
 ### One cycle
 
@@ -130,8 +139,8 @@ cycle n+1    first half:   flush table n → L1,   L2 → L3,   L4 → L5
    - the cycle has `cycle_records_max` records;
    - the record is a checkpoint record.
 4. **Define.** The memtable freezes. Its table and the cycle's compaction outputs define a new root.
-5. **Publish.** In the background: write the flush table, sync every new file, then publish the
-   manifest.
+5. **Publish.** The tables were written and synced when they were built. Sync their names, then
+   write the manifest.
 
 The next cycle starts at once. If it reaches its end before this root is published, that record has
 to wait. The cycle still ends at the same record. At most one root is ever waiting, which bounds
@@ -229,7 +238,7 @@ and a footer.
   begin there.
 - **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
   file. Bounds then depend on the records alone, and not on how well keys compress.
-- **There is one way to write a run of entries.** `Table.decode` rebuilds what it read and compares.
+- **There is one way to write a run of entries,** so equal contents have equal names.
 
 *Considered instead:* naming a table by the hash of its bytes, and checking a block with BLAKE3's
 own tree. The name would not depend on the layout. But BLAKE3's tree has leaves of 1 KiB at fixed
@@ -247,7 +256,8 @@ Opening a store:
 
 1. Read the newest visible manifest and verify its hash.
 2. Compare its LSN with the caller's log. Refuse to open if the log was trimmed past it.
-3. Check that every table it names exists.
+3. Read the index of every table it names, which shows that the table is there and not cut short.
+   Blocks are checked when they are read.
 4. Publish the root again. A manifest can be visible after a failed sync and still not be on disk.
 5. Delete every table file it does not name. A leftover may be torn even though its name is right,
    so it is never trusted.
@@ -332,13 +342,13 @@ that the caller's log has held, and which adds `publish`, `lsn_durable` and `clo
 
 ```blood
 pub fn Store.create<O>(config: Config, options: LocalOptions, move operators: O) -> Store<O>
-pub fn Store.open<O>(image: RootImage, options: LocalOptions, move operators: O) -> Store<O>
+pub fn Store.open<O>(move manifest: Manifest, options: LocalOptions, move operators: O) -> Store<O>
 
 pub fn Store.apply<O>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError }
 pub fn Store.compact_ahead<O>(mut s: Store<O>, bytes: u64)
 pub fn Store.root_defined<O>(s: Store<O>) -> Root
 pub fn Store.root_published<O>(s: Store<O>) -> Root
-pub fn Store.unpublished<O>(s: Store<O>) -> Option<Publication>
+pub fn Store.unpublished<O>(s: Store<O>) -> Option<Manifest>
 pub fn Store.mark_published<O>(mut s: Store<O>, root: Root)
 
 pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot
@@ -346,6 +356,10 @@ pub fn Store.get_at<O>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<
 pub fn Store.scan_at<O>(s: Store<O>, snapshot: Snapshot, from: Vec<u8>, to: Vec<u8>) -> ...
 pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
 ```
+
+Every call that compacts or reads also `needs { TableFiles }`, and can fail with `IoError` or
+`Corrupt`. A read that failed can be tried again. After a failure in `apply` or `compact_ahead` the
+store takes no more records, and `xf.disk` turns it into `Stopped`.
 
 - **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
 - **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
@@ -358,8 +372,9 @@ pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
     lost its place. Replay starts exactly after `lsn_durable`.
   - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
     it and applies the record again, so its callers never see this.
-  - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full or a sync failed. The
-    record is still valid. The caller must reopen the store and replay, and never skip the record.
+  - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full, a
+    sync failed or a table is damaged. The record is still valid. The caller must reopen the store
+    and replay, and never skip the record.
 
 **Not built yet:** changing the configuration or the operator version through a log record, and the
 set of operator versions that replay across a change needs. Until then a store keeps the

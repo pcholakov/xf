@@ -19,34 +19,38 @@ priv fn random_config(mut r: Random) -> Config {
 }
 
 test "reads, roots and work bounds hold for random configurations" (seed: u64) {
-    let r = Random { state: seed }
-    for keys in KEYS_ALL {
-        let c = random_config(mut r)
-        c.validate()?
-        let log = log_of(r.next(), keys, 1500)
-        let s = Store.create(c, local(), Tail {})?
-        let options = LocalOptions { snapshot_cycles_max: r.below(20) }
-        let other = Store.create(c, options, Tail {})?
-        let last = s.root_defined()
-        for record in log {
-            apply(mut s, record.0, record.1)?
-            if r.below(3) == 0 { other.compact_ahead(r.below(5000)) }
-            if r.below(400) == 0 { other = Store.open(other.image(), options, Tail {})? }
-            for replayed in log {
-                if other.applied() < replayed.0 && replayed.0 <= record.0 {
-                    apply(mut other, replayed.0, replayed.1)?
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        for keys in KEYS_ALL {
+            let c = random_config(mut r)
+            c.validate()?
+            let log = log_of(r.next(), keys, 1500)
+            let s = Store.create(c, local(), Tail {})?
+            let options = LocalOptions { snapshot_cycles_max: r.below(20) }
+            let other = Store.create(c, options, Tail {})?
+            let last = s.root_defined()
+            for record in log {
+                apply(mut s, record.0, record.1)?
+                if r.below(3) == 0 { other.compact_ahead(r.below(5000))? }
+                if r.below(400) == 0 {
+                    other = Store.open(other.manifest_published(), options, Tail {})?
+                }
+                for replayed in log {
+                    if other.applied() < replayed.0 && replayed.0 <= record.0 {
+                        apply(mut other, replayed.0, replayed.1)?
+                    }
+                }
+                assert s.root_defined() == other.root_defined()
+                if s.root_defined() == last { continue }
+                last = s.root_defined()
+                assert s.work().cycle_last <= c.cycle_work_max()
+                for level in 1..c.levels {
+                    let held = tables_bytes(s.tables_visible().level(level))
+                    assert held <= c.level_bytes_max(level) + c.shed_bytes_max()
                 }
             }
-            assert s.root_defined() == other.root_defined()
-            if s.root_defined() == last { continue }
-            last = s.root_defined()
-            assert s.work().cycle_last <= c.cycle_work_max()
-            for level in 1..c.levels {
-                let held = tables_bytes(s.tables_visible().level(level))
-                assert held <= c.level_bytes_max(level) + c.shed_bytes_max()
-            }
+            assert_same_reads(mut s, reference_of(log))
         }
-        assert_same_reads(mut s, reference_of(log))
     }
 }
 
@@ -109,20 +113,22 @@ test "ratios compare exactly where their products pass 2^64" {
 }
 
 test "records may be larger than the target size of a table" (seed: u64) {
-    let r = Random { state: seed }
-    let c = tiny()
-    c.record_bytes_max = 512
-    c.table_bytes_target = 128
-    c.level_growth = 8
-    for size_min in [1u64, 200, 480] {
-        let s = Store.create(c, local(), Tail {})?
-        for i in 0..2000 {
-            let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
-            value[0] = 1
-            let writes: Vec<Write> = [.Put { key: key_of(r.below(KEY_SPACE)), value }]
-            // Every half checks that no table is larger than `table_bytes_max`.
-            apply(mut s, Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
-            assert s.work().cycle_last <= c.cycle_work_max()
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        let c = tiny()
+        c.record_bytes_max = 512
+        c.table_bytes_target = 128
+        c.level_growth = 8
+        for size_min in [1u64, 200, 480] {
+            let s = Store.create(c, local(), Tail {})?
+            for i in 0..2000 {
+                let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
+                value[0] = 1
+                let writes: Vec<Write> = [.Put { key: key_of(r.below(KEY_SPACE)), value }]
+                // Every half checks that no table is larger than `table_bytes_max`.
+                apply(mut s, Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
+                assert s.work().cycle_last <= c.cycle_work_max()
+            }
         }
     }
 }

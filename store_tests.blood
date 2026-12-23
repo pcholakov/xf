@@ -39,21 +39,24 @@ pub fn reference_of(log: Vec<(Lsn, Batch)>) -> Reference<Tail> {
 
 /// Checks point reads and a full scan against the reference.
 pub fn assert_same_reads<O: Operators>(mut s: Store<O>, m: Reference<O>)
-    needs { std.test.Asserts }
+    needs { TableFiles, std.test.Asserts }
 {
     for n in 0..KEY_SPACE {
         let key = key_of(n)
-        assert s.get(key) == m.values.get_cloned(key)
+        let value = s.get(key) catch { _ => { assert false; return } }
+        assert value == m.values.get_cloned(key)
     }
     let snapshot = s.snapshot()
     let rows = s.scan_at(snapshot, key_of(0), key_of(KEY_SPACE)) catch {
-        SnapshotTooOld {} => { assert false; return }
+        _ => { assert false; return }
     }
     assert rows == m.values.entries_cloned()
     s.release(snapshot)
 }
 
-priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64) needs { std.test.Asserts } {
+priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64)
+    needs { TableFiles, std.test.Asserts }
+{
     for keys in KEYS_ALL {
         let s = Store.create(tiny(), local(), ops.clone()) catch { _ => { assert false; return } }
         let m = Reference { ops: ops.clone(), values: std.BTreeMap.new() }
@@ -68,14 +71,18 @@ priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64) needs { std.test
 }
 
 test "reads match a sorted map, with an order-sensitive operator" (seed: u64) {
-    check_reads(Tail {}, seed)
+    provide { MemoryTables } {
+        check_reads(Tail {}, seed)
+    }
 }
 
-test "reads match a sorted map, with a counter" (seed: u64) { check_reads(Counter {}, seed) }
+test "reads match a sorted map, with a counter" (seed: u64) {
+    provide { MemoryTables } { check_reads(Counter {}, seed) }
+}
 
 /// The roots a store defines, one for each cycle.
 priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<Root>
-    needs { std.test.Asserts }
+    needs { TableFiles, std.test.Asserts }
 {
     let roots: Vec<Root> = []
     let last = s.root_defined()
@@ -92,7 +99,7 @@ priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<R
 /// Runs the log on a store that crashes, compacts early and serves readers, all at random.
 /// Returns the root at each LSN where one was defined, and how many times it crashed.
 priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
-    needs { std.test.Asserts }
+    needs { TableFiles, std.test.Asserts }
 {
     let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return ([], 0) } }
     let by_lsn: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
@@ -111,7 +118,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
         }
         let event = r.below(100)
         if event < 20 {
-            s.compact_ahead(r.below(3000))
+            s.compact_ahead(r.below(3000)) catch { _ => assert false }
         } else if event < 25 {
             publish(mut s)
         } else if event < 30 {
@@ -121,107 +128,110 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
         } else if event == 33 && crashes < 25 {
             crashes += 1
             held.clear()
-            let image = s.image()
-            s = Store.open(image, local(), Tail {}) catch { _ => { assert false; return ([], 0) } }
+            let root = s.root_published()
+            s = Store.open(s.manifest_published(), local(), Tail {}) catch {
+                _ => { assert false; return ([], 0) }
+            }
             last = s.root_defined()
-            assert last == image.root
+            assert last == root
             at = 0
-            while at < log.len() && log[at].0 <= image.root.lsn { at += 1 }
+            while at < log.len() && log[at].0 <= root.lsn { at += 1 }
         }
     }
     ([pair.1 for pair in by_lsn.entries_cloned()], crashes)
 }
 
 test "crashes, early work and readers never change a root" (seed: u64) {
-    for keys in KEYS_ALL {
-        let log = log_of(seed, keys, 1500)
-        let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
-        let undisturbed = roots_of(mut s, log)
-        let r = Random { state: seed + 1000 }
-        let (disturbed, crashes) = disturbed_roots(mut r, log)
-        assert undisturbed.len() > 20
-        assert crashes > 0
-        assert disturbed == undisturbed
+    provide { MemoryTables } {
+        for keys in KEYS_ALL {
+            let log = log_of(seed, keys, 1500)
+            let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
+            let undisturbed = roots_of(mut s, log)
+            let r = Random { state: seed + 1000 }
+            let (disturbed, crashes) = disturbed_roots(mut r, log)
+            assert undisturbed.len() > 20
+            assert crashes > 0
+            assert disturbed == undisturbed
+        }
     }
 }
 
 test "a snapshot keeps its contents" (seed: u64) {
-    let r = Random { state: seed }
-    let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
-    let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
-    let held: Vec<(Snapshot, Vec<(Vec<u8>, Vec<u8>)>)> = []
-    for record in log_of(seed, .Uniform, 1500) {
-        apply(mut s, record.0, record.1) catch { _ => assert false }
-        m.apply(record.1)
-        if r.below(60) == 0 { held.push((s.snapshot(), m.values.entries_cloned())) }
-    }
-    assert held.len() > 5
-    for pair in held {
-        let rows = s.scan_at(pair.0, key_of(0), key_of(KEY_SPACE))?
-        assert rows == pair.1
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
+        let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
+        let held: Vec<(Snapshot, Vec<(Vec<u8>, Vec<u8>)>)> = []
+        for record in log_of(seed, .Uniform, 1500) {
+            apply(mut s, record.0, record.1) catch { _ => assert false }
+            m.apply(record.1)
+            if r.below(60) == 0 { held.push((s.snapshot(), m.values.entries_cloned())) }
+        }
+        assert held.len() > 5
+        for pair in held {
+            let rows = s.scan_at(pair.0, key_of(0), key_of(KEY_SPACE))?
+            assert rows == pair.1
+        }
     }
 }
 
 test "a snapshot is refused once it is too old, and only then" {
-    let s = Store.create(tiny(), LocalOptions { snapshot_cycles_max: 2 }, Tail {})?
-    let snapshot = s.snapshot()
-    let checkpoint = Batch { writes: [], is_checkpoint: true }
-    for i in 0..4 {
-        let refused = try { let _ = s.get_at(snapshot, key_of(1))?; false } catch {
-            SnapshotTooOld {} => true
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), LocalOptions { snapshot_cycles_max: 2 }, Tail {})?
+        let snapshot = s.snapshot()
+        let checkpoint = Batch { writes: [], is_checkpoint: true }
+        for i in 0..4 {
+            let refused = try { let _ = s.get_at(snapshot, key_of(1))?; false } catch {
+                SnapshotTooOld {} => true
+                e => fail e
+            }
+            assert refused == (i > 2)
+            apply(mut s, Lsn { raw: i + 1 }, checkpoint)?
         }
-        assert refused == (i > 2)
-        apply(mut s, Lsn { raw: i + 1 }, checkpoint)?
     }
 }
 
 test "a record that ends a cycle waits until the last root is published" {
-    let s = Store.create(tiny(), local(), Tail {})?
-    let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
-    s.apply(Lsn { raw: 1 }, write)?
-    let root = s.root_defined()
-    let .Some(waiting) = s.unpublished() else { assert false; return }
-    assert waiting.manifest.lsn == root.lsn
-    assert waiting.tables.len() == 1
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
+        s.apply(Lsn { raw: 1 }, write)?
+        let root = s.root_defined()
+        let .Some(waiting) = s.unpublished() else { assert false; return }
+        assert waiting.lsn == root.lsn
 
-    let next = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: true }
-    let is_waiting = try { s.apply(Lsn { raw: 2 }, next)?; false } catch {
-        ApplyError.RootWaiting => true
-        ApplyError.OutOfOrder => false
-        ApplyError.RecordTooLarge => false
+        let next = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: true }
+        let is_waiting = try { s.apply(Lsn { raw: 2 }, next)?; false } catch {
+            ApplyError.RootWaiting => true
+            ApplyError.OutOfOrder => false
+            ApplyError.RecordTooLarge => false
+            e => fail e
+        }
+        assert is_waiting
+        assert s.applied() == Lsn { raw: 1 }
+        assert s.root_defined() == root
+        assert s.get(key_of(1))? == .Some([1])
+
+        s.mark_published(root)
+        assert s.unpublished() is .None
+        s.apply(Lsn { raw: 2 }, next)?
+        assert s.get(key_of(1))? is .None
     }
-    assert is_waiting
-    assert s.applied() == Lsn { raw: 1 }
-    assert s.root_defined() == root
-    assert s.get(key_of(1)) == .Some([1])
-
-    s.mark_published(root)
-    assert s.unpublished() is .None
-    s.apply(Lsn { raw: 2 }, next)?
-    assert s.get(key_of(1)) is .None
 }
 
-test "a publication and the root before it hold every table a root names" (seed: u64) {
-    let s = Store.create(tiny(), local(), Tail {})?
-    let stored: Map<ContentId, Vec<u8>> = Map.new()
-    let publications: u64 = 0
-    for record in log_of(seed, .Hot, 3000) {
-        apply(mut s, record.0, record.1)?
-        let .Some(p) = s.unpublished() else { continue }
-        for table in p.tables {
-            assert !stored.contains(table.info.id)
-            stored.insert(table.info.id, table.bytes.clone())
+test "a root that waits to be published can be opened already" (seed: u64) {
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        let publications: u64 = 0
+        for record in log_of(seed, .Hot, 3000) {
+            apply(mut s, record.0, record.1)?
+            let .Some(manifest) = s.unpublished() else { continue }
+            // So the files of its tables are all written.
+            let opened = Store.open(manifest, local(), Tail {})?
+            assert opened.root_defined() == s.root_defined()
+            publish(mut s)
+            publications += 1
         }
-        publish(mut s)
-        publications += 1
-        // What the root does not name is gone. A later one that needs it again has to say so.
-        for id in stored.keys_view().to_vec() {
-            if !s.image().tables.contains(id) { let _ = stored.remove(id) }
-        }
-        let manifest = p.manifest.encode()
-        let image = RootImage { root: s.root_published(), manifest, tables: stored.clone() }
-        let opened = Store.open(image, local(), Tail {})?
-        assert opened.root_defined() == s.root_defined()
+        assert publications > 20
     }
-    assert publications > 20
 }

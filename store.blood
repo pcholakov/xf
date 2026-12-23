@@ -1,7 +1,12 @@
 /// The store: applies log records, compacts on a schedule set by the log, and defines roots.
 ///
-/// It does no input or output. A layer outside it makes roots durable: it takes what `unpublished`
-/// returns, stores it, then calls `mark_published`.
+/// It keeps tables through `TableFiles`, and does no other input or output. A layer outside it
+/// makes roots durable: it stores the manifest that `unpublished` returns, then calls
+/// `mark_published`.
+///
+/// Any call may fail with an `IoError`, or with `Corrupt` if a table's file is damaged or missing.
+/// A failed read can be tried again. After such a failure in `apply` or `compact_ahead`, the store
+/// can still be read, but takes no more records: open it again at the published root and replay.
 namespace xf
 
 /// One change to a key.
@@ -31,12 +36,9 @@ pub enum ApplyError {
     RootWaiting,
 }
 
+/// The root was written with other operators.
 @derive(Copy)
-pub enum OpenError {
-    Corrupt,
-    /// The root was written with other operators.
-    WrongOperators,
-}
+pub struct WrongOperators {}
 
 /// The snapshot outlived `LocalOptions.snapshot_cycles_max`.
 @derive(Copy)
@@ -55,20 +57,6 @@ pub struct Snapshot {
 /// A root's name, and the last record it covers.
 @derive(Eq, Copy)
 pub struct Root { pub id: ContentId, pub lsn: Lsn }
-
-/// A root as bytes: what survives a crash, or is sent to another machine.
-pub struct RootImage {
-    pub root: Root,
-    pub manifest: Vec<u8>,
-    pub tables: Map<ContentId, Vec<u8>>,
-}
-
-/// A defined root that is not durable yet, and what storing it takes.
-pub struct Publication {
-    pub manifest: Manifest,
-    /// The tables that the published root does not have. The others are stored already.
-    pub tables: Vec<Table>,
-}
 
 /// Input bytes compaction has read. The bounds on these are what rule out write stalls.
 @derive(Copy)
@@ -111,6 +99,8 @@ pub struct Store<O> {
     priv retired: Map<u64, Memtable>,
     priv work: Work,
     priv traffic: Traffic,
+    /// Set while compaction runs, so it stays set if that fails.
+    priv is_compacting: bool,
 }
 
 priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
@@ -123,10 +113,12 @@ priv fn Store.start<O: Operators>(
     move operators: O,
     move manifest: Manifest,
     move tables: Map<ContentId, Table>,
-) -> Store<O> {
+) -> Store<O>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     let config = manifest.config
     let root = DefinedRoot.new(manifest.clone())
-    let job = Job.new(.First, plan(config, .First, manifest.tables, tables))
+    let job = Job.new(.First, plan(config, .First, manifest.tables, tables)?)
     Store {
         operators,
         config,
@@ -145,6 +137,7 @@ priv fn Store.start<O: Operators>(
         retired: Map.new(),
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0 },
         traffic: Traffic { received: 0, written: 0 },
+        is_compacting: false,
     }
 }
 
@@ -154,7 +147,7 @@ pub fn Store.create<O: Operators>(
     options: LocalOptions,
     move operators: O,
 ) -> Store<O>
-    fails { ConfigError }
+    needs { TableFiles } fails { ConfigError, std.sys.IoError, Corrupt }
 {
     config.validate()?
     let manifest = Manifest {
@@ -164,45 +157,22 @@ pub fn Store.create<O: Operators>(
         cycle: 0,
         tables: TableSet.new(config.levels),
     }
-    Store.start(options, operators, manifest, Map.new())
+    Store.start(options, operators, manifest, Map.new())?
 }
 
-/// The store as of `image`'s root. Verifies every byte. The caller replays the records after its
-/// LSN.
+/// The store as of a root that was published before. Checks the index of every table, but a block
+/// only when it is read. The caller replays the records after the manifest's LSN.
 pub fn Store.open<O: Operators>(
-    image: RootImage,
-    options: LocalOptions,
-    move operators: O,
-) -> Store<O>
-    fails { OpenError }
-{
-    let manifest = Manifest.decode(image.manifest, image.root.id) catch {
-        _ => fail OpenError.Corrupt
-    }
-    let tables: Map<ContentId, Table> = Map.new()
-    for info in manifest.tables.all() {
-        let .Some(bytes) = image.tables.get_view(info.id) else { fail OpenError.Corrupt }
-        let table = Table.decode(bytes.view_of(), info, manifest.config.block_bytes_target) catch {
-            _ => fail OpenError.Corrupt
-        }
-        tables.insert(info.id, table)
-    }
-    Store.from_root(manifest, tables, options, operators)?
-}
-
-/// The store as of a root whose parts were verified already. `tables` holds every table that the
-/// manifest names.
-pub fn Store.from_root<O: Operators>(
     move manifest: Manifest,
-    move tables: Map<ContentId, Table>,
     options: LocalOptions,
     move operators: O,
 ) -> Store<O>
-    fails { OpenError }
+    needs { TableFiles } fails { WrongOperators, std.sys.IoError, Corrupt }
 {
-    if manifest.operators_id != Operators.id(operators) { fail OpenError.WrongOperators }
-    for id in named(manifest.tables) { assert tables.contains(id) }
-    Store.start(options, operators, manifest, tables)
+    if manifest.operators_id != Operators.id(operators) { fail WrongOperators {} }
+    let tables: Map<ContentId, Table> = Map.new()
+    for info in manifest.tables.all() { tables.insert(info.id, Table.open(info)?) }
+    Store.start(options, operators, manifest, tables)?
 }
 
 /// The names of every table in a set.
@@ -230,8 +200,11 @@ priv fn Store.progress_after<O>(s: Store<O>, bytes: u64) -> u64 {
 /// Applies the record at `lsn`, then does its share of compaction.
 ///
 /// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root,
-/// which waits to be published. After any failure the store is as it was before the call.
-pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError } {
+/// which waits to be published. After an `ApplyError` the store is as it was before the call.
+pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
+    needs { TableFiles } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    assert !s.is_compacting
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
     let entries: Vec<Entry> = []
     let bytes: u64 = 0
@@ -252,27 +225,36 @@ pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails 
     s.cycle_records += 1
     s.work.record = 0
 
-    if s.job.half is .First && (is_ending || progress >= PROGRESS_HALF) { s.finish_half() }
+    s.is_compacting = true
+    if s.job.half is .First && (is_ending || progress >= PROGRESS_HALF) { s.finish_half()? }
     if is_ending {
-        s.finish_half()
-        s.end_cycle()
+        s.finish_half()?
+        s.end_cycle()?
     } else {
         let into_half = if s.job.half is .First { progress } else { progress - PROGRESS_HALF }
         // Rounds up, so that work never falls behind the records.
         let wanted = (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
-        s.advance(wanted)
+        s.advance(wanted)?
     }
+    s.is_compacting = false
 }
 
 /// Does up to about `bytes` of the current half's work early, for example while the store is idle.
 /// It never changes a root.
-pub fn Store.compact_ahead<O: Operators>(mut s: Store<O>, bytes: u64) {
-    s.advance(std.num.min(s.job.work_done + bytes, s.job.work))
+pub fn Store.compact_ahead<O: Operators>(mut s: Store<O>, bytes: u64)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    assert !s.is_compacting
+    s.is_compacting = true
+    s.advance(std.num.min(s.job.work_done + bytes, s.job.work))?
+    s.is_compacting = false
 }
 
-priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64) {
+priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     let before = s.job.work_done
-    s.job.advance(s.config, s.operators, s.tables, work_wanted)
+    s.job.advance(s.config, s.operators, s.tables, work_wanted)?
     let done = s.job.work_done - before
     s.work.record += done
     s.work.cycle += done
@@ -280,23 +262,29 @@ priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64) {
 }
 
 /// Completes the current half, makes its output visible and plans the next one.
-priv fn Store.finish_half<O: Operators>(mut s: Store<O>) {
-    s.advance(s.job.work)
+priv fn Store.finish_half<O: Operators>(mut s: Store<O>)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    s.advance(s.job.work)?
     let next: Half = if s.job.half is .First { .Second } else { .First }
     let job = std.mem.replace(mut s.job, Job.new(next, []))
-    s.traffic.written += job.output_bytes()
+    s.traffic.written += tables_bytes(job.outputs())
     job.install(mut s.visible, mut s.tables)
     assert s.visible.is_valid(s.config)
     if next is .Second {
-        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.tables))
+        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.tables)?)
     }
 }
 
 /// Turns the memtable into tables, defines the root and starts the next cycle.
-priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
+priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     assert s.published.root == s.defined.root
     assert s.visible.flush.len() == 0
-    for table in cut_tables(s.memtable.entries(s.operators, s.applied), s.config) {
+    // Every table is written before the store changes, so that a failure leaves it readable.
+    let entries = s.memtable.entries(s.operators, s.applied)
+    for table in write_tables(entries, s.config, s.tables)? {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
         s.tables.insert(table.info.id, table.clone())
@@ -317,7 +305,7 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
     s.drop_unused()
-    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.tables))
+    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.tables)?)
     assert s.job.work <= s.config.cycle_work_max()
 }
 
@@ -344,35 +332,30 @@ priv fn Store.is_cycle_pinned<O>(s: Store<O>, cycle: u64) -> bool {
     false
 }
 
-/// The defined root, if it still waits to be published.
-pub fn Store.unpublished<O>(s: Store<O>) -> Option<Publication> {
+/// The defined root's manifest, if it still waits to be published. The files of all its tables are
+/// written.
+pub fn Store.unpublished<O>(s: Store<O>) -> Option<Manifest> {
     if s.published.root == s.defined.root { return .None }
-    let stored: Set<ContentId> = Set.new()
-    for id in named(s.published.manifest.tables) { stored.insert(id) }
-    let tables: Vec<Table> = []
-    for id in named(s.defined.manifest.tables) {
-        // Also skips a second mention, in case the flush equals a table of some level.
-        if !stored.insert(id) { continue }
-        let .Some(table) = s.tables.get_cloned(id) else {
-            assert false
-            continue
-        }
-        tables.push(table)
-    }
-    .Some(Publication { manifest: s.defined.manifest.clone(), tables })
+    .Some(s.defined.manifest.clone())
 }
 
 /// Records that the defined root, which must be `root`, now survives a crash. Then drops what only
-/// the root before it needed, so `holds` may change.
+/// the root before it needed, so `held` may change.
 pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
     assert root == s.defined.root
     s.published = s.defined.clone()
     s.drop_unused()
 }
 
-/// Whether a root, the cycle in progress or a snapshot still needs the table. If not, its file may
+/// Every table that a root, the cycle in progress or a snapshot needs. The files of all others may
 /// be deleted.
-pub fn Store.holds<O>(s: Store<O>, id: ContentId) -> bool { s.tables.contains(id) }
+pub fn Store.held<O>(s: Store<O>) -> Set<ContentId> {
+    let out: Set<ContentId> = Set.new()
+    for id in s.tables.keys_view() { out.insert(id) }
+    // The job skips writing an output that was held already, so such a file must stay too.
+    for info in s.job.outputs() { out.insert(info.id) }
+    out
+}
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }
@@ -383,18 +366,9 @@ pub fn Store.manifest_defined<O>(s: Store<O>) -> Manifest { s.defined.manifest.c
 /// The newest root that survives a crash. The caller keeps every record after its LSN.
 pub fn Store.root_published<O>(s: Store<O>) -> Root { s.published.root }
 
-/// The published root's bytes.
-pub fn Store.image<O>(s: Store<O>) -> RootImage {
-    let tables: Map<ContentId, Vec<u8>> = Map.new()
-    for id in named(s.published.manifest.tables) {
-        let .Some(table) = s.tables.get_view(id) else {
-            assert false
-            continue
-        }
-        tables.insert(id, table.bytes.clone())
-    }
-    RootImage { root: s.published.root, manifest: s.published.manifest.encode(), tables }
-}
+/// The manifest of the published root. With the files of its tables, it is all that another machine
+/// needs to open the same store.
+pub fn Store.manifest_published<O>(s: Store<O>) -> Manifest { s.published.manifest.clone() }
 
 pub fn Store.applied<O>(s: Store<O>) -> Lsn { s.applied }
 
@@ -404,9 +378,6 @@ pub fn Store.traffic<O>(s: Store<O>) -> Traffic { s.traffic }
 
 /// The tables reads use now.
 pub fn Store.tables_visible<O>(s: Store<O>) -> TableSet { s.visible.clone() }
-
-/// How many tables the store holds, for readers and roots included.
-pub fn Store.tables_held<O>(s: Store<O>) -> u64 { s.tables.len() }
 
 /// Pins the store's state after the last applied record.
 pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot {
@@ -421,16 +392,18 @@ pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot) {
 }
 
 /// The value of `key` now.
-pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>> {
-    s.read(.Some(s.memtable), s.visible, s.applied, key)
+pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    s.read(.Some(s.memtable), s.visible, s.applied, key)?
 }
 
 /// The value of `key` when the snapshot was taken.
 pub fn Store.get_at<O: Operators>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
-    fails { SnapshotTooOld }
+    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     s.check_pinned(snapshot)?
-    s.read(s.memtable_of(snapshot), snapshot.tables, snapshot.lsn, key)
+    s.read(s.memtable_of(snapshot), snapshot.tables, snapshot.lsn, key)?
 }
 
 /// The keys and values in `from..to` when the snapshot was taken, in key order.
@@ -440,7 +413,7 @@ pub fn Store.scan_at<O: Operators>(
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Vec<(Vec<u8>, Vec<u8>)>
-    fails { SnapshotTooOld }
+    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     s.check_pinned(snapshot)?
     let memtable = s.memtable_of(snapshot)
@@ -448,23 +421,19 @@ pub fn Store.scan_at<O: Operators>(
     let runs: Vec<Vec<TableInfo>> = snapshot.tables.levels.clone()
     runs.push(snapshot.tables.flush.clone())
     for run in runs {
-        for info in run {
-            if info.key_last < from || to <= info.key_first { continue }
-            let .Some(table) = s.tables.get_view(info.id) else {
-                assert false
-                continue
-            }
-            for i in table.seek(from)..table.entries.len() {
-                if to <= table.entries[i].key { break }
-                keys.push(table.entries[i].key.clone())
-            }
+        let r = RunReader.new(run)
+        r.seek(s.tables, from)?
+        while r.peek(s.tables)? is .Some(entry) {
+            if to <= entry.key { break }
+            keys.push(entry.key.clone())
+            r.skip()
         }
     }
     keys.sort()
     keys.dedup()
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     for key in move keys {
-        if s.read(memtable, snapshot.tables, snapshot.lsn, key) is .Some(value) {
+        if s.read(memtable, snapshot.tables, snapshot.lsn, key)? is .Some(value) {
             out.push((key, value))
         }
     }
@@ -488,7 +457,9 @@ priv fn Store.read<O: Operators>(
     set: TableSet,
     lsn: Lsn,
     key: Vec<u8>,
-) -> Option<Vec<u8>> {
+) -> Option<Vec<u8>>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     let found: Option<Entry> = if memtable is .Some(m) {
         m.find(s.operators, key, lsn)
     } else {
@@ -497,7 +468,7 @@ priv fn Store.read<O: Operators>(
     for depth in 0..set.levels.len() + 1 {
         if found is .Some(entry) && !(entry.kind is .Operand) { break }
         let run: [TableInfo] = if depth == 0 { set.flush } else { set.levels[depth - 1] }
-        let .Some(older) = s.find_in(run, key) else { continue }
+        let .Some(older) = s.find_in(run, key)? else { continue }
         found = match move found {
             .Some(newer) => .Some(entry_combine(s.operators, older, move newer))
             .None => .Some(older)
@@ -508,7 +479,9 @@ priv fn Store.read<O: Operators>(
     .Some(resolved.body)
 }
 
-priv fn Store.find_in<O>(s: Store<O>, run: [TableInfo], key: Vec<u8>) -> Option<Entry> {
+priv fn Store.find_in<O>(s: Store<O>, run: [TableInfo], key: Vec<u8>) -> Option<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     for info in run {
         if key < info.key_first { break }
         if key <= info.key_last {
@@ -516,7 +489,7 @@ priv fn Store.find_in<O>(s: Store<O>, run: [TableInfo], key: Vec<u8>) -> Option<
                 assert false
                 return .None
             }
-            return table.find(key)
+            return table.find(key)?
         }
     }
     .None

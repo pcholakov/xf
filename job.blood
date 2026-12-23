@@ -1,13 +1,10 @@
 /// Runs a planned half in slices. How the work is sliced never changes the output.
 namespace xf
 
-/// A position in a sorted run of tables.
-@derive(Copy)
-priv struct Cursor { priv table: u64, priv entry: u64 }
-
 /// Cuts a sorted stream of entries into tables.
 ///
 /// A table is cut only while enough is held back that the last table cannot be a small remainder.
+/// Each table goes to its file at once, so memory holds no more than what waits to be cut.
 priv struct Cutter {
     priv pending: Vec<Entry>,
     priv pending_bytes: u64,
@@ -16,18 +13,27 @@ priv struct Cutter {
 
 priv fn Cutter.new() -> Cutter { Cutter { pending: [], pending_bytes: 0, tables: [] } }
 
-priv fn Cutter.push(mut cutter: Cutter, move entry: Entry, c: Config) {
+priv fn Cutter.push(
+    mut cutter: Cutter,
+    move entry: Entry,
+    c: Config,
+    held: Map<ContentId, Table>,
+)
+    needs { TableFiles } fails { std.sys.IoError }
+{
     let target = c.table_bytes_target
     // Only operators that break their laws make an entry larger than a record.
     assert entry.bytes_len() <= c.record_bytes_max
     cutter.pending_bytes += entry.bytes_len()
     cutter.pending.push(entry)
     // Repeats only after an entry larger than `target`. Each cut takes at least `target` bytes.
-    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c) }
+    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c, held)? }
 }
 
 /// Builds a table from the first entries that together reach `target` bytes.
-priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config) {
+priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config, held: Map<ContentId, Table>)
+    needs { TableFiles } fails { std.sys.IoError }
+{
     let head: Vec<Entry> = []
     let tail: Vec<Entry> = []
     let head_bytes: u64 = 0
@@ -41,20 +47,31 @@ priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config) {
     }
     cutter.pending = tail
     cutter.pending_bytes -= head_bytes
-    cutter.tables.push(Table.build(head, c.block_bytes_target))
+    cutter.tables.push(write_table(head, c, held)?)
+}
+
+/// Builds a table and writes its file, unless the store holds the same table already.
+priv fn write_table(entries: [Entry], c: Config, held: Map<ContentId, Table>) -> Table
+    needs { TableFiles } fails { std.sys.IoError }
+{
+    let BuiltTable { table, bytes } = Table.build(entries, c.block_bytes_target)
+    if !held.contains(table.info.id) { TableFiles.write(table.info.id, bytes)? }
+    table
 }
 
 /// Builds the tables for what is left, as two halves if it is too much for one.
-priv fn Cutter.finish(mut cutter: Cutter, c: Config) {
+priv fn Cutter.finish(mut cutter: Cutter, c: Config, held: Map<ContentId, Table>)
+    needs { TableFiles } fails { std.sys.IoError }
+{
     let target = c.table_bytes_target
     if cutter.pending_bytes > target + target / 2 {
         // Rounds up, so the first half is not smaller.
-        cutter.cut((cutter.pending_bytes + 1) / 2, c)
+        cutter.cut((cutter.pending_bytes + 1) / 2, c, held)?
     }
     if cutter.pending.len() > 0 {
         cutter.pending_bytes = 0
         let rest = std.mem.take(mut cutter.pending)
-        cutter.tables.push(Table.build(rest, c.block_bytes_target))
+        cutter.tables.push(write_table(rest, c, held)?)
     }
 }
 
@@ -67,8 +84,8 @@ pub struct Job {
     pub work_done: u64,
     priv part: u64,
     priv is_started: bool,
-    priv source: Cursor,
-    priv target: Cursor,
+    priv source: RunReader,
+    priv target: RunReader,
     priv cutter: Cutter,
     /// Finished tables of each finished part.
     priv outputs: Vec<Vec<Table>>,
@@ -83,8 +100,8 @@ pub fn Job.new(half: Half, move parts: Vec<Part>) -> Job {
         work_done: 0,
         part: 0,
         is_started: false,
-        source: Cursor { table: 0, entry: 0 },
-        target: Cursor { table: 0, entry: 0 },
+        source: RunReader.new([]),
+        target: RunReader.new([]),
         cutter: Cutter.new(),
         outputs: [],
     }
@@ -92,57 +109,31 @@ pub fn Job.new(half: Half, move parts: Vec<Part>) -> Job {
 
 pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
 
-/// The entry at a position, moving the position over the end of a table. `None` at the run's end.
-priv fn peek(run: [TableInfo], tables: Map<ContentId, Table>, mut at: Cursor) -> Option<Entry> {
-    while at.table < run.len() {
-        let .Some(table) = tables.get_view(run[at.table].id) else {
-            assert false
-            return .None
-        }
-        if at.entry < table.entries.len() { return .Some(table.entries[at.entry].clone()) }
-        at = Cursor { table: at.table + 1, entry: 0 }
-    }
-    .None
-}
-
-/// The position of the first entry after `key`.
-priv fn seek_after(run: [TableInfo], tables: Map<ContentId, Table>, key: Vec<u8>) -> Cursor {
-    for i in 0..run.len() {
-        if key < run[i].key_last {
-            let .Some(table) = tables.get_view(run[i].id) else {
-                assert false
-                break
-            }
-            let entry = table.seek(key)
-            let is_equal = entry < table.entries.len() && table.entries[entry].key == key
-            return Cursor { table: i, entry: if is_equal { entry + 1 } else { entry } }
-        }
-    }
-    Cursor { table: run.len(), entry: 0 }
-}
-
 /// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
-/// overshoot by the two entries it merges last.
+/// overshoot by the two entries it merges last. After a failure, the job is of no more use.
 pub fn Job.advance<O: Operators>(
     mut j: Job,
     c: Config,
     ops: O,
     tables: Map<ContentId, Table>,
     work_wanted: u64,
-) {
+)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     // Bounded: each pass reads an entry, starts a part or finishes one.
     while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
         if !j.is_started {
-            j.source = match j.parts[j.part].after {
-                .Some(key) => seek_after(j.parts[j.part].sources, tables, key)
-                .None => Cursor { table: 0, entry: 0 }
+            j.source = RunReader.new(j.parts[j.part].sources)
+            if j.parts[j.part].after is .Some(key) {
+                j.source.seek(tables, key)?
+                if j.source.peek(tables)? is .Some(entry) && entry.key == key { j.source.skip() }
             }
-            j.target = Cursor { table: 0, entry: 0 }
+            j.target = RunReader.new(j.parts[j.part].targets)
             j.is_started = true
         }
-        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, tables)
+        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, tables)?
         if is_finished {
-            j.cutter.finish(c)
+            j.cutter.finish(c, tables)?
             j.outputs.push(std.mem.take(mut j.cutter.tables))
             j.part += 1
             j.is_started = false
@@ -157,12 +148,14 @@ priv fn Job.merge_next<O: Operators>(
     c: Config,
     ops: O,
     tables: Map<ContentId, Table>,
-) -> bool {
-    let newer = peek(j.parts[j.part].sources, tables, mut j.source)
+) -> bool
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let newer = j.source.peek(tables)?
     if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && until < entry.key {
         newer = .None
     }
-    let older = peek(j.parts[j.part].targets, tables, mut j.target)
+    let older = j.target.peek(tables)?
     let order: std.Ordering = match (newer, older) {
         (.None, .None) => { return false }
         (.Some(_), .None) => .Less
@@ -171,11 +164,11 @@ priv fn Job.merge_next<O: Operators>(
     }
     if !(order is .Greater) {
         if newer is .Some(entry) { j.work_done += entry.bytes_len() }
-        j.source.entry += 1
+        j.source.skip()
     }
     if !(order is .Less) {
         if older is .Some(entry) { j.work_done += entry.bytes_len() }
-        j.target.entry += 1
+        j.target.skip()
     }
     let merged: Option<Entry> = match order {
         .Less => newer
@@ -190,14 +183,14 @@ priv fn Job.merge_next<O: Operators>(
         return false
     }
     if !j.parts[j.part].is_bottom {
-        j.cutter.push(entry, c)
+        j.cutter.push(entry, c, tables)?
     } else if entry_resolve(ops, move entry) is .Some(resolved) {
-        j.cutter.push(resolved, c)
+        j.cutter.push(resolved, c, tables)?
     }
     true
 }
 
-/// Makes a finished job's outputs visible, and stores its new tables.
+/// Makes a finished job's outputs visible, and adds its new tables to `tables`.
 pub fn Job.install(move j: Job, mut set: TableSet, mut tables: Map<ContentId, Table>) {
     assert j.is_done()
     let Job { half, parts, outputs, .. } = move j
@@ -229,17 +222,20 @@ priv fn remove_tables(mut level: Vec<TableInfo>, gone: Vec<TableInfo>) {
     }
 }
 
-/// Entry bytes the finished job wrote.
-pub fn Job.output_bytes(j: Job) -> u64 {
-    let total: u64 = 0
-    for output in j.outputs { for table in output { total += table.info.entry_bytes } }
-    total
+/// The tables the job has written so far. None is visible before `install`.
+pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
+    let out: Vec<TableInfo> = []
+    for tables in j.outputs { for table in tables { out.push(table.info.clone()) } }
+    for table in j.cutter.tables { out.push(table.info.clone()) }
+    out
 }
 
-/// Cuts sorted, distinct entries into tables, the way compaction does.
-pub fn cut_tables(move entries: Vec<Entry>, c: Config) -> Vec<Table> {
+/// Cuts sorted, distinct entries into tables and writes them, the way compaction does.
+pub fn write_tables(move entries: Vec<Entry>, c: Config, held: Map<ContentId, Table>) -> Vec<Table>
+    needs { TableFiles } fails { std.sys.IoError }
+{
     let cutter = Cutter.new()
-    for entry in move entries { cutter.push(entry, c) }
-    cutter.finish(c)
+    for entry in move entries { cutter.push(entry, c, held)? }
+    cutter.finish(c, held)?
     cutter.tables
 }

@@ -1,4 +1,5 @@
-/// Decides what each half of a cycle compacts. Pure: the result depends only on the arguments.
+/// Decides what each half of a cycle compacts. The result depends only on the arguments and on what
+/// the flush tables hold, which their names fix.
 namespace xf
 
 /// The first half merges the flush into level 1 and moves data out of even levels. The second moves
@@ -27,10 +28,12 @@ pub struct Part {
     pub work: u64,
 }
 
-/// The parts of one half, in the order they run.
-pub fn plan(c: Config, half: Half, set: TableSet, tables: Map<ContentId, Table>) -> Vec<Part> {
+/// The parts of one half, in the order they run. For the first half, it reads the whole flush.
+pub fn plan(c: Config, half: Half, set: TableSet, tables: Map<ContentId, Table>) -> Vec<Part>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     let parts: Vec<Part> = []
-    if half is .First { plan_flush(mut parts, c, set, tables) }
+    if half is .First { plan_flush(mut parts, c, set, tables)? }
     let level: u8 = if half is .First { 2 } else { 1 }
     while level < c.levels {
         plan_level(mut parts, c, set, level)
@@ -55,35 +58,26 @@ priv fn plan_flush(
     c: Config,
     set: TableSet,
     tables: Map<ContentId, Table>,
-) {
+)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     if set.flush.len() == 0 { return }
     let level_1 = set.level(1)
     let owners = std.num.max(level_1.len(), 1)
     let work_before = parts_work(parts)
-    // The flush's position, which only moves forward.
-    let run: u64 = 0
-    let at: u64 = 0
+    // Only moves forward.
+    let flush = RunReader.new(set.flush)
     for owner in 0..owners {
         let is_last = owner + 1 == owners
         let bytes: u64 = 0
         let first: Option<Vec<u8>> = .None
         let last: Vec<u8> = []
-        while run < set.flush.len() {
-            let .Some(table) = tables.get_view(set.flush[run].id) else {
-                assert false
-                return
-            }
-            if at == table.entries.len() {
-                run += 1
-                at = 0
-                continue
-            }
-            let entry = table.entries[at]
+        while flush.peek(tables)? is .Some(entry) {
             if !is_last && level_1[owner].key_last < entry.key { break }
             bytes += entry.bytes_len()
             if first is .None { first = .Some(entry.key.clone()) }
             last = entry.key.clone()
-            at += 1
+            flush.skip()
         }
         let .Some(key_first) = move first else { continue }
         let targets: Vec<TableInfo> = []

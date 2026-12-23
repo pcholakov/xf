@@ -43,17 +43,11 @@ pub struct TableInfo {
     pub key_last: Vec<u8>,
 }
 
-/// An immutable, sorted, non-empty run of entries with distinct keys.
-///
-/// The decoded entries are kept beside the encoded bytes. That doubles memory, which is acceptable
-/// while the engine is in memory only.
-pub struct Table {
-    pub info: TableInfo,
-    pub entries: Vec<Entry>,
-    pub bytes: Vec<u8>,
-}
+/// A table on its way to its file.
+pub struct BuiltTable { pub table: Table, pub bytes: Vec<u8> }
 
 /// What the index says about a block.
+@derive(Eq)
 pub struct BlockInfo {
     pub id: ContentId,
     pub start: u64,
@@ -65,10 +59,11 @@ pub struct BlockInfo {
 
 /// Builds the table that holds `entries`, which are sorted by key and distinct. A block ends once
 /// it has `block_bytes_target` bytes.
-pub fn Table.build(move entries: Vec<Entry>, block_bytes_target: u64) -> Table {
+pub fn Table.build(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
     assert entries.len() > 0
     let bytes: Vec<u8> = []
     let index: Vec<u8> = []
+    let blocks: Vec<BlockInfo> = []
     let block = BlockBuilder.new()
     let lower: Vec<u8> = []
     let entry_bytes: u64 = 0
@@ -85,8 +80,11 @@ pub fn Table.build(move entries: Vec<Entry>, block_bytes_target: u64) -> Table {
         if !is_last && block.bytes_len() < block_bytes_target { continue }
 
         let finished = std.mem.replace(mut block, BlockBuilder.new()).finish()
+        let id = ContentId.of(finished)
+        let start = bytes.len()
         bytes.push_bytes(finished)
-        index.push_bytes(ContentId.of(finished).raw)
+        blocks.push(BlockInfo { id, start, end: bytes.len(), lower: lower.clone() })
+        index.push_bytes(id.raw)
         index.push_u64_le(bytes.len())
         index.push_u32_le(lower.len().to_u32()) // Fits: `Config.validate` limits keys.
         index.push_bytes(lower)
@@ -111,7 +109,7 @@ pub fn Table.build(move entries: Vec<Entry>, block_bytes_target: u64) -> Table {
         key_first: entries[0].key.clone(),
         key_last: entries[entries.len() - 1].key.clone(),
     }
-    Table { info, entries, bytes }
+    BuiltTable { table: Table { info, blocks }, bytes }
 }
 
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be
@@ -145,46 +143,4 @@ pub fn tail_blocks(tail: [u8], info: TableInfo) -> Vec<BlockInfo> fails { Corrup
     }
     if blocks.len() == 0 || start != info.file_bytes - info.tail_bytes { fail Corrupt.BadFormat }
     blocks
-}
-
-/// Parses a whole table and checks it against what the manifest says.
-pub fn Table.decode(bytes: [u8], info: TableInfo, block_bytes_target: u64) -> Table
-    fails { Corrupt }
-{
-    if bytes.len() != info.file_bytes || info.tail_bytes > info.file_bytes {
-        fail Corrupt.BadFormat
-    }
-    let tail_start = info.file_bytes - info.tail_bytes
-    let entries: Vec<Entry> = []
-    for block in tail_blocks(bytes[tail_start..bytes.len()], info)? {
-        let content = bytes[block.start..block.end]
-        if ContentId.of(content) != block.id { fail Corrupt.BadHash }
-        for entry in block_entries(content)? {
-            if entries.len() > 0 && entry.key <= entries[entries.len() - 1].key {
-                fail Corrupt.BadFormat
-            }
-            entries.push(entry.clone())
-        }
-    }
-    // There is one way to write these entries. Anything else did not come from `build`.
-    let table = Table.build(entries, block_bytes_target)
-    if table.info != info { fail Corrupt.BadFormat }
-    table
-}
-
-/// The index of the first entry whose key is at or after `key`.
-pub fn Table.seek(t: Table, key: Vec<u8>) -> u64 {
-    loop (low: u64 = 0, high: u64 = t.entries.len()) {
-        if low == high { break low }
-        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
-        if t.entries[middle].key < key { continue(middle + 1, high) }
-        continue(low, middle)
-    }
-}
-
-/// The table's entry for `key`.
-pub fn Table.find(t: Table, key: Vec<u8>) -> Option<Entry> {
-    let at = t.seek(key)
-    if at == t.entries.len() || t.entries[at].key != key { return .None }
-    .Some(t.entries[at].clone())
 }

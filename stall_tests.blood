@@ -32,7 +32,7 @@ priv fn stall_key(mut r: Random, keys: Keys, i: u64) -> u64 {
 
 /// `checkpoint_one_in` of zero sends no checkpoint records.
 priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -> Extremes
-    needs { std.test.Asserts }
+    needs { TableFiles, std.test.Asserts }
 {
     let c = tiny()
     let r = Random { state: seed }
@@ -101,10 +101,12 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
 }
 
 test "work and backlog stay bounded for every key order" (seed: u64) {
-    for keys in KEYS_ALL {
-        let steady = extremes_of(seed, keys, 12_000, 0)
-        assert steady.depth == 4
-        let _ = extremes_of(seed, keys, 6000, 15)
-        let _ = extremes_of(seed, keys, 3000, 2)
+    provide { MemoryTables } {
+        for keys in KEYS_ALL {
+            let steady = extremes_of(seed, keys, 12_000, 0)
+            assert steady.depth == 4
+            let _ = extremes_of(seed, keys, 6000, 15)
+            let _ = extremes_of(seed, keys, 3000, 2)
+        }
     }
 }

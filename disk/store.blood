@@ -23,11 +23,19 @@ pub enum RecordRefused {
     TooLarge,
 }
 
+/// What stopped a store.
+pub enum StopCause {
+    Failed { error: std.sys.IoError },
+    /// A table's file is damaged or missing. Opening the store again does not help: it needs a copy
+    /// of its root from another machine.
+    Damaged { how: xf.Corrupt },
+}
+
 /// This machine failed, not the record. Close the store, open it again and replay from its root.
 /// Never skip the record.
 pub struct Stopped {
     /// The first failure, which stopped the store.
-    pub cause: std.sys.IoError,
+    pub cause: StopCause,
 }
 
 /// Why a store was not created or opened. No manifest or table has changed.
@@ -44,7 +52,8 @@ pub enum StoreRefused {
     /// The root is newer than anything the log has held, so this is not its log, or the log lost
     /// records.
     LogBehind,
-    /// The manifest or a table is damaged, or a table is missing.
+    /// The manifest or a table's index is damaged, or a table is missing. Damage elsewhere in a
+    /// table shows up only when it is read.
     Corrupt,
     /// The root was written with other operators.
     WrongOperators,
@@ -53,12 +62,10 @@ pub enum StoreRefused {
 pub linear struct Store<O> {
     priv engine: xf.Store<O>,
     priv directory: Directory,
-    /// Tables whose files are durable: this store wrote them, or found them named by its root.
-    priv stored: Set<xf.ContentId>,
-    /// Tables whose files could not be deleted. They may be there or not.
-    priv undeleted: Set<xf.ContentId>,
-    /// Set once a write or a sync has failed.
-    priv stopped: Option<std.sys.IoError>,
+    /// Set once a record or a root has met a failure.
+    priv stopped: Option<StopCause>,
+    /// The last root could not delete every file that nothing needs.
+    priv has_leftovers: bool,
 }
 
 /// Makes a store in `path`, and its empty root durable. The directory above must exist, and `path`
@@ -74,7 +81,7 @@ pub fn Store.create<O: xf.Operators>(
 ) -> Store<O>
     needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
 {
-    let engine = xf.Store.create(config, options, operators)?
+    config.validate()?
     // An empty store lacks every record that was trimmed.
     if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
     let directory = Directory.create(path) catch {
@@ -83,8 +90,16 @@ pub fn Store.create<O: xf.Operators>(
         e => fail e
     }
     errdefer Directory.close(move directory)
+    let engine = provide { DirectoryTables(path) } {
+        xf.Store.create(config, options, operators) catch {
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+                fail StoreRefused.Corrupt
+            }
+            e => fail e
+        }
+    }
     let _ = directory.write_manifest(engine.manifest_defined())?
-    Store { engine, directory, stored: Set.new(), undeleted: Set.new(), stopped: .None }
+    Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -113,24 +128,24 @@ pub fn Store.open<O: xf.Operators>(
     }
     if manifest.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
     if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
-    // `from_root` checks this too, but only after every table has been read.
+    // `xf.Store.open` checks this too, but the tables should not have to be there first.
     if manifest.operators_id != xf.Operators.id(operators) { fail StoreRefused.WrongOperators }
 
-    let tables = directory.read_tables(manifest) catch {
+    let engine = try {
+        // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
+        provide { DirectoryTables(path) } {
+            xf.Store.open(manifest.clone(), options, operators)?
+        }
+    } catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        xf.WrongOperators {} => fail StoreRefused.WrongOperators
         e => fail e
-    }
-    let stored: Set<xf.ContentId> = Set.new()
-    for id in tables.keys_view() { stored.insert(id) }
-    let engine = xf.Store.from_root(manifest.clone(), tables, options, operators) catch {
-        xf.OpenError.WrongOperators => fail StoreRefused.WrongOperators
-        xf.OpenError.Corrupt => fail StoreRefused.Corrupt
     }
 
     // The root can be visible and yet not durable, so write its name again before relying on it.
     let _ = directory.write_manifest(manifest)?
-    directory.delete_leftovers(manifest.tables)?
-    Store { engine, directory, stored, undeleted: Set.new(), stopped: .None }
+    directory.delete_leftovers(engine.held())?
+    Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time.
@@ -141,21 +156,41 @@ pub fn Store.close<O>(move s: Store<O>) needs { std.sys.Fs } {
 
 /// Applies the record at `lsn`. If it ends a cycle while the last root is not durable yet, this
 /// publishes that root first.
+///
+/// Compaction reads and writes tables here, so a failing disk can stop the store.
 pub fn Store.apply<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batch)
     needs { std.sys.Fs } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
-    let is_waiting = try { s.engine.apply(lsn, batch)?; false } catch {
-        xf.ApplyError.RootWaiting => true
+    if s.apply_once(lsn, batch)? { return }
+    s.publish()?
+    let is_applied = s.apply_once(lsn, batch)?
+    assert is_applied // No root waits after `publish`.
+}
+
+/// Applies a record, unless it has to wait until a root is published. Returns whether it did.
+priv fn Store.apply_once<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batch) -> bool
+    needs { std.sys.Fs } fails { RecordRefused, Stopped }
+{
+    try {
+        provide { DirectoryTables(s.directory.path) } { s.engine.apply(lsn, batch)? }
+        true
+    } catch {
+        xf.ApplyError.RootWaiting => false
         xf.ApplyError.OutOfOrder => fail RecordRefused.OutOfOrder
         xf.ApplyError.RecordTooLarge => fail RecordRefused.TooLarge
+        xf.Corrupt.Missing => fail s.stop(.Damaged { how: .Missing })
+        xf.Corrupt.BadHash => fail s.stop(.Damaged { how: .BadHash })
+        xf.Corrupt.BadFormat => fail s.stop(.Damaged { how: .BadFormat })
+        error => fail s.stop(.Failed { error })
     }
-    if !is_waiting { return }
-    s.publish()?
-    s.engine.apply(lsn, batch) catch {
-        // The first attempt ruled these out, and `publish` leaves no root waiting.
-        _ => assert false
-    }
+}
+
+/// Takes no more records or roots. What reached the disk is unknown, and trying again could hide
+/// that (rule 2).
+priv fn Store.stop<O>(mut s: Store<O>, move cause: StopCause) -> Stopped {
+    s.stopped = .Some(cause.clone())
+    Stopped { cause }
 }
 
 /// Makes the newest defined root durable. Does nothing if it already is.
@@ -163,42 +198,18 @@ pub fn Store.apply<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batc
 /// Call it whenever a cycle has ended, to keep the pause out of a later `apply`.
 pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
-    let .Some(root) = s.engine.unpublished() else { return }
-    let fresh: Vec<xf.Table> = []
-    for table in root.tables { if !s.stored.contains(table.info.id) { fresh.push(table.clone()) } }
+    let .Some(manifest) = s.engine.unpublished() else { return }
     try {
-        for table in fresh {
-            // Never reuse such a file, even though it would read back correctly (rule 4).
-            let id = table.info.id
-            if s.undeleted.contains(id) { s.directory.delete_table(id)? }
-        }
-        s.directory.write_tables(fresh)?
-        let _ = s.directory.write_manifest(root.manifest)?
+        // The files have their contents already. Their names come before the manifest (rule 1).
+        s.directory.sync_tables()?
+        let _ = s.directory.write_manifest(manifest)?
     } catch {
-        // What reached the disk is unknown, and trying again could hide that (rule 2).
-        cause => {
-            s.stopped = .Some(cause.clone())
-            fail Stopped { cause }
-        }
-    }
-    for table in fresh {
-        s.stored.insert(table.info.id)
-        let _ = s.undeleted.remove(table.info.id)
+        error => fail s.stop(.Failed { error })
     }
     s.engine.mark_published(s.engine.root_defined())
-    s.delete_unused()
-}
-
-/// Deletes the files of tables that nothing needs. The root that replaced them must be durable.
-///
-/// A failure costs only space, so it does not stop the store. The next `open` deletes the file.
-priv fn Store.delete_unused<O>(mut s: Store<O>) needs { std.sys.Fs } {
-    for id in s.stored.items() {
-        if s.engine.holds(id) { continue }
-        let _ = s.stored.remove(id)
-        s.directory.delete_table(id) catch {
-            std.sys.IoError { .. } => { let _ = s.undeleted.insert(id) }
-        }
+    // A failure costs only space, so it does not stop the store. The next root tries again.
+    s.has_leftovers = try { s.directory.delete_leftovers(s.engine.held())?; false } catch {
+        std.sys.IoError { .. } => true
     }
 }
 
@@ -211,7 +222,10 @@ pub fn Store.applied<O>(s: Store<O>) -> xf.Lsn { s.engine.applied() }
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> xf.Root { s.engine.root_defined() }
 
-/// The value of `key` now. Still answers after the store has stopped.
-pub fn Store.get<O: xf.Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>> {
-    s.engine.get(key)
+/// The value of `key` now. Still answers after the store has stopped, as far as the disk does. A
+/// failure here does not stop the store.
+pub fn Store.get<O: xf.Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
+{
+    provide { DirectoryTables(s.directory.path) } { s.engine.get(key)? }
 }

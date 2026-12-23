@@ -93,11 +93,40 @@ pub fn tiny() -> Config {
 /// Lets snapshots live for as long as any of these workloads runs.
 pub fn local() -> LocalOptions { LocalOptions { snapshot_cycles_max: 1000 } }
 
+priv struct FileMap { priv files: Map<ContentId, Vec<u8>> }
+
+/// Keeps the files of tables in memory. Nothing is ever deleted.
+pub layer MemoryTables: TableFiles {
+    let shared: std.sync.Shared<std.sync.Mutex<FileMap>> =
+        std.sync.Shared.new_mutex<FileMap>(FileMap { files: Map.new() })
+
+    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<FileMap, ()>(shared, |mut m: FileMap| {
+            m.files.insert(id, bytes.to_vec())
+        })
+    }
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let found: Option<Vec<u8>> = .None
+        let is_there = false
+        std.sync.Shared.with_mutex<FileMap, ()>(shared, |mut m: FileMap| {
+            if m.files.get_view(id) is .Some(bytes) {
+                is_there = true
+                if end <= bytes.len() { found = .Some(bytes.view_range(start, end).to_vec()) }
+            }
+        })
+        if !is_there { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+        let .Some(bytes) = found else { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "") }
+        bytes
+    }
+}
+
 /// Makes the defined root the published one, as if it had been stored.
 pub fn publish<O>(mut s: Store<O>) { s.mark_published(s.root_defined()) }
 
 /// Applies a record as the layer outside the store does, which publishes when it has to.
-pub fn apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError } {
+pub fn apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
+    needs { TableFiles } fails { ApplyError, std.sys.IoError, Corrupt }
+{
     s.apply(lsn, batch) catch {
         ApplyError.RootWaiting => {
             publish(mut s)

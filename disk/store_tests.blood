@@ -18,17 +18,20 @@ priv struct Reference {
 }
 
 priv fn Reference.new(seed: u64, count: u64) -> Reference
-    fails { xf.ConfigError, xf.ApplyError }
+    fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
     let log = xf.log_of(seed, .Hot, count)
-    let s = xf.Store.create(xf.tiny(), xf.local(), xf.Tail {})?
     let roots: std.BTreeMap<xf.Lsn, xf.Root> = std.BTreeMap.new()
-    for record in log {
-        xf.apply(mut s, record.0, record.1)?
-        roots.insert(s.root_defined().lsn, s.root_defined())
+    let values: Vec<Option<Vec<u8>>> = []
+    provide { xf.MemoryTables } {
+        let s = xf.Store.create(xf.tiny(), xf.local(), xf.Tail {})?
+        for record in log {
+            xf.apply(mut s, record.0, record.1)?
+            roots.insert(s.root_defined().lsn, s.root_defined())
+        }
+        for i in 0..40 { values.push(s.get(xf.key_of(i))?) }
+        Reference { log, roots, last: s.root_defined(), values }
     }
-    let values: Vec<Option<Vec<u8>>> = [s.get(xf.key_of(i)) for i in 0..40]
-    Reference { log, roots, last: s.root_defined(), values }
 }
 
 /// What the caller remembers from one life of the store to the next.
@@ -46,6 +49,8 @@ priv enum LifeEnd {
     Finished,
     /// A call failed. The process gives up, and may start again.
     Died,
+    /// A table is damaged. Starting again does not help.
+    Damaged,
     Refused { why: StoreRefused },
 }
 
@@ -63,7 +68,8 @@ priv fn wake(c: Caller) -> Store<xf.Tail>
 
 /// Replays what the store lacks. Trims everything that it calls durable.
 priv fn replay(mut s: Store<xf.Tail>, mut c: Caller, r: Reference)
-    needs { std.sys.Fs, std.test.Asserts } fails { RecordRefused, Stopped }
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     // The caller may only trim what is durable, so a store never comes back without it.
     assert s.lsn_durable() >= c.log.trimmed
@@ -82,21 +88,23 @@ priv fn replay(mut s: Store<xf.Tail>, mut c: Caller, r: Reference)
     }
     s.publish()?
     c.log.trimmed = s.lsn_durable()
-    assert_no_waste(s)
+    assert_no_waste(s)?
     assert s.root_defined() == r.last
     assert s.lsn_durable() == r.last.lsn
-    for i in 0..r.values.len() { assert s.get(xf.key_of(i)) == r.values[i] }
+    for i in 0..r.values.len() { assert s.get(xf.key_of(i))? == r.values[i] }
 }
 
-/// Each file belongs to a table that something needs, unless deleting it failed.
-priv fn assert_no_waste(s: Store<xf.Tail>) needs { std.sys.Fs, std.test.Asserts } {
-    // A fault may strike the listing. Then there is nothing to compare.
-    let entries = std.sys.Fs.list(STORE_PATH) catch { std.sys.IoError { .. } => return }
+/// Every table that is held has its file, and no other file is left, unless deleting one failed.
+priv fn assert_no_waste(s: Store<xf.Tail>)
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
     let tables: u64 = 0
-    for entry in entries { if entry.name.ends_with(TABLE_SUFFIX) { tables += 1 } }
-    assert tables >= s.stored.len()
-    assert tables <= s.stored.len() + s.undeleted.len()
-    for id in s.stored.items_view() { assert s.engine.holds(id) }
+    for entry in std.sys.Fs.list(STORE_PATH)? {
+        if entry.name.ends_with(TABLE_SUFFIX) { tables += 1 }
+    }
+    let held = s.engine.held()
+    for id in held.items_view() { assert has_file(id)? }
+    assert s.has_leftovers || tables == held.len()
 }
 
 priv fn has_file(id: xf.ContentId) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -104,7 +112,9 @@ priv fn has_file(id: xf.ContentId) -> bool needs { std.sys.Fs } fails { std.sys.
 }
 
 /// One life of the process.
-priv fn live(mut c: Caller, r: Reference) -> LifeEnd needs { std.sys.Fs, std.test.Asserts } {
+priv fn live(mut c: Caller, r: Reference) -> LifeEnd
+    needs { std.sys.Fs, std.test.Asserts }
+{
     c.lives += 1
     let s = wake(c) catch {
         std.sys.IoError { .. } => return .Died
@@ -116,7 +126,9 @@ priv fn live(mut c: Caller, r: Reference) -> LifeEnd needs { std.sys.Fs, std.tes
     }
     defer Store.close(move s)
     try { replay(mut s, mut c, r)?; LifeEnd.Finished } catch {
-        Stopped { .. } => .Died
+        Stopped { cause } => if cause is .Damaged { .. } { .Damaged } else { .Died }
+        std.sys.IoError { .. } => .Died
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => .Damaged
         RecordRefused.OutOfOrder | RecordRefused.TooLarge => { assert false; .Died }
     }
 }
@@ -186,6 +198,7 @@ priv fn is_fair_refusal(end: LifeEnd) -> bool {
     match end {
         .Finished => true
         .Died => false
+        .Damaged => true
         .Refused { why } => why == .Corrupt || why == .LogTrimmed || why == .NoManifest
     }
 }
@@ -322,7 +335,7 @@ test "a stopped store takes no more records, and still answers" {
         }
         assert s.applied() == xf.Lsn { raw: 1 }
         assert s.lsn_durable() == xf.Lsn { raw: 0 }
-        assert s.get(key) == .Some([7])
+        assert s.get(key)? == .Some([7])
     }
 }
 
@@ -355,7 +368,7 @@ test "dying again while opening after a failed sync loses nothing" (seed: u64) {
 /// The `nth` deletion fails. Returns whether there were that many.
 priv fn bring_table_back(seed: u64, nth: u64) -> bool
     needs { std.test.Asserts }
-    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+    fails { std.sys.IoError, xf.Corrupt, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
     let was_struck = false
     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
@@ -372,7 +385,7 @@ priv fn bring_table_back(seed: u64, nth: u64) -> bool
                 if value > 0 { writes.push(.Put { key: xf.key_of(1), value: [value] }) }
                 s.apply(last, xf.Batch { writes, is_checkpoint: true })?
                 s.publish()?
-                assert_no_waste(s)
+                assert_no_waste(s)?
             }
         }
         was_struck = Nemesis.fired().len() > 0
@@ -380,9 +393,9 @@ priv fn bring_table_back(seed: u64, nth: u64) -> bool
         c.log = LogRange { trimmed: last, highest: last }
         let s = wake(c)?
         defer Store.close(move s)
-        assert s.get(xf.key_of(1)) == .Some([1])
+        assert s.get(xf.key_of(1))? == .Some([1])
         // Opening deletes what the last life could not.
-        assert_no_waste(s)
+        assert_no_waste(s)?
     }
     was_struck
 }
@@ -410,7 +423,7 @@ test "the tables of a snapshot keep their files until it is released" {
             s.publish()?
             if value == 2 {
                 snapshot = s.engine.snapshot()
-                kept = s.stored.items()
+                kept = s.engine.held().items()
             }
         }
         assert kept.len() > 0

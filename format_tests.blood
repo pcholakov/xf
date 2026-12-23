@@ -7,64 +7,79 @@ priv fn hex(id: ContentId) -> str {
     out.to_str() ?? ""
 }
 
-/// An image of a small store that has a flush and at least one level.
-priv fn small_image() -> RootImage needs { std.test.Asserts } fails { ConfigError } {
+/// The manifest of a small store that has a flush and at least one level.
+priv fn small_root() -> Manifest
+    needs { TableFiles, std.test.Asserts } fails { ConfigError, std.sys.IoError, Corrupt }
+{
     let s = Store.create(tiny(), local(), Tail {})?
     apply_log(mut s, log_of(1, .Uniform, 130))
     publish(mut s)
     let set = s.tables_visible()
     assert set.level(1).len() > 0
-    s.image()
+    s.manifest_published()
 }
 
-priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.Asserts } {
+priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>)
+    needs { TableFiles, std.test.Asserts }
+{
     for record in log { apply(mut s, record.0, record.1) catch { _ => assert false } }
 }
 
 /// If this hash changes, stores written before and after the change no longer agree. That needs a
 /// new format version, not a new expected value.
 test "the root of a fixed log is pinned" {
-    let s = Store.create(tiny(), local(), Tail {})?
-    apply_log(mut s, log_of(1, .Uniform, 3000))
-    let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
-    assert hex(s.root_defined().id) == pinned
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        apply_log(mut s, log_of(1, .Uniform, 3000))
+        let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
+        assert hex(s.root_defined().id) == pinned
+    }
 }
 
-priv fn is_refused(image: RootImage) -> bool {
-    try { let _ = Store.open(image, local(), Tail {})?; false } catch {
-        OpenError.Corrupt => true
-        OpenError.WrongOperators => false
+/// Reads every table of a root, block by block.
+pub fn read_root(m: Manifest) needs { TableFiles } fails { std.sys.IoError, Corrupt } {
+    for info in m.tables.all() {
+        let table = Table.open(info)?
+        for i in 0..table.blocks.len() { let _ = table.read_block(i)? }
     }
 }
 
 test "every damaged byte is noticed" {
-    let image = small_image()?
-    assert !is_refused(image)
-    for i in 0..image.manifest.len() {
-        let damaged = image.clone()
-        damaged.manifest[i] = damaged.manifest[i] ^ 1
-        assert is_refused(damaged)
-    }
-    for id in image.tables.keys_view() {
-        let .Some(bytes) = image.tables.get_cloned(id) else { continue }
+    provide { MemoryTables } {
+        let root = small_root()?
+        read_root(root)?
+        let bytes = root.encode()
+        let id = ContentId.of(bytes)
         for i in 0..bytes.len() {
-            let changed = bytes.clone()
-            changed[i] = changed[i] ^ 0x80
-            let damaged = image.clone()
-            damaged.tables.insert(id, changed)
-            assert is_refused(damaged)
+            let damaged = bytes.clone()
+            damaged[i] = damaged[i] ^ 1
+            assert (try Manifest.decode(damaged, id)) is .Err(.BadHash)
         }
-        for length in [0u64, 1, bytes.len() - 1, bytes.len() + 1] {
-            let resized = bytes.clone()
-            resized.truncate(length)
-            if length > bytes.len() { resized.push_byte(0) }
-            let damaged = image.clone()
-            damaged.tables.insert(id, resized)
-            assert is_refused(damaged)
+        for info in root.tables.all() {
+            let file = TableFiles.read(info.id, 0, info.file_bytes)?
+            for i in 0..file.len() {
+                let damaged = file.clone()
+                damaged[i] = damaged[i] ^ 0x80
+                TableFiles.write(info.id, damaged)?
+                assert is_damaged(root)?
+            }
+            for length in [0u64, 1, file.len() - 1] {
+                TableFiles.write(info.id, file[0..length])?
+                assert is_damaged(root)?
+            }
+            TableFiles.write(info.id, file)?
+            assert !is_damaged(root)?
+            let missing = root.clone()
+            missing.tables.flush[0].id = ContentId.of([])
+            assert is_damaged(missing)?
         }
-        let missing = image.clone()
-        let _ = missing.tables.remove(id)
-        assert is_refused(missing)
+    }
+}
+
+priv fn is_damaged(m: Manifest) -> bool needs { TableFiles } fails { std.sys.IoError } {
+    try { read_root(m)?; false } catch {
+        Corrupt.BadHash | Corrupt.BadFormat | Corrupt.Missing => true
+        e => fail e
     }
 }
 
@@ -91,61 +106,68 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
 
 /// Bytes whose hash is right but whose content makes no sense must fail, not trap.
 test "nonsense with a valid name is refused" (seed: u64) {
-    let r = Random { state: seed }
-    let image = small_image()?
-    let sound = Manifest.decode(image.manifest, image.root.id)?
-    for _ in 0..3000 {
-        let bytes = image.manifest.clone()
-        for _ in 0..1 + r.below(3) {
-            let at = r.below(bytes.len())
-            bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
-        }
-        if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
-        // Either outcome is allowed: some changes leave a valid manifest. A trap is not.
-        let _ = try Manifest.decode(bytes, ContentId.of(bytes))
-        for info in sound.tables.all() {
-            let .Some(table) = image.tables.get_cloned(info.id) else { continue }
-            let damaged = info.clone()
-            damage_table(mut r, mut table, mut damaged)
-            let _ = try Table.decode(table, damaged, sound.config.block_bytes_target)
+    provide { MemoryTables } {
+        let r = Random { state: seed }
+        let sound = small_root()?
+        for _ in 0..3000 {
+            let bytes = sound.encode()
+            for _ in 0..1 + r.below(3) {
+                let at = r.below(bytes.len())
+                bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
+            }
+            if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
+            // Either outcome is allowed: some changes leave a valid manifest. A trap is not.
+            let _ = try Manifest.decode(bytes, ContentId.of(bytes))
+            for info in sound.tables.all() {
+                let file = TableFiles.read(info.id, 0, info.file_bytes)?
+                let damaged = info.clone()
+                damage_table(mut r, mut file, mut damaged)
+                TableFiles.write(damaged.id, file)?
+                let opened: Option<Table> = try Table.open(damaged)
+            let .Some(table) = opened else { continue }
+                for i in 0..table.blocks.len() {
+                    let _read: Option<Vec<Entry>> = try table.read_block(i)
+                }
+            }
         }
     }
 }
 
 /// The first limit each change breaks is one that planning or installing would trap on later.
 test "a manifest that breaks a limit is refused" {
-    let image = small_image()?
-    let sound = Manifest.decode(image.manifest, image.root.id)?
-    let c = sound.config
-    let bottom = sound.tables.levels.len() - 1
-    assert !is_manifest_refused(sound)
-    for broken in 0..7u64 {
-        let m = sound.clone()
-        let t = m.tables.flush[0].clone()
-        t.deletes = 0
-        t.operands = 0
-        match broken {
-            0 => { t.entry_bytes = c.table_bytes_max() + 1 }
-            1 => { t.deletes = 1 }
-            2 => { t.operands = 1 }
-            3 => { t.entries = t.entry_bytes }
-            4 => { t.key_last = [] }
-            5 => { t.entries = 0 }
-            _ => { t.entry_bytes = std.u64.MAX }
+    provide { MemoryTables } {
+        let sound = small_root()?
+        let c = sound.config
+        let bottom = sound.tables.levels.len() - 1
+        assert !is_manifest_refused(sound)
+        for broken in 0..7u64 {
+            let m = sound.clone()
+            let t = m.tables.flush[0].clone()
+            t.deletes = 0
+            t.operands = 0
+            match broken {
+                0 => { t.entry_bytes = c.table_bytes_max() + 1 }
+                1 => { t.deletes = 1 }
+                2 => { t.operands = 1 }
+                3 => { t.entries = t.entry_bytes }
+                4 => { t.key_last = [] }
+                5 => { t.entries = 0 }
+                _ => { t.entry_bytes = std.u64.MAX }
+            }
+            m.tables.levels[bottom] = [t]
+            assert is_manifest_refused(m)
         }
-        m.tables.levels[bottom] = [t]
-        assert is_manifest_refused(m)
+        let full = sound.clone()
+        let t = full.tables.levels[0][0].clone()
+        t.entry_bytes = c.table_bytes_max()
+        full.tables.levels[0] = []
+        for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
+            t.key_first = key_of(i)
+            t.key_last = key_of(i)
+            full.tables.levels[0].push(t.clone())
+        }
+        assert is_manifest_refused(full)
     }
-    let full = sound.clone()
-    let t = full.tables.levels[0][0].clone()
-    t.entry_bytes = c.table_bytes_max()
-    full.tables.levels[0] = []
-    for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
-        t.key_first = key_of(i)
-        t.key_last = key_of(i)
-        full.tables.levels[0].push(t.clone())
-    }
-    assert is_manifest_refused(full)
 }
 
 priv fn is_manifest_refused(m: Manifest) -> bool {
@@ -158,41 +180,46 @@ priv fn is_manifest_refused(m: Manifest) -> bool {
 }
 
 test "a store refuses roots written with other operators" {
-    let image = small_image()?
-    let refused = try { let _ = Store.open(image, local(), Counter {})?; false } catch {
-        OpenError.WrongOperators => true
-        OpenError.Corrupt => false
+    provide { MemoryTables } {
+        let refused = try { let _ = Store.open(small_root()?, local(), Counter {})?; false } catch {
+            WrongOperators {} => true
+            e => fail e
+        }
+        assert refused
     }
-    assert refused
 }
 
 test "a refused record leaves the store unchanged" {
-    let s = Store.create(tiny(), local(), Tail {})?
-    let key = key_of(1)
-    let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
-    apply(mut s, Lsn { raw: 5 }, put)?
-    let stale = try { apply(mut s, Lsn { raw: 5 }, put)?; false } catch {
-        ApplyError.OutOfOrder => true
-        ApplyError.RecordTooLarge => false
-        ApplyError.RootWaiting => false
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        let key = key_of(1)
+        let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
+        apply(mut s, Lsn { raw: 5 }, put)?
+        let stale = try { apply(mut s, Lsn { raw: 5 }, put)?; false } catch {
+            ApplyError.OutOfOrder => true
+            ApplyError.RecordTooLarge => false
+            ApplyError.RootWaiting => false
+            e => fail e
+        }
+        assert stale
+        let large = Batch {
+            writes: [
+                .Delete { key: key.clone() },
+                .Put { key: key.clone(), value: Vec.zeroed_u8(500) },
+            ],
+            is_checkpoint: true,
+        }
+        let refused = try { apply(mut s, Lsn { raw: 6 }, large)?; false } catch {
+            ApplyError.RecordTooLarge => true
+            ApplyError.OutOfOrder => false
+            ApplyError.RootWaiting => false
+            e => fail e
+        }
+        assert refused
+        assert s.applied() == Lsn { raw: 5 }
+        assert s.get(key)? == .Some([7])
+        apply(mut s, Lsn { raw: 6 }, Batch { writes: [], is_checkpoint: false })?
     }
-    assert stale
-    let large = Batch {
-        writes: [
-            .Delete { key: key.clone() },
-            .Put { key: key.clone(), value: Vec.zeroed_u8(500) },
-        ],
-        is_checkpoint: true,
-    }
-    let refused = try { apply(mut s, Lsn { raw: 6 }, large)?; false } catch {
-        ApplyError.RecordTooLarge => true
-        ApplyError.OutOfOrder => false
-        ApplyError.RootWaiting => false
-    }
-    assert refused
-    assert s.applied() == Lsn { raw: 5 }
-    assert s.get(key) == .Some([7])
-    apply(mut s, Lsn { raw: 6 }, Batch { writes: [], is_checkpoint: false })?
 }
 
 test "presets are valid" {
