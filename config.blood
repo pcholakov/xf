@@ -40,9 +40,13 @@ pub struct Config {
 pub struct LocalOptions {
     /// How many cycles a snapshot may outlive the one it was taken in.
     pub snapshot_cycles_max: u64,
+    /// The memory for blocks that reads may need again. Zero keeps none.
+    pub cache_bytes_max: u64,
 }
 
-pub fn LocalOptions.small_partition() -> LocalOptions { LocalOptions { snapshot_cycles_max: 64 } }
+pub fn LocalOptions.small_partition() -> LocalOptions {
+    LocalOptions { snapshot_cycles_max: 64, cache_bytes_max: 67_108_864 }
+}
 
 @derive(Copy)
 pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }

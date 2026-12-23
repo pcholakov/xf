@@ -27,7 +27,10 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
             let log = log_of(r.next(), keys, 1500)
             let s = Store.create(c, local(), Tail {})?
             defer Store.close(move s)
-            let options = LocalOptions { snapshot_cycles_max: r.below(20) }
+            let options = LocalOptions {
+                snapshot_cycles_max: r.below(20),
+                cache_bytes_max: r.below(4096),
+            }
             let other = Store.create(c, options, Tail {})?
             defer Store.close(move other)
             let last = s.root_defined()

@@ -91,7 +91,9 @@ pub fn tiny() -> Config {
 }
 
 /// Lets snapshots live for as long as any of these workloads runs.
-pub fn local() -> LocalOptions { LocalOptions { snapshot_cycles_max: 1000 } }
+pub fn local() -> LocalOptions {
+    LocalOptions { snapshot_cycles_max: 1000, cache_bytes_max: 2048 }
+}
 
 priv struct FileMap { priv files: Map<ContentId, Vec<u8>> }
 

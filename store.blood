@@ -100,7 +100,7 @@ priv fn Store.start<O: Operators>(
 {
     let config = manifest.config
     let root = DefinedRoot.new(manifest.clone())
-    let state = ReadHandle.new(manifest, tables)
+    let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
     errdefer ReadHandle.release(move state)
     let job = Job.new(.First, plan(config, .First, manifest.tables, state)?)
     Store {
@@ -159,7 +159,7 @@ pub fn Store.open<O: Operators>(
 /// Gives everything back. Snapshots that are still held expire.
 pub fn Store.close<O>(move s: Store<O>) {
     let Store { state, .. } = move s
-    state.with { mut shared => shared.drop_unused(std.u64.MAX, []) }
+    state.clear()
     ReadHandle.release(move state)
 }
 
@@ -366,5 +366,5 @@ pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
 {
     let lookup = Lookup { found: .None, blocks: [] }
     s.state.with { mut state => { lookup = state.find(state.now(), s.operators, key) } }
-    lookup.finish(s.operators, key)?
+    lookup.finish(s.state, s.operators, key)?
 }

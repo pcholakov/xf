@@ -218,6 +218,14 @@ value that `keep` rejects reads as absent. When compaction drops it is therefore
 Table indexes stay in memory, so a lookup reads at most one block from the flush table and one per
 level.
 
+Blocks that reads use stay in a cache with a fixed budget, `LocalOptions.cache_bytes_max`
+(`cache.blood`). Each is held under its hash, so the cache cannot return the wrong block, even after
+a table was deleted and built again. The policy is S3-FIFO: blocks used only once, as in a scan,
+leave soon and do not push out the ones that are used often. Compaction leaves the cache alone.
+
+*Considered instead:* a cache below `TableFiles`, which the engine would not know about. It would be
+simpler, but it would hold bytes before anyone checked them, so one bad read would keep coming back.
+
 A snapshot is an LSN, that cycle's memtable, and the set of tables visible at that LSN, the flush
 table included. The memtable keeps every version of a key, so a snapshot reads the newest version at
 or below its LSN. Old memtables and tables stay until no snapshot needs them. Snapshots have a
@@ -331,8 +339,8 @@ A configuration change is a log record. It takes effect at the end of its cycle,
 switches at the same LSN. The caller sends it only once every replica runs code that supports the
 new version.
 
-Settings that do not change stored bytes are local: `LocalOptions`, such as how old a snapshot may
-get. Replicas may differ in them.
+Settings that do not change stored bytes are local: `LocalOptions` has how old a snapshot may get
+and how much memory the block cache may take. Replicas may differ in them.
 
 ## Interface
 
@@ -502,7 +510,7 @@ Preset `Config.small_partition()`:
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
 - **Memory.** At most two memtables (64 MiB): the active one, and the frozen one until its root is
-  published. Table indexes, the cache and snapshots add to this.
+  published. The block cache adds 64 MiB in the preset. Table indexes and snapshots add to this.
 - **Replay.** At most the current cycle and one unpublished root: 64 MiB of writes.
 - **Manifest.** About 200 bytes per table. A 100 GiB store has about 12,800 tables and a 2.6 MB
   manifest, or about 0.08 bytes per byte received in a full cycle. A cycle that ends early still

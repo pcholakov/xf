@@ -42,13 +42,20 @@ pub fn Table.open(info: TableInfo) -> Table
 /// Everything needed to read one block.
 pub struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
 
-/// The entries of the block, checked against the index.
-pub fn BlockPlace.read(p: BlockPlace) -> Vec<Entry>
+/// The block as it is in the file, checked against the index.
+pub fn BlockPlace.bytes(p: BlockPlace) -> Vec<u8>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let bytes = read_checked(p.table, p.block.start, p.block.end)?
     if ContentId.of(bytes) != p.block.id { fail Corrupt.BadHash }
-    block_entries(bytes)?
+    bytes
+}
+
+/// The entries of the block, straight from the file.
+pub fn BlockPlace.read(p: BlockPlace) -> Vec<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    block_entries(p.bytes()?)?
 }
 
 pub fn Table.place(t: Table, block: u64) -> BlockPlace {
@@ -81,12 +88,15 @@ pub struct RunReader {
     priv at: u64,
     /// Entries before this key are passed over.
     priv from: Vec<u8>,
+    /// Whether blocks come from the cache and go into it.
+    priv is_cached: bool,
 }
 
-/// A reader at the run's first entry.
+/// A reader at the run's first entry, for compaction. It leaves the cache alone, since it uses each
+/// block once, and the tables it reads are about to go.
 pub fn RunReader.new(run: [TableInfo]) -> RunReader { RunReader.starting_at(run, []) }
 
-/// A reader at the first entry whose key is at or after `from`.
+/// The same, at the first entry whose key is at or after `from`.
 pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     RunReader {
         run: run.to_vec(),
@@ -96,7 +106,15 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
         entries: [],
         at: 0,
         from: from.clone(),
+        is_cached: false,
     }
+}
+
+/// A reader for a scan, which goes through the cache.
+pub fn RunReader.cached(run: [TableInfo], from: Vec<u8>) -> RunReader {
+    let r = RunReader.starting_at(run, from)
+    r.is_cached = true
+    r
 }
 
 /// Makes `current` return the entry at the reader's position. Reads a block if it has to. After a
@@ -109,7 +127,8 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
         while r.at < r.entries.len() && r.entries[r.at].key < r.from { r.at += 1 }
         if r.at < r.entries.len() { return }
         if r.table is .Some(table) && r.block < table.blocks.len() {
-            r.entries = table.place(r.block).read()?
+            let place = table.place(r.block)
+            r.entries = if r.is_cached { state.block(place)? } else { place.read()? }
             r.at = 0
             r.block += 1
             continue

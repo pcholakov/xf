@@ -55,7 +55,7 @@ pub fn Snapshot.get<O: Operators>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8
         }
     }
     let .Some(lookup) = found else { fail SnapshotTooOld {} }
-    lookup.finish(s.operators, key) catch {
+    lookup.finish(s.state, s.operators, key) catch {
         e => {
             s.check_age()?
             fail e
@@ -64,13 +64,18 @@ pub fn Snapshot.get<O: Operators>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8
 }
 
 /// Reads blocks from newest to oldest until one settles the value.
-pub fn Lookup.finish<O: Operators>(l: Lookup, ops: O, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Lookup.finish<O: Operators>(
+    l: Lookup,
+    state: ReadHandle,
+    ops: O,
+    key: Vec<u8>,
+) -> Option<Vec<u8>>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let found = l.found.clone()
     for place in l.blocks {
         if found is .Some(entry) && !(entry.kind is .Operand) { break }
-        for older in place.read()? {
+        for older in state.block(place)? {
             if older.key != key { continue }
             found = match move found {
                 .Some(newer) => .Some(entry_combine(ops, older, move newer))
@@ -117,7 +122,7 @@ pub fn Snapshot.scan<O: Operators + std.Clone>(
     let .Some(runs) = move found else { fail SnapshotTooOld {} }
     Scan {
         snapshot: s.share(),
-        runs: [RunReader.starting_at(run, from) for run in runs],
+        runs: [RunReader.cached(run, from) for run in runs],
         recent: [],
         at: 0,
         rest: .Some(from.clone()),

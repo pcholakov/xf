@@ -1,0 +1,50 @@
+/// Random use of the block cache against what it promises: right contents, and a bound on bytes.
+namespace xf
+
+priv fn block_of(n: u64) -> Vec<u8> {
+    let r = Random { state: n }
+    let bytes: Vec<u8> = []
+    for _ in 0..r.below(300) { bytes.push(r.below(256).to_u8()) }
+    bytes
+}
+
+test "the cache returns what was added, and never outgrows its budget" (seed: u64) {
+    let r = Random { state: seed }
+    for budget in [0u64, 1000, 10_000] {
+        let c = BlockCache.new(budget)
+        let found: u64 = 0
+        for _ in 0..3000 {
+            // Low numbers come up more often.
+            let block = block_of(r.below(1 + r.below(200)))
+            let id = ContentId.of(block)
+            if c.find(id) is .Some(bytes) {
+                assert bytes == block
+                found += 1
+            } else {
+                c.add(id, block)
+            }
+            assert c.bytes() <= budget
+            let held: u64 = 0
+            for b in c.blocks.values_view() { held += b.bytes.len() + CACHE_BLOCK_OVERHEAD }
+            assert c.bytes() == held
+            assert c.new.len() + c.proven.len() == c.blocks.len()
+            assert c.gone.len() <= c.blocks.len()
+            assert c.gone_names.len() <= c.gone.len()
+        }
+        assert (found > 0) == (budget > 0)
+    }
+}
+
+test "blocks in regular use stay while a scan passes through" {
+    let c = BlockCache.new(20 * (300 + CACHE_BLOCK_OVERHEAD))
+    let hits: u64 = 0
+    for n in 0..1000u64 {
+        // Ten blocks in turn, each followed by one that is never used again.
+        for block in [block_of(n % 10), block_of(1000 + n)] {
+            let id = ContentId.of(block)
+            if c.find(id) is .Some(_) { hits += 1 } else { c.add(id, block.clone()) }
+        }
+    }
+    // The ten miss once or twice each before they are known.
+    assert hits >= 980
+}

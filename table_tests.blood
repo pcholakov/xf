@@ -94,7 +94,7 @@ test "a reader finds its place in a run from any key" (seed: u64) {
             }
             let keys = [e.key.clone() for e in assorted_entries(mut r, 40)]
             for e in entries { keys.push(e.key.clone()) }
-            let state = ReadHandle.new(empty_manifest(), tables)
+            let state = ReadHandle.new(empty_manifest(), tables, 0)
             defer ReadHandle.release(move state)
             for key in keys {
                 let reader = RunReader.starting_at(run, key)

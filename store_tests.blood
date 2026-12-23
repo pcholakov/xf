@@ -291,7 +291,8 @@ priv fn is_too_old(s: Snapshot<Tail>) -> bool
 
 test "a snapshot is refused once it is too old, and only then" {
     provide { MemoryTables } {
-        let s = Store.create(tiny(), LocalOptions { snapshot_cycles_max: 2 }, Tail {})?
+        let options = LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
+        let s = Store.create(tiny(), options, Tail {})?
         defer Store.close(move s)
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
@@ -306,6 +307,42 @@ test "a snapshot is refused once it is too old, and only then" {
             }
             assert is_scan_refused == (i > 2)
             apply(mut s, Lsn { raw: i + 1 }, checkpoint)?
+        }
+        // What only the snapshot needed went with it.
+        assert s.state.with { mut state => state.memtables.len() } == 1
+    }
+}
+
+/// The files are gone by the time a read asks for them, because every snapshot has just expired.
+layer ExpiringTables(
+    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+): TableFiles {
+    fn write(_id: ContentId, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.drop_unused(std.u64.MAX, []) }
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+}
+
+test "a read that loses its file to expiry says that the snapshot is too old" {
+    provide { MemoryTables } {
+        let s = Store.create(tiny(), local(), Tail {})?
+        defer Store.close(move s)
+        let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
+        apply(mut s, Lsn { raw: 1 }, write)?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        provide { ExpiringTables(s.state.shared) } { assert is_too_old(snapshot)? }
+
+        let another = s.snapshot()
+        defer Snapshot.release(move another)
+        let scan = another.scan(key_of(0), key_of(9))?
+        defer Scan.close(move scan)
+        provide { ExpiringTables(s.state.shared) } {
+            assert try { let _ = scan.next(1)?; false } catch {
+                SnapshotTooOld {} => true
+                e => fail e
+            }
         }
     }
 }

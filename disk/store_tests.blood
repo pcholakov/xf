@@ -422,30 +422,51 @@ priv fn overwrite(mut s: Store<xf.Tail>, values: Vec<u8>)
     }
 }
 
-test "the tables of a snapshot keep their files until it is released" {
+test "the tables of a snapshot keep their files until its last share is released" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?
-        let snapshot = s.snapshot()
-        defer Snapshot.release(move snapshot)
         let kept = s.engine.held().items()
         assert kept.len() > 0
         {
-            let shared = snapshot.share()
-            defer Snapshot.release(move shared)
-            let scan = shared.scan(xf.key_of(0), xf.key_of(9))?
-            defer Scan.close(move scan)
-            overwrite(mut s, [3, 4, 5, 6, 7, 8])?
+            let snapshot = s.snapshot()
+            defer Snapshot.release(move snapshot)
+            {
+                let shared = snapshot.share()
+                defer Snapshot.release(move shared)
+                let scan = shared.scan(xf.key_of(0), xf.key_of(9))?
+                defer Scan.close(move scan)
+                overwrite(mut s, [3, 4, 5, 6, 7, 8])?
+                for id in kept { assert has_file(id)? }
+                assert shared.get(xf.key_of(1))? == .Some([2])
+                assert scan.next(100)? == [(xf.key_of(1), [2])]
+                assert scan.next(100)?.len() == 0
+            }
+            // The first handle still needs them.
+            overwrite(mut s, [9])?
             for id in kept { assert has_file(id)? }
-            assert shared.get(xf.key_of(1))? == .Some([2])
-            assert scan.next(100)? == [(xf.key_of(1), [2])]
-            assert scan.next(100)?.len() == 0
+            assert snapshot.get(xf.key_of(1))? == .Some([2])
         }
-        // The first handle still needs them.
-        overwrite(mut s, [9])?
-        for id in kept { assert has_file(id)? }
-        assert snapshot.get(xf.key_of(1))? == .Some([2])
+        overwrite(mut s, [10])?
+        for id in kept { assert !has_file(id)? }
+    }
+}
+
+test "a block that was read stays in memory, unless it was damaged" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        overwrite(mut s, [1, 2])?
+        Nemesis.inject(.ReadStale, 1)
+        assert try { let _ = s.get(xf.key_of(1))?; false } catch {
+            xf.Corrupt.BadHash => true
+            e => fail e
+        }
+        assert s.get(xf.key_of(1))? == .Some([2])
+        Nemesis.inject(.ReadFails, 1)
+        assert s.get(xf.key_of(1))? == .Some([2])
+        assert Nemesis.fired().len() == 1
     }
 }
 
@@ -453,7 +474,8 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
     let r = Reference.new(seed, 200)?
     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
         let c = Caller.new()
-        let s = wake(c)?
+        let options = xf.LocalOptions { snapshot_cycles_max: 1000, cache_bytes_max: 0 }
+        let s = Store.create(STORE_PATH, c.log, xf.tiny(), options, xf.Tail {})?
         defer Store.close(move s)
         replay(mut s, mut c, r)?
         let snapshot = s.snapshot()
@@ -482,7 +504,7 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
 
 test "the files of an expired snapshot go, and it says that it is too old" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
-        let options = xf.LocalOptions { snapshot_cycles_max: 2 }
+        let options = xf.LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options, xf.Tail {})?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?

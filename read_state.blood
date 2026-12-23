@@ -32,10 +32,18 @@ pub struct ReadState {
 }
 
 /// A counted reference to a `ReadState`. Each one must be released.
-pub linear struct ReadHandle { priv shared: std.sync.Shared<std.sync.Mutex<ReadState>> }
+pub linear struct ReadHandle {
+    priv shared: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    /// Behind a lock of its own, so that copying a block out does not hold up `apply`.
+    priv cache: std.sync.Shared<std.sync.Mutex<BlockCache>>,
+}
 
 /// The state after `manifest`'s last record. `tables` has every table that it names.
-pub fn ReadHandle.new(manifest: Manifest, move tables: Map<ContentId, Table>) -> ReadHandle {
+pub fn ReadHandle.new(
+    manifest: Manifest,
+    move tables: Map<ContentId, Table>,
+    cache_bytes_max: u64,
+) -> ReadHandle {
     let cycle = manifest.cycle + 1
     let state = ReadState {
         now: ReadPoint { lsn: manifest.lsn, cycle, set: 0 },
@@ -47,14 +55,20 @@ pub fn ReadHandle.new(manifest: Manifest, move tables: Map<ContentId, Table>) ->
     }
     state.memtables.insert(cycle, Memtable.new())
     state.sets.insert(0, manifest.tables.clone())
-    ReadHandle { shared: std.sync.Shared.new_mutex<ReadState>(state) }
+    ReadHandle {
+        shared: std.sync.Shared.new_mutex<ReadState>(state),
+        cache: std.sync.Shared.new_mutex<BlockCache>(BlockCache.new(cache_bytes_max)),
+    }
 }
 
-pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle { ReadHandle { shared: h.shared.share() } }
+pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle {
+    ReadHandle { shared: h.shared.share(), cache: h.cache.share() }
+}
 
 pub fn ReadHandle.release(move h: ReadHandle) {
-    let ReadHandle { shared } = move h
+    let ReadHandle { shared, cache } = move h
     std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move cache)
 }
 
 /// Runs `f` with the lock held. `f` must not take the lock again, and cannot fail.
@@ -70,6 +84,27 @@ pub fn ReadHandle.table(h: ReadHandle, id: ContentId) -> Option<Table> {
     let found: Option<Table> = .None
     h.with { mut s => { found = s.tables.lookup(id) } }
     found
+}
+
+/// The entries of a block, from memory if it is there. A block that is read is kept for the next
+/// reader, but only once it is known to be sound.
+pub fn ReadHandle.block(h: ReadHandle, place: BlockPlace) -> Vec<Entry>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let id = place.block.id
+    let held: Option<Vec<u8>> = .None
+    std.sync.Shared.with_mutex(h.cache) { mut cache => { held = cache.find(id) } }
+    if held is .Some(bytes) { return block_entries(bytes)? }
+    let bytes = place.bytes()?
+    let entries = block_entries(bytes)?
+    std.sync.Shared.with_mutex(h.cache) { mut cache => cache.add(id, std.mem.take(mut bytes)) }
+    entries
+}
+
+/// Expires every snapshot and lets go of all blocks. Handles that are still held keep little else.
+pub fn ReadHandle.clear(h: ReadHandle) {
+    h.with { mut s => s.drop_unused(std.u64.MAX, []) }
+    std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
 
 /// Adds the writes of the record at `lsn`, which reads see from now on.
