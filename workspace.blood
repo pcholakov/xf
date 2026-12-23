@@ -1,2 +1,2 @@
-/// The engine, and the layer that keeps it on disk.
-Workspace { toolchain: "0.0.19", members: [".", "disk"] }
+/// The engine, the layer that keeps it on disk, and a program that tries both on real disks.
+Workspace { toolchain: "0.0.19", members: [".", "disk", "trial"] }

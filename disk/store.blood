@@ -235,6 +235,9 @@ pub fn Store.applied<O>(s: Store<O>) -> xf.Lsn { s.engine.applied() }
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> xf.Root { s.engine.root_defined() }
 
+/// What the store received and wrote since it was opened, less the manifests.
+pub fn Store.traffic<O>(s: Store<O>) -> xf.Traffic { s.engine.traffic() }
+
 /// The value of `key` now. Still answers after the store has stopped, as far as the disk does. A
 /// failure here does not stop the store.
 pub fn Store.get<O: xf.Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>

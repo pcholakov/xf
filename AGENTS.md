@@ -9,7 +9,6 @@ write-ahead log of its own.
 2. [STYLE.md](STYLE.md): how we design, write, verify and review. It applies to every change.
 3. [TOOLCHAIN.md](TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
 4. [FAULTS.md](FAULTS.md): what the store promises about files. Read it before touching storage.
-5. [M2.md](M2.md): the milestone in progress, and what to do first.
 
 Then load the language guide with `blood guide`. Blood is new and changes quickly, so check syntax
 with `blood guide` and `blood map --sig` instead of relying on memory.
@@ -20,6 +19,14 @@ with `blood guide` and `blood map --sig` instead of relying on memory.
 blood check     # types, effects and ownership
 blood lint
 blood test .    # tests and models
+```
+
+`trial/` runs the store on a real file system. `trial/crash.sh` says how to crash it on LazyFS, and
+this measures it:
+
+```sh
+blood build xf.trial.main -o /tmp/xf-trial/trial
+/tmp/xf-trial/trial measure DIR MIB    # DIR must not exist, and belongs on the disk to measure
 ```
 
 ## Rules for agents

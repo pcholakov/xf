@@ -1,0 +1,92 @@
+/// Runs `xf.disk` on a real file system.
+///
+/// - `crash DIR TRACE RECORDS` lives one life of a store. `crash.sh` ends most of them early.
+/// - `measure DIR MIB` applies that much, and prints times and sizes as Markdown.
+namespace xf.trial
+
+/// Stands in for whatever went wrong. The program only prints it.
+pub struct Failure { pub what: str }
+
+pub fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn number(args: Vec<str>, at: u64) -> u64 fails { Failure } {
+    std.num.parse_u64(args[at]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            fail Failure { what: "not a number: ${args[at]}" }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    if args.len() == 4 && args[0] == "crash" {
+        live(args[1], args[2], number(args, 3)?)?
+    } else if args.len() == 3 && args[0] == "measure" {
+        measure(args[1], number(args, 2)?)?
+    } else {
+        fail Failure { what: "usage: crash DIR TRACE RECORDS | measure DIR MIB" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())?; 0u8 } catch {
+            Failure { what } => {
+                std.sys.Stdio.eprintln(what)
+                1
+            }
+        }
+    }
+}
+
+/// The merge operator of both trials. It keeps the last bytes, so a wrong order shows.
+@derive(Copy)
+pub struct KeepLast {}
+
+priv const KEEP_BYTES: u64 = 64
+
+impl xf.Operators for KeepLast {
+    fn id(_ops: Self) -> u64 { 1 }
+    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        let joined = if value is .Some(old) { old.to_vec() } else { [] }
+        joined.push_bytes(operand)
+        last_of(joined)
+    }
+    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        let joined = older.to_vec()
+        joined.push_bytes(newer)
+        last_of(joined)
+    }
+    fn keep(_ops: Self, _key: [u8], _value: [u8]) -> bool { true }
+}
+
+priv fn last_of(bytes: Vec<u8>) -> Vec<u8> {
+    bytes.view_range(bytes.len().saturating_sub(KEEP_BYTES), bytes.len()).to_vec()
+}
+
+/// SplitMix64.
+@derive(Copy)
+pub struct Random { priv state: u64 }
+
+pub fn Random.of(seed: u64) -> Random { Random { state: seed } }
+
+@overflow(wrap)
+pub fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+pub fn Random.below(mut r: Random, limit: u64) -> u64 { r.next() % limit }
+
+pub fn Random.bytes(mut r: Random, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < count { out.push_u64_le(r.next()) }
+    out.truncate(count)
+    out
+}

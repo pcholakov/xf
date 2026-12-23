@@ -1,8 +1,7 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-engine (M1) is built, and [M2](M2.md) is adding files. Shared storage and the Rust binding are not
-built.
+engine (M1) and its files (M2) are built. Shared storage and the Rust binding are not built.
 
 ## Summary
 
@@ -525,7 +524,30 @@ Pacing counts bytes, never time, because a clock would break determinism. Time i
 preset is measured against.
 
 - **Targets,** for the preset: 2 ms at the 99th percentile for `apply` with ordinary records, and
-  100 ms for a checkpoint record. M2 measures both and does not have to meet them.
+  100 ms for a checkpoint record.
+- *Measured* on a cloud disk (ext4, 139 MB/s for plain sequential writes) with `trial/`: 8 GiB of
+  records of about 2 KiB each, with keys spread evenly.
+
+  | milliseconds | count | half within | 99% | 99.9% | worst |
+  |---|---|---|---|---|---|
+  | `apply`, ordinary record | 4,025,058 | 0.03 | 0.08 | 49 | 455 |
+  | `apply`, checkpoint record | 199 | 1,275 | 3,136 | 3,360 | 3,360 |
+  | `publish` | 367 | 25 | 34 | 37 | 37 |
+  | `get` | 251,578 | 0.07 | 0.11 | 0.12 | 2.4 |
+
+  - **Ordinary records meet their target.** But about one in a thousand waits for tables to be
+    synced, and the worst waits for several.
+  - **Checkpoints miss theirs by a factor of 13 at the median and 34 at worst.** Such a record does
+    the rest of its cycle's compaction at once, and an average cycle writes about 310 MiB. This disk
+    needs more than two seconds for that.
+  - **Bytes written agree with `Store.traffic`** to within 1%: it says 113,643 MiB, and the program
+    wrote 112,756 MiB. Keys that share prefixes take less room than is counted. That is 13.9 bytes
+    for each byte received.
+  - **Memory** peaked at 257 MiB, which includes the program's own list of times. **Disk** use peaked
+    at 6,220 MiB, for a store of 5,973 MiB at the end.
+  - **Decision:** `publish` stays a call that the caller makes, without a thread of its own. At 25 ms
+    it is not what makes a checkpoint slow.
+  - Most reads were probably served by Linux's page cache, so `get` says little about the disk.
 - **The byte bound is far above them.** *Calculated* from `config.blood`, a cycle of the preset may
   read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record may have to
   do all of it at once: about 2 seconds at an assumed 2 GB/s. One 4 MiB record may be charged about
@@ -598,7 +620,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 |---|---|---|---|
 | **M0** | This note and the first two protocol models | The design is reviewed. | written, review pending |
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
-| **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [M2.md](M2.md). | in progress |
+| **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [Pauses](#pauses) and [FAULTS.md](FAULTS.md). | done; checkpoints miss their target |
 | **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | |
 | **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | |
 | **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. The configuration and the operator version change through a log record. Every write Restate makes to the store is in the log. | |

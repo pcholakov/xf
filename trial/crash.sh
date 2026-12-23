@@ -1,0 +1,67 @@
+#!/bin/bash
+# Kills a store on LazyFS again and again, drops what it had not synced, and checks that it ends
+# like a store that nobody disturbed. Runs in the container of lazyfs.Dockerfile:
+#
+#   blood build xf.trial.main -o /tmp/xf-trial/trial
+#   docker build -t xf-lazyfs - < trial/lazyfs.Dockerfile
+#   docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+#       -v /tmp/xf-trial:/program:ro -v "$PWD/trial/crash.sh:/crash.sh:ro" \
+#       xf-lazyfs /crash.sh LIVES RECORDS SEED
+#
+# LazyFS loses the contents of files, but never their names. FAULTS.md says what covers those.
+set -euo pipefail
+lives=$1 records=$2 RANDOM=$3
+work=/work
+mkdir -p $work/mnt $work/root
+touch $work/trace $work/trace.sound
+
+fail() {
+    echo "FAILED: $1"
+    tail -n 3 $work/trace
+    exit 1
+}
+
+cat > $work/lazyfs.toml <<TOML
+[faults]
+fifo_path="$work/faults"
+fifo_path_completed="$work/faults.done"
+[cache]
+apply_eviction=false
+[cache.simple]
+custom_size="1GB"
+blocks_per_page=1
+[filesystem]
+log_all_operations=false
+logfile="$work/lazyfs.log"
+TOML
+(cd /lazyfs/lazyfs && ./scripts/mount-lazyfs.sh -c $work/lazyfs.toml -m $work/mnt -r $work/root)
+for _ in $(seq 50); do mountpoint -q $work/mnt && break; sleep 0.1; done
+mountpoint -q $work/mnt || fail "LazyFS is not mounted"
+# Held open all the time, because LazyFS opens it once.
+exec 9<> $work/faults.done
+
+/program/trial crash $work/sound $work/trace.sound "$records" || fail "the undisturbed store"
+
+killed=0 dropped=0
+for life in $(seq "$lives"); do
+    /program/trial crash $work/mnt/store $work/trace "$records" &
+    child=$!
+    sleep "$((RANDOM % 2)).$(printf %03d $((RANDOM % 1000)))"
+    if kill -9 $child 2>/dev/null; then killed=$((killed + 1)); fi
+    status=0
+    wait $child 2>/dev/null || status=$?
+    # 137 is our own kill. Anything else but success is a failure of the store.
+    [ $status = 137 ] || [ $status = 0 ] || fail "life $life ended with $status"
+    if [ $((life % 4)) != 0 ]; then
+        echo "lazyfs::clear-cache" > $work/faults
+        read -r -t 60 -u 9 _ || fail "LazyFS does not answer"
+        dropped=$((dropped + 1))
+    fi
+done
+/program/trial crash $work/mnt/store $work/trace "$records" || fail "the last life"
+
+roots() { grep '^root ' "$1" | sort -u; }
+diff <(roots $work/trace) <(roots $work/trace.sound) > /dev/null || fail "other roots"
+[ "$(tail -n 1 $work/trace)" = "$(tail -n 1 $work/trace.sound)" ] || fail "other contents"
+echo "$lives lives, $killed killed, cache dropped after $dropped: the same" \
+    "$(roots $work/trace | wc -l) roots and the same contents"

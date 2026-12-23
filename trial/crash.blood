@@ -1,0 +1,158 @@
+/// One life of a store that may be killed at any moment.
+///
+/// The trace stands in for the caller's log. It lies outside the directory under test, so it keeps
+/// what a real log would: how far records were handed over, and how far the store said that it is
+/// durable. The records themselves follow from their LSNs.
+///
+/// Every life also writes the roots it defines, and the last one a hash of all that the store
+/// holds. `crash.sh` compares them with a store that nobody disturbed.
+namespace xf.trial
+
+/// Small, so that a run publishes thousands of roots and uses every level.
+priv fn small() -> xf.Config {
+    xf.Config {
+        memtable_bytes_max: 65_536,
+        cycle_records_max: 256,
+        record_bytes_max: 16_384,
+        table_bytes_target: 16_384,
+        block_bytes_target: 1024,
+        level_1_bytes_max: 131_072,
+        level_growth: 3,
+        levels: 4,
+    }
+}
+
+priv fn local() -> xf.LocalOptions {
+    xf.LocalOptions { snapshot_cycles_max: 4, cache_bytes_max: 65_536 }
+}
+
+priv const KEYS: u64 = 5000
+
+priv fn key_of(n: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_be(n)
+    key
+}
+
+priv fn record_at(lsn: u64) -> xf.Batch {
+    let r = Random.of(lsn)
+    let writes: Vec<xf.Write> = []
+    for _ in 0..r.below(6) {
+        let key = key_of(r.below(KEYS))
+        let bytes = r.bytes(r.below(400))
+        writes.push(match r.below(6) {
+            0 => .Delete { key }
+            1 => .Merge { key, operand: bytes.view_range(0, bytes.len() / 8).to_vec() }
+            _ => .Put { key, value: bytes }
+        })
+    }
+    xf.Batch { writes, is_checkpoint: r.below(100) == 0 }
+}
+
+/// What the caller knows from earlier lives.
+priv fn log_of(trace: str) -> xf.disk.LogRange fails { std.Malformed, std.Overflow } {
+    let trimmed: u64 = 0
+    let highest: u64 = 0
+    for line in trace.lines() {
+        let words = line.split(" ")
+        if words.len() < 2 { continue }
+        if words[0] == "applying" { highest = std.num.max(highest, std.num.parse_u64(words[1])?) }
+        if words[0] == "durable" { trimmed = std.num.max(trimmed, std.num.parse_u64(words[1])?) }
+    }
+    xf.disk.LogRange { trimmed: xf.Lsn { raw: trimmed }, highest: xf.Lsn { raw: highest } }
+}
+
+priv fn write_line(trace: std.os.Fd, line: str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    std.sys.Fs.write_all(trace, std.bytes.of_str("$line\n"))?
+}
+
+priv fn wake(dir: str, log: xf.disk.LogRange) -> xf.disk.Store<KeepLast>
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.disk.StoreRefused, xf.ConfigError }
+{
+    xf.disk.Store.open(dir, log, local(), KeepLast {}) catch {
+        xf.disk.StoreRefused.NoManifest => {
+            xf.disk.Store.create(dir, log, small(), local(), KeepLast {})?
+        }
+        e => fail e
+    }
+}
+
+/// A hash of every pair that the store holds.
+priv fn contents(s: xf.disk.Store<KeepLast>) -> xf.ContentId
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld }
+{
+    let snapshot = s.snapshot()
+    defer xf.disk.Snapshot.release(move snapshot)
+    let scan = snapshot.scan(key_of(0), key_of(KEYS))?
+    defer xf.disk.Scan.close(move scan)
+    let all: Vec<u8> = []
+    loop {
+        let batch = scan.next(65_536)?
+        if batch.len() == 0 { return xf.ContentId.of(all) }
+        for pair in batch {
+            // The same pair must come from a point read.
+            if snapshot.get(pair.0)? != .Some(pair.1.clone()) { return xf.ContentId.of([]) }
+            xf.push_varint(mut all, pair.0.len())
+            all.push_bytes(pair.0)
+            xf.push_varint(mut all, pair.1.len())
+            all.push_bytes(pair.1)
+        }
+    }
+}
+
+priv fn hex(id: xf.ContentId) -> str { std.enc.hex_32(id.raw) }
+
+priv fn replay(mut s: xf.disk.Store<KeepLast>, trace: std.os.Fd, records: u64)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped }
+{
+    let root = s.root_defined()
+    write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
+    let durable = s.lsn_durable()
+    for lsn in s.applied().raw + 1..=records {
+        write_line(trace, "applying $lsn")?
+        s.apply(xf.Lsn { raw: lsn }, record_at(lsn))?
+        // Not always, so that `apply` publishes some roots by itself.
+        if lsn % 3 == 0 || lsn == records { s.publish()? }
+        if s.root_defined() != root {
+            root = s.root_defined()
+            write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
+        }
+        if durable < s.lsn_durable() {
+            durable = s.lsn_durable()
+            write_line(trace, "durable ${durable.raw}")?
+        }
+    }
+    write_line(trace, "contents ${hex(contents(s)?)}")?
+}
+
+/// Opens or creates the store in `dir`, then applies everything up to `records`.
+pub fn live(dir: str, trace_path: str, records: u64)
+    needs { std.sys.Fs } fails { Failure }
+{
+    try {
+        let trace: std.os.Fd = std.sys.Fs.open(trace_path, .Append)?
+        defer std.sys.Fs.close_quiet(move trace)
+        let log = log_of(std.sys.Fs.read_text(trace_path)?)?
+        let s = wake(dir, log)?
+        defer xf.disk.Store.close(move s)
+        replay(mut s, trace, records)?
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
+        xf.disk.Stopped { .. } => fail Failure { what: "the store stopped" }
+        xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
+            fail Failure { what: "a record was refused" }
+        }
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+            fail Failure { what: "a damaged table" }
+        }
+        xf.SnapshotTooOld {} => fail Failure { what: "a snapshot expired" }
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
+            fail Failure { what: "bad configuration" }
+        }
+        why => fail Failure { what: "the store refused to open: ${std.text.show(why)}" }
+    }
+}

@@ -120,9 +120,9 @@ Each step fakes less than the one before, and finds different bugs.
 | | method | finds | status |
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
-| 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | writing one root over another is **done**: `disk/directory_tests.blood`; the rest is M2 |
+| 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood` |
-| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
+| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 kills, and unsynced data dropped after 135 of them |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
@@ -167,6 +167,13 @@ It is harsher than most file systems: syncing a file does not sync its name, and
 reach the disk in any order. It tracks file contents in blocks of 16 bytes, so that even small files
 tear. It can run out of space, and counts a deleted file until its deletion is on disk. It does not
 interrupt calls.
+
+LazyFS loses the contents of files that were not synced, but not their names, and it never fails a
+sync. So it adds a check of the real system calls, and does not replace our own disk. To see that it
+bites, we built the store without syncing its tables: it refused to open after the first crash.
+
+We also broke rules 1 to 8 and 10 in the code, 24 bugs one at a time, and each made a test fail. Rule
+9 cannot be left out: the engine needs the index of every table to read anything.
 
 `disk/faulty_writer_tests.blood` checks the disk itself:
 
