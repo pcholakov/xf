@@ -1,7 +1,8 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-in-memory engine (M1) is built. Files ([M2.md](M2.md)), shared storage and the Rust binding are not.
+engine (M1) is built, and [M2](M2.md) is adding files. Shared storage and the Rust binding are not
+built.
 
 ## Summary
 
@@ -252,8 +253,7 @@ Opening a store:
    so it is never trusted.
 6. Return the store and `lsn_durable`. The caller replays from the next record.
 
-All of this is M2; today `open` takes an image in memory. The order of the steps matters:
-[FAULTS.md](FAULTS.md) says why.
+`xf.disk.Store.open` does this. The order of the steps matters: [FAULTS.md](FAULTS.md) says why.
 
 There is no other recovery path. A half-finished compaction is discarded, and replay repeats it with
 the same result.
@@ -326,7 +326,9 @@ get. Replicas may differ in them.
 
 ## Interface
 
-As built in M1. `Store<O>` is generic over the caller's operators.
+`Store<O>` is generic over the caller's operators. This is the engine, `xf.Store`. A caller that
+wants files uses `xf.disk.Store`, whose `create` and `open` also take a path and the range of LSNs
+that the caller's log has held, and which adds `publish`, `lsn_durable` and `close`.
 
 ```blood
 pub fn Store.create<O>(config: Config, options: LocalOptions, move operators: O) -> Store<O>
@@ -356,7 +358,7 @@ pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
     lost its place. Replay starts exactly after `lsn_durable`.
   - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
     it and applies the record again, so its callers never see this.
-  - `Stopped` (M2): this machine failed, for example because its disk is full or a sync failed. The
+  - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full or a sync failed. The
     record is still valid. The caller must reopen the store and replay, and never skip the record.
 
 **Not built yet:** changing the configuration or the operator version through a log record, and the

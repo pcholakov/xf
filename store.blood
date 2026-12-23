@@ -179,7 +179,6 @@ pub fn Store.open<O: Operators>(
     let manifest = Manifest.decode(image.manifest, image.root.id) catch {
         _ => fail OpenError.Corrupt
     }
-    if manifest.operators_id != Operators.id(operators) { fail OpenError.WrongOperators }
     let tables: Map<ContentId, Table> = Map.new()
     for info in manifest.tables.all() {
         let .Some(bytes) = image.tables.get_view(info.id) else { fail OpenError.Corrupt }
@@ -188,6 +187,21 @@ pub fn Store.open<O: Operators>(
         }
         tables.insert(info.id, table)
     }
+    Store.from_root(manifest, tables, options, operators)?
+}
+
+/// The store as of a root whose parts were verified already. `tables` holds every table that the
+/// manifest names.
+pub fn Store.from_root<O: Operators>(
+    move manifest: Manifest,
+    move tables: Map<ContentId, Table>,
+    options: LocalOptions,
+    move operators: O,
+) -> Store<O>
+    fails { OpenError }
+{
+    if manifest.operators_id != Operators.id(operators) { fail OpenError.WrongOperators }
+    for id in named(manifest.tables) { assert tables.contains(id) }
     Store.start(options, operators, manifest, tables)
 }
 
@@ -356,6 +370,9 @@ pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }
+
+/// The manifest of the newest defined root.
+pub fn Store.manifest_defined<O>(s: Store<O>) -> Manifest { s.defined.manifest.clone() }
 
 /// The newest root that survives a crash. The caller keeps every record after its LSN.
 pub fn Store.root_published<O>(s: Store<O>) -> Root { s.published.root }

@@ -1,6 +1,6 @@
 # Storage faults: what `xf` promises, and against what
 
-This is the contract for files on disk. Milestone 2 builds it; today's engine is in memory only. A
+This is the contract for files on disk. `disk/store.blood` and `disk/directory.blood` carry it out. A
 change to publishing, recovery or file handling must keep this file true.
 
 ## The promise
@@ -38,8 +38,8 @@ breaks the rule, and the model catches it.
 4. **Never reuse a leftover file.** It can read back correctly from the cache and still be missing
    from the disk. On open, delete every table and temporary file that the root does not name, and
    write what is needed afresh. Do this after rule 3, not before: until the visible root is on disk,
-   the previous root may be the only one that survives, and it needs its tables. Never delete the
-   lock file. (Model: `reuse_leftovers`, `delete_old_first`.)
+   the previous root may be the only one that survives, and it needs its tables. Leave the lock
+   file alone. (Model: `reuse_leftovers`, `delete_old_first`.)
 5. **Compare the root with the caller's log on open.** The caller passes the highest LSN it has
    trimmed, and the highest it has ever held; both are zero for a new log, and equal for one that is
    fully trimmed. Refuse if the root is older than the trimmed LSN or newer than the highest. Check
@@ -48,11 +48,16 @@ breaks the rule, and the model catches it.
    (Model: `IgnoreLogStart`, `ignore_log_end`.)
 6. **Verify the hash of everything read from disk,** including which table it is supposed to be. A
    table's name is its hash, so a valid table in the wrong place is still caught.
-7. **One process per directory.** Hold an exclusive lock from open to close.
+7. **One process per directory.** Hold an exclusive lock from open to close. After taking it, check
+   that the lock file still has its name, because an unfinished `create` may have been cleared away
+   in between.
 8. **Creating a store and opening one are different calls.** `create` publishes an empty root before
    it returns. `open` refuses a directory without a manifest, so a lost manifest never looks like a
    new store. A crash during `create` leaves a directory that only `create` accepts, and only if the
-   log was never trimmed.
+   log was never trimmed. `create` does not reuse that directory: it deletes it and makes it again.
+   Rule 3 holds for the directory's own name too. If syncing the name failed before the crash, the
+   directory is visible, a second sync succeeds, and a power loss takes the whole store. So `create`
+   refuses a directory that it did not make itself, since it would have to delete it.
 9. **Check on open that every table the root names is there,** with the right size. Contents are
    checked when they are read.
 
@@ -103,7 +108,7 @@ Each step fakes less than the one before, and finds different bugs.
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | writing one root over another is **done**: `disk/directory_tests.blood`; the rest is M2 |
-| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | disk **done**: `disk/faulty_disk_tests.blood`; the store is M2 |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing and opening: `disk/store_tests.blood`; deleting and a full disk are M2 |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |

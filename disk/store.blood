@@ -1,0 +1,191 @@
+/// A store that survives crashes: the engine, with its published root in a directory.
+///
+/// `apply` returns before a record is durable. `lsn_durable` says how far durability has got, and
+/// the caller's log must keep every record after it. FAULTS.md is the contract, and the rule
+/// numbers here are from there.
+namespace xf.disk
+
+/// What the caller's log has held, so that a root can be compared with it (rule 5).
+@derive(Copy)
+pub struct LogRange {
+    /// The highest LSN trimmed. Zero if none was.
+    pub trimmed: xf.Lsn,
+    /// The highest LSN the log has ever held, trimmed or not. Zero for a new log.
+    pub highest: xf.Lsn,
+}
+
+/// The record itself is at fault, and every replica refuses it alike. The store is unchanged.
+@derive(Copy, Eq)
+pub enum RecordRefused {
+    /// The LSN is at or below the applied one. The caller has lost its place.
+    OutOfOrder,
+    /// The record writes more than `record_bytes_max`. Apply an empty batch at its LSN instead.
+    TooLarge,
+}
+
+/// This machine failed, not the record. Close the store, open it again and replay from its root.
+/// Never skip the record.
+pub struct Stopped {
+    /// The first failure, which stopped the store.
+    pub cause: std.sys.IoError,
+}
+
+/// Why a store was not created or opened. No manifest or table has changed.
+@derive(Copy, Eq, Show)
+pub enum StoreRefused {
+    Locked,
+    /// `open` found no manifest. The store was never created, `create` did not finish, or the
+    /// manifest was lost.
+    NoManifest,
+    /// `create` found a store, or files that are not a store's.
+    Exists,
+    /// The log has trimmed records that the store does not have.
+    LogTrimmed,
+    /// The root is newer than anything the log has held, so this is not its log, or the log lost
+    /// records.
+    LogBehind,
+    /// The manifest or a table is damaged, or a table is missing.
+    Corrupt,
+    /// The root was written with other operators.
+    WrongOperators,
+}
+
+pub linear struct Store<O> {
+    priv engine: xf.Store<O>,
+    priv directory: Directory,
+    /// Tables whose files this store wrote or found named by its root.
+    priv stored: Set<xf.ContentId>,
+    /// Set once a write or a sync has failed.
+    priv stopped: Option<std.sys.IoError>,
+}
+
+/// Makes a store in `path`, and its empty root durable. The directory above must exist, and `path`
+/// itself must not, unless an earlier `create` left it.
+///
+/// After a crash or a failure, call `open`. If that finds no manifest, call this again.
+pub fn Store.create<O: xf.Operators>(
+    path: str,
+    log: LogRange,
+    config: xf.Config,
+    options: xf.LocalOptions,
+    move operators: O,
+) -> Store<O>
+    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    let engine = xf.Store.create(config, options, operators)?
+    // An empty store lacks every record that was trimmed.
+    if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
+    let directory = Directory.create(path) catch {
+        DirectoryLocked {} => fail StoreRefused.Locked
+        DirectoryTaken {} => fail StoreRefused.Exists
+        e => fail e
+    }
+    errdefer Directory.close(move directory)
+    let _ = directory.write_manifest(engine.manifest_defined())?
+    Store { engine, directory, stored: Set.new(), stopped: .None }
+}
+
+/// Opens the store in `path` at the newest root it can see. The caller then replays the records
+/// after `lsn_durable`.
+///
+/// The order of the steps matters: nothing changes before every reason to refuse is ruled out, and
+/// nothing is deleted before the root is durable (rules 3, 4 and 5).
+pub fn Store.open<O: xf.Operators>(
+    path: str,
+    log: LogRange,
+    options: xf.LocalOptions,
+    move operators: O,
+) -> Store<O>
+    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
+{
+    // Also when there is no directory.
+    if !has_manifest(path)? { fail StoreRefused.NoManifest }
+    let directory = Directory.open(path) catch {
+        DirectoryLocked {} => fail StoreRefused.Locked
+        e => fail e
+    }
+    errdefer Directory.close(move directory)
+    let manifest = directory.read_manifest() catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        e => fail e
+    }
+    if manifest.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
+    if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
+
+    let tables = directory.read_tables(manifest) catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        e => fail e
+    }
+    let stored: Set<xf.ContentId> = Set.new()
+    for id in tables.keys_view() { stored.insert(id) }
+    let engine = xf.Store.from_root(manifest.clone(), tables, options, operators) catch {
+        xf.OpenError.WrongOperators => fail StoreRefused.WrongOperators
+        xf.OpenError.Corrupt => fail StoreRefused.Corrupt
+    }
+
+    // The root can be visible and yet not durable, so write its name again before relying on it.
+    let _ = directory.write_manifest(manifest)?
+    directory.delete_leftovers(manifest.tables)?
+    Store { engine, directory, stored, stopped: .None }
+}
+
+/// Gives up the directory. Records after `lsn_durable` have to be replayed next time.
+pub fn Store.close<O>(move s: Store<O>) needs { std.sys.Fs } {
+    let Store { engine: _, directory, stored: _, stopped: _ } = move s
+    Directory.close(move directory)
+}
+
+/// Applies the record at `lsn`. If it ends a cycle while the last root is not durable yet, this
+/// publishes that root first.
+pub fn Store.apply<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: xf.Batch)
+    needs { std.sys.Fs } fails { RecordRefused, Stopped }
+{
+    if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
+    let is_waiting = try { s.engine.apply(lsn, batch)?; false } catch {
+        xf.ApplyError.RootWaiting => true
+        xf.ApplyError.OutOfOrder => fail RecordRefused.OutOfOrder
+        xf.ApplyError.RecordTooLarge => fail RecordRefused.TooLarge
+    }
+    if !is_waiting { return }
+    s.publish()?
+    s.engine.apply(lsn, batch) catch {
+        // The first attempt ruled these out, and `publish` leaves no root waiting.
+        _ => assert false
+    }
+}
+
+/// Makes the newest defined root durable. Does nothing if it already is.
+///
+/// Call it whenever a cycle has ended, to keep the pause out of a later `apply`.
+pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } {
+    if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
+    let .Some(root) = s.engine.unpublished() else { return }
+    let fresh: Vec<xf.Table> = []
+    for table in root.tables { if !s.stored.contains(table.info.id) { fresh.push(table.clone()) } }
+    try {
+        s.directory.write_tables(fresh)?
+        let _ = s.directory.write_manifest(root.manifest)?
+    } catch {
+        // What reached the disk is unknown, and trying again could hide that (rule 2).
+        cause => {
+            s.stopped = .Some(cause.clone())
+            fail Stopped { cause }
+        }
+    }
+    for table in fresh { s.stored.insert(table.info.id) }
+    s.engine.mark_published(s.engine.root_defined())
+}
+
+/// Every record up to this one survives a crash. The caller may trim them from its log.
+pub fn Store.lsn_durable<O>(s: Store<O>) -> xf.Lsn { s.engine.root_published().lsn }
+
+/// The last record applied. Replay continues after it.
+pub fn Store.applied<O>(s: Store<O>) -> xf.Lsn { s.engine.applied() }
+
+/// The newest root whose content is fixed. Compare it between replicas at the same LSN.
+pub fn Store.root_defined<O>(s: Store<O>) -> xf.Root { s.engine.root_defined() }
+
+/// The value of `key` now. Still answers after the store has stopped.
+pub fn Store.get<O: xf.Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>> {
+    s.engine.get(key)
+}

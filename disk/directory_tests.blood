@@ -81,7 +81,7 @@ priv fn two_roots() -> Vec<xf.Publication> { (try rooted(2)).ok() ?? [] }
 priv layer SecondRoot: std.sim.CutSweepTarget needs { std.sys.Fs } {
     fn setup() fails { std.sys.IoError } {
         let d = Directory.create(STORE_DIR) catch {
-            DirectoryLocked {} => { assert false; return }
+            DirectoryLocked {} | DirectoryTaken {} => { assert false; return }
             e => fail e
         }
         defer Directory.close(move d)

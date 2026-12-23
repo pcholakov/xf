@@ -447,6 +447,22 @@ priv fn FaultyDisk.remove(mut d: FaultyDisk, path: str) fails { std.sys.IoError 
     d.changes.push(change)
 }
 
+/// Like `rm -r`. Each name is a step of its own, and a directory goes after what it holds.
+priv fn FaultyDisk.remove_tree(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
+    let gone: Vec<str> = []
+    for name in d.names.keys_cloned() {
+        if name == path || name.starts_with("$path/") { gone.push(name.clone()) }
+    }
+    // What a directory holds sorts after it.
+    for i in 0..gone.len() {
+        let name = gone[gone.len() - 1 - i]
+        d.step(name)?
+        let change: NameChange = .Unbind { path: name.clone() }
+        change.land(mut d.names)
+        d.changes.push(change)
+    }
+}
+
 /// An exclusive lock that never waits. Anyone else's lock makes it fail.
 priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     fails { std.sys.IoError }
@@ -516,6 +532,7 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
         // There are no links, so a path is its own resolution.
         .Resolve { path } => .Text { text: path.clone() }
         .Remove { path } => { d.remove(path)?; .Done }
+        .RemoveTree { path } => { d.remove_tree(path)?; .Done }
         .Rename { from, to } => { d.rename(from, to)?; .Done }
         .CreateDir { path } => { let _ = d.create(path, true)?; .Done }
         .Open { path, how } => {
@@ -535,7 +552,11 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
         .Lock { fd, how } => { d.lock(fd, how)?; .Done }
         .StatFd { fd } => {
             let h = d.handle(fd)?
-            .Meta { stat: std.sys.Stat { inode: h.file, ..d.stat(h.path)? } }
+            // By file, not by path: the name may be gone or belong to another file.
+            let kind: std.sys.FileKind = if d.files[h.file].is_dir { .Dir } else { .File }
+            let len = d.files[h.file].cached.len()
+            let modified = std.time.Timestamp { ns: 0 }
+            .Meta { stat: std.sys.Stat { kind, len, modified, inode: h.file } }
         }
         _ => fail std.sys.io_of(std.os.ENOTSUP, "faulty disk")
     }
