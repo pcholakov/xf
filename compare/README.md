@@ -9,8 +9,8 @@ target/release/xf-compare xf DIR records=1000000 batch=2
 target/release/xf-compare rocksdb DIR records=1000000 batch=2
 ```
 
-Without arguments it explains its settings. `measure.sh` runs the whole comparison on one disk. `cargo test --release` checks that both engines give the
-same answers.
+Without arguments it explains its settings. `measure.sh` runs the whole comparison on one disk.
+`cargo test --release` checks that both engines give the same answers.
 
 ## The work
 
