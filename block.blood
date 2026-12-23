@@ -15,51 +15,68 @@ namespace xf
 
 priv const RESTART_INTERVAL: u64 = 16
 
+/// Writes blocks one after another.
 pub struct BlockBuilder {
+    /// The finished blocks, then the entries of the one in progress.
     priv bytes: Vec<u8>,
+    /// Where the block in progress starts.
+    priv start: u64,
     priv restarts: Vec<u64>,
     priv entries: u64,
     priv key_last: Vec<u8>,
 }
 
-pub fn BlockBuilder.new() -> BlockBuilder {
-    BlockBuilder { bytes: [], restarts: [], entries: 0, key_last: [] }
+/// Expects to write about `bytes` bytes.
+pub fn BlockBuilder.new(bytes: u64) -> BlockBuilder {
+    let room = Vec.with_capacity<u8>(bytes)
+    BlockBuilder { bytes: room, start: 0, restarts: [], entries: 0, key_last: [] }
 }
 
-pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() }
+/// The bytes that the entries of the block in progress take.
+pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() - b.start }
 
 /// Adds an entry, whose key is after the last one added.
-pub fn BlockBuilder.push(mut b: BlockBuilder, entry: Entry) {
-    assert b.entries == 0 || is_key_before(b.key_last, entry.key)
+pub fn BlockBuilder.push(mut b: BlockBuilder, key: [u8], kind: EntryKind, body: [u8]) {
+    assert b.bytes.len() == 0 || is_key_before(b.key_last, key)
     let shared: u64 = 0
     if b.entries % RESTART_INTERVAL == 0 {
-        b.restarts.push(b.bytes.len())
+        b.restarts.push(b.bytes_len())
     } else {
-        shared = std.bytes.common_prefix_len(b.key_last, entry.key)
+        shared = std.bytes.common_prefix_len(b.key_last, key)
     }
-    let kind: u64 = match entry.kind {
+    let kind_code: u64 = match kind {
         .Value => 0
         .Delete => 1
         .Operand => 2
     }
     push_varint(mut b.bytes, shared)
-    push_varint(mut b.bytes, entry.key.len() - shared)
-    push_varint(mut b.bytes, 4 * entry.body.len() + kind)
-    b.bytes.push_bytes(entry.key.view_range(shared, entry.key.len()))
-    b.bytes.push_bytes(entry.body)
+    push_varint(mut b.bytes, key.len() - shared)
+    push_varint(mut b.bytes, 4 * body.len() + kind_code)
+    b.bytes.push_bytes(key[shared..key.len()])
+    b.bytes.push_bytes(body)
     b.entries += 1
     b.key_last.clear()
-    b.key_last.push_bytes(entry.key)
+    b.key_last.push_bytes(key)
 }
 
-/// The finished block.
-pub fn BlockBuilder.finish(move b: BlockBuilder) -> Vec<u8> {
+/// Finishes the block in progress, so that the next entry starts another. Returns the block.
+pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     assert b.entries > 0
-    let BlockBuilder { bytes, restarts, .. } = move b
     // `Config.validate` keeps a block this small.
-    assert bytes.len() <= 0xffff_ffff
-    for at in restarts { bytes.push_u32_le(at.to_u32()) } // Fits: at most `bytes.len()`.
-    bytes.push_u32_le(restarts.len().to_u32()) // Fits: at most one for each byte.
+    assert b.bytes_len() <= 0xffff_ffff
+    for at in b.restarts { b.bytes.push_u32_le(at.to_u32()) } // Fits: at most `bytes_len`.
+    b.bytes.push_u32_le(b.restarts.len().to_u32()) // Fits: at most one for each byte.
+    let start = b.start
+    b.start = b.bytes.len()
+    b.restarts.clear()
+    b.entries = 0
+    b.bytes[start..b.bytes.len()]
+}
+
+/// All blocks. The last one must be finished.
+pub fn BlockBuilder.finish(move b: BlockBuilder) -> Vec<u8> {
+    assert b.entries == 0
+    let BlockBuilder { bytes, .. } = move b
     bytes
 }
 
@@ -156,6 +173,9 @@ pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
     block
 }
 
+/// A block without entries, to stand in where none was read yet. Only `check` makes real ones.
+pub fn Block.empty() -> Block { Block { bytes: [], entries_end: 0 } }
+
 pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
 
 /// Where the entry of a restart begins.
@@ -215,20 +235,27 @@ pub fn BlockPosition.key(p: BlockPosition) -> [u8] {
     p.key
 }
 
+/// The kind of the position's entry, which must not be at the end.
+pub fn BlockPosition.kind(p: BlockPosition) -> EntryKind {
+    let .Some(e) = p.at else { assert false; return .Delete }
+    e.kind
+}
+
 /// `Entry.bytes_len` of the position's entry.
 pub fn BlockPosition.bytes_len(p: BlockPosition) -> u64 {
     let .Some(e) = p.at else { assert false; return 0 }
     ENTRY_HEADER_BYTES + p.key.len() + e.end - e.body_start
 }
 
+/// The body of the position's entry, which must not be at the end.
+pub fn Block.body(b: Block, p: BlockPosition) -> [u8] {
+    let .Some(e) = p.at else { assert false; return b.bytes[0..0] }
+    b.bytes[e.body_start..e.end]
+}
+
 /// A copy of the position's entry, which must not be at the end.
 pub fn Block.entry(b: Block, p: BlockPosition) -> Entry {
-    let .Some(e) = p.at else {
-        assert false
-        return Entry { key: [], kind: .Delete, body: [] }
-    }
-    let body = bytes_copy(b.bytes[e.body_start..e.end])
-    Entry { key: p.key.clone(), kind: e.kind, body }
+    Entry { key: p.key.clone(), kind: p.kind(), body: bytes_copy(b.body(p)) }
 }
 
 /// The entry for `key`, if there is one.

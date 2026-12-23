@@ -1,0 +1,106 @@
+/// Entries in one buffer, for the paths that handle too many to allocate memory for each.
+namespace xf
+
+/// Where an entry is in the buffer: the key at `start`, then the body.
+@derive(Copy)
+priv struct EntrySlot {
+    priv start: u64,
+    priv body_start: u64,
+    priv end: u64,
+    priv kind: EntryKind,
+}
+
+/// A queue of entries. They are added at the end and dropped from the front.
+pub struct EntryList {
+    priv bytes: Vec<u8>,
+    priv slots: Vec<EntrySlot>,
+    /// Slots before this one were dropped.
+    priv first: u64,
+}
+
+pub fn EntryList.new() -> EntryList { EntryList { bytes: [], slots: [], first: 0 } }
+
+pub fn EntryList.len(l: EntryList) -> u64 { l.slots.len() - l.first }
+
+pub fn EntryList.push(mut l: EntryList, key: [u8], kind: EntryKind, body: [u8]) {
+    let start = l.bytes.len()
+    l.bytes.push_bytes(key)
+    let body_start = l.bytes.len()
+    l.bytes.push_bytes(body)
+    l.slots.push(EntrySlot { start, body_start, end: l.bytes.len(), kind })
+}
+
+pub fn EntryList.key(l: EntryList, i: u64) -> [u8] {
+    let slot = l.slots[l.first + i]
+    l.bytes[slot.start..slot.body_start]
+}
+
+pub fn EntryList.kind(l: EntryList, i: u64) -> EntryKind { l.slots[l.first + i].kind }
+
+pub fn EntryList.body(l: EntryList, i: u64) -> [u8] {
+    let slot = l.slots[l.first + i]
+    l.bytes[slot.body_start..slot.end]
+}
+
+/// A copy of one entry.
+pub fn EntryList.entry(l: EntryList, i: u64) -> Entry {
+    Entry { key: bytes_copy(l.key(i)), kind: l.kind(i), body: bytes_copy(l.body(i)) }
+}
+
+/// The sum of `Entry.bytes_len` over the entries `from..to`.
+pub fn EntryList.bytes_between(l: EntryList, from: u64, to: u64) -> u64 {
+    assert from <= to
+    if from == to { return 0 }
+    let bytes = l.slots[l.first + to - 1].end - l.slots[l.first + from].start
+    ENTRY_HEADER_BYTES * (to - from) + bytes
+}
+
+/// The fewest entries from the front that together have `bytes` bytes, which must not be more than
+/// there are.
+pub fn EntryList.count_to_reach(l: EntryList, bytes: u64) -> u64 {
+    assert bytes <= l.bytes_between(0, l.len())
+    loop (low: u64 = 0, high: u64 = l.len()) {
+        if low == high { break low }
+        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
+        if l.bytes_between(0, middle) < bytes { continue(middle + 1, high) }
+        continue(low, middle)
+    }
+}
+
+/// The first entry of `from..len` whose key is after `key`, or `len`. The keys must be sorted.
+pub fn EntryList.seek_after(l: EntryList, from: u64, key: [u8]) -> u64 {
+    loop (low: u64 = from, high: u64 = l.len()) {
+        if low == high { break low }
+        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
+        if is_key_before(key, l.key(middle)) { continue(low, middle) }
+        continue(middle + 1, high)
+    }
+}
+
+/// Drops the first `count` entries. Their memory is used again once they take up most of it, so
+/// each byte moves at most once for each byte dropped.
+pub fn EntryList.drop_front(mut l: EntryList, count: u64) {
+    assert count <= l.len()
+    l.first += count
+    if l.len() == 0 {
+        l.bytes.clear()
+        l.slots.clear()
+        l.first = 0
+        return
+    }
+    let gone = l.slots[l.first].start
+    if gone < l.bytes.len() - gone { return }
+    l.bytes.consume(gone)
+    let slots: Vec<EntrySlot> = Vec.with_capacity<EntrySlot>(l.len())
+    for i in l.first..l.slots.len() {
+        let slot = l.slots[i]
+        slots.push(EntrySlot {
+            start: slot.start - gone,
+            body_start: slot.body_start - gone,
+            end: slot.end - gone,
+            kind: slot.kind,
+        })
+    }
+    l.slots = slots
+    l.first = 0
+}

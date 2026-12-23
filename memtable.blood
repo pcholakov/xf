@@ -51,42 +51,53 @@ pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs
     collapse(key, versions, lsn)
 }
 
-/// Part of a memtable, in key order.
-pub struct Chunk {
-    pub entries: Vec<Entry>,
-    /// The first key after them. `None` at the end.
-    pub rest: Option<Vec<u8>>,
+/// Adds to `out` what `collapse` makes of `versions`, if anything.
+priv fn push_collapsed(mut out: EntryList, key: Vec<u8>, versions: Vec<Version>, lsn: Lsn)
+    needs { Operators }
+{
+    // Only newer versions than the snapshot are passed over.
+    let count = versions.len()
+    while count > 0 && versions[count - 1].lsn > lsn { count -= 1 }
+    if count == 0 { return }
+    let newest = versions[count - 1]
+    // Nothing older counts, so there is no need for a copy to combine with.
+    if !(newest.kind is .Operand) || count == 1 {
+        out.push(key, newest.kind, newest.body)
+    } else if collapse(key, versions, lsn) is .Some(entry) {
+        out.push(key, entry.kind, entry.body)
+    }
 }
 
 /// Stops going through a map, before `key`.
 priv struct ChunkFull { priv key: Vec<u8> }
 
-/// One entry for each key in `from..to` written at or below `lsn`, until it has looked at about
-/// `bytes_max` bytes, and at least at one key. So it takes little time even if there is nothing to
-/// find. Without `to`, it goes on to the end.
+/// Adds one entry to `out` for each key in `from..to` written at or below `lsn`, until it has
+/// looked at about `bytes_max` bytes, and at least at one key. So it takes little time even if
+/// there is nothing to find. Without `to`, it goes on to the end.
+///
+/// Returns the first key after them, or `None` at the end.
 pub fn Memtable.chunk(
     m: Memtable,
     lsn: Lsn,
     from: Vec<u8>,
     to: Option<Vec<u8>>,
     bytes_max: u64,
-) -> Chunk needs { Operators } {
-    let entries: Vec<Entry> = []
+    mut out: EntryList,
+) -> Option<Vec<u8>> needs { Operators } {
     let bytes: u64 = 0
     let until: std.Bound<MemtableKey> = if to is .Some(key) {
         .Excluded { value: MemtableKey { raw: key.clone() } }
     } else {
         .Unbounded
     }
-    let rest: Option<Vec<u8>> = try {
+    try {
         let first = MemtableKey { raw: from.clone() }
         m.versions.for_each_range(.Included { value: first }, until) { held, versions =>
             let key = held.raw
             if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
             for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
-            if collapse(key, versions, lsn) is .Some(entry) { entries.push(entry) }
+            push_collapsed(mut out, key, versions, lsn)
         }
         .None
     } catch { ChunkFull { key } => .Some(key) }
-    Chunk { entries, rest }
 }

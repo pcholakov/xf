@@ -26,13 +26,26 @@ priv fn assorted_entries(mut r: Random, count: u64) -> Vec<Entry> {
     entries
 }
 
+priv fn build_table(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
+    let list = EntryList.new()
+    for e in entries { list.push(e.key, e.kind, e.body) }
+    Table.build(list, list.len(), block_bytes_target)
+}
+
+priv fn block_of_entries(entries: [Entry]) -> Vec<u8> {
+    let builder = BlockBuilder.new(0)
+    for e in entries { builder.push(e.key, e.kind, e.body) }
+    let _ = builder.end_block()
+    builder.finish()
+}
+
 test "a table's tail leads to the one block that may hold a key" (seed: u64) {
     provide { MemoryTables, Tail } {
         let r = Random { state: seed }
         for _ in 0..200 {
             let entries = assorted_entries(mut r, 1 + r.below(120))
             let target = 32 + r.below(400)
-            let built = Table.build(entries, target)
+            let built = build_table(entries, target)
             TableFiles.write(built.table.info.id, built.bytes)?
             let table = Table.open(built.table.info)?
             let blocks = table.blocks.clone()
@@ -66,7 +79,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             assert blocks == built.table.blocks
             // The same entries in blocks of another size are another table.
             if blocks.len() > 1 {
-                assert Table.build(entries, 1 << 20).table.info.id != table.info.id
+                assert build_table(entries, 1 << 20).table.info.id != table.info.id
             }
         }
     }
@@ -99,7 +112,7 @@ test "a reader finds its place in a run from any key" (seed: u64) {
             let start: u64 = 0
             while start < entries.len() {
                 let end = std.num.min(start + 1 + r.below(50), entries.len())
-                let built = Table.build(entries[start..end], 32 + r.below(400))
+                let built = build_table(entries[start..end], 32 + r.below(400))
                 TableFiles.write(built.table.info.id, built.bytes)?
                 run.push(built.table.info.clone())
                 tables.insert(built.table.info.id, built.table)
@@ -130,9 +143,7 @@ test "a reader finds its place in a run from any key" (seed: u64) {
 test "a restart needs nothing before it" {
     let r = Random { state: 7 }
     let entries = assorted_entries(mut r, 200)
-    let builder = BlockBuilder.new()
-    for entry in entries { builder.push(entry) }
-    let block = builder.finish()
+    let block = block_of_entries(entries)
     let end = ByteReader.new(block[block.len() - 4..block.len()])
     let count = end.u32()?.to_u64()
     assert count == (entries.len() + 15) / 16
@@ -164,7 +175,7 @@ priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
     let index_bytes = tail.len()
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
-    let whole = Table.build([Entry { key: [1], kind: .Value, body: [] }], 64).table
+    let whole = build_table([Entry { key: [1], kind: .Value, body: [] }], 64).table
     let info = TableInfo {
         id: ContentId.of(tail), file_bytes: file_bytes + tail.len(), tail_bytes: tail.len(),
         ..whole.info
@@ -225,9 +236,7 @@ test "a block finds exactly the keys that it holds" (seed: u64) {
     let r = Random { state: seed }
     for _ in 0..30 {
         let entries = assorted_entries(mut r, 1 + r.below(200))
-        let builder = BlockBuilder.new()
-        for entry in entries { builder.push(entry) }
-        let block = Block.check(builder.finish())?
+        let block = Block.check(block_of_entries(entries))?
         for entry in entries {
             let .Some(found) = block.find(entry.key) else { assert false; return }
             assert found.key == entry.key

@@ -57,58 +57,59 @@ pub struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// Builds the table that holds `entries`, which are sorted by key and distinct. A block ends once
-/// it has `block_bytes_target` bytes.
-pub fn Table.build(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
-    assert entries.len() > 0
-    let bytes: Vec<u8> = []
+/// Builds the table that holds the first `count` of `entries`, which are sorted by key and distinct.
+/// A block ends once it has `block_bytes_target` bytes.
+pub fn Table.build(entries: EntryList, count: u64, block_bytes_target: u64) -> BuiltTable {
+    assert count > 0
+    let entry_bytes = entries.bytes_between(0, count)
+    // The file is smaller than what budgets count, unless keys share little and bodies are tiny.
+    let builder = BlockBuilder.new(entry_bytes + entry_bytes / 32)
     let index: Vec<u8> = []
     let blocks: Vec<BlockInfo> = []
-    let block = BlockBuilder.new()
     let lower: Vec<u8> = []
-    let entry_bytes: u64 = 0
+    let start: u64 = 0
     let deletes: u64 = 0
     let operands: u64 = 0
-    for i in 0..entries.len() {
-        let entry = entries[i]
-        if i > 0 { assert is_key_before(entries[i - 1].key, entry.key) }
-        if entry.kind is .Delete { deletes += 1 }
-        if entry.kind is .Operand { operands += 1 }
-        entry_bytes += entry.bytes_len()
-        block.push(entry)
-        let is_last = i + 1 == entries.len()
-        if !is_last && block.bytes_len() < block_bytes_target { continue }
+    for i in 0..count {
+        let key = entries.key(i)
+        let kind = entries.kind(i)
+        if kind is .Delete { deletes += 1 }
+        if kind is .Operand { operands += 1 }
+        builder.push(key, kind, entries.body(i))
+        let is_last = i + 1 == count
+        if !is_last && builder.bytes_len() < block_bytes_target { continue }
 
-        let finished = std.mem.replace(mut block, BlockBuilder.new()).finish()
-        let id = ContentId.of(finished)
-        let start = bytes.len()
-        bytes.push_bytes(finished)
-        blocks.push(BlockInfo { id, start, end: bytes.len(), lower: lower.clone() })
+        let block = builder.end_block()
+        let id = ContentId.of(block)
+        let end = start + block.len()
+        blocks.push(BlockInfo { id, start, end, lower: lower.clone() })
         index.push_bytes(id.raw)
-        index.push_u64_le(bytes.len())
+        index.push_u64_le(end)
         index.push_u32_le(lower.len().to_u32()) // Fits: `Config.validate` limits keys.
         index.push_bytes(lower)
+        start = end
         if !is_last {
-            let next = entries[i + 1].key
-            let shared = std.bytes.common_prefix_len(entry.key, next)
-            lower = bytes_copy(next.view_range(0, shared + 1))
+            let next = entries.key(i + 1)
+            let shared = std.bytes.common_prefix_len(key, next)
+            lower = bytes_copy(next[0..shared + 1])
         }
     }
     let tail = move index
     let index_bytes = tail.len()
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
+    let bytes = builder.finish()
     bytes.push_bytes(tail)
     let info = TableInfo {
         id: ContentId.of(tail),
         entry_bytes,
-        entries: entries.len(),
+        entries: count,
         deletes,
         operands,
         file_bytes: bytes.len(),
         tail_bytes: tail.len(),
-        key_first: entries[0].key.clone(),
-        key_last: entries[entries.len() - 1].key.clone(),
+        key_first: bytes_copy(entries.key(0)),
+        key_last: bytes_copy(entries.key(count - 1)),
     }
     BuiltTable { table: Table { info, blocks }, bytes }
 }

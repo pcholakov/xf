@@ -292,19 +292,20 @@ pub fn ReadState.runs_between(
     out
 }
 
-/// A part of what a point's memtable holds: see `Memtable.chunk`.
+/// Adds a part of what a point's memtable holds to `out`: see `Memtable.chunk`.
 pub fn ReadState.chunk(
     s: ReadState,
     point: ReadPoint,
     from: Vec<u8>,
     to: Option<Vec<u8>>,
     bytes_max: u64,
-) -> Chunk needs { Operators } {
+    mut out: EntryList,
+) -> Option<Vec<u8>> needs { Operators } {
     let .Some(m) = s.memtables.get_view(point.cycle) else {
         assert false
-        return Chunk { entries: [], rest: .None }
+        return .None
     }
-    m.chunk(point.lsn, from, to, bytes_max)
+    m.chunk(point.lsn, from, to, bytes_max, mut out)
 }
 
 pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }

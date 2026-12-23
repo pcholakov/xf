@@ -76,8 +76,8 @@ pub struct RunReader {
     /// The next block to read of the table opened last, and how many it has.
     priv block_next: u64,
     priv blocks: u64,
-    /// The last block read, and the position in it. `None` before the first.
-    priv block: Option<Block>,
+    /// The last block read, and the position in it. Empty before the first.
+    priv block: Block,
     priv position: BlockPosition,
     /// Entries before this key are passed over.
     priv from: Vec<u8>,
@@ -96,7 +96,7 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
         opened: run_seek(run, from),
         block_next: 0,
         blocks: 0,
-        block: .None,
+        block: Block.empty(),
         position: BlockPosition.end(),
         from: from.clone(),
         is_cached: false,
@@ -122,7 +122,7 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
             let .Some(place) = state.place(id, r.block_next) else { fail Corrupt.Missing }
             let block = if r.is_cached { state.block(place)? } else { place.read()? }
             r.position = block.seek(r.from)
-            r.block = .Some(block)
+            r.block = block
             r.block_next += 1
             continue
         }
@@ -144,22 +144,23 @@ pub fn RunReader.is_end(r: RunReader) -> bool { r.position.is_end() }
 /// The key of the entry at the reader's position.
 pub fn RunReader.key(r: RunReader) -> [u8] { r.position.key() }
 
+pub fn RunReader.kind(r: RunReader) -> EntryKind { r.position.kind() }
+
+pub fn RunReader.body(r: RunReader) -> [u8] {
+    r.block.body(r.position)
+}
+
 /// `Entry.bytes_len` of the entry at the reader's position.
 pub fn RunReader.bytes_len(r: RunReader) -> u64 { r.position.bytes_len() }
 
 /// Moves past the entry at the reader's position.
 pub fn RunReader.skip(mut r: RunReader) {
-    let .Some(block) = r.block else { assert false; return }
-    block.advance(mut r.position)
+    r.block.advance(mut r.position)
 }
 
 /// A copy of the entry at the reader's position. Moves past it.
 pub fn RunReader.take(mut r: RunReader) -> Entry {
-    let .Some(block) = r.block else {
-        assert false
-        return Entry { key: [], kind: .Delete, body: [] }
-    }
-    let entry = block.entry(r.position)
-    block.advance(mut r.position)
+    let entry = r.block.entry(r.position)
+    r.skip()
     entry
 }

@@ -5,76 +5,55 @@ namespace xf
 ///
 /// A table is cut only while enough is held back that the last table cannot be a small remainder.
 /// Each table goes to its file at once, so memory holds no more than what waits to be cut.
-priv struct Cutter {
-    priv pending: Vec<Entry>,
-    priv pending_bytes: u64,
-    priv tables: Vec<Table>,
+priv struct Cutter { priv pending: EntryList, priv tables: Vec<Table> }
+
+priv fn Cutter.new() -> Cutter { Cutter { pending: EntryList.new(), tables: [] } }
+
+priv fn Cutter.pending_bytes(cutter: Cutter) -> u64 {
+    cutter.pending.bytes_between(0, cutter.pending.len())
 }
 
-priv fn Cutter.new() -> Cutter { Cutter { pending: [], pending_bytes: 0, tables: [] } }
+/// Adds an entry. Call `cut_full` before adding many more.
+priv fn Cutter.push(mut cutter: Cutter, key: [u8], kind: EntryKind, body: [u8], c: Config) {
+    // Only operators that break their laws make an entry larger than a record.
+    assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max
+    cutter.pending.push(key, kind, body)
+}
 
-priv fn Cutter.push(
-    mut cutter: Cutter,
-    move entry: Entry,
-    c: Config,
-    state: ReadHandle,
-)
+/// Builds the tables that no later entry can change. When it is called does not matter to them.
+priv fn Cutter.cut_full(mut cutter: Cutter, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
     let target = c.table_bytes_target
-    // Only operators that break their laws make an entry larger than a record.
-    assert entry.bytes_len() <= c.record_bytes_max
-    cutter.pending_bytes += entry.bytes_len()
-    cutter.pending.push(entry)
-    // Repeats only after an entry larger than `target`. Each cut takes at least `target` bytes.
-    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c, state)? }
+    // Bounded: each cut takes at least `target` bytes.
+    while cutter.pending_bytes() >= 2 * target + target / 2 { cutter.cut(target, c, state)? }
 }
 
-/// Builds a table from the first entries that together reach `target` bytes.
-priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config, state: ReadHandle)
+/// Builds a table from the first entries that together reach `bytes` bytes, and writes its file,
+/// unless the store holds the same table already.
+priv fn Cutter.cut(mut cutter: Cutter, bytes: u64, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
-    let head: Vec<Entry> = []
-    let tail: Vec<Entry> = []
-    let head_bytes: u64 = 0
-    for entry in move std.mem.take(mut cutter.pending) {
-        if head_bytes < target {
-            head_bytes += entry.bytes_len()
-            head.push(entry)
-        } else {
-            tail.push(entry)
-        }
-    }
-    cutter.pending = tail
-    cutter.pending_bytes -= head_bytes
-    cutter.tables.push(write_table(head, c, state)?)
-}
-
-/// Builds a table and writes its file, unless the store holds the same table already.
-priv fn write_table(entries: [Entry], c: Config, state: ReadHandle) -> Table
-    needs { TableFiles } fails { std.sys.IoError }
-{
-    let BuiltTable { table, bytes } = Table.build(entries, c.block_bytes_target)
-    let id = table.info.id
+    let count = cutter.pending.count_to_reach(bytes)
+    let built = Table.build(cutter.pending, count, c.block_bytes_target)
+    let id = built.table.info.id
     let is_held = state.with { mut s => s.holds(id) }
-    if !is_held { TableFiles.write(id, bytes)? }
-    table
+    if !is_held { TableFiles.write(id, built.bytes)? }
+    cutter.pending.drop_front(count)
+    let BuiltTable { table, .. } = move built
+    cutter.tables.push(table)
 }
 
 /// Builds the tables for what is left, as two halves if it is too much for one.
 priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
+    cutter.cut_full(c, state)?
     let target = c.table_bytes_target
-    if cutter.pending_bytes > target + target / 2 {
-        // Rounds up, so the first half is not smaller.
-        cutter.cut((cutter.pending_bytes + 1) / 2, c, state)?
-    }
-    if cutter.pending.len() > 0 {
-        cutter.pending_bytes = 0
-        let rest = std.mem.take(mut cutter.pending)
-        cutter.tables.push(write_table(rest, c, state)?)
-    }
+    let bytes = cutter.pending_bytes()
+    // Rounds up, so the first half is not smaller.
+    if bytes > target + target / 2 { cutter.cut((bytes + 1) / 2, c, state)? }
+    if cutter.pending.len() > 0 { cutter.cut(cutter.pending_bytes(), c, state)? }
 }
 
 /// The compaction of one half of a cycle.
@@ -170,20 +149,45 @@ priv fn Job.merge_next(
     }
     if !(order is .Greater) { j.work_done += j.source.bytes_len() }
     if !(order is .Less) { j.work_done += j.target.bytes_len() }
-    let entry = if order is .Greater { j.target.take() } else { j.source.take() }
-    if order is .Equal {
-        if entry.kind is .Operand {
-            entry = entry_combine(j.target.take(), move entry)
+    let is_bottom = j.parts[j.part].is_bottom
+    match order {
+        .Less => j.cutter.push_from(mut j.source, is_bottom, c)
+        .Greater => j.cutter.push_from(mut j.target, is_bottom, c)
+        .Equal => if j.source.kind() is .Operand {
+            j.cutter.push_merged(entry_combine(j.target.take(), j.source.take()), is_bottom, c)
         } else {
             j.target.skip() // The newer entry replaces it.
+            j.cutter.push_from(mut j.source, is_bottom, c)
         }
     }
-    if !j.parts[j.part].is_bottom {
-        j.cutter.push(entry, c, state)?
-    } else if entry_resolve(move entry) is .Some(resolved) {
-        j.cutter.push(resolved, c, state)?
-    }
+    j.cutter.cut_full(c, state)?
     true
+}
+
+/// Takes the next entry of `reader`. At the bottom, resolves it first.
+priv fn Cutter.push_from(mut cutter: Cutter, mut reader: RunReader, is_bottom: bool, c: Config)
+    needs { Operators }
+{
+    if is_bottom && !(reader.kind() is .Value) {
+        cutter.push_merged(reader.take(), true, c)
+        return
+    }
+    // A value resolves to itself, so it need not be copied first.
+    if !is_bottom || Operators.keep(reader.key(), reader.body()) {
+        cutter.push(reader.key(), reader.kind(), reader.body(), c)
+    }
+    reader.skip()
+}
+
+/// Adds an entry that was made by merging. At the bottom, resolves it first.
+priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: bool, c: Config)
+    needs { Operators }
+{
+    if !is_bottom {
+        cutter.push(entry.key, entry.kind, entry.body, c)
+    } else if entry_resolve(move entry) is .Some(resolved) {
+        cutter.push(resolved.key, resolved.kind, resolved.body, c)
+    }
 }
 
 /// Puts a finished job's outputs in the place of its inputs in `set`. Returns the new tables.
@@ -233,15 +237,17 @@ pub fn write_flush(c: Config, state: ReadHandle) -> Vec<Table>
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     let cutter = Cutter.new()
-    let rest: Option<Vec<u8>> = .Some([])
-    while rest is .Some(from) {
+    let from: Option<Vec<u8>> = .Some([])
+    while from is .Some(key) {
+        let rest: Option<Vec<u8>> = .None
         // In chunks, so that readers get the lock in between.
-        let chunk = state.with { mut s =>
-            s.chunk(s.now(), from, .None, c.table_bytes_target)
+        state.with { mut s =>
+            rest = s.chunk(s.now(), key, .None, c.table_bytes_target, mut cutter.pending)
         }
-        for entry in move chunk.entries { cutter.push(entry, c, state)? }
-        rest = chunk.rest.clone()
+        cutter.cut_full(c, state)?
+        from = rest
     }
     cutter.finish(c, state)?
-    cutter.tables
+    let Cutter { tables, .. } = move cutter
+    tables
 }
