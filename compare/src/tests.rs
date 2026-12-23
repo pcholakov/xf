@@ -1,0 +1,135 @@
+//! Whether both engines give the same answers. If they do, their times are for the same work.
+
+use std::path::PathBuf;
+use std::{env, fs, process};
+
+use crate::engine::{Digest, Engine};
+use crate::script::{Kind, session};
+use crate::workload::{Random, Record, Shape, Workload};
+use crate::{gauge, rocks, xf};
+
+/// A directory that goes away with the test.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = env::temp_dir().join(format!("xf-compare-{name}-{}", process::id()));
+        fs::create_dir(&dir).expect("a new directory");
+        Scratch(dir)
+    }
+
+    fn engines(&self) -> (xf::Xf, rocks::Rocks) {
+        let settings = rocks::Settings {
+            partitions: 1,
+            memory_bytes: 64 << 20,
+            memtable_bytes: 16 << 20,
+            is_compressed: true,
+        };
+        let shared = rocks::Shared::create(&self.0.join("rocksdb"), &settings).expect("opens");
+        let xf = xf::Xf::create(&self.0.join("xf"), 1 << 20).expect("opens");
+        (xf, rocks::Rocks::new(shared, 0))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs the workload in transactions of `batch` records. Returns what was read, then the contents.
+fn digests(engine: &mut impl Engine, batch: usize) -> (Digest, Digest) {
+    let shape = Shape {
+        active: 16,
+        retained: 300,
+        objects: 200,
+    };
+    let mut workload = Workload::new(session(true), shape, 7);
+    let (mut read, mut contents) = (Digest::default(), Digest::default());
+    let mut record = Record::default();
+    for _ in 0..40_000 / batch {
+        engine.begin().expect("begins");
+        for _ in 0..batch {
+            workload.next(&mut record);
+            for action in &record.actions {
+                let (key, value) = (record.key(action), record.value(action));
+                match action.kind {
+                    Kind::Get => engine.get(key, &mut read).expect("reads"),
+                    Kind::Scan => engine.scan(key, &mut read).expect("reads"),
+                    kind => engine.write(kind, key, value),
+                }
+            }
+            engine.end_record();
+        }
+        engine.commit().expect("commits");
+    }
+    engine.settle().expect("settles");
+    engine.begin().expect("begins");
+    engine.scan(&[], &mut contents).expect("reads");
+    (read, contents)
+}
+
+#[test]
+fn the_workload_reads_the_same_from_both_engines_and_in_any_batches() {
+    let mut seen = Vec::new();
+    for batch in [1, 50] {
+        let scratch = Scratch::new(&format!("workload-{batch}"));
+        let (mut xf, mut rocks) = scratch.engines();
+        seen.push(digests(&mut xf, batch));
+        seen.push(digests(&mut rocks, batch));
+    }
+    assert!(seen[0].0.found > 0 && seen[0].0.missing > 0 && seen[0].1.found > 0);
+    assert!(seen.iter().all(|digests| *digests == seen[0]), "{seen:?}");
+}
+
+/// The workload never reads a statistic, or a key that it merged into in the same transaction.
+#[test]
+fn a_transaction_reads_its_own_writes_as_in_rocksdb() {
+    let scratch = Scratch::new("own-writes");
+    let (mut xf, mut rocks) = scratch.engines();
+    let mut random = Random::new(3);
+    for transaction in 0..3000 {
+        xf.begin().expect("begins");
+        rocks.begin().expect("begins");
+        for _ in 0..random.below(30) {
+            let key = format!("zR-long-enough-to-have-a-prefix-{:02}", random.below(40));
+            let key = &key.as_bytes()[..key.len() - usize::from(random.below(9) == 0)];
+            // Counts add up to zero often.
+            let count = random.below(3) as i64 - 1;
+            let entry = [&[0, random.below(2) as u8][..], &count.to_be_bytes()].concat();
+            let operand = gauge::sorted(&entry);
+            let (mut a, mut b) = (Digest::default(), Digest::default());
+            match random.below(8) {
+                0..=2 => {
+                    xf.get(key, &mut a).expect("reads");
+                    rocks.get(key, &mut b).expect("reads");
+                }
+                3 => {
+                    // Both of prefixes that the filters know, and of shorter ones.
+                    let prefix = &key[..[2, 19, 20, 25, key.len() - 1][random.below(5) as usize]];
+                    xf.scan(prefix, &mut a).expect("reads");
+                    rocks.scan(prefix, &mut b).expect("reads");
+                }
+                n => {
+                    let kind = [Kind::Put, Kind::Delete, Kind::Merge, Kind::Merge][n as usize - 4];
+                    let value = if kind == Kind::Delete {
+                        &[][..]
+                    } else {
+                        &operand
+                    };
+                    xf.write(kind, key, value);
+                    rocks.write(kind, key, value);
+                }
+            }
+            assert_eq!(a, b, "in transaction {transaction}, key {key:?}");
+            if random.below(3) == 0 {
+                xf.end_record();
+                rocks.end_record();
+            }
+        }
+        xf.end_record();
+        rocks.end_record();
+        xf.commit().expect("commits");
+        rocks.commit().expect("commits");
+    }
+}

@@ -38,6 +38,9 @@ how the disk was used. `trial/disk.sh` measures the disk alone.
 cargo test --release
 ```
 
+`compare/` runs what a Restate partition does against `xf` and RocksDB. Its
+[README](compare/README.md) says how.
+
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.

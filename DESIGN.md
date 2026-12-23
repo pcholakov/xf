@@ -659,6 +659,11 @@ Done when:
 3. The real sizes of keys, values and batches are known. Restate already measures its write batches,
    in `restate.partition.write_batch_size.bytes`. Replaying a full trace waits for M4.
 
+For item 3, a leader's batch is about 1 KiB on average in a typical deployment, and 4 to 8 KiB in busy
+ones. Followers' batches average 60 to 140 KiB. Recording one partition gave keys of 16 to 66 bytes,
+values of up to about 1 KiB, and about 900 bytes of writes for each log record.
+[`compare/`](compare/README.md) replays that recording against `xf` and RocksDB.
+
 What reading Restate's code has shown so far:
 
 | Restate today | answer |
@@ -671,6 +676,8 @@ What reading Restate's code has shown so far:
 | The blob operator turns an update to a missing blob into a header longer than the update | Restate changes: missing and dead blobs become an empty value, which `keep` rejects |
 | The gauge operators fail on overflow and on negative totals | Restate changes: wrapping arithmetic. Their sizes fit |
 | A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
+| One transaction spans up to 32 log records by default, whichever have arrived, and its reads see its own writes | fits: the caller keeps pending writes apart by record in an indexed buffer over a snapshot, and applies each record on its own. `compare/src/xf.rs` does this |
+| A partition's position in the log is written once for each transaction, with the size of that transaction | Restate changes: it writes the position with each record, and keeps the size elsewhere |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
 
 **Embedding in Rust works,** with a caveat about failures. `embed/` is a C interface and a Rust

@@ -1,0 +1,307 @@
+# What one partition of Restate reads and writes for one request, recorded from a release build of
+# Restate at c9ec13e60 with experimental-enable-indexes on and one log record per batch.
+#
+# The request steps a session S (a virtual object), which runs two side effects of 512 bytes, calls a
+# tool T after the first, stores 1 KiB of state and returns. A call can go to another partition. Here
+# both sides are in one.
+#
+# A "record" holds what applying one record of the log does: reads, then writes. A key is the two
+# letters of its kind and then hex, with the parts that differ between requests in braces. "put" has
+# the length of its value. "merge" has its operand.
+#
+# After "retained" comes what happens when the request's retention ends. The recording removed the
+# journal of S before the rest of S, because only the journal's retention was short. With default
+# settings that is one step, so the last record here is put together from the recorded ones.
+record
+  get iS {S.partition_key}{S.id}
+  get qm {S.partition_key}{S.queue}
+  put j2 {S.partition_key}{S.id}00000000 472
+  put qm {S.partition_key}{S.queue} 35
+  put qa {S.partition_key}{S.queue} 0
+  put qm {S.partition_key}{S.queue} 53
+  put qI {S.partition_key}{S.queue}01{S.began}{S.number}69{S.id} 34
+  put qs {S.partition_key}69{S.id} 70
+  merge zR 00000000000000400353657373696f6e0007017374657000000000040a 69010000000000000001
+  merge zR 00000000000000420353657373696f6e000700{object_head}09{object_tail}000000000003017374657000000000040a{S.partition_key} 69010000000000000001
+  put xI 0000000000000044f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number} 18
+  put xI 00000000000000451432f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number} 6
+  put xI 00000000000000461432f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number} 15
+  put iS {S.partition_key}{S.id} 217
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get qs {S.partition_key}69{S.id}
+  get iS {S.partition_key}{S.id}
+  single_delete qI {S.partition_key}{S.queue}01{S.began}{S.number}69{S.id}
+  put qm {S.partition_key}{S.queue} 75
+  put lo {S.partition_key}7553657373696f6e2f{object} 52
+  put qR {S.partition_key}{S.queue}00{S.began}{S.number}69{S.id} 57
+  put qs {S.partition_key}69{S.id} 95
+  merge zR 00000000000000400353657373696f6e0007017374657000000000040a 6901ffffffffffffffff72030000000000000001
+  merge zR 00000000000000420353657373696f6e000700{object_head}09{object_tail}000000000003017374657000000000040a{S.partition_key} 6901ffffffffffffffff72030000000000000001
+  single_delete xI 00000000000000451432f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number}
+  put xI 00000000000000452846f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number} 6
+  single_delete xI 00000000000000461432f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number}
+  put xI 00000000000000462846f6a37f4f53657373696f6e0007{S.changed1}{S.partition_key}69{S.id}{S.number} 15
+  put iS {S.partition_key}{S.id} 223
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  get jo {S.partition_key}{S.id}00000000
+  get qs {S.partition_key}69{S.id}
+  put qs {S.partition_key}69{S.id} 125
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d0955560000000000000253657373696f6e0007 72030000000000000001
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put j2 {S.partition_key}{S.id}00000001 23
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put jc {S.partition_key}{S.id}00000002 3
+  put j2 {S.partition_key}{S.id}00000002 20
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put jn {S.partition_key}{S.id}0000000002 5
+  put j2 {S.partition_key}{S.id}00000003 539
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put ob 0000000000000000{S.message} 492
+  put fs 00000000000000000000000000000001 3
+  put jc {S.partition_key}{S.id}00000003 3
+  put jc {S.partition_key}{S.id}00000004 3
+  put j2 {S.partition_key}{S.id}00000004 410
+  put jn {S.partition_key}{S.id}0000000003 5
+  put j2 {S.partition_key}{S.id}00000005 59
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get de 0000000000000000000000000000000000
+  get iS {T.partition_key}{T.id}
+  get qm {T.partition_key}{T.queue}
+  put j2 {T.partition_key}{T.id}00000000 321
+  put qm {T.partition_key}{T.queue} 17
+  put qa {T.partition_key}{T.queue} 0
+  put qm {T.partition_key}{T.queue} 35
+  put qI {T.partition_key}{T.queue}01{T.began}{T.number}69{T.id} 34
+  put qs {T.partition_key}69{T.id} 70
+  merge zR 000000000000004003546f6f6c00000000040163616c6c00000000040a 69010000000000000001
+  put xI 0000000000000044f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number} 14
+  put xI 00000000000000451432f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number} 6
+  put xI 00000000000000461432f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number} 15
+  put iS {T.partition_key}{T.id} 226
+  put de 0000000000000000000000000000000000 3
+  put fs 0000000000000000000000000000000d 37
+record
+  get qs {T.partition_key}69{T.id}
+  get iS {T.partition_key}{T.id}
+  single_delete qI {T.partition_key}{T.queue}01{T.began}{T.number}69{T.id}
+  put qm {T.partition_key}{T.queue} 57
+  put qR {T.partition_key}{T.queue}01{T.began}{T.number}69{T.id} 57
+  put qs {T.partition_key}69{T.id} 93
+  merge zR 000000000000004003546f6f6c00000000040163616c6c00000000040a 6901ffffffffffffffff72030000000000000001
+  single_delete xI 00000000000000451432f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number}
+  put xI 00000000000000452846f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number} 6
+  single_delete xI 00000000000000461432f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number}
+  put xI 00000000000000462846f6a37f4f546f6f6c0000000004{T.changed1}{T.partition_key}69{T.id}{T.number} 15
+  put iS {T.partition_key}{T.id} 232
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  delete ob 0000000000000000{S.message}
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {T.partition_key}{T.id}
+  get jo {T.partition_key}{T.id}00000000
+  get qs {T.partition_key}69{T.id}
+  put qs {T.partition_key}69{T.id} 123
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d09555600000000000002546f6f6c0000000004 72030000000000000001
+  put iS {T.partition_key}{T.id} 263
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {T.partition_key}{T.id}
+  put jc {T.partition_key}{T.id}00000001 3
+  put j2 {T.partition_key}{T.id}00000001 20
+  put iS {T.partition_key}{T.id} 263
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {T.partition_key}{T.id}
+  put jn {T.partition_key}{T.id}0000000001 5
+  put j2 {T.partition_key}{T.id}00000002 283
+  put iS {T.partition_key}{T.id} 263
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {T.partition_key}{T.id}
+  put j2 {T.partition_key}{T.id}00000003 277
+  put iS {T.partition_key}{T.id} 263
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {T.partition_key}{T.id}
+  get j2 {T.partition_key}{T.id}00000003
+  get qs {T.partition_key}69{T.id}
+  put ob 0000000000000000{T.message} 304
+  put fs 00000000000000000000000000000001 3
+  put iS {T.partition_key}{T.id} 507
+  single_delete qR {T.partition_key}{T.queue}01{T.began}{T.number}69{T.id}
+  put qF {T.partition_key}{T.queue}01{T.ended}{T.number}69{T.id} 87
+  put qs {T.partition_key}69{T.id} 123
+  merge zR 000000000000004003546f6f6c00000000040163616c6c00000000040a 7203ffffffffffffffff66090000000000000001
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d09555600000000000002546f6f6c0000000004 7203ffffffffffffffff66090000000000000001
+  single_delete xI 00000000000000452846f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number}
+  put xI 00000000000000450a50f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number} 6
+  single_delete xI 00000000000000462846f6a37f4f546f6f6c0000000004{T.changed1}{T.partition_key}69{T.id}{T.number}
+  put xI 00000000000000460a50f6a37f4f546f6f6c0000000004{T.changed2}{T.partition_key}69{T.id}{T.number} 15
+  single_delete qa {T.partition_key}{T.queue}
+  put qm {T.partition_key}{T.queue} 70
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get de 0000000000000000000000000000000000
+  get iS {S.partition_key}{S.id}
+  get jc {S.partition_key}{S.id}00000004
+  get j2 {S.partition_key}{S.id}00000004
+  put jn {S.partition_key}{S.id}0000000004 5
+  put j2 {S.partition_key}{S.id}00000006 283
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000000000000000000000 3
+  put fs 0000000000000000000000000000000d 37
+record
+  delete ob 0000000000000000{T.message}
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put jc {S.partition_key}{S.id}00000005 3
+  put j2 {S.partition_key}{S.id}00000007 22
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put jn {S.partition_key}{S.id}0000000005 5
+  put j2 {S.partition_key}{S.id}00000008 539
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put sS {S.partition_key}750753657373696f6e0b{object}07686973746f7279 1026
+  put j2 {S.partition_key}{S.id}00000009 1054
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put sS {S.partition_key}750753657373696f6e0b{object}047475726e 1
+  put j2 {S.partition_key}{S.id}0000000a 23
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  put j2 {S.partition_key}{S.id}0000000b 277
+  put iS {S.partition_key}{S.id} 254
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  get j2 {S.partition_key}{S.id}0000000b
+  get qs {S.partition_key}69{S.id}
+  put iS {S.partition_key}{S.id} 508
+  single_delete qR {S.partition_key}{S.queue}00{S.began}{S.number}69{S.id}
+  single_delete lo {S.partition_key}7553657373696f6e2f{object}
+  put qF {S.partition_key}{S.queue}01{S.ended}{S.number}69{S.id} 87
+  put qs {S.partition_key}69{S.id} 123
+  merge zR 00000000000000400353657373696f6e0007017374657000000000040a 7203ffffffffffffffff66090000000000000001
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d0955560000000000000253657373696f6e0007 7203ffffffffffffffff66090000000000000001
+  merge zR 00000000000000420353657373696f6e000700{object_head}09{object_tail}000000000003017374657000000000040a{S.partition_key} 7203ffffffffffffffff66090000000000000001
+  single_delete xI 00000000000000452846f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number}
+  put xI 00000000000000450a50f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number} 6
+  single_delete xI 00000000000000462846f6a37f4f53657373696f6e0007{S.changed1}{S.partition_key}69{S.id}{S.number}
+  put xI 00000000000000460a50f6a37f4f53657373696f6e0007{S.changed2}{S.partition_key}69{S.id}{S.number} 15
+  single_delete qa {S.partition_key}{S.queue}
+  put qm {S.partition_key}{S.queue} 90
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+retained
+record
+  get iS {T.partition_key}{T.id}
+  get qs {T.partition_key}69{T.id}
+  scan j2 {T.partition_key}{T.id}
+  scan jn {T.partition_key}{T.id}
+  scan jc {T.partition_key}{T.id}
+  scan je {T.partition_key}{T.id}
+  single_delete qF {T.partition_key}{T.queue}01{T.ended}{T.number}69{T.id}
+  delete qs {T.partition_key}69{T.id}
+  merge zR 000000000000004003546f6f6c00000000040163616c6c00000000040a 6609ffffffffffffffff
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d09555600000000000002546f6f6c0000000004 6609ffffffffffffffff
+  single_delete xI 0000000000000044f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number}
+  single_delete xI 00000000000000450a50f6a37f4f546f6f6c0000000004{T.created}{T.partition_key}69{T.id}{T.number}
+  single_delete xI 00000000000000460a50f6a37f4f546f6f6c0000000004{T.changed2}{T.partition_key}69{T.id}{T.number}
+  single_delete qi {T.partition_key}{T.queue}{T.number}69{T.id}
+  delete qm {T.partition_key}{T.queue}
+  delete iS {T.partition_key}{T.id}
+  delete j2 {T.partition_key}{T.id}00000000
+  delete j2 {T.partition_key}{T.id}00000001
+  delete j2 {T.partition_key}{T.id}00000002
+  delete j2 {T.partition_key}{T.id}00000003
+  delete jn {T.partition_key}{T.id}0000000001
+  delete jc {T.partition_key}{T.id}00000001
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
+record
+  get iS {S.partition_key}{S.id}
+  get qs {S.partition_key}69{S.id}
+  scan j2 {S.partition_key}{S.id}
+  scan jn {S.partition_key}{S.id}
+  scan jc {S.partition_key}{S.id}
+  scan je {S.partition_key}{S.id}
+  single_delete qF {S.partition_key}{S.queue}01{S.ended}{S.number}69{S.id}
+  delete qs {S.partition_key}69{S.id}
+  merge zR 00000000000000400353657373696f6e0007017374657000000000040a 6609ffffffffffffffff
+  merge zR 00000000000000410364705f313434445109644a5174483533440975746f4a6944696d0955560000000000000253657373696f6e0007 6609ffffffffffffffff
+  merge zR 00000000000000420353657373696f6e000700{object_head}09{object_tail}000000000003017374657000000000040a{S.partition_key} 6609ffffffffffffffff
+  single_delete xI 0000000000000044f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number}
+  single_delete xI 00000000000000450a50f6a37f4f53657373696f6e0007{S.created}{S.partition_key}69{S.id}{S.number}
+  single_delete xI 00000000000000460a50f6a37f4f53657373696f6e0007{S.changed2}{S.partition_key}69{S.id}{S.number}
+  single_delete qi {S.partition_key}{S.queue}{S.number}69{S.id}
+  delete iS {S.partition_key}{S.id}
+  delete j2 {S.partition_key}{S.id}00000000
+  delete j2 {S.partition_key}{S.id}00000001
+  delete j2 {S.partition_key}{S.id}00000002
+  delete j2 {S.partition_key}{S.id}00000003
+  delete j2 {S.partition_key}{S.id}00000004
+  delete j2 {S.partition_key}{S.id}00000005
+  delete j2 {S.partition_key}{S.id}00000006
+  delete j2 {S.partition_key}{S.id}00000007
+  delete j2 {S.partition_key}{S.id}00000008
+  delete j2 {S.partition_key}{S.id}00000009
+  delete j2 {S.partition_key}{S.id}0000000a
+  delete j2 {S.partition_key}{S.id}0000000b
+  delete jn {S.partition_key}{S.id}0000000002
+  delete jn {S.partition_key}{S.id}0000000003
+  delete jn {S.partition_key}{S.id}0000000004
+  delete jn {S.partition_key}{S.id}0000000005
+  delete jc {S.partition_key}{S.id}00000002
+  delete jc {S.partition_key}{S.id}00000003
+  delete jc {S.partition_key}{S.id}00000004
+  delete jc {S.partition_key}{S.id}00000005
+  put de 0000000000000000010453454c46 7
+  put fs 0000000000000000000000000000000d 37
