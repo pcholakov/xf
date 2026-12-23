@@ -1,0 +1,328 @@
+/// Publishing one root on a file system that fails, forgets and lies.
+///
+/// The store holds root 1, which is durable, and publishes root 2. That takes a table, a manifest
+/// and a name that points at the manifest. Each lives in the operating system's cache and on the
+/// disk, and the two can disagree. After a failed sync, Linux marks the data clean: programs still
+/// see it, a second sync reports success, and a power loss destroys it.
+///
+/// Fault model: `FAULTS_MAX` faults of any kind, at any step: a failed sync, a process restart that
+/// keeps the cache, or a power loss that drops it. `Disk.Lying` adds syncs that report success and
+/// do nothing.
+/// Assumed: a rename is atomic, and data that reached the disk stays there.
+/// Bound: one publication with one table. The results are exhaustive within that bound only.
+namespace xf
+
+const FAULTS_MAX: u8 = 3
+
+/// Where a file's bytes, or a directory's name, have got to.
+@derive(Eq, Hash, Show, Copy)
+pub enum Place {
+    /// Not written.
+    None,
+    /// In the cache only. The next sync writes it.
+    Dirty,
+    /// In the cache only, and marked clean. No sync will ever write it.
+    Forgotten,
+    OnDisk,
+}
+
+/// The next thing the store does.
+@derive(Eq, Hash, Show, Copy)
+pub enum PublishStep {
+    WriteTable,
+    SyncTable,
+    WriteManifest,
+    SyncManifest,
+    Rename,
+    SyncName,
+    Report,
+    /// Deletes the tables that only root 1 needs.
+    DeleteOld,
+    Done,
+    /// A sync failed. The store does nothing more until it is reopened.
+    Stopped,
+    /// The store would not open. It serves nothing.
+    Refused,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct PublishState {
+    pub table: Place,
+    pub manifest: Place,
+    pub name: Place,
+    /// Whether root 1's tables are still there. A deletion may reach the disk at once.
+    pub old_kept: bool,
+    pub step: PublishStep,
+    /// The newest root the store has told the caller is durable. The caller then trims the log.
+    pub reported: u8,
+    /// The root the store serves, plus what it can replay.
+    pub serving: u8,
+    pub faults: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum PublishAction {
+    Continue,
+    SyncFails,
+    /// The sync reports success, but writes nothing.
+    SyncLies,
+    Restart,
+    /// Each dirty item either reached the disk in time or did not.
+    PowerLoss { table_landed: bool, manifest_landed: bool, name_landed: bool },
+}
+
+@derive(Eq, Copy)
+pub enum Disk { Honest, Lying }
+
+/// The sound rules, and one planted bug for each rule that must hold.
+@derive(Eq, Copy)
+pub enum PublishRule {
+    Sound,
+    /// Calls sync again after it failed.
+    RetrySync,
+    /// Reopens on a root it can see, without publishing it again.
+    TrustVisibleRoot,
+    /// Reuses a leftover file after a restart, because it reads back correctly.
+    ReuseLeftovers,
+    /// Points the name at a manifest that is not synced.
+    RenameEarly,
+    /// Reports a root before the directory is synced.
+    ReportEarly,
+    /// Deletes root 1's tables on open, before root 2 is published again.
+    DeleteOldFirst,
+    /// Opens without comparing its root with the start of the caller's log.
+    IgnoreLogStart,
+}
+
+@derive(Copy)
+pub struct Publish { pub rule: PublishRule, pub disk: Disk }
+
+priv fn is_seen(c: Place) -> bool { !(c is .None) }
+
+priv fn is_sync(step: PublishStep) -> bool {
+    step is .SyncTable || step is .SyncManifest || step is .SyncName
+}
+
+priv fn after_sync(c: Place) -> Place { if c is .Dirty { .OnDisk } else { c } }
+
+priv fn after_loss(c: Place, landed: bool) -> Place {
+    match c {
+        .None | .Forgotten => .None
+        .Dirty => if landed { .OnDisk } else { .None }
+        .OnDisk => .OnDisk
+    }
+}
+
+/// Opens the store on whatever the operating system shows.
+priv fn reopen(m: Publish, s: PublishState) -> PublishState {
+    if is_seen(s.name) {
+        // Hashes catch a manifest or table that the name needs and that is not there.
+        if !is_seen(s.table) || !is_seen(s.manifest) {
+            return PublishState { step: .Refused, serving: 0, ..s }
+        }
+        if m.rule == .TrustVisibleRoot { return PublishState { step: .Report, serving: 2, ..s } }
+        let old_kept: bool = s.old_kept && m.rule != .DeleteOldFirst
+        // Root 2 is visible, but that does not make it durable. Write the name again and sync it.
+        return PublishState { step: .Rename, serving: 2, old_kept, ..s }
+    }
+    // Only root 1 is there, and it needs its tables.
+    if !s.old_kept { return PublishState { step: .Refused, serving: 0, ..s } }
+    // If the caller has trimmed the log up to root 2, records are missing.
+    if s.reported == 2 && m.rule != .IgnoreLogStart {
+        return PublishState { step: .Refused, serving: 0, ..s }
+    }
+    if m.rule == .ReuseLeftovers {
+        let step: PublishStep = if is_seen(s.manifest) {
+            .SyncManifest
+        } else if is_seen(s.table) {
+            .SyncTable
+        } else {
+            .WriteTable
+        }
+        return PublishState { step, serving: 1, ..s }
+    }
+    PublishState { table: .None, manifest: .None, step: .WriteTable, serving: 1, ..s }
+}
+
+priv fn advance(m: Publish, s: PublishState) -> Option<PublishState> {
+    match s.step {
+        .WriteTable => .Some(PublishState { table: .Dirty, step: .SyncTable, ..s })
+        .SyncTable => {
+            .Some(PublishState { table: after_sync(s.table), step: .WriteManifest, ..s })
+        }
+        .WriteManifest => {
+            let step: PublishStep = if m.rule == .RenameEarly { .Rename } else { .SyncManifest }
+            .Some(PublishState { manifest: .Dirty, step, ..s })
+        }
+        .SyncManifest => {
+            let step: PublishStep = if m.rule == .RenameEarly { .SyncName } else { .Rename }
+            .Some(PublishState { manifest: after_sync(s.manifest), step, ..s })
+        }
+        // A new rename dirties the directory again, whatever happened to the last one. A name that
+        // already reached the disk stays there.
+        .Rename => {
+            let name: Place = if s.name is .OnDisk { .OnDisk } else { .Dirty }
+            let step: PublishStep = match m.rule {
+                .RenameEarly => .SyncManifest
+                .ReportEarly => .Report
+                _ => .SyncName
+            }
+            .Some(PublishState { name, step, ..s })
+        }
+        .SyncName => .Some(PublishState { name: after_sync(s.name), step: .Report, ..s })
+        .Report => .Some(PublishState { reported: 2, serving: 2, step: .DeleteOld, ..s })
+        .DeleteOld => .Some(PublishState { old_kept: false, step: .Done, ..s })
+        .Done | .Stopped | .Refused => .None
+    }
+}
+
+/// The same step without its effect: what a sync that lies does.
+priv fn advance_without_writing(m: Publish, s: PublishState) -> Option<PublishState> {
+    let .Some(next) = advance(m, s) else { return .None }
+    .Some(PublishState { table: s.table, manifest: s.manifest, name: s.name, ..next })
+}
+
+priv fn after_failure(c: Place) -> Place { if c is .Dirty { .Forgotten } else { c } }
+
+/// Marks what the current step was syncing as clean although it never reached the disk.
+priv fn forget(s: PublishState) -> PublishState {
+    match s.step {
+        .SyncTable => PublishState { table: after_failure(s.table), ..s }
+        .SyncManifest => PublishState { manifest: after_failure(s.manifest), ..s }
+        .SyncName => PublishState { name: after_failure(s.name), ..s }
+        _ => s
+    }
+}
+
+impl verify.Model<PublishState, PublishAction> for Publish {
+    fn init(_m: Self, mut out: Vec<PublishState>) {
+        out.push(PublishState {
+            table: .None,
+            manifest: .None,
+            name: .None,
+            old_kept: true,
+            step: .WriteTable,
+            reported: 1,
+            serving: 1,
+            faults: 0,
+        })
+    }
+
+    fn actions(_m: Self, _s: PublishState, mut out: Vec<PublishAction>) {
+        out.push(.Continue)
+        out.push(.SyncFails)
+        out.push(.SyncLies)
+        out.push(.Restart)
+        for table_landed in [false, true] {
+            for manifest_landed in [false, true] {
+                for name_landed in [false, true] {
+                    out.push(.PowerLoss { table_landed, manifest_landed, name_landed })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: PublishState, a: PublishAction) -> Option<PublishState> {
+        if a is .Continue { return advance(m, s) }
+        if s.faults == FAULTS_MAX { return .None }
+        let faulted = PublishState { faults: s.faults + 1, ..s }
+        match a {
+            .Continue => .None
+            .SyncFails => if is_sync(s.step) {
+                let lost = forget(faulted)
+                let step: PublishStep = if m.rule == .RetrySync { s.step } else { .Stopped }
+                .Some(PublishState { step, ..lost })
+            } else {
+                .None
+            }
+            .SyncLies => if m.disk == .Lying && is_sync(s.step) {
+                // The data stays dirty at best. Treat it as forgotten: nothing syncs it again.
+                advance_without_writing(m, forget(faulted))
+            } else {
+                .None
+            }
+            .Restart => .Some(reopen(m, faulted))
+            .PowerLoss { table_landed, manifest_landed, name_landed } => {
+                .Some(reopen(m, PublishState {
+                    table: after_loss(s.table, table_landed),
+                    manifest: after_loss(s.manifest, manifest_landed),
+                    name: after_loss(s.name, name_landed),
+                    ..faulted
+                }))
+            }
+        }
+    }
+
+    fn check(m: Self, s: PublishState, mut broken: Vec<verify.FailureId>) {
+        let has_all = s.table is .OnDisk && s.manifest is .OnDisk && s.name is .OnDisk
+        // The promise. A disk that lies can break it, so it is only claimed for an honest one.
+        if m.disk == .Honest {
+            if s.reported == 2 && !has_all {
+                broken.push(verify.FailureId.invariant("promise", .Custom("reported_not_durable")))
+            }
+            if s.step is .Refused {
+                broken.push(verify.FailureId.invariant("promise", .Custom("refused_to_open")))
+            }
+        }
+        // The last line of defence, claimed even for a disk that lies: never serve a gap.
+        if s.serving == 1 && s.reported == 2 {
+            broken.push(verify.FailureId.invariant("gap", .Custom("served_missing_records")))
+        }
+    }
+}
+
+impl verify.Named<PublishAction> for Publish {
+    fn action_name(_m: Self, a: PublishAction) -> str { "$a" }
+}
+
+priv fn publish_proof(rule: PublishRule, disk: Disk) -> verify.Proof<PublishAction> {
+    verify.spec<Publish, PublishState, PublishAction>(Publish { rule, disk })
+        .try_explore(.{ name: "publish_order" })
+        .verdict
+}
+
+test "a reported root survives failed syncs, restarts and power loss" {
+    publish_proof(.Sound, .Honest).assert_proved()
+}
+
+test "a disk that lies about syncs never makes the store serve a gap" {
+    publish_proof(.Sound, .Lying).assert_proved()
+}
+
+test "without the log check, a lying disk loses records silently" {
+    assert publish_proof(.IgnoreLogStart, .Lying) is .Violated { .. }
+}
+
+priv fn publish_caught(name: str, rule: PublishRule) -> verify.BreakVerdict {
+    verify.breaks(name, publish_proof(rule, .Honest), op: .None, kind: .None)
+}
+
+test "each planted publishing bug is caught" {
+    verify.assert_all_break([
+        publish_caught("retry_sync", .RetrySync),
+        publish_caught("trust_visible_root", .TrustVisibleRoot),
+        publish_caught("reuse_leftovers", .ReuseLeftovers),
+        publish_caught("rename_early", .RenameEarly),
+        publish_caught("report_early", .ReportEarly),
+        publish_caught("delete_old_first", .DeleteOldFirst),
+    ])
+}
+
+test "the publishing model reaches the states that matter" {
+    let space = verify.spec<Publish, PublishState, PublishAction>(Publish {
+        rule: .Sound,
+        disk: .Honest,
+    })
+        .try_explore(.{ name: "publish_order" })
+        .space
+    let reported_after_all_faults = false
+    let visible_but_lost = false
+    for i in 0..space.states_len() {
+        if space.get_cloned(i) is .Some(s) {
+            if s.reported == 2 && s.faults == FAULTS_MAX { reported_after_all_faults = true }
+            if s.name is .Forgotten { visible_but_lost = true }
+        }
+    }
+    assert reported_after_all_faults
+    assert visible_but_lost
+}

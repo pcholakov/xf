@@ -1,0 +1,151 @@
+# Storage faults: what `xf` promises, and against what
+
+This is the contract for files on disk. Milestone 2 builds it; today's engine is in memory only. A
+change to publishing, recovery or file handling must keep this file true.
+
+## The promise
+
+1. **Applied is not durable.** `apply` returns before anything reaches the disk. The external log
+   holds the only durable copy of a record until a published root covers it.
+2. **`lsn_durable` is a promise.** Once the store reports it, every record up to it survives a crash
+   or power loss, provided the disk keeps what it said it had synced.
+3. **The store opens at a root it published, or it refuses to open.** It never opens on part of a
+   root.
+4. **The store never returns bytes that fail their hash.** It reports corruption instead.
+5. **The store never hides a gap.** If the records between its root and the caller's log are gone, it
+   refuses to open.
+
+Losing applied records in a crash is normal: the caller replays them from the log. If a disk breaks
+its own promise, the store may become unavailable. It must not become wrong.
+
+## Rules
+
+Each rule prevents a specific failure. "Model" means a planted bug in `publish_order_tests.blood`
+breaks the rule, and the model catches it.
+
+1. **Publish in this order:** write the tables, sync them, sync their directory; write the manifest
+   to a temporary name, sync it; rename it; sync the directory; only then report `lsn_durable`, and
+   only after that delete tables the new root does not need. When creating a store, also sync the
+   directory that contains it.
+   (Model: `rename_early`, `report_early`.)
+2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
+   failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
+   (Model: `retry_sync`.)
+3. **Seeing a root does not make it durable.** After a failed directory sync and a restart, the new
+   manifest is still visible in the page cache, but may never have reached the disk. On open, write
+   the manifest to a new temporary file, sync it, rename it and sync the directory. Only then report
+   the root. (Model: `trust_visible_root`.)
+4. **Never reuse a leftover file.** It can read back correctly from the cache and still be missing
+   from the disk. On open, delete every table and temporary file that the root does not name, and
+   write what is needed afresh. Do this after rule 3, not before: until the visible root is on disk,
+   the previous root may be the only one that survives, and it needs its tables. Never delete the
+   lock file. (Model: `reuse_leftovers`, `delete_old_first`.)
+5. **Compare the root with the caller's log on open.** The caller passes the highest LSN it has
+   trimmed, and the highest it has ever held; both are zero for a new log, and equal for one that is
+   fully trimmed. Refuse if the root is older than the trimmed LSN or newer than the highest. Check
+   this **before changing any file**, so that a refusal destroys nothing. The first LSN still in the
+   log would not do: LSNs may have gaps, so an ordinary gap would look like a missing record.
+   (Model: `IgnoreLogStart` covers the first half. The second is not modelled.)
+6. **Verify the hash of everything read from disk,** including which table it is supposed to be. A
+   table's name is its hash, so a valid table in the wrong place is still caught.
+7. **One process per directory.** Hold an exclusive lock from open to close.
+8. **Creating a store and opening one are different calls.** `create` publishes an empty root before
+   it returns. `open` refuses a directory without a manifest, so a lost manifest never looks like a
+   new store. A crash during `create` leaves a directory that only `create` accepts, and only if the
+   log was never trimmed.
+9. **Check on open that every table the root names is there,** with the right size. Contents are
+   checked when they are read.
+
+The caller has one matching duty: **make a record durable in the log before applying it.** Otherwise a
+power loss can leave the store ahead of its own log.
+
+Rule 3 has a limit. The tables a visible manifest names were synced before it was written, so
+republishing only has to make the name durable. If that ever changes, the tables must be rewritten.
+
+## Faults
+
+- **Tolerated:** no reported record is lost, and the caller does nothing unusual.
+- **Stops:** the store stops or refuses to open, and says why. Nothing wrong is served.
+- **Not covered:** we make no promise.
+
+| fault | response | how |
+|---|---|---|
+| Process killed at any point | tolerated | replay |
+| Power loss; unsynced data lost, torn or reordered | tolerated | rule 1, then replay |
+| A name is lost although its file was synced | tolerated | rule 1 |
+| Sync of a file or directory fails | stops; reopen and replay | rules 2, 3 and 4 |
+| Write fails, or is short and cannot be finished | stops; reopen and replay | the file is a leftover (rule 4) |
+| Interrupted system call | tolerated | retry the call; treat an interrupted sync as failed |
+| Disk full | refuses new records before using the space that recovery needs | reserved space |
+| Read fails | stops | reported as a read error, not as corruption |
+| Bits change on disk | stops, when the data is read | rule 6 |
+| A write lands in the wrong place, or a read comes from it | stops, when the data is read | rule 6 |
+| A read returns old contents | stops for a table; for the manifest, opens an older root | rules 5 and 6 |
+| A table or manifest is missing | refuses to open | rules 8 and 9 |
+| **Disk reports a sync it did not do** | stops, if the surviving root is too old or a table it names is lost; otherwise tolerated | rules 5, 6 and 9 |
+| Second process opens the directory | the second is refused | rule 7 |
+| Data nobody reads goes bad | not detected yet | a background check is later work |
+| Memory errors, or a bug in the kernel, Blood or BLAKE3 | not covered | comparing root hashes between replicas catches some |
+| Someone edits the files on purpose | not covered | |
+
+## How we test it
+
+Each step fakes less than the one before, and finds different bugs.
+
+| | method | finds | status |
+|---|---|---|---|
+| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
+| 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | M2 |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | M2 |
+| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
+| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
+| 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
+
+Every run in steps 2 to 6 checks the same thing: after recovery and replay, the root hashes equal
+those of a store that saw no faults, or the store refused to open for a reason in the table above.
+The faults a run injects decide which of the two is allowed. A refusal after only tolerated faults
+is a bug.
+
+### What the model covers
+
+It publishes one root with one table, under up to three faults of any kind at any step: a failed
+sync, a restart that keeps the page cache, or a power loss that drops it. That is 91 states, all
+checked. The six planted bugs above break it on an honest disk. A second version adds syncs that
+report success and do nothing. There, the store may refuse to open, but never serves a gap; without
+rule 5, it does.
+
+It assumes that a rename is atomic and that a completed sync is permanent. It does not cover the
+engine's code, more than two roots, creating a store, corruption or running out of space.
+
+### Why we need our own faulty disk
+
+Blood's simulated disk (0.0.19) covers a lot: power loss with torn and reordered writes, unsynced
+names, failed and short writes, failed reads, a full disk and locks. Two gaps matter to us:
+
+- **Its failed sync does not behave like Linux.** By default the data stays waiting, so a second sync
+  really writes it. With `drop_dirty_on_sync_eio`, programs see the old contents at once. On ext4
+  and XFS the new contents stay visible and are never written. A store that breaks rule 2 or 3
+  could pass on the simulated disk and lose data on a real one.
+- **It has no lying syncs, changed bits, misplaced writes or stale reads.**
+
+So M2 writes a layer over `std.sys.Fs` that adds these, using the same seed as the rest of the
+simulation. This is our version of a Jepsen nemesis. It must first catch a store with rules 2 and 3
+broken on purpose.
+
+## Open question
+
+**Should the store survive losing its newest root?** It could keep the previous root and report
+`lsn_durable` one root late. A disk that lies about the last sync would then cost a longer replay
+instead of a refusal to open. The price is one more root's worth of log and of old tables. The
+default for now is no.
+
+## Sources
+
+- Rebello and others, [Can Applications Recover from fsync
+  Failures?](https://www.usenix.org/conference/atc20/presentation/rebello) (USENIX ATC 2020): what
+  ext4, XFS and Btrfs do after a failed sync.
+- Ramos and others, [When Amnesia Strikes](https://www.vldb.org/pvldb/vol17/p3017-ramos.pdf) (VLDB
+  2024), and [LazyFS](https://github.com/dsrhaslab/lazyfs). LazyFS is a separate project that
+  [Jepsen can drive](https://jepsen-io.github.io/jepsen/jepsen.lazyfs.html).
+- TigerBeetle, [VOPR](https://docs.tigerbeetle.com/about/vopr): injecting storage faults into a
+  whole simulated system.

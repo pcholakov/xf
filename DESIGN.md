@@ -1,7 +1,7 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-in-memory engine (M1) is built. Files, shared storage and the Rust binding are not.
+in-memory engine (M1) is built. Files ([M2.md](M2.md)), shared storage and the Rust binding are not.
 
 ## Summary
 
@@ -69,7 +69,8 @@ apart from keys, compression, custom key order, and any write that is not in the
 1. **One ordered log.** Records arrive in LSN order. Only committed records are applied, because the
    store cannot undo one.
 2. **Retention.** The caller keeps every record after `lsn_durable`. Trimming to the applied
-   position instead loses data (see `log_contract_tests.blood`).
+   position instead loses data (see `log_contract_tests.blood`). A record must also be durable in
+   the log before it is applied, or a power loss can leave the store ahead of its log.
 3. **Record boundaries.** The caller may commit many records together, but passes each one
    separately. Otherwise replicas that group commits differently would end cycles at different
    records.
@@ -82,15 +83,14 @@ apart from keys, compression, custom key order, and any write that is not in the
 
 ### Fault model
 
-| fault | response |
-|---|---|
-| Crash or restart at any point | Tolerated. |
-| Unsynced data lost or torn | Tolerated. |
-| Failed sync | The store stops. The caller reopens it and replays. |
-| Corrupt or missing table | Detected and reported. Repair from another copy is later work. |
-| Disk full | The store reserves the space it needs to reopen and replay, and stops accepting records before using it. |
-| Merge operator or filter that is not deterministic | Not tolerated. Comparing root hashes detects it. |
-| Machine that lies about a completed sync | Not tolerated. |
+[FAULTS.md](FAULTS.md) says what the store promises about files, the rules that make it true, and
+how each fault is handled and tested. In short: `apply` returns before a record is durable; only
+`lsn_durable` promises survival. The store opens at a root it published or refuses to open, and
+never serves wrong data. A failed sync stops it. A disk that lies about a sync can make it refuse to
+open, but not lose records silently.
+
+A merge operator or filter that is not deterministic is not tolerated. Comparing root hashes detects
+it.
 
 ## How it works
 
@@ -200,10 +200,16 @@ fails with `SnapshotTooOld`.
 
 Opening a store:
 
-1. Read the newest published manifest and verify its hash.
-2. Delete every table file it does not name. A leftover may be torn even though its name is right,
+1. Read the newest visible manifest and verify its hash.
+2. Compare its LSN with the caller's log. Refuse to open if the log was trimmed past it.
+3. Check that every table it names exists.
+4. Publish the root again. A manifest can be visible after a failed sync and still not be on disk.
+5. Delete every table file it does not name. A leftover may be torn even though its name is right,
    so it is never trusted.
-3. Return the store and `lsn_durable`. The caller replays from the next record.
+6. Return the store and `lsn_durable`. The caller replays from the next record.
+
+All of this is M2; today `open` takes an image in memory. The order of the steps matters:
+[FAULTS.md](FAULTS.md) says why.
 
 There is no other recovery path. A half-finished compaction is discarded, and replay repeats it with
 the same result.
@@ -366,6 +372,7 @@ Preset `Config.small_partition()`:
 |---|---|---|---|
 | The caller never trims a record it still needs | exhaustive check of a model | same, plus conformance with the store | logs of up to 6 records |
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
+| A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 91 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for `plan` and `merge` (no `needs`, and `caps: []`, so the compiler rejects I/O, clocks and randomness); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
@@ -376,7 +383,8 @@ Preset `Config.small_partition()`:
 | Old formats stay readable | one pinned root hash | golden files for every format version | current format only |
 
 Each model has planted bugs that it must catch. They show that the properties can fail. The engine's
-tests were checked the same way: 16 deliberate bugs were put into it one at a time. Tests caught 14. The other two wasted space without giving wrong answers, and assertions now catch both.
+tests were checked the same way: 16 deliberate bugs were put into it one at a time. Tests caught 14.
+The other two wasted space without giving wrong answers, and assertions now catch both.
 
 ### Trusted computing base
 
@@ -407,9 +415,9 @@ Each one answers a question. If the answer is no, we stop and rethink.
 
 | | build | done when | status |
 |---|---|---|---|
-| **M0** | This note and the two protocol models | The design is reviewed. | written, review pending |
+| **M0** | This note and the first two protocol models | The design is reviewed. | written, review pending |
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
-| **M2** | Files, publishing, recovery | It survives simulated power loss at every step. Bytes written are measured on real files. | next |
+| **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written are measured on real files. See [M2.md](M2.md). | next |
 | **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results. | |
 | **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. | |
 
