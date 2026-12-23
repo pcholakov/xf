@@ -207,6 +207,32 @@ test "crashes, early work and readers never change a root" (seed: u64) {
     }
 }
 
+test "idle time can take all compaction off a checkpoint" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let log = log_of(seed, .Uniform, 1500)
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let idle = Store.create(tiny(), local())?
+        defer Store.close(move idle)
+        let work_most: u64 = 0
+        for (lsn, batch) in log {
+            let visible = idle.tables_visible().ids()
+            idle.compact_ahead(tiny().cycle_work_max())?
+            assert idle.tables_visible().ids() == visible
+            // Must keep the tables that only the second half needs.
+            publish(mut idle)
+            apply(mut s, lsn, batch)?
+            apply(mut idle, lsn, batch)?
+            assert idle.work().record == 0
+            assert idle.root_defined() == s.root_defined()
+            assert idle.tables_visible().ids() == s.tables_visible().ids()
+            work_most = std.num.max(work_most, s.work().cycle_last)
+        }
+        assert work_most > tiny().flush_work_max()
+        assert idle.work().total >= s.work().total
+    }
+}
+
 /// Hands a share of `snapshot` to whichever thread takes it.
 priv fn hand_over(to: std.sync.Channel<Snapshot>, snapshot: Snapshot) -> bool {
     match to.try_send(snapshot.share()) {

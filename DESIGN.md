@@ -60,7 +60,8 @@ apart from keys, compression, custom key order, and any write that is not in the
 4. **Snapshots.** A snapshot's contents never change, and holding one never changes a root.
 5. **Corruption is reported.** A read never returns data whose checksum does not match.
 6. **Bounded work.** No cycle reads more than `Config.cycle_work_max` bytes for compaction, and no
-   record causes more than its share of that, unless it is a checkpoint record.
+   record causes more than its share of that or `Config.record_ahead_max` bytes, whichever is more,
+   unless it is a checkpoint record.
 7. **Progress.** If the caller supplies a checkpoint record, every record up to it becomes durable
    without further writes, provided storage keeps working.
 
@@ -200,8 +201,16 @@ waits for it.
 
 After each record, the store does enough work to keep the fraction of the half's job completed at or
 above the fraction of the half that has passed. A checkpoint record that arrives early makes the
-store finish both halves at once. That is the longest pause, and one cycle's work bounds it. The
-caller may also ask for work early with `compact_ahead`, for example while idle.
+store finish both halves at once. That is the longest pause, and one cycle's work bounds it.
+
+So that a checkpoint finds less to do, the store works ahead: it goes four times as fast as it must,
+and has usually compacted everything once a quarter of the cycle has passed. A record reads at most
+`Config.record_ahead_max` bytes this way, 1 MiB in the preset. The caller may also ask for work
+early with `compact_ahead`, for example while idle.
+
+Working ahead goes from the first half into the second. The second half's plan depends only on the
+first half's outputs, so it is made as soon as they are written. They stay invisible until their
+record, and the store holds on to them until then.
 
 **Why this rules out stalls.** RocksDB stalls when compaction falls behind and a limit is reached.
 Here a level must shed in each cycle what it received in the last one, and the budget is large
@@ -578,20 +587,20 @@ preset is measured against.
   wrote. One 4 MiB record may be charged about 1 GiB. Typical work is far lower: see the
   measurements above.
 
+Working ahead shortens most checkpoints, but not that bound: a checkpoint that comes right after the
+last one still does a whole cycle's work. *Measured* on another machine with 2 GiB of records and no
+disk, it took the median checkpoint from 138 to 39 ms and the worst from 447 to 401 ms. An ordinary
+record took 0.08 ms instead of 0.03 ms at the 99th percentile. Going faster than four times would
+shorten more checkpoints, at the cost of slower records on a disk like EBS.
+
 If the checkpoint misses its target, try these in order. The first two leave the protocol alone:
 
-1. **Work ahead through both halves.** `compact_ahead` stops at the end of the first half, because
-   the second is planned only when the first becomes visible. A checkpoint can therefore still owe
-   the whole second half, up to 1,904 MiB, however long the store was idle. The second half's plan
-   depends only on the first half's output, so it can be computed early while its results stay
-   invisible until the same record as before. This shortens the pause after idle time. It does not
-   lower the bound.
-2. **A smaller preset.** The bound falls with the sizes, but not far enough alone. With a 4 MiB
+1. **A smaller preset.** The bound falls with the sizes, but not far enough alone. With a 4 MiB
    memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 4 seconds by the same
    estimate. The memtable cannot be smaller than the largest record, 4 MiB. Smaller cycles also
    write a manifest more often and may need another level.
-3. **A tighter budget,** if the proof in [Assurance](#assurance) shows that a smaller one suffices.
-4. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
+2. **A tighter budget,** if the proof in [Assurance](#assurance) shows that a smaller one suffices.
+3. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
    so it comes last.
 
 The rare slow ordinary record builds a table, then writes and syncs it before it goes on. Building

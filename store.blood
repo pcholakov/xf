@@ -75,6 +75,10 @@ pub linear struct Store {
     /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
     priv state: ReadHandle,
+    /// The visible tables with the first half's outputs in place. `None` until they are written, and
+    /// again once they are visible.
+    priv halfway: Option<TableSet>,
+    /// The half being compacted. It may be the second before the first is visible.
     priv job: Job,
     priv defined: DefinedRoot,
     priv published: DefinedRoot,
@@ -83,6 +87,9 @@ pub linear struct Store {
     /// Set while compaction runs, so it stays set if that fails.
     priv is_compacting: bool,
 }
+
+/// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
+priv const LEAD: u64 = 4
 
 priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
     let root = Root { id: ContentId.of(manifest.encode()), lsn: manifest.lsn }
@@ -110,6 +117,7 @@ priv fn Store.start(
         cycle_bytes: 0,
         visible: manifest.tables.clone(),
         state,
+        halfway: .None,
         job,
         defined: root.clone(),
         published: root,
@@ -209,29 +217,51 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
     s.work.record = 0
 
     s.is_compacting = true
-    if s.job.half is .First && (is_ending || progress >= PROGRESS_HALF) { s.finish_half()? }
+    let is_first = s.job.half is .First || s.halfway is .Some(_)
+    if is_first && (is_ending || progress >= PROGRESS_HALF) { s.show_first()? }
     if is_ending {
-        s.finish_half()?
+        s.show_second()?
         s.end_cycle()?
     } else {
-        let into_half = if s.job.half is .First { progress } else { progress - PROGRESS_HALF }
-        // Rounds up, so that work never falls behind the records.
-        let wanted = (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
-        s.advance(wanted)?
+        let lead = std.num.min(progress * LEAD, PROGRESS_FULL)
+        s.compact(progress, lead, s.config.record_ahead_max())?
     }
     s.is_compacting = false
 }
 
-/// Does up to about `bytes` of the current half's work early, for example while the store is idle.
-/// It never changes a root. The operators must be the ones that the store was opened with.
+/// Does up to about `bytes` of the cycle's work early, for example while the store is idle. It
+/// never changes a root. The operators must be the ones that the store was opened with.
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert !s.is_compacting
     assert Operators.id() == s.defined.manifest.operators_id
     s.is_compacting = true
-    s.advance(std.num.min(s.job.work_done + bytes, s.job.work))?
+    s.compact(0, PROGRESS_FULL, bytes)?
     s.is_compacting = false
+}
+
+/// How much of the current job must be done when the cycle is at `progress`.
+priv fn Store.work_due(s: Store, progress: u64) -> u64 {
+    let start: u64 = if s.job.half is .First { 0 } else { PROGRESS_HALF }
+    let into_half = std.num.min(progress.saturating_sub(start), PROGRESS_HALF)
+    // Rounds up, so that work never falls behind the records.
+    (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
+}
+
+/// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as this call
+/// has then read at most `ahead_max` bytes. Goes from the first half into the second.
+priv fn Store.compact(mut s: Store, progress: u64, lead: u64, ahead_max: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let before = s.work.total
+    loop {
+        let left = ahead_max.saturating_sub(s.work.total - before)
+        let ahead = std.num.min(s.work_due(lead), s.job.work_done + left)
+        s.advance(std.num.max(s.work_due(progress), ahead))?
+        if s.job.half is .Second || !s.job.is_done() { break }
+        s.start_second()?
+    }
 }
 
 priv fn Store.advance(mut s: Store, work_wanted: u64)
@@ -245,20 +275,49 @@ priv fn Store.advance(mut s: Store, work_wanted: u64)
     s.work.total += done
 }
 
-/// Completes the current half, makes its output visible and plans the next one.
-priv fn Store.finish_half(mut s: Store)
+/// Plans the second half on the finished first one, whose outputs stay invisible for now.
+priv fn Store.start_second(mut s: Store)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    assert s.job.half is .First && s.halfway is .None
+    let job = std.mem.replace(mut s.job, Job.new(.Second, []))
+    s.traffic.written += tables_bytes(job.outputs())
+    let set = s.visible.clone()
+    let added = job.install(mut set)
+    assert set.is_valid(s.config)
+    // The second half reads these tables.
+    s.state.with { mut state => state.hold(std.mem.take(mut added)) }
+    s.job = Job.new(.Second, plan(s.config, .Second, set, s.state)?)
+    s.halfway = .Some(set)
+}
+
+/// Makes the first half's output visible, after finishing it if need be.
+priv fn Store.show_first(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
+    if s.job.half is .First {
+        s.advance(s.job.work)?
+        s.start_second()?
+    }
+    let .Some(set) = std.mem.take(mut s.halfway) else {
+        assert false
+        return
+    }
+    s.visible = set
+    s.state.with { mut state => state.show(s.visible, []) }
+}
+
+/// Makes the second half's output visible, after finishing it if need be.
+priv fn Store.show_second(mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    assert s.job.half is .Second && s.halfway is .None
     s.advance(s.job.work)?
-    let next: Half = if s.job.half is .First { .Second } else { .First }
-    let job = std.mem.replace(mut s.job, Job.new(next, []))
+    let job = std.mem.replace(mut s.job, Job.new(.First, []))
     s.traffic.written += tables_bytes(job.outputs())
     let added = job.install(mut s.visible)
     assert s.visible.is_valid(s.config)
     s.state.with { mut state => state.show(s.visible, std.mem.take(mut added)) }
-    if next is .Second {
-        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.state)?)
-    }
 }
 
 /// Turns the memtable into tables, defines the root and starts the next cycle.
@@ -301,6 +360,7 @@ priv fn Store.drop_unused(mut s: Store) {
     let cycle_oldest = s.cycle.saturating_sub(s.options.snapshot_cycles_max)
     let roots = s.published.manifest.tables.ids()
     for id in s.defined.manifest.tables.ids() { roots.push(id) }
+    if s.halfway is .Some(set) { for id in set.ids() { roots.push(id) } }
     s.state.with { mut state => state.drop_unused(cycle_oldest, roots) }
 }
 

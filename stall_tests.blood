@@ -72,9 +72,11 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
             let by_records = PROGRESS_FULL / c.cycle_records_max
             let share = std.num.max(by_bytes, by_records) + 1
             // Work is paced over halves, so a record's share of one half is twice its share of the
-            // cycle. Each half may overshoot by the two entries it merges last.
+            // cycle, unless it works ahead. Each half may overshoot by the two entries it merges
+            // last.
             let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
-            let allowed = 2 * share * c.cycle_work_max() / PROGRESS_FULL + 4 * entry_max
+            let due = 2 * share * c.cycle_work_max() / PROGRESS_FULL
+            let allowed = std.num.max(due, c.record_ahead_max()) + 4 * entry_max
             assert s.work().record <= allowed
             worst.record_work = std.num.max(worst.record_work, s.work().record * 1000 / allowed)
         }

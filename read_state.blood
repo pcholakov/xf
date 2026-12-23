@@ -160,9 +160,14 @@ pub fn ReadState.write(mut s: ReadState, lsn: Lsn, move entries: Vec<Entry>) {
     s.now.lsn = lsn
 }
 
+/// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
+pub fn ReadState.hold(mut s: ReadState, move added: Vec<Table>) {
+    for table in move added { s.tables.insert(table.info.id, table) }
+}
+
 /// Makes `set` the visible one. `added` has the tables in it that were not held before.
 pub fn ReadState.show(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
-    for table in move added { s.tables.insert(table.info.id, table) }
+    s.hold(move added)
     s.now.set += 1
     s.sets.insert(s.now.set, set.clone())
 }
