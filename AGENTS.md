@@ -5,8 +5,9 @@ write-ahead log of its own.
 
 ## Read first
 
-1. [STYLE.md](STYLE.md): how we design, write, verify and review. It applies to every change.
-2. [TOOLCHAIN.md](TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
+1. [DESIGN.md](DESIGN.md): what we are building, why, and the milestones.
+2. [STYLE.md](STYLE.md): how we design, write, verify and review. It applies to every change.
+3. [TOOLCHAIN.md](TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
 
 Then load the language guide with `blood guide`. Blood is new and changes quickly, so check syntax
 with `blood guide` and `blood map --sig` instead of relying on memory.

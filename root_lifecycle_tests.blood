@@ -1,0 +1,388 @@
+/// How a root becomes durable, and when old tables may be deleted.
+///
+/// Records arrive in cycles. During a cycle the store merges the previous root's tables into one
+/// new output. When the cycle ends it defines the next root: that output, plus a flush of the
+/// cycle's own records. Defining a root only fixes its content. Publishing it makes it the state
+/// that survives a crash, and needs its files synced first.
+///
+/// Fault model: the store crashes at any point. Each unsynced file is then lost, left torn or kept
+/// whole. Synced files and the published manifest survive.
+/// Assumed: publishing a manifest is atomic and durable (write, sync, rename, sync the directory).
+/// Bound: `CYCLES` cycles, `CYCLE_RECORDS` records in a full cycle, `CRASHES_MAX` crashes, and one
+/// output per cycle. The last cycle gets only one record, like a partition that goes quiet. The
+/// results are exhaustive within that bound only.
+namespace xf
+
+const CYCLES: u8 = 3
+const CYCLE_RECORDS: u8 = 2
+const CRASHES_MAX: u8 = 2
+
+@derive(Eq, Hash, Show, Copy)
+pub enum FileState { Absent, Unsynced, Synced, Torn }
+
+/// The files a root adds: a flush of its own cycle, and a merge of the root before it.
+@derive(Eq, Hash, Show, Copy)
+pub struct RootFiles {
+    pub flush: FileState,
+    pub output: FileState,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct RootState {
+    /// The newest root whose content is fixed. Zero is the empty store.
+    pub defined: u8,
+    /// The newest root that survives a crash.
+    pub published: u8,
+    /// Records applied since the newest defined root.
+    pub records: u8,
+    pub merge_done: bool,
+    pub root_1: RootFiles,
+    pub root_2: RootFiles,
+    pub root_3: RootFiles,
+    pub crashes: u8,
+}
+
+/// What a crash does to a file that was not synced.
+@derive(Eq, Hash, Show, Copy)
+pub enum FileFate { Lost, Torn, Kept }
+
+@derive(Eq, Hash, Show, Copy)
+pub enum RootAction {
+    Apply,
+    Merge,
+    EndCycle,
+    WriteFlush,
+    Sync,
+    Publish,
+    DeleteUnused,
+    /// Every unsynced flush shares one fate, and every unsynced output another.
+    Crash { flush: FileFate, output: FileFate },
+    /// The log has nothing more to deliver.
+    Idle,
+}
+
+/// The sound rules, and one planted bug for each rule that must hold.
+@derive(Eq, Copy)
+pub enum RootRule {
+    Sound,
+    /// Publishes a manifest before the files it names are synced.
+    PublishUnsynced,
+    /// Deletes files the published root needs because a newer root is defined.
+    DeleteOnDefine,
+    /// Trusts leftover files after a crash because their names are right.
+    KeepLeftovers,
+    /// Ends a cycle only when it is full, so a quiet log never becomes durable.
+    NoCheckpointRecord,
+}
+
+@derive(Copy)
+pub struct RootLifecycle { pub rule: RootRule }
+
+priv const NO_FILES: RootFiles = RootFiles { flush: .Absent, output: .Absent }
+
+priv fn files_of(s: RootState, root: u8) -> RootFiles {
+    if root == 1 {
+        s.root_1
+    } else if root == 2 {
+        s.root_2
+    } else if root == 3 {
+        s.root_3
+    } else {
+        NO_FILES
+    }
+}
+
+priv fn with_files(s: RootState, root: u8, files: RootFiles) -> RootState {
+    if root == 1 {
+        RootState { root_1: files, ..s }
+    } else if root == 2 {
+        RootState { root_2: files, ..s }
+    } else if root == 3 {
+        RootState { root_3: files, ..s }
+    } else {
+        s
+    }
+}
+
+/// Records the log delivers in the cycle that ends in `root`.
+priv fn records_in_cycle(root: u8) -> u8 { if root == CYCLES { 1 } else { CYCLE_RECORDS } }
+
+priv fn is_present(f: FileState) -> bool { !(f is .Absent) }
+
+/// A writer cannot tell a torn file from a whole one by its name.
+priv fn written(f: FileState) -> FileState { if f is .Absent { .Unsynced } else { f } }
+
+priv fn synced(f: FileState) -> FileState { if f is .Unsynced { .Synced } else { f } }
+
+priv fn crashed(f: FileState, fate: FileFate) -> FileState {
+    if f is .Unsynced {
+        match fate {
+            .Lost => .Absent
+            .Torn => .Torn
+            .Kept => .Synced
+        }
+    } else {
+        f
+    }
+}
+
+priv fn delete_unused(m: RootLifecycle, s: RootState) -> RootState {
+    let next = s
+    for root in 1..CYCLES + 1 {
+        let is_published = root == s.published && m.rule != .DeleteOnDefine
+        let is_needed = is_published || root == s.defined || root == s.defined + 1
+        if !is_needed { next = with_files(next, root, NO_FILES) }
+    }
+    next
+}
+
+priv fn crash(m: RootLifecycle, s: RootState, flush: FileFate, output: FileFate) -> RootState {
+    let next = RootState {
+        defined: s.published,
+        records: 0,
+        merge_done: false,
+        crashes: s.crashes + 1,
+        ..s
+    }
+    for root in 1..CYCLES + 1 {
+        let files = files_of(s, root)
+        let after = RootFiles {
+            flush: crashed(files.flush, flush),
+            output: crashed(files.output, output),
+        }
+        let is_kept = root == s.published || m.rule == .KeepLeftovers
+        next = with_files(next, root, if is_kept { after } else { NO_FILES })
+    }
+    next
+}
+
+impl verify.Model<RootState, RootAction> for RootLifecycle {
+    fn init(_m: Self, mut out: Vec<RootState>) {
+        out.push(RootState {
+            defined: 0,
+            published: 0,
+            records: 0,
+            merge_done: false,
+            root_1: NO_FILES,
+            root_2: NO_FILES,
+            root_3: NO_FILES,
+            crashes: 0,
+        })
+    }
+
+    fn actions(_m: Self, _s: RootState, mut out: Vec<RootAction>) {
+        out.push(.Apply)
+        out.push(.Merge)
+        out.push(.EndCycle)
+        out.push(.WriteFlush)
+        out.push(.Sync)
+        out.push(.Publish)
+        out.push(.DeleteUnused)
+        out.push(.Idle)
+        let fates: [FileFate; 3] = [.Lost, .Torn, .Kept]
+        for flush in fates {
+            for output in fates { out.push(.Crash { flush, output }) }
+        }
+    }
+
+    fn step(m: Self, s: RootState, a: RootAction) -> Option<RootState> {
+        let is_running = s.defined < CYCLES
+        let building = s.defined + 1
+        match a {
+            .Apply => if is_running && s.records < records_in_cycle(building) {
+                .Some(RootState { records: s.records + 1, ..s })
+            } else {
+                .None
+            }
+            .Merge => if is_running && !s.merge_done {
+                let files = files_of(s, building)
+                let after = RootFiles { output: written(files.output), ..files }
+                .Some(with_files(RootState { merge_done: true, ..s }, building, after))
+            } else {
+                .None
+            }
+            .EndCycle => {
+                let is_full = s.records == CYCLE_RECORDS
+                let is_marked = m.rule != .NoCheckpointRecord
+                    && s.records == records_in_cycle(building)
+                let is_ready = s.merge_done && s.published == s.defined
+                if is_running && is_ready && (is_full || is_marked) {
+                    .Some(RootState { defined: building, records: 0, merge_done: false, ..s })
+                } else {
+                    .None
+                }
+            }
+            .WriteFlush => {
+                let files = files_of(s, s.defined)
+                if s.defined > s.published && files.flush is .Absent {
+                    .Some(with_files(s, s.defined, RootFiles { flush: .Unsynced, ..files }))
+                } else {
+                    .None
+                }
+            }
+            .Sync => {
+                let next = s
+                for root in 1..CYCLES + 1 {
+                    let files = files_of(s, root)
+                    let after = RootFiles {
+                        flush: synced(files.flush),
+                        output: synced(files.output),
+                    }
+                    next = with_files(next, root, after)
+                }
+                if next != s { .Some(next) } else { .None }
+            }
+            .Publish => {
+                let files = files_of(s, s.defined)
+                let is_written = is_present(files.flush) && is_present(files.output)
+                let is_synced = !(files.flush is .Unsynced) && !(files.output is .Unsynced)
+                let is_allowed = is_written && (is_synced || m.rule == .PublishUnsynced)
+                if s.defined > s.published && is_allowed {
+                    .Some(RootState { published: s.defined, ..s })
+                } else {
+                    .None
+                }
+            }
+            .DeleteUnused => {
+                let next = delete_unused(m, s)
+                if next != s { .Some(next) } else { .None }
+            }
+            .Crash { flush, output } => if s.crashes < CRASHES_MAX {
+                .Some(crash(m, s, flush, output))
+            } else {
+                .None
+            }
+            .Idle => .Some(s)
+        }
+    }
+
+    fn check(_m: Self, s: RootState, mut broken: Vec<verify.FailureId>) {
+        if s.published > 0 {
+            let files = files_of(s, s.published)
+            if !(files.flush is .Synced) || !(files.output is .Synced) {
+                let kind = verify.FailureKind.Custom("published_root_unreadable")
+                let failure = verify.FailureId.invariant("root", kind)
+                broken.push(failure)
+            }
+        }
+        if s.defined > 0 && !is_present(files_of(s, s.defined).output) {
+            broken.push(verify.FailureId.invariant("merge", .Custom("input_missing")))
+        }
+        if s.defined > s.published + 1 {
+            broken.push(verify.FailureId.invariant("root", .Custom("unbounded_backlog")))
+        }
+    }
+}
+
+impl verify.Named<RootAction> for RootLifecycle {
+    fn action_name(_m: Self, a: RootAction) -> str { "$a" }
+}
+
+@derive(Eq, Copy)
+pub enum RootPredicate { AllDurable }
+
+/// Each background step runs eventually if it stays possible. Crashes and deletion get no such
+/// promise.
+@derive(Eq, Copy)
+pub enum RootFairness { Apply, Merge, EndCycle, WriteFlush, Sync, Publish }
+
+impl verify.Temporal<RootState, RootAction, RootPredicate, RootFairness> for RootLifecycle {
+    fn holds(_m: Self, p: RootPredicate, s: RootState) -> bool {
+        match p { .AllDurable => s.published == CYCLES }
+    }
+
+    fn law(_m: Self, a: RootAction) -> Option<RootFairness> {
+        match a {
+            .Apply => .Some(.Apply)
+            .Merge => .Some(.Merge)
+            .EndCycle => .Some(.EndCycle)
+            .WriteFlush => .Some(.WriteFlush)
+            .Sync => .Some(.Sync)
+            .Publish => .Some(.Publish)
+            .DeleteUnused | .Crash { .. } | .Idle => .None
+        }
+    }
+
+    fn law_bit(_m: Self, law: RootFairness) -> u8 {
+        match law {
+            .Apply => 0
+            .Merge => 1
+            .EndCycle => 2
+            .WriteFlush => 3
+            .Sync => 4
+            .Publish => 5
+        }
+    }
+
+    fn properties(
+        _m: Self,
+        mut props: Vec<verify.Property<RootPredicate>>,
+        mut fair: Vec<verify.Fairness<RootFairness>>,
+    ) {
+        props.push(.AlwaysEventually { pred: .AllDurable })
+        fair.push(.Weak { law: .Apply })
+        fair.push(.Weak { law: .Merge })
+        fair.push(.Weak { law: .EndCycle })
+        fair.push(.Weak { law: .WriteFlush })
+        fair.push(.Weak { law: .Sync })
+        fair.push(.Weak { law: .Publish })
+    }
+}
+
+priv fn safety_of(rule: RootRule) -> verify.Proof<RootAction> {
+    verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule })
+        .try_explore(.{ name: "root_lifecycle" })
+        .verdict
+}
+
+priv fn progress_of(rule: RootRule) -> verify.Proof<RootAction> {
+    let spec = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule })
+    let explored = spec.try_explore(.{ name: "root_lifecycle" })
+    spec.try_liveness(explored.space, .{ name: "root_lifecycle" })
+}
+
+test "a published root is always readable" {
+    safety_of(.Sound).assert_proved()
+}
+
+test "every record becomes durable, even when the log goes quiet" {
+    progress_of(.Sound).assert_proved()
+}
+
+priv fn caught(name: str, rule: RootRule) -> verify.BreakVerdict {
+    verify.breaks(
+        name,
+        safety_of(rule),
+        op: .Some("root"),
+        kind: .Some(.Custom("published_root_unreadable")),
+    )
+}
+
+test "each planted safety bug is caught" {
+    verify.assert_all_break([
+        caught("publish_unsynced", .PublishUnsynced),
+        caught("delete_on_define", .DeleteOnDefine),
+        caught("keep_leftovers", .KeepLeftovers),
+    ])
+}
+
+test "the model reaches the states that matter" {
+    let space = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule: .Sound })
+        .try_explore(.{ name: "root_lifecycle" })
+        .space
+    let finished_after_crashes = false
+    let old_root_deleted = false
+    for i in 0..space.states_len() {
+        if space.get_cloned(i) is .Some(s) {
+            if s.crashes == CRASHES_MAX && s.published == CYCLES { finished_after_crashes = true }
+            if s.published == CYCLES && s.root_1 == NO_FILES { old_root_deleted = true }
+        }
+    }
+    assert finished_after_crashes
+    assert old_root_deleted
+}
+
+test "a quiet log without a checkpoint record never becomes durable" {
+    safety_of(.NoCheckpointRecord).assert_proved()
+    assert progress_of(.NoCheckpointRecord) is .Violated { .. }
+}
