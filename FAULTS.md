@@ -68,6 +68,7 @@ breaks the rule, and the model catches it.
     space. So the file `reserve` takes up as many bytes as the manifest, and writing a manifest
     starts by deleting it. When a new root is published, the next reserve is written before the
     rename. If either does not fit, the old manifest stays, and so does the room to write it again.
+    Opening a store makes the reserve last, after deleting leftovers, and syncs its name.
 
 The caller has one matching duty: **make a record durable in the log before applying it.** Otherwise a
 power loss can leave the store ahead of its own log.

@@ -281,6 +281,21 @@ test "a full disk loses nothing, and never keeps the store from opening" (seed: 
     assert full > 50
 }
 
+test "the space that opening reserves survives a power loss" (seed: u64) {
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        let c = Caller.new()
+        // The first life creates the store, and the others open it.
+        for _ in 0..4 {
+            let s = wake(c)?
+            Store.close(move s)
+            Nemesis.limit(.None)
+            Nemesis.power_loss()
+            // Something else fills the disk before the store is opened again.
+            Nemesis.limit(.Some(0))
+        }
+    }
+}
+
 priv fn refusal(c: Caller) -> Option<StoreRefused> needs { std.sys.Fs } {
     try {
         let s = Store.open(STORE_PATH, c.log, xf.local(), xf.Tail {})?

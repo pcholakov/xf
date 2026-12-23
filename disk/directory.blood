@@ -144,15 +144,20 @@ pub fn Directory.write_manifest(d: Directory, manifest: xf.Manifest)
 }
 
 /// The same for the manifest that is there already, in case its name is not durable. Needs no more
-/// space than that manifest and its reserve take.
+/// space than the reserve took, and leaves none: call `reserve_again` once leftovers are gone.
 pub fn Directory.write_manifest_again(d: Directory, manifest: xf.Manifest)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
-    let file = manifest_file(manifest)
-    d.write_manifest_new(file)?
+    d.write_manifest_new(manifest_file(manifest))?
     d.name_manifest_new()?
-    // Fits where the old file of the same size was.
-    d.fill_reserve(file.len())?
+}
+
+/// Makes the reserve for `manifest`, durably, after `write_manifest_again`.
+pub fn Directory.reserve_again(d: Directory, manifest: xf.Manifest)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    d.fill_reserve(manifest_file(manifest).len())?
+    sync_names(d.path)?
 }
 
 /// The file starts with the hash of the rest, because its name says nothing about its content.
@@ -182,8 +187,8 @@ priv fn Directory.name_manifest_new(d: Directory)
     sync_names(d.path)?
 }
 
-/// Takes up `size` bytes of the disk. Written out, because a file system may give a sparse file no
-/// space at all.
+/// Takes up `size` bytes of the disk, but does not make the file's name durable. Written out,
+/// because a file system may give a sparse file no space at all.
 priv fn Directory.fill_reserve(d: Directory, size: u64)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {

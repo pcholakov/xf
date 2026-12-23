@@ -155,7 +155,9 @@ pub fn Store.open<O: xf.Operators>(
 
     // The root can be visible and yet not durable, so write its name again before relying on it.
     directory.write_manifest_again(manifest)?
+    // Leftovers may be what filled the disk, so they go before the reserve needs room.
     directory.delete_leftovers(engine.held())?
+    directory.reserve_again(manifest)?
     Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
