@@ -48,7 +48,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 
 | rule | in Blood |
 |---|---|
-| No clock, randomness or I/O | The function has no `needs`, and its package sets `caps: []`. |
+| No clock, randomness or I/O | The function has no `needs`, and a test calls it without `provide`. `caps: []` only stops the package from providing I/O itself; a function may still ask for it. |
 | Swappable time, disk and network | Services in `needs`. Only `main` and tests use `provide`. |
 | Typed failures | `fails`. |
 | Release cannot be forgotten; results cannot be ignored | `linear`, paired with `defer` or `errdefer`. |

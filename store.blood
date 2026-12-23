@@ -1,7 +1,7 @@
 /// The store: applies log records, compacts on a schedule set by the log, and defines roots.
 ///
-/// In-memory milestone. "Published" stands for "would survive a crash": `publish` moves a root
-/// there at once, where a later milestone writes and syncs files.
+/// It does no input or output. A layer outside it makes roots durable: it takes what `unpublished`
+/// returns, stores it, then calls `mark_published`.
 namespace xf
 
 /// One change to a key.
@@ -26,6 +26,9 @@ pub enum ApplyError {
     /// The record writes more than `record_bytes_max`. Every replica rejects it. The caller applies
     /// an empty batch at the same LSN instead.
     RecordTooLarge,
+    /// The record ends a cycle while the last root still waits to be published. Publish it, then
+    /// apply the same record again.
+    RootWaiting,
 }
 
 @derive(Copy)
@@ -58,6 +61,13 @@ pub struct RootImage {
     pub root: Root,
     pub manifest: Vec<u8>,
     pub tables: Map<ContentId, Vec<u8>>,
+}
+
+/// A defined root that is not durable yet, and what storing it takes.
+pub struct Publication {
+    pub manifest: Manifest,
+    /// The tables that the published root does not have. The others are stored already.
+    pub tables: Vec<Table>,
 }
 
 /// Input bytes compaction has read. The bounds on these are what rule out write stalls.
@@ -194,17 +204,19 @@ priv fn Write.entry(w: Write) -> Entry {
     }
 }
 
-/// How far the cycle is, in steps of `PROGRESS_FULL`. Depends only on the cycle's records.
-priv fn Store.progress<O>(s: Store<O>) -> u64 {
+/// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
+/// Depends only on the cycle's records.
+priv fn Store.progress_after<O>(s: Store<O>, bytes: u64) -> u64 {
     // Both divisions round down.
-    let by_bytes = s.memtable.bytes * PROGRESS_FULL / s.config.memtable_bytes_max
-    let by_records = s.cycle_records * PROGRESS_FULL / s.config.cycle_records_max
+    let by_bytes = (s.memtable.bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
+    let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
     std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
 }
 
 /// Applies the record at `lsn`, then does its share of compaction.
 ///
-/// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root.
+/// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root,
+/// which waits to be published. After any failure the store is as it was before the call.
 pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError } {
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
     let entries: Vec<Entry> = []
@@ -215,6 +227,10 @@ pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails 
         entries.push(entry)
     }
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+    let progress = s.progress_after(bytes)
+    let is_ending = batch.is_checkpoint || progress == PROGRESS_FULL
+    // At most one root waits. That bounds memory, disk use and replay.
+    if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
 
     for entry in move entries { s.memtable.write(lsn, entry) }
     s.traffic.received += bytes
@@ -222,8 +238,6 @@ pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails 
     s.cycle_records += 1
     s.work.record = 0
 
-    let progress = s.progress()
-    let is_ending = batch.is_checkpoint || progress == PROGRESS_FULL
     if s.job.half is .First && (is_ending || progress >= PROGRESS_HALF) { s.finish_half() }
     if is_ending {
         s.finish_half()
@@ -266,8 +280,7 @@ priv fn Store.finish_half<O: Operators>(mut s: Store<O>) {
 
 /// Turns the memtable into tables, defines the root and starts the next cycle.
 priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
-    // At most one root may wait to be published.
-    if s.published.root != s.defined.root { s.publish() }
+    assert s.published.root == s.defined.root
     assert s.visible.flush.len() == 0
     for table in cut_tables(s.memtable.entries(s.operators, s.applied), s.config) {
         s.traffic.written += table.info.entry_bytes
@@ -317,8 +330,29 @@ priv fn Store.is_cycle_pinned<O>(s: Store<O>, cycle: u64) -> bool {
     false
 }
 
-/// Makes the newest defined root the one that survives a crash.
-pub fn Store.publish<O>(mut s: Store<O>) { s.published = s.defined.clone() }
+/// The defined root, if it still waits to be published.
+pub fn Store.unpublished<O>(s: Store<O>) -> Option<Publication> {
+    if s.published.root == s.defined.root { return .None }
+    let stored: Set<ContentId> = Set.new()
+    for id in named(s.published.manifest.tables) { stored.insert(id) }
+    let tables: Vec<Table> = []
+    for id in named(s.defined.manifest.tables) {
+        // Also skips a second mention, in case the flush equals a table of some level.
+        if !stored.insert(id) { continue }
+        let .Some(table) = s.tables.get_cloned(id) else {
+            assert false
+            continue
+        }
+        tables.push(table)
+    }
+    .Some(Publication { manifest: s.defined.manifest.clone(), tables })
+}
+
+/// Records that the defined root, which must be `root`, now survives a crash.
+pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
+    assert root == s.defined.root
+    s.published = s.defined.clone()
+}
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }

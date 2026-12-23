@@ -2,7 +2,7 @@
 ///
 /// A tiny writer publishes numbered roots by the rules in FAULTS.md, or with one rule broken. The
 /// sound writer must survive everything an honest disk can do. Each broken one must be caught.
-namespace xf
+namespace xf.disk
 
 const WRITER_DIR: str = "/writer"
 const WRITER_ROOT: str = "/writer/root"
@@ -36,8 +36,8 @@ priv fn writer_table(root: u64) -> Vec<u8> {
 priv fn writer_root(root: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_u64_le(root)
-    out.push_bytes(ContentId.of(writer_table(root)).raw)
-    let id = ContentId.of(out)
+    out.push_bytes(xf.ContentId.of(writer_table(root)).raw)
+    let id = xf.ContentId.of(out)
     out.push_bytes(id.raw)
     out
 }
@@ -102,7 +102,7 @@ priv fn writer_open(rule: WriterRule, trimmed: u64) -> u64
 {
     let bytes = writer_read(WRITER_ROOT)?
     if bytes.len() < 8 { fail WriterRefused {} }
-    let root = count_of(bytes)
+    let root = xf.count_of(bytes)
     // Only small numbers are ever written. Others are damage, and would overflow below.
     if root > 2 || bytes != writer_root(root) { fail WriterRefused {} }
     if root < trimmed && rule != .IgnoreTrim { fail WriterRefused {} }
@@ -307,21 +307,21 @@ test "writes and reads fail as asked" {
 priv fn disk_transcript(seed: u64) -> Vec<str>
     needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError }
 {
-    let r = Random { state: seed }
+    let r = xf.Random { state: seed }
     let out: Vec<str> = []
     std.sys.Fs.create_dir("/d")?
     for _ in 0..300u64 {
         let path = "/d/${r.below(6)}"
         let line = try {
             match r.below(6) {
-                0 | 1 => { write_file(path, body_of(mut r))?; "written" }
+                0 | 1 => { write_file(path, xf.body_of(mut r))?; "written" }
                 2 => { std.sys.Fs.rename(path, "/d/${r.below(6)}")?; "renamed" }
                 3 => { std.sys.Fs.remove(path)?; "removed" }
                 4 => "${std.sys.Fs.read(path)?}"
                 _ => {
                     let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
                     defer std.sys.Fs.close_quiet(move fd)
-                    for _ in 0..3u64 { std.sys.Fs.write_all(fd, body_of(mut r))? }
+                    for _ in 0..3u64 { std.sys.Fs.write_all(fd, xf.body_of(mut r))? }
                     std.sys.Fs.sync(fd, .Stable)?
                     "${std.sys.Fs.size(fd)?}"
                 }

@@ -1,0 +1,7 @@
+/// Keeps an `xf` store in files: writing, publishing, locking and recovery.
+Package {
+    name: "xf.disk"
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "xf", source: .Path { path: ".." } }]
+}

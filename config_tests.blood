@@ -29,12 +29,12 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
         let other = Store.create(c, options, Tail {})?
         let last = s.root_defined()
         for record in log {
-            s.apply(record.0, record.1)?
+            apply(mut s, record.0, record.1)?
             if r.below(3) == 0 { other.compact_ahead(r.below(5000)) }
             if r.below(400) == 0 { other = Store.open(other.image(), options, Tail {})? }
             for replayed in log {
                 if other.applied() < replayed.0 && replayed.0 <= record.0 {
-                    other.apply(replayed.0, replayed.1)?
+                    apply(mut other, replayed.0, replayed.1)?
                 }
             }
             assert s.root_defined() == other.root_defined()
@@ -121,7 +121,7 @@ test "records may be larger than the target size of a table" (seed: u64) {
             value[0] = 1
             let writes: Vec<Write> = [.Put { key: key_of(r.below(KEY_SPACE)), value }]
             // Every half checks that no table is larger than `table_bytes_max`.
-            s.apply(Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
+            apply(mut s, Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
             assert s.work().cycle_last <= c.cycle_work_max()
         }
     }

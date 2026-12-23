@@ -59,7 +59,7 @@ priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64) needs { std.test
         let m = Reference { ops: ops.clone(), values: std.BTreeMap.new() }
         let log = log_of(seed, keys, 1500)
         for i in 0..log.len() {
-            s.apply(log[i].0, log[i].1) catch { _ => assert false }
+            apply(mut s, log[i].0, log[i].1) catch { _ => assert false }
             m.apply(log[i].1)
             if i % 499 == 0 { assert_same_reads(mut s, m) }
         }
@@ -80,7 +80,7 @@ priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<R
     let roots: Vec<Root> = []
     let last = s.root_defined()
     for record in log {
-        s.apply(record.0, record.1) catch { _ => assert false }
+        apply(mut s, record.0, record.1) catch { _ => assert false }
         if s.root_defined() != last {
             last = s.root_defined()
             roots.push(last)
@@ -101,7 +101,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
     let last = s.root_defined()
     let at: u64 = 0
     while at < log.len() {
-        s.apply(log[at].0, log[at].1) catch { _ => assert false }
+        apply(mut s, log[at].0, log[at].1) catch { _ => assert false }
         at += 1
         if s.root_defined() != last {
             last = s.root_defined()
@@ -113,7 +113,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
         if event < 20 {
             s.compact_ahead(r.below(3000))
         } else if event < 25 {
-            s.publish()
+            publish(mut s)
         } else if event < 30 {
             held.push(s.snapshot())
         } else if event < 33 {
@@ -151,7 +151,7 @@ test "a snapshot keeps its contents" (seed: u64) {
     let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
     let held: Vec<(Snapshot, Vec<(Vec<u8>, Vec<u8>)>)> = []
     for record in log_of(seed, .Uniform, 1500) {
-        s.apply(record.0, record.1) catch { _ => assert false }
+        apply(mut s, record.0, record.1) catch { _ => assert false }
         m.apply(record.1)
         if r.below(60) == 0 { held.push((s.snapshot(), m.values.entries_cloned())) }
     }
@@ -171,6 +171,57 @@ test "a snapshot is refused once it is too old, and only then" {
             SnapshotTooOld {} => true
         }
         assert refused == (i > 2)
-        s.apply(Lsn { raw: i + 1 }, checkpoint)?
+        apply(mut s, Lsn { raw: i + 1 }, checkpoint)?
     }
+}
+
+test "a record that ends a cycle waits until the last root is published" {
+    let s = Store.create(tiny(), local(), Tail {})?
+    let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
+    s.apply(Lsn { raw: 1 }, write)?
+    let root = s.root_defined()
+    let .Some(waiting) = s.unpublished() else { assert false; return }
+    assert waiting.manifest.lsn == root.lsn
+    assert waiting.tables.len() == 1
+
+    let next = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: true }
+    let is_waiting = try { s.apply(Lsn { raw: 2 }, next)?; false } catch {
+        ApplyError.RootWaiting => true
+        ApplyError.OutOfOrder => false
+        ApplyError.RecordTooLarge => false
+    }
+    assert is_waiting
+    assert s.applied() == Lsn { raw: 1 }
+    assert s.root_defined() == root
+    assert s.get(key_of(1)) == .Some([1])
+
+    s.mark_published(root)
+    assert s.unpublished() is .None
+    s.apply(Lsn { raw: 2 }, next)?
+    assert s.get(key_of(1)) is .None
+}
+
+test "a publication and the root before it hold every table a root names" (seed: u64) {
+    let s = Store.create(tiny(), local(), Tail {})?
+    let stored: Map<ContentId, Vec<u8>> = Map.new()
+    let publications: u64 = 0
+    for record in log_of(seed, .Hot, 3000) {
+        apply(mut s, record.0, record.1)?
+        let .Some(p) = s.unpublished() else { continue }
+        for table in p.tables {
+            assert !stored.contains(table.info.id)
+            stored.insert(table.info.id, table.bytes.clone())
+        }
+        publish(mut s)
+        publications += 1
+        // What the root does not name is gone. A later one that needs it again has to say so.
+        for id in stored.keys_view().to_vec() {
+            if !s.image().tables.contains(id) { let _ = stored.remove(id) }
+        }
+        let manifest = p.manifest.encode()
+        let image = RootImage { root: s.root_published(), manifest, tables: stored.clone() }
+        let opened = Store.open(image, local(), Tail {})?
+        assert opened.root_defined() == s.root_defined()
+    }
+    assert publications > 20
 }

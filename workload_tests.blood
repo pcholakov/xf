@@ -93,6 +93,20 @@ pub fn tiny() -> Config {
 /// Lets snapshots live for as long as any of these workloads runs.
 pub fn local() -> LocalOptions { LocalOptions { snapshot_cycles_max: 1000 } }
 
+/// Makes the defined root the published one, as if it had been stored.
+pub fn publish<O>(mut s: Store<O>) { s.mark_published(s.root_defined()) }
+
+/// Applies a record as the layer outside the store does, which publishes when it has to.
+pub fn apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError } {
+    s.apply(lsn, batch) catch {
+        ApplyError.RootWaiting => {
+            publish(mut s)
+            s.apply(lsn, batch)?
+        }
+        e => fail e
+    }
+}
+
 /// How a workload picks its keys.
 @derive(Copy, Eq, Show)
 pub enum Keys {

@@ -11,7 +11,7 @@ priv fn hex(id: ContentId) -> str {
 priv fn small_image() -> RootImage needs { std.test.Asserts } {
     let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     apply_log(mut s, log_of(1, .Uniform, 130))
-    s.publish()
+    publish(mut s)
     let set = s.tables_visible()
     assert set.level(1).len() > 0
     s.image()
@@ -23,7 +23,7 @@ priv fn unreachable_store() -> Store<Tail> {
 }
 
 priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.Asserts } {
-    for record in log { s.apply(record.0, record.1) catch { _ => assert false } }
+    for record in log { apply(mut s, record.0, record.1) catch { _ => assert false } }
 }
 
 /// If this hash changes, stores written before and after the change no longer agree. That needs a
@@ -174,10 +174,11 @@ test "a refused record leaves the store unchanged" {
     let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     let key = key_of(1)
     let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
-    s.apply(Lsn { raw: 5 }, put)?
-    let stale = try { s.apply(Lsn { raw: 5 }, put)?; false } catch {
+    apply(mut s, Lsn { raw: 5 }, put)?
+    let stale = try { apply(mut s, Lsn { raw: 5 }, put)?; false } catch {
         ApplyError.OutOfOrder => true
         ApplyError.RecordTooLarge => false
+        ApplyError.RootWaiting => false
     }
     assert stale
     let large = Batch {
@@ -187,14 +188,15 @@ test "a refused record leaves the store unchanged" {
         ],
         is_checkpoint: true,
     }
-    let refused = try { s.apply(Lsn { raw: 6 }, large)?; false } catch {
+    let refused = try { apply(mut s, Lsn { raw: 6 }, large)?; false } catch {
         ApplyError.RecordTooLarge => true
         ApplyError.OutOfOrder => false
+        ApplyError.RootWaiting => false
     }
     assert refused
     assert s.applied() == Lsn { raw: 5 }
     assert s.get(key) == .Some([7])
-    s.apply(Lsn { raw: 6 }, Batch { writes: [], is_checkpoint: false })?
+    apply(mut s, Lsn { raw: 6 }, Batch { writes: [], is_checkpoint: false })?
 }
 
 test "presets are valid" {

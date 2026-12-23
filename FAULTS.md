@@ -96,7 +96,7 @@ Each step fakes less than the one before, and finds different bugs.
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | M2 |
-| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | disk **done**: `faulty_disk_tests.blood`; the store is M2 |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | disk **done**: `disk/faulty_disk_tests.blood`; the store is M2 |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
@@ -128,7 +128,7 @@ names, failed and short writes, failed reads, a full disk and locks. Two gaps ma
   could pass on the simulated disk and lose data on a real one.
 - **It has no lying syncs, changed bits, misplaced writes or stale reads.**
 
-So we have our own disk, in `faulty_disk_tests.blood`. This is our version of a Jepsen nemesis. A
+So we have our own disk, in `disk/faulty_disk_tests.blood`. This is our version of a Jepsen nemesis. A
 test makes a chosen fault strike the nth call that it can strike, so a sweep covers every sync and
 every step, and a seed decides what luck saves in a power loss.
 
@@ -141,7 +141,7 @@ It is harsher than most file systems: syncing a file does not sync its name, and
 reach the disk in any order. It tracks file contents in blocks of 16 bytes, so that even small files
 tear. It does not yet run out of space or interrupt calls.
 
-`faulty_writer_tests.blood` checks the disk itself:
+`disk/faulty_writer_tests.blood` checks the disk itself:
 
 - Without faults, it agrees with Blood's disk on random calls.
 - A tiny writer that follows the rules keeps every reported root, with a failed sync at each sync, a

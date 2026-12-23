@@ -97,6 +97,21 @@ it.
 
 ## How it works
 
+### Two packages
+
+- **`xf`,** in the root directory, is the engine: a state machine that takes log records and defines
+  roots. It does no I/O and has no clock, so nothing outside the log can reach a root.
+- **`xf.disk`,** in `disk/`, keeps that state machine on a disk. It holds the files, the lock, the
+  order of publishing, and recovery. All of [FAULTS.md](FAULTS.md) is about this package.
+
+They meet at the root. After a cycle ends, `Store.unpublished` returns what has to be stored. Once
+it is durable, `Store.mark_published` says so. A record that would end the next cycle before that
+fails with `RootWaiting` and changes nothing, so the engine never waits and never calls out.
+
+*Considered instead:* giving the engine a storage service to call when a root is ready. It would
+save the caller a step, but every function on the way would then be able to do I/O, and the compiler
+could no longer show that a root depends on the log alone.
+
 ### One cycle
 
 ```text
@@ -117,8 +132,8 @@ cycle n+1    first half:   flush table n → L1,   L2 → L3,   L4 → L5
 5. **Publish.** In the background: write the flush table, sync every new file, then publish the
    manifest.
 
-The next cycle starts at once. If it reaches its end before this root is published, `apply` waits on
-that record. The cycle still ends at the same record. At most one root is ever waiting, which bounds
+The next cycle starts at once. If it reaches its end before this root is published, that record has
+to wait. The cycle still ends at the same record. At most one root is ever waiting, which bounds
 memory, disk use and replay.
 
 **Bytes received** counts every write, including one that replaces an earlier write in the same
@@ -321,6 +336,8 @@ pub fn Store.apply<O>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyErro
 pub fn Store.compact_ahead<O>(mut s: Store<O>, bytes: u64)
 pub fn Store.root_defined<O>(s: Store<O>) -> Root
 pub fn Store.root_published<O>(s: Store<O>) -> Root
+pub fn Store.unpublished<O>(s: Store<O>) -> Option<Publication>
+pub fn Store.mark_published<O>(mut s: Store<O>, root: Root)
 
 pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot
 pub fn Store.get_at<O>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
@@ -337,6 +354,8 @@ pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
     silently would give replicas different record counts, and so different roots.
   - `OutOfOrder`: the LSN is at or below the applied one. The store is unchanged, and the caller has
     lost its place. Replay starts exactly after `lsn_durable`.
+  - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
+    it and applies the record again, so its callers never see this.
   - `Stopped` (M2): this machine failed, for example because its disk is full or a sync failed. The
     record is still valid. The caller must reopen the store and replay, and never skip the record.
 
@@ -454,7 +473,7 @@ If the checkpoint misses its target, try these in order. The first two leave the
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
 | A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 91 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
-| Same records, same root hash | by construction for `plan` and `merge` (no `needs`, and `caps: []`, so the compiler rejects I/O, clocks and randomness); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
+| Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |

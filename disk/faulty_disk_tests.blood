@@ -12,7 +12,7 @@
 /// It is harsher than most file systems: syncing a file does not sync its name, and unsynced
 /// changes reach the disk in any order. Paths are absolute. It has only the calls the store needs;
 /// any other call fails with `ENOTSUP`.
-namespace xf
+namespace xf.disk
 
 /// The unit in which file contents reach the disk. Far smaller than a real page, so that even small
 /// files tear.
@@ -109,7 +109,7 @@ pub struct FaultyDisk {
     pub injections: Vec<Injection>,
     pub fired: Vec<Fault>,
     pub is_halted: bool,
-    pub random: Random,
+    pub random: xf.Random,
 }
 
 /// Steers the disk that the code under test uses.
@@ -180,7 +180,7 @@ pub fn FaultyDisk.new(seed: u64) -> FaultyDisk {
         injections: [],
         fired: [],
         is_halted: false,
-        random: Random { state: seed },
+        random: xf.Random { state: seed },
     }
 }
 

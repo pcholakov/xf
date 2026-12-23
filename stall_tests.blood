@@ -62,7 +62,8 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
             }
         }
         let is_checkpoint = checkpoint_one_in > 0 && r.below(checkpoint_one_in) == 0
-        s.apply(Lsn { raw: i + 1 }, Batch { writes, is_checkpoint }) catch { _ => assert false }
+        let batch = Batch { writes, is_checkpoint }
+        apply(mut s, Lsn { raw: i + 1 }, batch) catch { _ => assert false }
 
         // A checkpoint record finishes the cycle at once, so only the cycle's bound applies to it.
         if !is_checkpoint {
