@@ -375,10 +375,11 @@ should take.
 pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot<O>
 pub fn Snapshot.share<O>(s: Snapshot<O>) -> Snapshot<O>
 pub fn Snapshot.get<O>(s: Snapshot<O>, key: [u8]) -> Option<Vec<u8>>
-    needs { Blocks } fails { ReadFailed, SnapshotTooOld }
+    needs { Blocks } fails { IoError, Corrupt, SnapshotTooOld }
 pub fn Snapshot.scan<O>(s: Snapshot<O>, from: [u8], to: [u8]) -> Scan<O>
 pub fn Scan.next<O>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { Blocks } fails { ReadFailed, SnapshotTooOld }
+    needs { Blocks } fails { IoError, Corrupt, SnapshotTooOld }
+pub fn Scan.close<O>(move s: Scan<O>)
 pub fn Snapshot.release<O>(move s: Snapshot<O>)
 ```
 
@@ -388,11 +389,22 @@ pub fn Snapshot.release<O>(move s: Snapshot<O>)
 - **The memtable is the only thing a reader and `apply` share.** It sits behind a lock. Because it
   keeps every version, a reader ignores what is newer than its LSN, and needs the lock only to look
   up one key or copy one batch of a scan. That bounds how long a reader can hold up `apply`.
-- **`Snapshot` is linear,** so the compiler rejects one that is never released.
-- **Age is still limited.** The store publishes the oldest cycle it still serves, and every call
-  compares. An expired snapshot fails from then on. Its memory goes when it is released. Its files
-  can go at once, because an open file outlives its name.
-- **A scan returns batches,** so its memory has a limit that the caller chooses.
+- **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A
+  scan holds its own share of the snapshot, so the snapshot it came from can be released first.
+- **Age is still limited.** The store announces the oldest cycle it still serves, and every call
+  compares. An expired snapshot fails from then on. Its memory goes when it is released.
+- **Files stay until every snapshot that needs them is released or expired.** The store announces
+  that a snapshot has expired before it deletes the files. Blocks are read by table name, not
+  through files that are held open, because a snapshot can need thousands of tables. So a read can
+  pass the check of its age and then find the file gone, or half written if the same table is
+  built again. **After any failed read, check the age again,** and report `SnapshotTooOld` if it has
+  expired. Only a snapshot that is still served can report a damaged or missing table.
+- **A scan returns batches,** so its memory has a limit that the caller chooses. A batch holds at
+  least one entry, even if that entry alone is larger than `bytes_max`. An empty batch means that
+  the scan is over.
+- **A failed read and a damaged table are different errors,** as [FAULTS.md](FAULTS.md) promises.
+  `IoError` means that the disk did not answer. `Corrupt` means that it answered with the wrong
+  bytes, or that the file is missing.
 - **`Blocks` is a service with one call:** a table's name and a block number in, bytes out. The
   engine checks the bytes against the hash in the index. So the service can fail, but it cannot
   change a result, and it is the only thing the engine may ask for. Compaction would use it too.
