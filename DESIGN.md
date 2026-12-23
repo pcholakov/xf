@@ -535,33 +535,46 @@ preset is measured against.
 
 - **Targets,** for the preset: 2 ms at the 99th percentile for `apply` with ordinary records, and
   100 ms for a checkpoint record.
-- *Measured* on a cloud disk (ext4, 139 MB/s for plain sequential writes) with `trial/`: 8 GiB of
-  records of about 2 KiB each, with keys spread evenly.
+- *Measured* with `trial/`: 8 GiB of records of about 2 KiB each, with keys spread evenly, and
+  memory limited to 1 GiB so that reads reach the disk. The machine is an `i7i.4xlarge` with ext4.
+  EBS is a gp3 volume with 16,000 IOPS and 500 MiB/s. "None" keeps the files in memory, without the
+  limit.
 
-  | milliseconds | count | half within | 99% | 99.9% | worst |
-  |---|---|---|---|---|---|
-  | `apply`, ordinary record | 4,025,058 | 0.03 | 0.08 | 49 | 455 |
-  | `apply`, checkpoint record | 199 | 1,275 | 3,136 | 3,360 | 3,360 |
-  | `publish` | 367 | 25 | 34 | 37 | 37 |
-  | `get` | 251,578 | 0.07 | 0.11 | 0.12 | 2.4 |
+  | milliseconds, half within / 99% / worst | NVMe | EBS | none |
+  |---|---|---|---|
+  | `apply`, ordinary record | 0.04 / 0.43 / 167 | 0.04 / 1.3 / 209 | 0.03 / 0.10 / 140 |
+  | `apply`, checkpoint record | 642 / 1,648 / 1,854 | 1,316 / 3,778 / 4,267 | 451 / 1,097 / 1,196 |
+  | `publish` | 16 / 21 / 22 | 29 / 35 / 36 | 15 / 24 / 25 |
+  | `get` | 0.30 / 0.88 / 1.4 | 1.0 / 2.7 / 9.6 | 0.08 / 0.13 / 0.64 |
+  | the whole run | 581 to 586 s | 1,158 to 1,166 s | 397 s |
 
-  - **Ordinary records meet their target.** But about one in a thousand waits for tables to be
-    synced, and the worst waits for several.
-  - **Checkpoints miss theirs by a factor of 13 at the median and 34 at worst.** Such a record does
-    the rest of its cycle's compaction at once, and an average cycle writes about 310 MiB. This disk
-    needs more than two seconds for that.
-  - **Bytes written agree with `Store.traffic`** to within 1%: it says 113,643 MiB, and the program
-    wrote 112,756 MiB. Keys that share prefixes take less room than is counted. That is 13.9 bytes
+  The disks alone, with `trial/disk.sh`:
+
+  | MB/s | NVMe | EBS |
+  |---|---|---|
+  | read 16 KiB blocks anywhere: 1, 16, 64 at once | 125, 2,319, 4,267 | 21, 262, 262 |
+  | write 8 MiB and sync: 1, 4 files at once | 1,828, 3,367 | 524, 524 |
+
+  - **Ordinary records meet their target** on both disks. But about one in a thousand waits for
+    tables to be built and synced.
+  - **Checkpoints miss theirs even without a disk,** by a factor of 4.5 at the median. Such a record
+    does the rest of its cycle's compaction at once, on one thread. So better use of the disk cannot
+    reach the target alone: a checkpoint has to compute less, or on more threads.
+  - **Computing is most of the run on NVMe,** and about a third of it on EBS.
+  - **Small reads one at a time are what EBS is worst at.** Tables of 8 MiB fill it even when
+    written one at a time, since Linux splits each into many requests.
+  - **Bytes written agree with `Store.traffic`** to within 1%: it says 116,228 MiB, and the program
+    wrote 115,277 MiB. Keys that share prefixes take less room than is counted. That is 13.9 bytes
     for each byte received.
-  - **Memory** peaked at 257 MiB, which includes the program's own list of times. **Disk** use peaked
-    at 6,220 MiB, for a store of 5,973 MiB at the end.
-  - **Decision:** `publish` stays a call that the caller makes, without a thread of its own. At 25 ms
-    it is not what makes a checkpoint slow.
-  - Most reads were probably served by Linux's page cache, so `get` says little about the disk.
+  - **Memory** peaked at 258 MiB, which includes the program's own list of times. **Disk** use peaked
+    at 6,324 MiB, for a store of 5,975 MiB at the end.
+  - **Decision:** `publish` stays a call that the caller makes, without a thread of its own. It is
+    not what makes a checkpoint slow. Even without a disk it takes 15 ms.
 - **The byte bound is far above them.** *Calculated* from `config.blood`, a cycle of the preset may
   read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record may have to
-  do all of it at once: about 2 seconds at an assumed 2 GB/s. One 4 MiB record may be charged about
-  1 GiB. Typical work is far lower: see the measurements above.
+  do all of it at once: about 14 seconds, *estimated* from the 300 MB/s that the run without a disk
+  wrote. One 4 MiB record may be charged about 1 GiB. Typical work is far lower: see the
+  measurements above.
 
 If the checkpoint misses its target, try these in order. The first two leave the protocol alone:
 
@@ -572,19 +585,20 @@ If the checkpoint misses its target, try these in order. The first two leave the
    invisible until the same record as before. This shortens the pause after idle time. It does not
    lower the bound.
 2. **A smaller preset.** The bound falls with the sizes, but not far enough alone. With a 4 MiB
-   memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 0.6 seconds. The memtable
-   cannot be smaller than the largest record, 4 MiB. Smaller cycles also write a manifest more often
-   and may need another level.
+   memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 4 seconds by the same
+   estimate. The memtable cannot be smaller than the largest record, 4 MiB. Smaller cycles also
+   write a manifest more often and may need another level.
 3. **A tighter budget,** if the proof in [Assurance](#assurance) shows that a smaller one suffices.
 4. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
    so it comes last.
 
-The rare slow ordinary record has a cause of its own: `apply` writes and syncs each finished table
-before it goes on. Those syncs could wait until `publish`, which would still finish them before it
+The rare slow ordinary record builds a table, then writes and syncs it before it goes on. Building
+is most of that on NVMe and about half on EBS: one in a thousand takes 9 ms without a disk, 13 ms on
+NVMe and 19 ms on EBS. The syncs could wait until `publish`, which would still finish them before it
 syncs the names and writes the manifest. That changes neither the protocol nor rule 1 of
-[FAULTS.md](FAULTS.md). Two things to settle first: `publish` would have up to a whole cycle's tables
-to sync, so the pause may only move there. And each file would have to stay open until its sync,
-since Linux can forget a failed write once a file is closed, which rule 2 relies on seeing.
+[FAULTS.md](FAULTS.md). Two things to settle first: `publish` would have up to a whole cycle's
+tables to sync, so the pause may only move there. And each file would have to stay open until its
+sync, since Linux can forget a failed write once a file is closed, which rule 2 relies on seeing.
 
 ## Assurance
 
