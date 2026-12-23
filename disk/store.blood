@@ -26,9 +26,17 @@ pub enum RecordRefused {
 /// What stopped a store.
 pub enum StopCause {
     Failed { error: std.sys.IoError },
+    /// The disk is full. Reads go on, and the store can be opened again at once. But make room
+    /// before replaying, or it stops again in the same place.
+    DiskFull,
     /// A table's file is damaged or missing. Opening the store again does not help: it needs a copy
     /// of its root from another machine.
     Damaged { how: xf.Corrupt },
+}
+
+priv fn StopCause.of(error: std.sys.IoError) -> StopCause {
+    if error.kind is .Other { code } && code == std.os.ENOSPC { return .DiskFull }
+    .Failed { error: error.clone() }
 }
 
 /// This machine failed, not the record. Close the store, open it again and replay from its root.
@@ -99,7 +107,7 @@ pub fn Store.create<O: xf.Operators>(
         }
     }
     errdefer xf.Store.close(move engine)
-    let _ = directory.write_manifest(engine.manifest_defined())?
+    directory.write_manifest(engine.manifest_defined())?
     Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
@@ -146,7 +154,7 @@ pub fn Store.open<O: xf.Operators>(
     errdefer xf.Store.close(move engine)
 
     // The root can be visible and yet not durable, so write its name again before relying on it.
-    let _ = directory.write_manifest(manifest)?
+    directory.write_manifest_again(manifest)?
     directory.delete_leftovers(engine.held())?
     Store { engine, directory, stopped: .None, has_leftovers: false }
 }
@@ -187,7 +195,7 @@ priv fn Store.apply_once<O: xf.Operators>(mut s: Store<O>, lsn: xf.Lsn, batch: x
         xf.Corrupt.Missing => fail s.stop(.Damaged { how: .Missing })
         xf.Corrupt.BadHash => fail s.stop(.Damaged { how: .BadHash })
         xf.Corrupt.BadFormat => fail s.stop(.Damaged { how: .BadFormat })
-        error => fail s.stop(.Failed { error })
+        error => fail s.stop(StopCause.of(error))
     }
 }
 
@@ -207,9 +215,9 @@ pub fn Store.publish<O>(mut s: Store<O>) needs { std.sys.Fs } fails { Stopped } 
     try {
         // The files have their contents already. Their names come before the manifest (rule 1).
         s.directory.sync_tables()?
-        let _ = s.directory.write_manifest(manifest)?
+        s.directory.write_manifest(manifest)?
     } catch {
-        error => fail s.stop(.Failed { error })
+        error => fail s.stop(StopCause.of(error))
     }
     s.engine.mark_published(s.engine.root_defined())
     // A failure costs only space, so it does not stop the store. The next root tries again.

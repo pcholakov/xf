@@ -63,6 +63,11 @@ breaks the rule, and the model catches it.
    refuses a directory that it did not make itself, since it would have to delete it.
 9. **Check on open that every table the root names is there** and not cut short, by reading its
    index from the end of the file. Blocks are checked when they are read.
+10. **Keep room for a manifest.** Opening a store writes its manifest again (rule 3) before it may
+    delete leftovers (rule 4). On a full disk that would fail, although deleting them would free the
+    space. So the file `reserve` takes up as many bytes as the manifest, and writing a manifest
+    starts by deleting it. When a new root is published, the next reserve is written before the
+    rename. If either does not fit, the old manifest stays, and so does the room to write it again.
 
 The caller has one matching duty: **make a record durable in the log before applying it.** Otherwise a
 power loss can leave the store ahead of its own log.
@@ -83,8 +88,8 @@ republishing only has to make the name durable. If that ever changes, the tables
 | A name is lost although its file was synced | tolerated | rule 1 |
 | Sync of a file or directory fails | stops; reopen and replay | rules 2, 3 and 4 |
 | Write fails, or is short and cannot be finished | stops; reopen and replay | the file is a leftover (rule 4) |
-| Interrupted system call | tolerated, with a gap for syncs | retry the call; see [Known gap](#known-gap) |
-| Disk full | refuses new records before using the space that recovery needs | reserved space |
+| Interrupted system call | tolerated, with a gap for syncs | retry the call; see [Known gaps](#known-gaps) |
+| Disk full | stops, with `DiskFull`; it can be opened again at once, and the replay fits where it did before | rule 10 |
 | Read fails | stops | reported as a read error, not as corruption |
 | Bits change on disk | stops, when the data is read | rule 6 |
 | A write lands in the wrong place, or a read comes from it | stops, when the data is read | rule 6 |
@@ -96,12 +101,17 @@ republishing only has to make the name durable. If that ever changes, the tables
 | Memory errors, or a bug in the kernel, Blood or BLAKE3 | not covered | comparing root hashes between replicas catches some |
 | Someone edits the files on purpose | not covered | |
 
-### Known gap
+### Known gaps
 
 **An interrupted sync is retried.** An interrupted sync should count as failed, since rule 2 forbids
 a second one. But Blood's `std.os.sync` (0.0.19) calls `fsync` again after `EINTR` and does not tell
 us. Avoiding that takes a foreign function call of our own. We have not checked which file systems
 can be interrupted after they have dropped data.
+
+**The reserve can be lost to another program.** It is free for a moment while a manifest is written.
+If the process dies in that moment and something else fills the disk, the store does not open until
+there is room again. Nothing is lost. A file system that never writes in place may also need space
+to delete a file, and a reserve does not help there.
 
 ## How we test it
 
@@ -111,7 +121,7 @@ Each step fakes less than the one before, and finds different bugs.
 |---|---|---|---|
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood` |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | writing one root over another is **done**: `disk/directory_tests.blood`; the rest is M2 |
-| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting: `disk/store_tests.blood`; a full disk is M2 |
+| 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | M2 |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
@@ -155,7 +165,8 @@ Reconsider this if Blood's disk gains a failed sync that behaves like Linux.
 
 It is harsher than most file systems: syncing a file does not sync its name, and unsynced changes
 reach the disk in any order. It tracks file contents in blocks of 16 bytes, so that even small files
-tear. It does not yet run out of space or interrupt calls.
+tear. It can run out of space, and counts a deleted file until its deletion is on disk. It does not
+interrupt calls.
 
 `disk/faulty_writer_tests.blood` checks the disk itself:
 

@@ -37,11 +37,16 @@ priv fn Reference.new(seed: u64, count: u64) -> Reference
 
 /// What the caller remembers from one life of the store to the next.
 @derive(Copy)
-priv struct Caller { priv log: LogRange, priv lives: u64 }
+priv struct Caller {
+    priv log: LogRange,
+    priv lives: u64,
+    /// The last record handed to the store.
+    priv reached: xf.Lsn,
+}
 
 priv fn Caller.new() -> Caller {
     let zero = xf.Lsn { raw: 0 }
-    Caller { log: LogRange { trimmed: zero, highest: zero }, lives: 0 }
+    Caller { log: LogRange { trimmed: zero, highest: zero }, lives: 0, reached: zero }
 }
 
 @derive(Copy, Eq, Show)
@@ -52,6 +57,7 @@ priv enum LifeEnd {
     Died,
     /// A table is damaged. Starting again does not help.
     Damaged,
+    Full,
     Refused { why: StoreRefused },
 }
 
@@ -79,6 +85,7 @@ priv fn replay(mut s: Store<xf.Tail>, mut c: Caller, r: Reference)
         if record.0 <= s.applied() { continue }
         // Durable in the log before it is applied.
         c.log.highest = std.num.max(c.log.highest, record.0)
+        c.reached = record.0
         s.apply(record.0, record.1)?
         if r.roots.get_cloned(s.root_defined().lsn) is .Some(root) {
             assert s.root_defined() == root
@@ -127,7 +134,11 @@ priv fn live(mut c: Caller, r: Reference) -> LifeEnd
     }
     defer Store.close(move s)
     try { replay(mut s, mut c, r)?; LifeEnd.Finished } catch {
-        Stopped { cause } => if cause is .Damaged { .. } { .Damaged } else { .Died }
+        Stopped { cause } => match cause {
+            .Damaged { .. } => .Damaged
+            .DiskFull => .Full
+            .Failed { .. } => .Died
+        }
         std.sys.IoError { .. } => .Died
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => .Damaged
         RecordRefused.OutOfOrder | RecordRefused.TooLarge => { assert false; .Died }
@@ -200,6 +211,7 @@ priv fn is_fair_refusal(end: LifeEnd) -> bool {
         .Finished => true
         .Died => false
         .Damaged => true
+        .Full => false
         .Refused { why } => why == .Corrupt || why == .LogTrimmed || why == .NoManifest
     }
 }
@@ -227,6 +239,46 @@ test "a disk that lies or corrupts never makes the store wrong" (seed: u64) {
     // Otherwise the faults did not bite, or the store gives up too easily.
     assert refused > 5
     assert finished > 5
+}
+
+test "a full disk loses nothing, and never keeps the store from opening" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    let full: u64 = 0
+    for step in 0..400u64 {
+        let end: LifeEnd = .Died
+        provide { Nemesis.Fresh(seed * 7919 + step), Nemesis.Disk, std.sys.SimFs } {
+            let c = Caller.new()
+            let created = wake(c)?
+            Store.close(move created)
+            Nemesis.limit(.Some(step * 37))
+            end = live(mut c, r)
+            assert end == .Full || end == .Finished
+            for _ in 0..3 {
+                if end is .Finished { break }
+                // Something else takes all that was left.
+                Nemesis.limit(.Some(0))
+                if step % 2 == 0 { Nemesis.restart() } else { Nemesis.power_loss() }
+                let reached = c.reached
+                {
+                    let s = wake(c)?
+                    defer Store.close(move s)
+                    assert s.lsn_durable() >= c.log.trimmed
+                    let root = s.root_defined()
+                    if root.lsn.raw > 0 { assert r.roots.get_cloned(root.lsn) == .Some(root) }
+                }
+                end = live(mut c, r)
+                assert end == .Full
+                // The replay fits where it did before.
+                assert c.reached >= reached
+                full += 1
+            }
+            Nemesis.limit(.None)
+            Nemesis.power_loss()
+            assert live(mut c, r) == .Finished
+        }
+        if step * 37 > 0 && end is .Finished { break }
+    }
+    assert full > 50
 }
 
 priv fn refusal(c: Caller) -> Option<StoreRefused> needs { std.sys.Fs } {
@@ -404,9 +456,21 @@ priv fn bring_table_back(seed: u64, nth: u64) -> bool
 test "a table that comes back after it was dropped is stored again" {
     // The seed decides whether the file of a failed deletion is gone.
     for seed in 0..8u64 {
-        let failed: u64 = 0
-        while bring_table_back(seed, failed + 1)? { failed += 1 }
-        assert failed >= 2
+        let of_tables: u64 = 0
+        let of_reserve: u64 = 0
+        loop {
+            let was_struck = bring_table_back(seed, of_tables + of_reserve + 1) catch {
+                // Without the space of the reserve, the store cannot go on.
+                Stopped { .. } | std.sys.IoError { .. } => {
+                    of_reserve += 1
+                    continue
+                }
+                e => fail e
+            }
+            if !was_struck { break }
+            of_tables += 1
+        }
+        assert of_tables >= 2
     }
 }
 

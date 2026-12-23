@@ -267,6 +267,7 @@ Opening a store:
 3. Read the index of every table it names, which shows that the table is there and not cut short.
    Blocks are checked when they are read.
 4. Publish the root again. A manifest can be visible after a failed sync and still not be on disk.
+   A small file reserves the space for this, so that it works on a full disk.
 5. Delete every table file it does not name. A leftover may be torn even though its name is right,
    so it is never trusted.
 6. Return the store and `lsn_durable`. The caller replays from the next record.

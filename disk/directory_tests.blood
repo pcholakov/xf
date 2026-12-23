@@ -45,7 +45,7 @@ priv fn write_root(d: Directory, root: RootFiles)
         for table in root.tables { xf.TableFiles.write(table.0.id, table.1)? }
     }
     d.sync_tables()?
-    let _ = d.write_manifest(root.manifest)?
+    d.write_manifest(root.manifest)?
 }
 
 @derive(Eq, Copy, Show)
@@ -153,7 +153,7 @@ test "a crash at any step leaves a whole root, which can be written again" (seed
             crashes += 1
             let again = Directory.open(STORE_DIR)?
             defer Directory.close(move again)
-            let _ = again.write_manifest(again.read_manifest()?)?
+            again.write_manifest_again(again.read_manifest()?)?
             Nemesis.power_loss()
             assert seen_in(STORE_DIR, roots)? == found
         }

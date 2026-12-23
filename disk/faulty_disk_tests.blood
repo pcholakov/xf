@@ -114,6 +114,8 @@ pub struct FaultyDisk {
     pub injections: Vec<Injection>,
     pub fired: Vec<Fault>,
     pub is_halted: bool,
+    /// How many bytes all files may have together.
+    pub capacity: Option<u64>,
     pub random: xf.Random,
 }
 
@@ -124,6 +126,8 @@ pub shareable service Nemesis {
     fn inject(fault: Fault, nth: u64)
     /// The faults that have struck, in order.
     fn fired() -> Vec<Fault>
+    /// From now on files may grow by `free` bytes, and by what is deleted. `None` lifts the limit.
+    fn limit(free: Option<u64>)
     /// The process dies and starts again. The cache survives.
     fn restart()
     /// The machine loses power. The cache is lost, except for what luck wrote in time.
@@ -157,6 +161,11 @@ pub layer Nemesis.Fresh(seed: u64): Nemesis {
         })
         out
     }
+    fn limit(free: Option<u64>) {
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
+            d.capacity = if free is .Some(bytes) { .Some(d.bytes_used() + bytes) } else { .None }
+        })
+    }
     fn restart() {
         std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| { d.restart() })
     }
@@ -185,6 +194,7 @@ pub fn FaultyDisk.new(seed: u64) -> FaultyDisk {
         injections: [],
         fired: [],
         is_halted: false,
+        capacity: .None,
         random: xf.Random { state: seed },
     }
 }
@@ -294,6 +304,29 @@ priv fn copy_block(from: Vec<u8>, mut to: Vec<u8>, block: u64) {
     for i in start..end { to[i] = from[i] }
 }
 
+/// Counts a deleted file until its deletion is on disk, since a power loss may bring it back.
+priv fn FaultyDisk.bytes_used(d: FaultyDisk) -> u64 {
+    let counted: Set<u64> = Set.new()
+    let used: u64 = 0
+    for names in [d.names.entries_cloned(), d.names_on_disk.entries_cloned()] {
+        for pair in names { if counted.insert(pair.1) { used += d.files[pair.1].cached.len() } }
+    }
+    used
+}
+
+/// How many of `count` bytes fit at `at` in a file. When space runs out, all changes to names reach
+/// the disk, because file systems do that to free what was deleted.
+priv fn FaultyDisk.fitting(mut d: FaultyDisk, file: u64, at: u64, count: u64) -> u64 {
+    let .Some(capacity) = d.capacity else { return count }
+    let grown = at + count - std.num.min(at + count, d.files[file].cached.len())
+    if d.bytes_used() + grown > capacity {
+        let changes = std.mem.replace(mut d.changes, [])
+        for change in move changes { change.land(mut d.names_on_disk) }
+    }
+    let free = capacity.saturating_sub(d.bytes_used())
+    count - std.num.min(count, grown.saturating_sub(free))
+}
+
 priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std.sys.IoError } {
     let h = d.handle(fd)?
     if !h.can_write { fail std.sys.io_of(std.os.EBADF, h.path) }
@@ -302,7 +335,7 @@ priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std
     let count: u64 = match struck {
         .Some(.WriteFails) => 0
         .Some(.WriteShort) => bytes.len() / 2 // Rounds down, so at least one byte is missing.
-        _ => bytes.len()
+        _ => d.fitting(h.file, h.at, bytes.len())
     }
     if count > 0 {
         let end = h.at + count
@@ -314,6 +347,7 @@ priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std
         d.handles[handle_index(fd)] = .Some(Handle { at: end, ..h.clone() })
     }
     if struck is .Some(_) { fail eio(h.path) }
+    if count < bytes.len() { fail std.sys.io_of(std.os.ENOSPC, h.path) }
 }
 
 /// Another file's index, if there is one.
