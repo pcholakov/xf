@@ -79,7 +79,10 @@ apart from keys, compression, custom key order, and any write that is not in the
    local call, so that every replica ends the cycle at the same place.
 5. **One set of operators.** Every replica runs the same merge operator and filter versions. A
    change takes effect through a log record; see [Configuration](#configuration-and-versions).
-6. **Every write in the log.** Maintenance and migrations included.
+6. **Every write in the log.** Maintenance and migrations included. Anything that must commit
+   together with partition state is part of it, and goes through the log: a backfill's output, the
+   marks it leaves on other rows, and its progress. Only state that is independent of the partition
+   and local to one node may live outside, in a store of the caller's own.
 
 ### Fault model
 
@@ -267,7 +270,24 @@ compaction design:
   fetched before the record at which the job's output becomes visible, or that record waits. `plan`
   names every input at the start of a half, so they can be requested then.
 - **Repeated work.** Every replica would download and merge the same tables. Because results are
-  identical, one replica can upload an output and the others can adopt it by name.
+  identical, one replica can upload an output and the others can adopt it.
+
+**Adopting a result.** A table's name is a hash that covers its content, so a replica that skipped the
+work does not know the name. It needs two more things:
+
+- **A job key:** a hash of everything that decides the output. That is the names of the input tables
+  in order, the key range, whether the output is the bottom, the table and block size targets, the
+  operators' identifier and the format version.
+- **A receipt,** stored under the job key, that lists the resulting tables.
+
+A replica that finds no receipt in time does the work itself, so receipts change only how long a
+cycle takes.
+
+A receipt is a new thing to trust. The tables it names can be verified against their names, but not
+that they are the right result. If every replica adopts the same wrong receipt, their root hashes
+still agree, and the comparison that should reveal the fault shows nothing. So replicas must
+recompute a share of the jobs on their own and compare. How large a share, and what happens on a
+mismatch, is settled by a model before any of this is built.
 
 *Measured* at 1/64 of the preset's sizes, with even keys and the deepest level counted as remote:
 each byte received costs about 1.1 bytes downloaded and 1.1 uploaded, for each replica. The remote
@@ -398,6 +418,34 @@ Preset `Config.small_partition()`:
   writes the whole manifest. Above that size the manifest should be split; see [Open
   questions](#open-questions).
 
+### Pauses
+
+Pacing counts bytes, never time, because a clock would break determinism. Time is a target that the
+preset is measured against.
+
+- **Targets,** for the preset: 2 ms at the 99th percentile for `apply` with ordinary records, and
+  100 ms for a checkpoint record. M2 measures both and does not have to meet them.
+- **The byte bound is far above them.** *Calculated* from `config.blood`, a cycle of the preset may
+  read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record may have to
+  do all of it at once: about 2 seconds at an assumed 2 GB/s. One 4 MiB record may be charged about
+  1 GiB. Typical work is far lower: see the measurements above.
+
+If the checkpoint misses its target, try these in order. The first two leave the protocol alone:
+
+1. **Work ahead through both halves.** `compact_ahead` stops at the end of the first half, because
+   the second is planned only when the first becomes visible. A checkpoint can therefore still owe
+   the whole second half, up to 1,904 MiB, however long the store was idle. The second half's plan
+   depends only on the first half's output, so it can be computed early while its results stay
+   invisible until the same record as before. This shortens the pause after idle time. It does not
+   lower the bound.
+2. **A smaller preset.** The bound falls with the sizes, but not far enough alone. With a 4 MiB
+   memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 0.6 seconds. The memtable
+   cannot be smaller than the largest record, 4 MiB. Smaller cycles also write a manifest more often
+   and may need another level.
+3. **A tighter budget,** if the proof in [Assurance](#assurance) shows that a smaller one suffices.
+4. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
+   so it comes last.
+
 ## Assurance
 
 | claim | now | required before production | coverage today |
@@ -408,9 +456,9 @@ Preset `Config.small_partition()`:
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for `plan` and `merge` (no `needs`, and `caps: []`, so the compiler rejects I/O, clocks and randomness); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
-| Merging in any grouping gives the same reads | random tests with an order-sensitive operator | Lean proof, plus conformance | as above |
+| Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |
-| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof or exhaustive check that the budget always suffices | six key orders, with none, some or many checkpoints; random configurations |
+| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof that the budget suffices for every configuration `validate` accepts, including the constant in `level_work_max` | six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
 | Old formats stay readable | one pinned root hash | golden files for every format version | current format only |
 
@@ -437,7 +485,7 @@ The other two wasted space without giving wrong answers, and assertions now catc
 | End cycles by bytes, records or a checkpoint record | A fixed number of records, as in TigerBeetle | Our records vary in size, so a fixed count does not bound memory. | Never, while sizes vary. |
 | Snapshots pin tables | Keep old versions in tables, as RocksDB does | A local reader would change what compaction writes. | Never: it breaks determinism. |
 | Name tables by content | Number them | Hashes give verification, sharing and comparison at once. | Hashing shows up in profiles. |
-| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Known risk for M4: Restate's operator for virtual-queue metadata has no partial merge. |
+| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Known risk, settled in M2.5: Restate's operator for virtual-queue metadata has no partial merge. Joining its updates into one list would obey the laws, but the list needs a size limit. |
 | Filter only at the bottom | Filter at every level, as RocksDB does | Dropping a value higher up could expose an older one. | Garbage takes too much space. |
 | Whole-store manifest | Log of manifest changes | One small file to verify, copy and compare. | Stores grow past about 100 GiB. |
 
@@ -449,19 +497,51 @@ Each one answers a question. If the answer is no, we stop and rethink.
 |---|---|---|---|
 | **M0** | This note and the first two protocol models | The design is reviewed. | written, review pending |
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
-| **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written are measured on real files. See [M2.md](M2.md). | next |
-| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results. | |
-| **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. | |
+| **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [M2.md](M2.md). | in progress |
+| **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | |
+| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | |
+| **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. The configuration and the operator version change through a log record. Every write Restate makes to the store is in the log. | |
 
-A speed target comes later.
+A throughput target comes later. For pauses, see [Pauses](#pauses).
 
-**After M4:** deleting shared tables, bloom filters and compression. A compression library's version
-must be pinned, because its output is stored bytes.
+### M2.5: can Restate use it?
+
+Restate is the first user, not the specification. `xf` does not copy RocksDB's behaviour to suit it.
+But an answer of "no" here would change the design or stop the project, so it comes before M3.
+
+Done when:
+
+1. A multithreaded Rust program runs `xf` with merge operators written in Rust. Reads run beside
+   writes. A trap in Blood, and a panic in an operator, each stop the store and are reported.
+2. Every merge operator, filter and range delete in the partition store has a written answer: it
+   fits, Restate changes, or `xf` changes.
+3. The real sizes of keys, values and batches are known. Restate already measures its write batches,
+   in `restate.partition.write_batch_size.bytes`. Replaying a full trace waits for M4.
+
+What reading Restate's code has shown so far:
+
+| Restate today | answer |
+|---|---|
+| One column family per partition; operators and filters are chosen by a key prefix | fits: `Operators` receives the key |
+| Index backfills and online migrations write in local slices, at a different pace on each replica | Restate changes: each slice becomes a log record |
+| Some state is local to a replica, such as the seal marker, job history and a count of bytes written | Restate changes: a separate local store |
+| The filter compares expired migration jobs with the wall clock | Restate changes: job history leaves the store, or a log record deletes it |
+| The virtual-queue operator has no partial merge, and fails when no value exists | open: see `combine` under [Alternatives considered](#alternatives-considered). Operators here cannot fail. |
+| A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
+| A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
+
+**After M4:** deleting shared tables, bloom filters, compression, and values of several megabytes
+stored apart from their keys and named by content. A compression library's version must be pinned,
+because its output is stored bytes.
 
 ## Open questions
 
-1. **Size limits.** How large may a key and a value be? A single record must fit well inside a
-   memtable. Restate's real sizes should decide this.
+1. **Size limits.** A record may write at most 4 MiB, and Restate splits larger values. At 32 MiB,
+   with the preset's other sizes, a cycle's bound would rise from about 3.9 to about 8.5 GiB.
+   Reconsider if Restate's measured batch sizes show that large values are common. Should one entry
+   have a smaller limit than one record? A table's largest size allows for one entry as large as a
+   whole record. A separate `entry_bytes_max` would let large batches of small keys through without
+   that allowance, but operator results would have to obey it too.
 2. **How should write cost be tuned?** Deferred until there is a real workload. The options are a
    larger memtable, several memtables merged into one flush, or merging two flushes at once.
 3. **Can level sizes follow the data?** RocksDB sizes levels from the deepest one up, which avoids

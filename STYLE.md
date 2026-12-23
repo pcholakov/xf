@@ -13,7 +13,7 @@ each rule is written in them. Tools change; these rules do not.
 | design note | The component's `DESIGN.md`, at its root. It records the decisions and the alternatives rejected, the performance sketch, the assurance table and the trusted computing base. |
 | module | Any unit that hides a design decision behind an interface: a type with its operations, a file or a package. |
 | layer | An abstraction boundary between a caller and the code it calls. |
-| core package | A package holding a component's critical algorithms and data structures. It performs no I/O and does not allocate. |
+| core package | A package holding a component's critical algorithms and data structures. It performs no I/O and, once it ships, does not allocate on the hot path. |
 | hot path | The code executed for every request in the common case. |
 | protocol | An interaction among processes that must preserve a guarantee across faults. |
 | invariant | A property that holds whenever control is outside the code that maintains it. |
@@ -89,8 +89,10 @@ The design note's assurance table has one row per critical quality, with these c
     assurance table records both.
   - The gap is a recorded obligation. Code does not reach production until every critical
     quality meets its target.
+  - The same holds for the rules on allocation. A prototype may allocate freely. TOOLCHAIN.md lists
+    which rules are deferred, and until when. A rule that is not on that list applies now.
 - **Specify and check protocols before implementing them.** Before writing a protocol's code:
-  - write its model as a literate specification;
+  - write its model, with the header described below;
   - state its fault assumptions and its safety properties;
   - check it, at least by bounded exhaustive checking.
 
@@ -113,9 +115,9 @@ The design note's assurance table has one row per critical quality, with these c
     formal part says.
 - **Every assertion is a proof obligation.** Where code is verified, the verifier discharges it.
   Elsewhere it is a runtime check that tests try to violate.
-- **Specifications are literate.** Prose and formal model live in one file, and the model in that
-  file is the one that is checked automatically, so the explanation and the checked model cannot
-  drift apart.
+- **A model explains itself.** Its file opens with what it models, the faults it allows, what it
+  assumes and the bounds it covers. The file is the one that is checked automatically. The design
+  note links to it, and does not restate it, so the two cannot drift apart.
 - **What cannot be proved is measured.** Latency, throughput and probabilistic qualities get a
   stated measurement method, sample sizes, and an analytical bound where one can be derived.
 
@@ -459,7 +461,8 @@ Assertions turn correctness bugs into crashes, and they make every test and fuzz
 
 ### Memory
 
-- **Allocate at startup, never on the hot path.** Size every buffer from named limits.
+- **Allocate at startup, never on the hot path.** Size every buffer from named limits. A prototype
+  may defer this; see "Prototype fast, ship proven".
   - Code that must not allocate is prevented from doing so, or a test fails when it does.
   - Other code checks for allocation on hot paths in debug and simulation builds.
 - **Pass large values by reference, avoid moving them, and assert their size at compile time.**
@@ -670,6 +673,9 @@ Tests cover what proofs and checkers do not reach.
   - Verification-only dependencies that leave no code in the shipped binary are exempt.
 - **Keep a small, standard toolbox.** Fewer tools that everyone knows beat many specialised ones.
   Scripts are written in the project's language, not shell, so they are portable and type-checked.
+  The exception is thin glue that drives the operating system for a test, such as mounting a faulty
+  file system. It may be shell or Python, and it only sets up and runs. What passes or fails is
+  decided in the project's language.
 - **Tools serve these rules.** TOOLCHAIN.md records which tool fulfils which rule for which layer.
   - When a better tool appears, adopt it.
   - When a tool cannot express a rule, replace the tool; never weaken the rule.

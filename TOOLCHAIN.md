@@ -59,6 +59,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
+| Unreachable code | We found no expression in Blood 0.0.19 that never returns. Write `assert false`, then the simplest exit that type-checks, such as `return .None`. Never recurse to satisfy the checker. In tests, let the failure out with `?`. |
 | Narrow visibility | Items are public unless marked, so write `pub` or `priv` on every one. |
 | Hidden copies | `m.get(k)` clones on a hit; `m.get_view(k)` borrows. |
 | Unsafe and foreign code | `std.Unsafe` and `extern service`, in packages that declare `ffi`. |
@@ -73,3 +74,14 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
 | Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
 | Review only, for now | formatting (Blood has no formatter), function and line length, public docs, recursion, narrowing comments |
+
+### Enforced now, or deferred
+
+Every rule in STYLE.md applies now, except these. Breaking any other rule needs a fix, not an entry
+here.
+
+| deferred rule | today | applies from |
+|---|---|---|
+| Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | before production, once a real workload shows the hot path |
+| Tests check for allocation on hot paths | none do | the same |
+| Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production |
