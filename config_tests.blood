@@ -13,7 +13,6 @@ priv fn random_config(mut r: Random) -> Config {
         level_1_bytes_max: memtable + r.below(6000),
         level_growth: 2 + r.below(6),
         levels: (2 + r.below(5)).to_u8(), // Fits: at most 6.
-        snapshot_cycles_max: r.below(20),
     }
 }
 
@@ -23,13 +22,14 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
         let c = random_config(mut r)
         c.validate()?
         let log = log_of(r.next(), keys, 1500)
-        let s = Store.create(c, Tail {})?
-        let other = Store.create(c, Tail {})?
+        let s = Store.create(c, local(), Tail {})?
+        let options = LocalOptions { snapshot_cycles_max: r.below(20) }
+        let other = Store.create(c, options, Tail {})?
         let last = s.root_defined()
         for record in log {
             s.apply(record.0, record.1)?
             if r.below(3) == 0 { other.compact_ahead(r.below(5000)) }
-            if r.below(400) == 0 { other = Store.open(other.image(), Tail {})? }
+            if r.below(400) == 0 { other = Store.open(other.image(), options, Tail {})? }
             for replayed in log {
                 if other.applied() < replayed.0 && replayed.0 <= record.0 {
                     other.apply(replayed.0, replayed.1)?
@@ -66,7 +66,6 @@ priv fn extreme_config(mut r: Random) -> Config {
         level_1_bytes_max: 1 << r.below(42),
         level_growth: 2 + r.below(16),
         levels: (2 + r.below(8)).to_u8(), // Fits: at most 9.
-        snapshot_cycles_max: 1,
     }
 }
 
@@ -117,7 +116,7 @@ test "records may be larger than the target size of a table" (seed: u64) {
     c.table_bytes_target = 128
     c.level_growth = 8
     for size_min in [1u64, 200, 480] {
-        let s = Store.create(c, Tail {})?
+        let s = Store.create(c, local(), Tail {})?
         for i in 0..2000 {
             let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
             value[0] = 1

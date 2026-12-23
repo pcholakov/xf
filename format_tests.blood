@@ -9,7 +9,7 @@ priv fn hex(id: ContentId) -> str {
 
 /// An image of a small store that has a flush and at least one level.
 priv fn small_image() -> RootImage needs { std.test.Asserts } {
-    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     apply_log(mut s, log_of(1, .Uniform, 130))
     s.publish()
     let set = s.tables_visible()
@@ -19,7 +19,7 @@ priv fn small_image() -> RootImage needs { std.test.Asserts } {
 
 /// Only reached if `tiny` stops being valid, which its own test reports.
 priv fn unreachable_store() -> Store<Tail> {
-    Store.create(Config.small_partition(), Tail {}) ?? unreachable_store()
+    Store.create(Config.small_partition(), local(), Tail {}) ?? unreachable_store()
 }
 
 priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.Asserts } {
@@ -29,14 +29,14 @@ priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.A
 /// If this hash changes, stores written before and after the change no longer agree. That needs a
 /// new format version, not a new expected value.
 test "the root of a fixed log is pinned" {
-    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     apply_log(mut s, log_of(1, .Uniform, 3000))
-    let pinned = "3144d84244f71da38d87577af1b0d7925de19f869c016551a29bfdcb945ff525"
+    let pinned = "c293a2801aa6b054ac347fde92f8c55ca8404572489fe9261c1479aff3fbaa9e"
     assert hex(s.root_defined().id) == pinned
 }
 
 priv fn is_refused(image: RootImage) -> bool {
-    try { let _ = Store.open(image, Tail {})?; false } catch {
+    try { let _ = Store.open(image, local(), Tail {})?; false } catch {
         OpenError.Corrupt => true
         OpenError.WrongOperators => false
     }
@@ -133,7 +133,7 @@ priv fn is_manifest_refused(m: Manifest) -> bool {
 }
 
 test "a store refuses roots written with other operators" {
-    let refused = try { let _ = Store.open(small_image(), Counter {})?; false } catch {
+    let refused = try { let _ = Store.open(small_image(), local(), Counter {})?; false } catch {
         OpenError.WrongOperators => true
         OpenError.Corrupt => false
     }
@@ -141,7 +141,7 @@ test "a store refuses roots written with other operators" {
 }
 
 test "a refused record leaves the store unchanged" {
-    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     let key = key_of(1)
     let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
     s.apply(Lsn { raw: 5 }, put)?

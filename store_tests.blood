@@ -55,7 +55,7 @@ pub fn assert_same_reads<O: Operators>(mut s: Store<O>, m: Reference<O>)
 
 priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64) needs { std.test.Asserts } {
     for keys in KEYS_ALL {
-        let s = Store.create(tiny(), ops.clone()) catch { _ => { assert false; return } }
+        let s = Store.create(tiny(), local(), ops.clone()) catch { _ => { assert false; return } }
         let m = Reference { ops: ops.clone(), values: std.BTreeMap.new() }
         let log = log_of(seed, keys, 1500)
         for i in 0..log.len() {
@@ -94,7 +94,7 @@ priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<R
 priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
     needs { std.test.Asserts }
 {
-    let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return ([], 0) } }
+    let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return ([], 0) } }
     let by_lsn: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
     let held: Vec<Snapshot> = []
     let crashes: u64 = 0
@@ -122,7 +122,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
             crashes += 1
             held.clear()
             let image = s.image()
-            s = Store.open(image, Tail {}) catch { _ => { assert false; return ([], 0) } }
+            s = Store.open(image, local(), Tail {}) catch { _ => { assert false; return ([], 0) } }
             last = s.root_defined()
             assert last == image.root
             at = 0
@@ -135,7 +135,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
 test "crashes, early work and readers never change a root" (seed: u64) {
     for keys in KEYS_ALL {
         let log = log_of(seed, keys, 1500)
-        let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return } }
+        let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
         let undisturbed = roots_of(mut s, log)
         let r = Random { state: seed + 1000 }
         let (disturbed, crashes) = disturbed_roots(mut r, log)
@@ -147,7 +147,7 @@ test "crashes, early work and readers never change a root" (seed: u64) {
 
 test "a snapshot keeps its contents" (seed: u64) {
     let r = Random { state: seed }
-    let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return } }
+    let s = Store.create(tiny(), local(), Tail {}) catch { _ => { assert false; return } }
     let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
     let held: Vec<(Snapshot, Vec<(Vec<u8>, Vec<u8>)>)> = []
     for record in log_of(seed, .Uniform, 1500) {
@@ -159,5 +159,18 @@ test "a snapshot keeps its contents" (seed: u64) {
     for pair in held {
         let rows = s.scan_at(pair.0, key_of(0), key_of(KEY_SPACE))?
         assert rows == pair.1
+    }
+}
+
+test "a snapshot is refused once it is too old, and only then" {
+    let s = Store.create(tiny(), LocalOptions { snapshot_cycles_max: 2 }, Tail {})?
+    let snapshot = s.snapshot()
+    let checkpoint = Batch { writes: [], is_checkpoint: true }
+    for i in 0..4 {
+        let refused = try { let _ = s.get_at(snapshot, key_of(1))?; false } catch {
+            SnapshotTooOld {} => true
+        }
+        assert refused == (i > 2)
+        s.apply(Lsn { raw: i + 1 }, checkpoint)?
     }
 }

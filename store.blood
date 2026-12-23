@@ -35,7 +35,7 @@ pub enum OpenError {
     WrongOperators,
 }
 
-/// The snapshot outlived `Config.snapshot_cycles_max`.
+/// The snapshot outlived `LocalOptions.snapshot_cycles_max`.
 @derive(Copy)
 pub struct SnapshotTooOld {}
 
@@ -84,6 +84,7 @@ priv struct Pin { priv id: u64, priv cycle: u64, priv tables: Vec<ContentId> }
 pub struct Store<O> {
     priv operators: O,
     priv config: Config,
+    priv options: LocalOptions,
     priv applied: Lsn,
     priv cycle: u64,
     priv cycle_records: u64,
@@ -108,6 +109,7 @@ priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
 }
 
 priv fn Store.start<O: Operators>(
+    options: LocalOptions,
     move operators: O,
     move manifest: Manifest,
     move tables: Map<ContentId, Table>,
@@ -118,6 +120,7 @@ priv fn Store.start<O: Operators>(
     Store {
         operators,
         config,
+        options,
         applied: manifest.lsn,
         cycle: manifest.cycle + 1,
         cycle_records: 0,
@@ -136,7 +139,11 @@ priv fn Store.start<O: Operators>(
 }
 
 /// An empty store.
-pub fn Store.create<O: Operators>(config: Config, move operators: O) -> Store<O>
+pub fn Store.create<O: Operators>(
+    config: Config,
+    options: LocalOptions,
+    move operators: O,
+) -> Store<O>
     fails { ConfigError }
 {
     config.validate()?
@@ -147,12 +154,16 @@ pub fn Store.create<O: Operators>(config: Config, move operators: O) -> Store<O>
         cycle: 0,
         tables: TableSet.new(config.levels),
     }
-    Store.start(operators, manifest, Map.new())
+    Store.start(options, operators, manifest, Map.new())
 }
 
 /// The store as of `image`'s root. Verifies every byte. The caller replays the records after its
 /// LSN.
-pub fn Store.open<O: Operators>(image: RootImage, move operators: O) -> Store<O>
+pub fn Store.open<O: Operators>(
+    image: RootImage,
+    options: LocalOptions,
+    move operators: O,
+) -> Store<O>
     fails { OpenError }
 {
     let manifest = Manifest.decode(image.manifest, image.root.id) catch {
@@ -166,7 +177,7 @@ pub fn Store.open<O: Operators>(image: RootImage, move operators: O) -> Store<O>
         if table.info != info { fail OpenError.Corrupt }
         tables.insert(info.id, table)
     }
-    Store.start(operators, manifest, tables)
+    Store.start(options, operators, manifest, tables)
 }
 
 /// The names of every table in a set.
@@ -285,7 +296,7 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
 /// Drops snapshots past their age, then every table and memtable that nothing needs.
 priv fn Store.drop_unused<O>(mut s: Store<O>) {
     let cycle = s.cycle
-    let age_max = s.config.snapshot_cycles_max
+    let age_max = s.options.snapshot_cycles_max
     s.pins.retain { p => p.cycle + age_max >= cycle }
     let needed: Set<ContentId> = Set.new()
     for id in named(s.published.manifest.tables) { needed.insert(id) }

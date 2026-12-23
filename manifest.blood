@@ -1,6 +1,6 @@
 namespace xf
 
-priv const MANIFEST_MAGIC: u32 = 0x314d_4658
+priv const MANIFEST_MAGIC: u32 = 0x324d_4658
 
 /// The tables a read consults, newest first: the last cycle's flush, then each level.
 pub struct TableSet {
@@ -103,7 +103,6 @@ pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
     out.push_u64_le(c.level_1_bytes_max)
     out.push_u64_le(c.level_growth)
     out.push_byte(c.levels)
-    out.push_u64_le(c.snapshot_cycles_max)
     out.push_u64_le(m.operators_id)
     out.push_u64_le(m.lsn.raw)
     out.push_u64_le(m.cycle)
@@ -148,7 +147,6 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
         level_1_bytes_max: r.u64()?,
         level_growth: r.u64()?,
         levels: r.u8()?,
-        snapshot_cycles_max: r.u64()?,
     }
     config.validate() catch { _ => fail Corrupt.BadFormat }
     let operators_id = r.u64()?

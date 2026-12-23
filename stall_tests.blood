@@ -45,7 +45,7 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         cycles: 0,
         depth: 0,
     }
-    let s = Store.create(c, Tail {}) catch { _ => { assert false; return worst } }
+    let s = Store.create(c, local(), Tail {}) catch { _ => { assert false; return worst } }
     let last = s.root_defined()
     for i in 0..count {
         let bytes: u64 = 0

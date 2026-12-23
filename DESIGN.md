@@ -260,15 +260,16 @@ A configuration change is a log record. It takes effect at the end of its cycle,
 switches at the same LSN. The caller sends it only once every replica runs code that supports the
 new version.
 
-Settings that do not change stored bytes, such as cache size, are local.
+Settings that do not change stored bytes are local: `LocalOptions`, such as how old a snapshot may
+get. Replicas may differ in them.
 
 ## Interface
 
 As built in M1. `Store<O>` is generic over the caller's operators.
 
 ```blood
-pub fn Store.create<O>(config: Config, move operators: O) -> Store<O> fails { ConfigError }
-pub fn Store.open<O>(image: RootImage, move operators: O) -> Store<O> fails { OpenError }
+pub fn Store.create<O>(config: Config, options: LocalOptions, move operators: O) -> Store<O>
+pub fn Store.open<O>(image: RootImage, options: LocalOptions, move operators: O) -> Store<O>
 
 pub fn Store.apply<O>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError }
 pub fn Store.compact_ahead<O>(mut s: Store<O>, bytes: u64)

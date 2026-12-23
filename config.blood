@@ -30,9 +30,17 @@ pub struct Config {
     pub level_growth: u64,
     /// The deepest level has no limit, so the others must be sized for the data.
     pub levels: u8,
+}
+
+/// Settings of one machine. They never change which bytes are stored, so replicas may differ, and
+/// they are not in the manifest.
+@derive(Copy)
+pub struct LocalOptions {
     /// How many cycles a snapshot may outlive the one it was taken in.
     pub snapshot_cycles_max: u64,
 }
+
+pub fn LocalOptions.small_partition() -> LocalOptions { LocalOptions { snapshot_cycles_max: 64 } }
 
 @derive(Copy)
 pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }
@@ -47,7 +55,6 @@ pub fn Config.small_partition() -> Config {
         level_1_bytes_max: 134_217_728,
         level_growth: 8,
         levels: 5,
-        snapshot_cycles_max: 64,
     }
 }
 

@@ -86,9 +86,11 @@ pub fn tiny() -> Config {
         level_1_bytes_max: 2048,
         level_growth: 3,
         levels: 4,
-        snapshot_cycles_max: 1000,
     }
 }
+
+/// Lets snapshots live for as long as any of these workloads runs.
+pub fn local() -> LocalOptions { LocalOptions { snapshot_cycles_max: 1000 } }
 
 /// How a workload picks its keys.
 @derive(Copy, Eq, Show)
