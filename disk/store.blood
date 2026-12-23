@@ -76,8 +76,8 @@ pub linear struct Store {
     priv has_leftovers: bool,
 }
 
-/// Makes a store in `path`, and its empty root durable. The directory above must exist, and `path`
-/// itself must not, unless an earlier `create` left it.
+/// Makes a store in `path`, and its empty root durable. The directory above must exist and be
+/// durable, and `path` itself must not exist, unless an earlier `create` left it.
 ///
 /// After a crash or a failure, call `open`. If that finds no manifest, call this again.
 pub fn Store.create(

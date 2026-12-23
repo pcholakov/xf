@@ -69,7 +69,7 @@ pub fn Export.release(move e: Export) {
 }
 
 /// Copies the root to the directory `to`. The export is durable once this returns, and not before.
-/// The directory above `to` must exist, and `to` must hold exports or not exist.
+/// The directory above `to` must exist and be durable, and `to` must hold exports or not exist.
 ///
 /// It may run on another thread than the store. It copies only tables that the newest export in
 /// `to` does not name. Every byte copied is checked, so `xf.Corrupt` means that the store itself is

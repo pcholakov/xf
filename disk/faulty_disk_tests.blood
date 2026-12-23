@@ -30,6 +30,9 @@ pub enum Fault {
     /// The sync reports success, but the file's data lands in another file. For a directory this is
     /// the same as `SyncLies`.
     SyncMisplaced,
+    /// Just before the sync of a directory, another process that made a name in it syncs it too,
+    /// and fails. Nothing happens if the directory is locked, since that process would wait.
+    NeighbourSyncFails,
     /// Nothing is written.
     WriteFails,
     /// Half of the bytes are written, then the call fails.
@@ -68,7 +71,7 @@ pub enum FaultPoint {
 
 pub fn Fault.point(f: Fault) -> FaultPoint {
     match f {
-        .SyncFails | .SyncLies | .SyncMisplaced => .Sync
+        .SyncFails | .SyncLies | .SyncMisplaced | .NeighbourSyncFails => .Sync
         .WriteFails | .WriteShort => .Write
         .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
@@ -278,7 +281,7 @@ priv fn FaultyDisk.open(mut d: FaultyDisk, path: str, how: std.sys.OpenHow) -> u
     fails { std.sys.IoError }
 {
     if path == "/" {
-        // The root has no inode of its own. Nothing but a sync of its names uses this handle.
+        // The root has no inode of its own. Only syncs and locks use this handle.
         d.handles.push(.Some(Handle {
             file: std.u64.MAX, path: "/", at: 0, can_write: false, is_locked: false,
         }))
@@ -424,6 +427,10 @@ priv fn FaultyDisk.sync(mut d: FaultyDisk, fd: i32) fails { std.sys.IoError } {
     let h = d.handle(fd)?
     d.step(h.path)?
     let struck = d.strike(.Sync)
+    if struck is .Some(.NeighbourSyncFails) {
+        if d.is_dir(h.path) && !d.is_locked(h.file) { d.sync_dir(h.path, struck) }
+        struck = .None
+    }
     if d.is_dir(h.path) { d.sync_dir(h.path, struck) } else { d.sync_file(h.file, struck) }
     if struck is .Some(.SyncFails) { fail eio(h.path) }
 }
@@ -523,12 +530,21 @@ priv fn FaultyDisk.remove_tree(mut d: FaultyDisk, path: str) fails { std.sys.IoE
     }
 }
 
-/// An exclusive lock that never waits. Anyone else's lock makes it fail.
+priv fn FaultyDisk.is_locked(d: FaultyDisk, file: u64) -> bool {
+    for handle in d.handles {
+        if handle is .Some(h) { if h.file == file && h.is_locked { return true } }
+    }
+    false
+}
+
+/// An exclusive lock. If someone else has it, this fails, even where a real one would wait: nobody
+/// else runs until it returns. Faults strike only the locks of files, not those of directories.
 priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     fails { std.sys.IoError }
 {
     let h = d.handle(fd)?
-    match d.strike(.Lock) {
+    let struck: Option<Fault> = if d.is_dir(h.path) { .None } else { d.strike(.Lock) }
+    match struck {
         .None => {}
         .Some(.DirectoryUsed) => {
             let _ = d.create(std.path.join(std.path.parent(h.path) ?? "/", MANIFEST_NAME), false)?
@@ -540,7 +556,7 @@ priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
         }
     }
     let is_locked: bool = match how {
-        .ExclusiveNonBlocking => true
+        .Exclusive | .ExclusiveNonBlocking => true
         .Unlock => false
         _ => { fail std.sys.io_of(std.os.ENOTSUP, h.path) }
     }

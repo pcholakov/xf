@@ -271,11 +271,71 @@ test "a directory has one user at a time" {
             e => fail e
         }
         assert has_manifest("/raced")?
+        // Making a directory waits while somebody else makes one next to it.
+        {
+            let above: std.os.Fd = std.sys.Fs.open("/", .Read)?
+            defer std.sys.Fs.close_quiet(move above)
+            std.sys.Fs.lock(above, .Exclusive)?
+            let made: Option<()> = try { Directory.close(Directory.create("/waits")?) }
+            assert made is .None
+            assert !std.sys.Fs.exists("/waits")?
+        }
+        Directory.close(Directory.create("/waits")?)
         // A process that dies gives up its lock.
         let dead = Directory.open(STORE_DIR)?
         defer Directory.close(move dead)
         Nemesis.restart()
         assert !is_locked_out(STORE_DIR)?
+    }
+}
+
+test "a failed sync by a neighbour never takes a directory that was made" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        // The first sync of each is that of the directory above.
+        Nemesis.inject(.NeighbourSyncFails, 1)
+        Directory.close(Directory.create("/new")?)
+        Nemesis.inject(.NeighbourSyncFails, 1)
+        Directory.close(Directory.create_to_fill("/filled")?)
+        // Made again, in place of a leftover.
+        Nemesis.inject(.SyncFails, 1)
+        let made: Option<()> = try { Directory.close(Directory.create("/again")?) }
+        assert made is .None
+        Nemesis.inject(.NeighbourSyncFails, 1)
+        Directory.close(Directory.create("/again")?)
+        assert Nemesis.fired().len() == 4
+        Nemesis.power_loss()
+        for path in ["/new", "/filled", "/again"] { assert std.sys.Fs.exists(path)? }
+    }
+}
+
+/// Makes `count` directories in `parent`, one after the other. Returns how many it could make.
+priv fn make_many(parent: str, prefix: str, count: u64) -> u64 needs { std.sys.Fs } {
+    let made: u64 = 0
+    for i in 0..count {
+        let done: Option<()> = try {
+            Directory.close(Directory.create(std.path.join(parent, "$prefix$i"))?)
+        }
+        if done is .Some(_) { made += 1 }
+    }
+    made
+}
+
+test "several threads make directories in one place, on a real file system" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("xf-neighbours")?
+        defer std.r#test.TempDir.close(move t)?
+        let parent = t.join("stores")?
+        std.sys.Fs.create_dir(parent)?
+        let each: u64 = 50
+        let made = scope {
+            let a = fork { make_many(parent, "a", each) }
+            let b = fork { make_many(parent, "b", each) }
+            let c = fork { make_many(parent, "c", each) }
+            std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+                + std.tasks.Task.join_ok(move c)
+        }
+        assert made == 3 * each
+        assert std.sys.Fs.list(parent)?.len() == made
     }
 }
 

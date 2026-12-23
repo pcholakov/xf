@@ -38,7 +38,8 @@ pub linear struct Directory { priv path: str, priv lock: std.os.Fd }
 @derive(Copy)
 pub struct DirectoryTaken {}
 
-/// Makes the directory, locks it and makes its name durable. The directory above must exist.
+/// Makes the directory, locks it and makes its name durable. The directory above must exist and be
+/// durable. It is locked meanwhile, so this waits for others that make a directory in it.
 ///
 /// A directory left by a `create` that did not finish is deleted and made again, not reused. Its
 /// name can be visible and yet lost to a failed sync, and only a new name is sure to be written.
@@ -47,6 +48,13 @@ pub struct DirectoryTaken {}
 pub fn Directory.create(path: str) -> Directory
     needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
 {
+    let above = std.path.parent(path) ?? ""
+    let parent = if above == "" { "." } else { above }
+    // Until the name is durable. If two of us changed names here at the same time, a failed sync of
+    // one could lose the name of the other, whose own sync would then succeed.
+    let names: std.os.Fd = std.sys.Fs.open(parent, .Read)?
+    defer std.sys.Fs.close_quiet(move names)
+    std.sys.Fs.lock(names, .Exclusive)?
     if std.sys.Fs.exists(path)? {
         // Before locking, so that a stranger's directory does not even gain a lock file.
         if use_of(path)? == .Taken { fail DirectoryTaken {} }
@@ -57,11 +65,9 @@ pub fn Directory.create(path: str) -> Directory
     std.sys.Fs.create_dir(path)?
     let d = Directory.open(path)?
     errdefer Directory.close(move d)
-    // Before we had the lock, somebody else may have taken the new directory for a leftover, and
-    // used it.
+    // Before we had this lock, a program that does not take the one above may have used it.
     for entry in std.sys.Fs.list(path)? { if entry.name != LOCK_NAME { fail DirectoryLocked {} } }
-    let parent = std.path.parent(path) ?? ""
-    sync_names(if parent == "" { "." } else { parent })?
+    sync_names(parent)?
     d
 }
 

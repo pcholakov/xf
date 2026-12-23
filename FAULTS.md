@@ -64,8 +64,11 @@ breaks the rule, and the model catches it.
    the name failed before the crash, the directory is visible, a second sync succeeds, and a power
    loss takes the whole store. So `create` refuses a directory that it did not make itself, since it
    would have to delete it. An import leaves tables without a manifest, so it marks its directory
-   first: see [Exports](#exports). Until a new directory is locked, somebody else can take it for a
-   leftover and use it. So once it is locked, it must hold nothing but the lock.
+   first: see [Exports](#exports). The directory above is locked from before the name is made until
+   it is synced, and others that make a directory there wait. Otherwise, if the sync of one failed,
+   the kernel could forget the names of both, and the sync of the other would succeed. A program that
+   does not take that lock can still use a new directory before it has its own lock. So once it is
+   locked, it must hold nothing but the lock.
 9. **Check on open that every table the root names is there** and not cut short, by reading its
    index from the end of the file. Blocks are checked when they are read.
 10. **Keep room for a manifest.** Opening a store writes its manifest again (rule 3) before it may
@@ -174,14 +177,13 @@ If the process dies in that moment and something else fills the disk, the store 
 there is room again. Nothing is lost. A file system that never writes in place may also need space
 to delete a file, and a reserve does not help there.
 
-**A failed sync can hit a neighbour.** Creating a store, an import or a first export syncs the
-directory above. If two processes make directories in the same place at the same time, or both make
-the same one, and the sync of one fails, the kernel may forget both names, and the sync of the other
-succeeds. A power loss then takes a directory that was reported. So until this is closed, whoever
-makes several stores or exports in one directory must make them one at a time, and that directory
-must itself be durable. The same happens if another program syncs that directory and fails. Holding
-an advisory lock on the directory above, from making the name until it is synced, would close the
-gap among users of `xf`.
+**A failed sync by another program can hit a new directory.** Creating a store, an import or a first
+export syncs the directory above, and rule 8 keeps users of `xf` from doing that at the same time. A
+program that does not take the lock is not kept out. If it syncs the directory above between the
+making of a name and our sync, and fails, our sync can succeed without the name, and a power loss
+then takes a directory that was reported. The same holds for several machines on a network file
+system, where the lock may not reach. Nor do we sync anything further up: the directory above must
+itself be durable.
 
 **A mark can come back.** If the sync that removes a mark fails, the next `open` no longer sees it,
 and a power loss can bring it back. The `open` after that removes it. Only if the manifest is lost
@@ -196,7 +198,7 @@ Each step fakes less than the one before, and finds different bugs.
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
-| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 80 were killed, and unsynced data dropped after 135 of them. 33 stores were made from exports, and all 880 exports that were reported could be imported |
+| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 68 were killed, and unsynced data dropped after 135 of them. 39 stores were made from exports, and all 893 exports that were reported could be imported |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
@@ -256,7 +258,8 @@ We also broke rules 1 to 8 and 10 in the code, 24 bugs one at a time, and each m
 
 We did the same with the rules for exports: 32 bugs, of which tests caught 31. The last one deletes a
 whole tree where `create` removes an empty directory. It only matters if another process comes in at
-that very moment, which our disk does not simulate.
+that very moment, which our disk does not simulate. Not locking the directory above, not waiting for
+that lock, and releasing it before the sync are caught too.
 
 `disk/faulty_writer_tests.blood` checks the disk itself:
 
