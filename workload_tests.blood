@@ -83,6 +83,7 @@ pub fn tiny() -> Config {
         cycle_records_max: 48,
         record_bytes_max: 160,
         table_bytes_target: 256,
+        block_bytes_target: 64,
         level_1_bytes_max: 2048,
         level_growth: 3,
         levels: 4,

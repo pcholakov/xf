@@ -1,0 +1,66 @@
+/// Integers and byte strings as stored: little-endian, or in as few bytes as they need.
+namespace xf
+
+/// The most bytes `push_varint` writes.
+priv const VARINT_BYTES_MAX: u64 = 5
+
+/// Writes seven bits a byte, lowest first. The top bit says that more follow.
+pub fn push_varint(mut out: Vec<u8>, value: u64) requires value < 34_359_738_368 {
+    let rest = value
+    while rest >= 128 {
+        out.push_byte((rest % 128 + 128).to_u8()) // Fits: below 256.
+        rest = rest / 128 // Rounds down: the remainder was written.
+    }
+    out.push_byte(rest.to_u8()) // Fits: below 128.
+}
+
+/// Reads integers and byte strings from untrusted bytes.
+pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
+
+pub fn ByteReader.new(bytes: [u8]) -> ByteReader { ByteReader { source: bytes.to_vec(), at: 0 } }
+
+pub fn ByteReader.is_done(r: ByteReader) -> bool { r.at == r.source.len() }
+
+pub fn ByteReader.bytes(mut r: ByteReader, count: u64) -> Vec<u8> fails { Corrupt } {
+    if count > r.source.len() - r.at { fail Corrupt.BadFormat }
+    let out = r.source.view_range(r.at, r.at + count).to_vec()
+    r.at += count
+    out
+}
+
+priv fn ByteReader.integer(mut r: ByteReader, width: u64) -> u64 fails { Corrupt } {
+    if width > r.source.len() - r.at { fail Corrupt.BadFormat }
+    let value: u64 = 0
+    for i in 0..width { value = value | (r.source[r.at + i].to_u64() << (8 * i)) }
+    r.at += width
+    value
+}
+
+pub fn ByteReader.u8(mut r: ByteReader) -> u8 fails { Corrupt } {
+    r.integer(1)?.to_u8() // Fits: one byte was read.
+}
+
+pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { Corrupt } {
+    r.integer(4)?.to_u32() // Fits: four bytes were read.
+}
+
+pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { Corrupt } { r.integer(8)? }
+
+/// Reads what `push_varint` wrote. It also accepts longer encodings of the same value, so a caller
+/// that needs one spelling must compare.
+pub fn ByteReader.varint(mut r: ByteReader) -> u64 fails { Corrupt } {
+    let value: u64 = 0
+    for i in 0..VARINT_BYTES_MAX {
+        let byte = r.u8()?.to_u64()
+        value = value | ((byte % 128) << (7 * i))
+        if byte < 128 { return value }
+    }
+    fail Corrupt.BadFormat
+}
+
+pub fn ByteReader.content_id(mut r: ByteReader) -> ContentId fails { Corrupt } {
+    let bytes = r.bytes(32)?
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32u64 { raw[i] = bytes[i] }
+    ContentId { raw }
+}

@@ -196,6 +196,32 @@ version at or below its LSN. Old memtables and tables stay until no snapshot nee
 have a maximum age in cycles, because each one holds memory and disk space. A snapshot past that age
 fails with `SnapshotTooOld`.
 
+### Tables and blocks
+
+`table.blood` and `block.blood` give the layout byte by byte. A table is a run of blocks, an index,
+and a footer.
+
+- **A read fetches one block.** The index gives each block's place, its hash, and a key at or
+  before everything in it.
+- **A table is named by the hash of its index and footer.** The index has every block's hash, so the
+  name still covers the whole file. One block can be checked against the name without reading the
+  rest, which also catches a sound block read from the wrong place.
+- **Keys share prefixes within a block,** and every 16th entry starts afresh so that a search can
+  begin there.
+- **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
+  file. Bounds then depend on the records alone, and not on how well keys compress.
+- **There is one way to write a run of entries.** `Table.decode` rebuilds what it read and compares.
+
+*Considered instead:* naming a table by the hash of its bytes, and checking a block with BLAKE3's
+own tree. The name would not depend on the layout. But BLAKE3's tree has leaves of 1 KiB at fixed
+offsets, and blocks end where entries do. Blocks would need padding to line up, and the inner nodes
+of the tree would have to be stored in any case.
+
+*Also considered:* a short checksum after each block, as RocksDB does. It finds flipped bits, but a
+stale or misplaced block has a checksum that matches.
+
+Bloom filters and compression will need a new format version, since they change stored bytes.
+
 ### Recovery
 
 Opening a store:

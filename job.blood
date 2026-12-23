@@ -23,11 +23,11 @@ priv fn Cutter.push(mut cutter: Cutter, move entry: Entry, c: Config) {
     cutter.pending_bytes += entry.bytes_len()
     cutter.pending.push(entry)
     // Repeats only after an entry larger than `target`. Each cut takes at least `target` bytes.
-    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target) }
+    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c) }
 }
 
 /// Builds a table from the first entries that together reach `target` bytes.
-priv fn Cutter.cut(mut cutter: Cutter, target: u64) {
+priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config) {
     let head: Vec<Entry> = []
     let tail: Vec<Entry> = []
     let head_bytes: u64 = 0
@@ -41,17 +41,20 @@ priv fn Cutter.cut(mut cutter: Cutter, target: u64) {
     }
     cutter.pending = tail
     cutter.pending_bytes -= head_bytes
-    cutter.tables.push(Table.build(head))
+    cutter.tables.push(Table.build(head, c.block_bytes_target))
 }
 
 /// Builds the tables for what is left, as two halves if it is too much for one.
-priv fn Cutter.finish(mut cutter: Cutter, target: u64) {
+priv fn Cutter.finish(mut cutter: Cutter, c: Config) {
+    let target = c.table_bytes_target
     if cutter.pending_bytes > target + target / 2 {
-        cutter.cut((cutter.pending_bytes + 1) / 2) // Rounds up, so the first half is not smaller.
+        // Rounds up, so the first half is not smaller.
+        cutter.cut((cutter.pending_bytes + 1) / 2, c)
     }
     if cutter.pending.len() > 0 {
         cutter.pending_bytes = 0
-        cutter.tables.push(Table.build(std.mem.take(mut cutter.pending)))
+        let rest = std.mem.take(mut cutter.pending)
+        cutter.tables.push(Table.build(rest, c.block_bytes_target))
     }
 }
 
@@ -139,7 +142,7 @@ pub fn Job.advance<O: Operators>(
         }
         let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, tables)
         if is_finished {
-            j.cutter.finish(c.table_bytes_target)
+            j.cutter.finish(c)
             j.outputs.push(std.mem.take(mut j.cutter.tables))
             j.part += 1
             j.is_started = false
@@ -237,6 +240,6 @@ pub fn Job.output_bytes(j: Job) -> u64 {
 pub fn cut_tables(move entries: Vec<Entry>, c: Config) -> Vec<Table> {
     let cutter = Cutter.new()
     for entry in move entries { cutter.push(entry, c) }
-    cutter.finish(c.table_bytes_target)
+    cutter.finish(c)
     cutter.tables
 }

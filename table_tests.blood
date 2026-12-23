@@ -1,0 +1,103 @@
+/// The table format: what a reader may rely on when it fetches one block at a time.
+namespace xf
+
+/// Sorted entries whose keys share prefixes of many lengths. Some keys and bodies are long enough
+/// to need lengths of two bytes.
+priv fn assorted_entries(mut r: Random, count: u64) -> Vec<Entry> {
+    let keys: Vec<Vec<u8>> = []
+    for _ in 0..count {
+        let key: Vec<u8> = []
+        if r.below(4) == 0 { key = Vec.zeroed_u8(r.below(200)) }
+        for _ in 0..r.below(6) { key.push_byte(r.below(3).to_u8()) } // Fits: below 3.
+        keys.push(key)
+    }
+    keys.sort()
+    keys.dedup()
+    let entries: Vec<Entry> = []
+    for key in move keys {
+        let kind: EntryKind = match r.below(3) {
+            0 => .Value
+            1 => .Delete
+            _ => .Operand
+        }
+        let body: Vec<u8> = if kind is .Delete { [] } else { Vec.zeroed_u8(r.below(150)) }
+        entries.push(Entry { key, kind, body })
+    }
+    entries
+}
+
+/// The block a reader fetches for `key`: the last whose lower bound is at or before it.
+priv fn block_for(blocks: Vec<BlockInfo>, key: Vec<u8>) -> u64 {
+    let found: u64 = 0
+    for i in 0..blocks.len() { if blocks[i].lower <= key { found = i } }
+    found
+}
+
+test "a table's tail leads to the one block that may hold a key" (seed: u64) {
+    let r = Random { state: seed }
+    for _ in 0..200 {
+        let entries = assorted_entries(mut r, 1 + r.below(120))
+        let target = 32 + r.below(400)
+        let table = Table.build(entries.clone(), target)
+        let info = table.info.clone()
+        let tail_start = info.file_bytes - info.tail_bytes
+        let blocks = tail_blocks(table.bytes[tail_start..table.bytes.len()], info.id)?
+        let at: u64 = 0
+        for i in 0..blocks.len() {
+            let content = table.bytes[blocks[i].start..blocks[i].end]
+            assert ContentId.of(content) == blocks[i].id
+            let held = block_entries(content)?
+            // Only the last may be small, and one entry is all that a block goes over by.
+            let restarts = (held.len() + 15) / 16 // Rounds up.
+            let entries_bytes = content.len() - 4 * (restarts + 1)
+            assert i + 1 == blocks.len() || entries_bytes >= target
+            assert entries_bytes < target + 220 + 150 + 5
+            for entry in held {
+                assert entry.key == entries[at].key
+                assert entry.body == entries[at].body
+                assert entry.kind == entries[at].kind
+                assert block_for(blocks, entry.key) == i
+                at += 1
+            }
+            // A shorter bound would not tell the two blocks apart.
+            if i > 0 {
+                let bound = blocks[i].lower
+                let before = entries[at - held.len() - 1].key
+                assert before < bound
+                assert bound.view_range(0, bound.len() - 1).to_vec() <= before
+            }
+        }
+        assert at == entries.len()
+        assert Table.decode(table.bytes, info, target)?.info == info
+        // The same entries in blocks of another size are another table.
+        if blocks.len() > 1 {
+            assert try { let _ = Table.decode(table.bytes, info, 1 << 20)?; false } catch {
+                Corrupt.BadFormat => true
+                Corrupt.BadHash => false
+                Corrupt.Missing => false
+            }
+        }
+    }
+}
+
+test "a restart needs nothing before it" {
+    let r = Random { state: 7 }
+    let entries = assorted_entries(mut r, 200)
+    let builder = BlockBuilder.new()
+    for entry in entries { builder.push(entry) }
+    let block = builder.finish()
+    let end = ByteReader.new(block[block.len() - 4..block.len()])
+    let count = end.u32()?.to_u64()
+    assert count == (entries.len() + 15) / 16
+    let restarts_start = block.len() - 4 * (count + 1)
+    let offsets = ByteReader.new(block[restarts_start..block.len() - 4])
+    for i in 0..count {
+        let at = offsets.u32()?.to_u64()
+        // The entries from here on, as a block with no restarts of its own.
+        let rest = block[at..restarts_start].to_vec()
+        rest.push_u32_le(0)
+        let read = block_entries(rest)?
+        assert read[0].key == entries[16 * i].key
+        assert read.len() == entries.len() - 16 * i
+    }
+}

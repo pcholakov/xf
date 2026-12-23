@@ -31,7 +31,7 @@ priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.A
 test "the root of a fixed log is pinned" {
     let s = Store.create(tiny(), local(), Tail {}) ?? unreachable_store()
     apply_log(mut s, log_of(1, .Uniform, 3000))
-    let pinned = "c293a2801aa6b054ac347fde92f8c55ca8404572489fe9261c1479aff3fbaa9e"
+    let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
     assert hex(s.root_defined().id) == pinned
 }
 
@@ -59,16 +59,46 @@ test "every damaged byte is noticed" {
             damaged.tables.insert(id, changed)
             assert is_refused(damaged)
         }
+        for length in [0u64, 1, bytes.len() - 1, bytes.len() + 1] {
+            let resized = bytes.clone()
+            resized.truncate(length)
+            if length > bytes.len() { resized.push_byte(0) }
+            let damaged = image.clone()
+            damaged.tables.insert(id, resized)
+            assert is_refused(damaged)
+        }
         let missing = image.clone()
         let _ = missing.tables.remove(id)
         assert is_refused(missing)
     }
 }
 
+/// Changes a byte, then makes every hash right again, so that only parsing can object.
+priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
+    let at = r.below(bytes.len())
+    bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
+    let tail_start = bytes.len() - info.tail_bytes
+    // Each index entry starts with its block's hash. None is read if the damage is in the tail.
+    let blocks = tail_blocks(bytes[tail_start..bytes.len()], info.id) ?? []
+    if at < tail_start && blocks.len() > 0 {
+        let entry_at = tail_start
+        for block in blocks {
+            if at < block.end {
+                let id = ContentId.of(bytes[block.start..block.end])
+                for i in 0..32u64 { bytes[entry_at + i] = id.raw[i] }
+                break
+            }
+            entry_at += 44 + block.lower.len()
+        }
+    }
+    info.id = ContentId.of(bytes[tail_start..bytes.len()])
+}
+
 /// Bytes whose hash is right but whose content makes no sense must fail, not trap.
 test "nonsense with a valid name is refused" (seed: u64) {
     let r = Random { state: seed }
     let image = small_image()
+    let sound = Manifest.decode(image.manifest, image.root.id)?
     for _ in 0..3000 {
         let bytes = image.manifest.clone()
         for _ in 0..1 + r.below(3) {
@@ -78,11 +108,11 @@ test "nonsense with a valid name is refused" (seed: u64) {
         if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
         // Either outcome is allowed: some changes leave a valid manifest. A trap is not.
         let _ = try Manifest.decode(bytes, ContentId.of(bytes))
-        for id in image.tables.keys_view() {
-            let .Some(table) = image.tables.get_cloned(id) else { continue }
-            let at = r.below(table.len())
-            table[at] = (r.next() % 256).to_u8() // Fits: % 256.
-            let _ = try Table.decode(table, ContentId.of(table))
+        for info in sound.tables.all() {
+            let .Some(table) = image.tables.get_cloned(info.id) else { continue }
+            let damaged = info.clone()
+            damage_table(mut r, mut table, mut damaged)
+            let _ = try Table.decode(table, damaged, sound.config.block_bytes_target)
         }
     }
 }

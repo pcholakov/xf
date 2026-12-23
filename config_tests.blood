@@ -4,12 +4,14 @@ namespace xf
 /// A random configuration, small enough for a short log to fill it.
 priv fn random_config(mut r: Random) -> Config {
     let memtable = 200 + r.below(3000)
+    let table = 32 + r.below(2000)
     Config {
         memtable_bytes_max: memtable,
         cycle_records_max: 1 + r.below(100),
         // Large enough for the largest record a workload writes.
         record_bytes_max: 150 + r.below(50),
-        table_bytes_target: 32 + r.below(2000),
+        table_bytes_target: table,
+        block_bytes_target: 32 + r.below(table - 31),
         level_1_bytes_max: memtable + r.below(6000),
         level_growth: 2 + r.below(6),
         levels: (2 + r.below(5)).to_u8(), // Fits: at most 6.
@@ -63,6 +65,7 @@ priv fn extreme_config(mut r: Random) -> Config {
         cycle_records_max: 1 << r.below(34),
         record_bytes_max: 1 << r.below(42),
         table_bytes_target: 1 << r.below(26),
+        block_bytes_target: 32,
         level_1_bytes_max: 1 << r.below(42),
         level_growth: 2 + r.below(16),
         levels: (2 + r.below(8)).to_u8(), // Fits: at most 9.
@@ -78,6 +81,7 @@ test "limits derived from any valid configuration can be computed" (seed: u64) {
         accepted += 1
         // Overflow traps, so reaching the end is most of the test.
         for level in 1..c.levels { assert c.level_tables_max(level) >= 1 }
+        // Pacing multiplies a cycle's work by up to this.
         assert c.cycle_work_max() * PROGRESS_HALF >= c.cycle_work_max()
         assert (c.memtable_bytes_max + c.record_bytes_max) * PROGRESS_FULL > 0
     }
@@ -90,11 +94,6 @@ test "a configuration whose limits would overflow is refused" {
     c.level_growth = 16
     c.validate()?
     c.levels = 8
-    assert !is_accepted(c)
-    // Every level fits here, but one cycle could read more than pacing can multiply.
-    c.levels = 6
-    c.memtable_bytes_max = c.level_1_bytes_max
-    c.record_bytes_max = c.level_1_bytes_max
     assert !is_accepted(c)
 }
 

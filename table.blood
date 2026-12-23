@@ -1,6 +1,20 @@
+/// A table: a sorted run of entries in one immutable file.
+///
+/// ```text
+/// block*     see block.blood
+/// index      for each block, in order:
+///            32 bytes  BLAKE3 of the block
+///            u64       where the block ends; it starts where the one before ends
+///            u32       length of the lower bound, which follows
+/// footer     u64       bytes of the index
+///            u32       magic and format version
+/// ```
+///
+/// A table's name is the hash of its *tail*, the index and footer. The tail has every block's hash,
+/// so the name covers the whole file, and yet one block can be checked without reading the others.
 namespace xf
 
-/// The BLAKE3 hash of a table's or a manifest's bytes. It is the object's name.
+/// Names an object by a BLAKE3 hash: a table by its tail, a manifest by all its bytes.
 @derive(Eq, Hash, Copy)
 pub struct ContentId { pub raw: [u8; 32] }
 
@@ -10,17 +24,21 @@ pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3
 @derive(Copy)
 pub enum Corrupt { BadHash, BadFormat, Missing }
 
-priv const TABLE_MAGIC: u32 = 0x3154_4658
+priv const TABLE_MAGIC: u32 = 0x3254_4658
+priv const FOOTER_BYTES: u64 = 12
 
 /// What a manifest records about a table.
 @derive(Eq)
 pub struct TableInfo {
     pub id: ContentId,
-    /// Sum of the table's entry sizes. Excludes the table's own header.
+    /// Sum of `Entry.bytes_len`, which limits and budgets count. The file has another size.
     pub entry_bytes: u64,
     pub entries: u64,
     pub deletes: u64,
     pub operands: u64,
+    pub file_bytes: u64,
+    /// Bytes of the index and footer, so that one read fetches them.
+    pub tail_bytes: u64,
     pub key_first: Vec<u8>,
     pub key_last: Vec<u8>,
 }
@@ -35,71 +53,117 @@ pub struct Table {
     pub bytes: Vec<u8>,
 }
 
-/// Builds the table that holds `entries`, which are sorted by key and distinct.
-pub fn Table.build(move entries: Vec<Entry>) -> Table {
+/// What the index says about a block.
+pub struct BlockInfo {
+    pub id: ContentId,
+    pub start: u64,
+    pub end: u64,
+    /// At or before the block's first key, and after every key of the block before. As short as
+    /// that allows, and empty for the first block.
+    pub lower: Vec<u8>,
+}
+
+/// Builds the table that holds `entries`, which are sorted by key and distinct. A block ends once
+/// it has `block_bytes_target` bytes.
+pub fn Table.build(move entries: Vec<Entry>, block_bytes_target: u64) -> Table {
     assert entries.len() > 0
     let bytes: Vec<u8> = []
-    bytes.push_u32_le(TABLE_MAGIC)
-    bytes.push_u64_le(entries.len())
+    let index: Vec<u8> = []
+    let block = BlockBuilder.new()
+    let lower: Vec<u8> = []
     let entry_bytes: u64 = 0
     let deletes: u64 = 0
     let operands: u64 = 0
     for i in 0..entries.len() {
         let entry = entries[i]
         if i > 0 { assert entries[i - 1].key < entry.key }
-        let kind: u8 = match entry.kind {
-            .Value => 0
-            .Delete => 1
-            .Operand => 2
-        }
         if entry.kind is .Delete { deletes += 1 }
         if entry.kind is .Operand { operands += 1 }
-        bytes.push_byte(kind)
-        assert entry.key.len() <= 0xffff_ffff
-        assert entry.body.len() <= 0xffff_ffff
-        bytes.push_u32_le(entry.key.len().to_u32()) // Fits: asserted above.
-        bytes.push_u32_le(entry.body.len().to_u32()) // Fits: asserted above.
-        bytes.push_bytes(entry.key)
-        bytes.push_bytes(entry.body)
         entry_bytes += entry.bytes_len()
+        block.push(entry)
+        let is_last = i + 1 == entries.len()
+        if !is_last && block.bytes_len() < block_bytes_target { continue }
+
+        let finished = std.mem.replace(mut block, BlockBuilder.new()).finish()
+        bytes.push_bytes(finished)
+        index.push_bytes(ContentId.of(finished).raw)
+        index.push_u64_le(bytes.len())
+        index.push_u32_le(lower.len().to_u32()) // Fits: `Config.validate` limits keys.
+        index.push_bytes(lower)
+        if !is_last {
+            let next = entries[i + 1].key
+            lower = next.view_range(0, shared_prefix(entry.key, next) + 1).to_vec()
+        }
     }
+    let tail = move index
+    let index_bytes = tail.len()
+    tail.push_u64_le(index_bytes)
+    tail.push_u32_le(TABLE_MAGIC)
+    bytes.push_bytes(tail)
     let info = TableInfo {
-        id: ContentId.of(bytes),
+        id: ContentId.of(tail),
         entry_bytes,
         entries: entries.len(),
         deletes,
         operands,
+        file_bytes: bytes.len(),
+        tail_bytes: tail.len(),
         key_first: entries[0].key.clone(),
         key_last: entries[entries.len() - 1].key.clone(),
     }
     Table { info, entries, bytes }
 }
 
-/// Parses a table and checks it against the name it was stored under.
-pub fn Table.decode(bytes: [u8], id: ContentId) -> Table fails { Corrupt } {
-    if ContentId.of(bytes) != id { fail Corrupt.BadHash }
-    let r = ByteReader.new(bytes)
-    if r.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
-    let count = r.u64()?
+/// Parses a table's tail and checks it against the table's name. What it returns can be trusted to
+/// say where each block is and what it hashes to.
+pub fn tail_blocks(tail: [u8], id: ContentId) -> Vec<BlockInfo> fails { Corrupt } {
+    if ContentId.of(tail) != id { fail Corrupt.BadHash }
+    if tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
+    let index_bytes = tail.len() - FOOTER_BYTES
+    let footer = ByteReader.new(tail[index_bytes..tail.len()])
+    if footer.u64()? != index_bytes || footer.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
+    let r = ByteReader.new(tail[0..index_bytes])
+    let blocks: Vec<BlockInfo> = []
+    let start: u64 = 0
+    // Bounded: every pass reads at least 44 bytes.
+    while !r.is_done() {
+        let block = r.content_id()?
+        let end = r.u64()?
+        if end <= start { fail Corrupt.BadFormat }
+        let lower_bytes = r.u32()?
+        let lower = r.bytes(lower_bytes.to_u64())?
+        blocks.push(BlockInfo { id: block, start, end, lower })
+        start = end
+    }
+    blocks
+}
+
+/// Parses a whole table and checks it against what the manifest says.
+pub fn Table.decode(bytes: [u8], info: TableInfo, block_bytes_target: u64) -> Table
+    fails { Corrupt }
+{
+    if bytes.len() != info.file_bytes || info.tail_bytes > info.file_bytes {
+        fail Corrupt.BadFormat
+    }
+    let tail_start = info.file_bytes - info.tail_bytes
     let entries: Vec<Entry> = []
-    for _ in 0..count {
-        let kind: EntryKind = match r.u8()? {
-            0 => .Value
-            1 => .Delete
-            2 => .Operand
-            _ => { fail Corrupt.BadFormat }
+    for block in tail_blocks(bytes[tail_start..bytes.len()], info.id)? {
+        if block.end > tail_start { fail Corrupt.BadFormat }
+        let content = bytes[block.start..block.end]
+        if ContentId.of(content) != block.id { fail Corrupt.BadHash }
+        for entry in block_entries(content)? {
+            if entries.len() > 0 && entry.key <= entries[entries.len() - 1].key {
+                fail Corrupt.BadFormat
+            }
+            entries.push(entry.clone())
         }
-        let key_len = r.u32()?
-        let body_len = r.u32()?
-        let key = r.bytes(key_len.to_u64())?
-        let body = r.bytes(body_len.to_u64())?
-        entries.push(Entry { key, kind, body })
     }
-    if !r.is_done() || count == 0 { fail Corrupt.BadFormat }
-    for i in 1..entries.len() {
-        if !(entries[i - 1].key < entries[i].key) { fail Corrupt.BadFormat }
-    }
-    Table.build(entries)
+    if entries.len() == 0 { fail Corrupt.BadFormat }
+    // There is one way to write these entries. Anything else did not come from `build`, bytes that
+    // belong to no block included.
+    let table = Table.build(entries, block_bytes_target)
+    if table.info != info { fail Corrupt.BadFormat }
+    table
 }
 
 /// The index of the first entry whose key is at or after `key`.
@@ -118,35 +182,3 @@ pub fn Table.find(t: Table, key: Vec<u8>) -> Option<Entry> {
     if at == t.entries.len() || t.entries[at].key != key { return .None }
     .Some(t.entries[at].clone())
 }
-
-/// Reads fixed-size integers and byte strings from untrusted bytes.
-pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
-
-pub fn ByteReader.new(bytes: [u8]) -> ByteReader { ByteReader { source: bytes.to_vec(), at: 0 } }
-
-pub fn ByteReader.is_done(r: ByteReader) -> bool { r.at == r.source.len() }
-
-pub fn ByteReader.bytes(mut r: ByteReader, count: u64) -> Vec<u8> fails { Corrupt } {
-    if count > r.source.len() - r.at { fail Corrupt.BadFormat }
-    let out = r.source.view_range(r.at, r.at + count).to_vec()
-    r.at += count
-    out
-}
-
-priv fn ByteReader.integer(mut r: ByteReader, width: u64) -> u64 fails { Corrupt } {
-    if width > r.source.len() - r.at { fail Corrupt.BadFormat }
-    let value: u64 = 0
-    for i in 0..width { value = value | (r.source[r.at + i].to_u64() << (8 * i)) }
-    r.at += width
-    value
-}
-
-pub fn ByteReader.u8(mut r: ByteReader) -> u8 fails { Corrupt } {
-    r.integer(1)?.to_u8() // Fits: one byte was read.
-}
-
-pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { Corrupt } {
-    r.integer(4)?.to_u32() // Fits: four bytes were read.
-}
-
-pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { Corrupt } { r.integer(8)? }

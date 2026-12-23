@@ -173,8 +173,9 @@ pub fn Store.open<O: Operators>(
     let tables: Map<ContentId, Table> = Map.new()
     for info in manifest.tables.all() {
         let .Some(bytes) = image.tables.get_view(info.id) else { fail OpenError.Corrupt }
-        let table = Table.decode(bytes.view_of(), info.id) catch { _ => fail OpenError.Corrupt }
-        if table.info != info { fail OpenError.Corrupt }
+        let table = Table.decode(bytes.view_of(), info, manifest.config.block_bytes_target) catch {
+            _ => fail OpenError.Corrupt
+        }
         tables.insert(info.id, table)
     }
     Store.start(options, operators, manifest, tables)

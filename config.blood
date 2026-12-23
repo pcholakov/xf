@@ -8,7 +8,7 @@ pub struct Lsn { pub raw: u64 }
 pub const PROGRESS_FULL: u64 = 65_536
 pub const PROGRESS_HALF: u64 = 32_768
 
-/// Bytes an entry takes in a table beyond its key and value: kind, key length, value length.
+/// Bytes counted for each entry beyond its key and body. Tables store most entries in fewer.
 pub const ENTRY_HEADER_BYTES: u64 = 9
 
 /// Everything that decides which bytes are stored. Every replica must use the same values, so they
@@ -24,6 +24,8 @@ pub struct Config {
     /// The size at which compaction cuts its output. Tables end up between about three quarters and
     /// one and a half times this, unless a job has less to write.
     pub table_bytes_target: u64,
+    /// A block ends once it has this many bytes. A read fetches and checks one block at a time.
+    pub block_bytes_target: u64,
     /// The most bytes level 1 holds at the end of a cycle.
     pub level_1_bytes_max: u64,
     /// Each level may hold this many times more than the one above it.
@@ -52,16 +54,15 @@ pub fn Config.small_partition() -> Config {
         cycle_records_max: 65_536,
         record_bytes_max: 4_194_304,
         table_bytes_target: 8_388_608,
+        block_bytes_target: 16_384,
         level_1_bytes_max: 134_217_728,
         level_growth: 8,
         levels: 5,
     }
 }
 
-/// The largest limit a level may have, and the most one cycle may be allowed to read. Both leave
-/// room to multiply by `PROGRESS_FULL` or a small count without passing 2^64.
+/// The largest limit a level may have. It leaves room for small multiples below 2^64.
 priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
-priv const CYCLE_WORK_LIMIT: u64 = 281_474_976_710_656 - 1
 
 /// Checks the limits the rest of the store relies on.
 pub fn Config.validate(c: Config) fails { ConfigError } {
@@ -69,7 +70,11 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.levels > 8 { fail ConfigError.TooLarge }
     if c.cycle_records_max == 0 || c.record_bytes_max < 32 { fail ConfigError.TooSmall }
     if c.table_bytes_target < 32 || c.level_growth < 2 { fail ConfigError.TooSmall }
+    if c.block_bytes_target < 32 { fail ConfigError.TooSmall }
+    if c.block_bytes_target > c.table_bytes_target { fail ConfigError.TooLarge }
     if c.record_bytes_max > c.memtable_bytes_max { fail ConfigError.TooLarge }
+    // Tables store lengths, and offsets within a block, in 32 bits.
+    if c.record_bytes_max > 1_073_741_824 { fail ConfigError.TooLarge }
     if c.memtable_bytes_max > c.level_1_bytes_max { fail ConfigError.TooSmall }
     // These keep the products below from overflowing.
     if c.level_1_bytes_max > 1_099_511_627_776 { fail ConfigError.TooLarge }
@@ -79,7 +84,6 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     for level in 1..c.levels {
         if c.level_bytes_max(level) > LEVEL_BYTES_LIMIT { fail ConfigError.TooLarge }
     }
-    if c.cycle_work_max() > CYCLE_WORK_LIMIT { fail ConfigError.TooLarge }
 }
 
 /// The most bytes `level` holds at the end of a cycle. Level 1 is the newest. The deepest level has

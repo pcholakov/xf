@@ -50,7 +50,7 @@ priv fn is_run_valid(run: [TableInfo], c: Config) -> bool {
         // Every entry takes at least its header, which also keeps the sum below from overflowing.
         if t.entries == 0 || t.entries > t.entry_bytes / ENTRY_HEADER_BYTES { return false }
         if t.deletes > t.entries || t.operands > t.entries - t.deletes { return false }
-        if t.key_last < t.key_first { return false }
+        if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }
         if i > 0 && t.key_first <= run[i - 1].key_last { return false }
     }
     true
@@ -80,6 +80,8 @@ priv fn push_table(mut out: Vec<u8>, t: TableInfo) {
     out.push_u64_le(t.entries)
     out.push_u64_le(t.deletes)
     out.push_u64_le(t.operands)
+    out.push_u64_le(t.file_bytes)
+    out.push_u64_le(t.tail_bytes)
     out.push_u64_le(t.key_first.len())
     out.push_bytes(t.key_first)
     out.push_u64_le(t.key_last.len())
@@ -100,6 +102,7 @@ pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
     out.push_u64_le(c.cycle_records_max)
     out.push_u64_le(c.record_bytes_max)
     out.push_u64_le(c.table_bytes_target)
+    out.push_u64_le(c.block_bytes_target)
     out.push_u64_le(c.level_1_bytes_max)
     out.push_u64_le(c.level_growth)
     out.push_byte(c.levels)
@@ -112,19 +115,28 @@ pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
 }
 
 priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
-    let id_bytes = r.bytes(32)?
-    let raw: [u8; 32] = [0; 32]
-    for i in 0..32u64 { raw[i] = id_bytes[i] }
+    let id = r.content_id()?
     let entry_bytes = r.u64()?
     let entries = r.u64()?
     let deletes = r.u64()?
     let operands = r.u64()?
+    let file_bytes = r.u64()?
+    let tail_bytes = r.u64()?
     let first_len = r.u64()?
     let key_first = r.bytes(first_len)?
     let last_len = r.u64()?
     let key_last = r.bytes(last_len)?
-    let id = ContentId { raw }
-    TableInfo { id, entry_bytes, entries, deletes, operands, key_first, key_last }
+    TableInfo {
+        id,
+        entry_bytes,
+        entries,
+        deletes,
+        operands,
+        file_bytes,
+        tail_bytes,
+        key_first,
+        key_last,
+    }
 }
 
 priv fn read_run(mut r: ByteReader) -> Vec<TableInfo> fails { Corrupt } {
@@ -144,6 +156,7 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
         cycle_records_max: r.u64()?,
         record_bytes_max: r.u64()?,
         table_bytes_target: r.u64()?,
+        block_bytes_target: r.u64()?,
         level_1_bytes_max: r.u64()?,
         level_growth: r.u64()?,
         levels: r.u8()?,
