@@ -23,6 +23,8 @@ pub struct ReadState {
     priv now: ReadPoint,
     /// By cycle: the current one, and those that a pin needs.
     priv memtables: Map<u64, Memtable>,
+    /// Memtables that nothing needs. Freeing one takes long, so each write frees a part.
+    priv retired: Vec<Memtable>,
     /// The visible tables, and older sets that a pin needs. Numbered in the order they appeared.
     priv sets: Map<u64, TableSet>,
     priv tables: Map<ContentId, Table>,
@@ -48,6 +50,7 @@ pub fn ReadHandle.new(
     let state = ReadState {
         now: ReadPoint { lsn: manifest.lsn, cycle, set: 0 },
         memtables: Map.new(),
+        retired: [],
         sets: Map.new(),
         tables,
         pins: Map.new(),
@@ -145,12 +148,16 @@ pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: Vec<u8>) 
 
 /// Expires every snapshot and lets go of all blocks. Handles that are still held keep little else.
 pub fn ReadHandle.clear(h: ReadHandle) {
-    h.with { mut s => s.drop_unused(std.u64.MAX, []) }
+    h.with { mut s =>
+        s.drop_unused(std.u64.MAX, [])
+        s.retired.clear()
+    }
     std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
 
 /// Adds the writes of the record at `lsn`, which reads see from now on.
 pub fn ReadState.write(mut s: ReadState, lsn: Lsn, move entries: Vec<Entry>) {
+    s.shrink_retired(4 * (entries.len() + 1)) // Faster than the current memtable grows.
     if s.memtables.remove(s.now.cycle) is .Some(memtable) {
         for entry in move entries { memtable.write(lsn, entry) }
         s.memtables.insert(s.now.cycle, memtable)
@@ -158,6 +165,13 @@ pub fn ReadState.write(mut s: ReadState, lsn: Lsn, move entries: Vec<Entry>) {
         assert false
     }
     s.now.lsn = lsn
+}
+
+/// Frees up to `count` keys of the retired memtables.
+priv fn ReadState.shrink_retired(mut s: ReadState, count: u64) {
+    let memtable = s.retired.pop() catch { std.NotFound => return }
+    memtable.shrink(count)
+    if !memtable.is_empty() { s.retired.push(memtable) }
 }
 
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
@@ -174,6 +188,7 @@ pub fn ReadState.show(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
 
 /// Starts the next cycle with an empty memtable. The visible set must hold the last one's writes.
 pub fn ReadState.next_cycle(mut s: ReadState) {
+    s.retired.clear() // So that they never add up. Usually there are none left.
     s.now.cycle += 1
     s.memtables.insert(s.now.cycle, Memtable.new())
 }
@@ -193,7 +208,8 @@ pub fn ReadState.drop_unused(mut s: ReadState, cycle_oldest: u64, roots: Vec<Con
         sets.insert(point.set)
     }
     for cycle in s.memtables.keys_view().to_vec() {
-        if !cycles.contains(cycle) { let _ = s.memtables.remove(cycle) }
+        if cycles.contains(cycle) { continue }
+        if s.memtables.remove(cycle) is .Some(memtable) { s.retired.push(memtable) }
     }
     let needed: Set<ContentId> = Set.new()
     for id in roots { needed.insert(id) }

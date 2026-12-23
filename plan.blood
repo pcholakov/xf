@@ -1,5 +1,4 @@
-/// Decides what each half of a cycle compacts. The result depends only on the arguments and on what
-/// the flush tables hold, which their names fix.
+/// Decides what each half of a cycle compacts. The result depends only on the arguments.
 namespace xf
 
 /// The first half merges the flush into level 1 and moves data out of even levels. The second moves
@@ -28,12 +27,10 @@ pub struct Part {
     pub work: u64,
 }
 
-/// The parts of one half, in the order they run. For the first half, it reads the whole flush.
-pub fn plan(c: Config, half: Half, set: TableSet, state: ReadHandle) -> Vec<Part>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
+/// The parts of one half, in the order they run. For the first half, `shares` divides the flush.
+pub fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
     let parts: Vec<Part> = []
-    if half is .First { plan_flush(mut parts, c, set, state)? }
+    if half is .First { plan_flush(mut parts, c, set, shares) }
     let level: u8 = if half is .First { 2 } else { 1 }
     while level < c.levels {
         plan_level(mut parts, c, set, level)
@@ -51,45 +48,96 @@ priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>
     true
 }
 
-/// Each level 1 table owns the keys after its predecessor's last, up to its own last. The final one
-/// also owns everything after it. A table is rewritten only if the flush has an entry it owns.
-priv fn plan_flush(
-    mut parts: Vec<Part>,
-    c: Config,
-    set: TableSet,
-    state: ReadHandle,
-)
+/// The entries of a flush that one level 1 table owns.
+pub struct FlushShare {
+    /// The table's place in its level, or zero if the level is empty.
+    pub owner: u64,
+    /// The sum of `Entry.bytes_len`.
+    pub bytes: u64,
+    pub key_first: Vec<u8>,
+    pub key_last: Vec<u8>,
+}
+
+/// Divides a flush among the tables of level 1. Each table owns the keys after its predecessor's
+/// last, up to its own last. The final one also owns everything after it.
+pub struct FlushShares {
+    /// The last key of each table but the final one.
+    priv edges: Vec<Vec<u8>>,
+    /// The owner of the last entry added.
+    priv owner: u64,
+    /// In key order. Tables that own no entry have none.
+    pub shares: Vec<FlushShare>,
+}
+
+pub fn FlushShares.new(level_1: [TableInfo]) -> FlushShares {
+    let edges: Vec<Vec<u8>> = []
+    for i in 1..level_1.len() { edges.push(level_1[i - 1].key_last.clone()) }
+    FlushShares { edges, owner: 0, shares: [] }
+}
+
+/// Counts the entries from number `from` on. Their keys must come after all those counted before.
+pub fn FlushShares.add(mut f: FlushShares, entries: EntryList, from: u64) {
+    let at = from
+    while at < entries.len() {
+        let key = entries.key(at)
+        while f.owner < f.edges.len() && is_key_before(f.edges[f.owner], key) { f.owner += 1 }
+        let end = entries.len()
+        if f.owner < f.edges.len() { end = entries.seek_after(at, f.edges[f.owner]) }
+        let count = f.shares.len()
+        if count == 0 || f.shares[count - 1].owner != f.owner {
+            f.shares.push(FlushShare {
+                owner: f.owner,
+                bytes: 0,
+                key_first: bytes_copy(key),
+                key_last: [],
+            })
+            count += 1
+        }
+        f.shares[count - 1].bytes += entries.bytes_between(at, end)
+        f.shares[count - 1].key_last = bytes_copy(entries.key(end - 1))
+        at = end
+    }
+}
+
+/// Divides a flush that is only on disk, by reading all of it.
+pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushShares
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    if set.flush.len() == 0 { return }
-    let level_1 = set.level(1)
-    let owners = std.num.max(level_1.len(), 1)
-    let work_before = parts_work(parts)
-    // Only moves forward.
+    let out = FlushShares.new(set.level(1))
     let flush = RunReader.new(set.flush)
-    for owner in 0..owners {
-        let is_last = owner + 1 == owners
-        let bytes: u64 = 0
-        let first: Option<Vec<u8>> = .None
-        let last: Vec<u8> = []
-        loop {
-            flush.load(state)?
-            if flush.is_end() { break }
-            if !is_last && is_key_before(level_1[owner].key_last, flush.key()) { break }
-            bytes += flush.bytes_len()
-            if first is .None { first = .Some(bytes_copy(flush.key())) }
-            last.clear()
-            last.push_bytes(flush.key())
+    let entries = EntryList.new()
+    loop {
+        flush.load(state)?
+        if !flush.is_end() {
+            entries.push(flush.key(), flush.kind(), flush.body())
             flush.skip()
+            if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
         }
-        let .Some(key_first) = move first else { continue }
+        if entries.len() == 0 { break }
+        out.add(entries, 0)
+        entries.drop_front(entries.len())
+    }
+    out
+}
+
+/// A level 1 table is rewritten only if it owns an entry of the flush.
+priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<FlushShare>) {
+    let level_1 = set.level(1)
+    let work_before = parts_work(parts)
+    let bytes: u64 = 0
+    for share in shares {
+        let owner = share.owner
+        bytes += share.bytes
+        let first = share.key_first.clone()
+        let last = share.key_last.clone()
         let targets: Vec<TableInfo> = []
         if level_1.len() > 0 {
             let target = level_1[owner]
-            if target.key_first < key_first { key_first = target.key_first.clone() }
+            if target.key_first < first { first = target.key_first.clone() }
             if last < target.key_last { last = target.key_last.clone() }
             targets.push(target.clone())
         }
+        let is_last = owner + 1 >= level_1.len()
         parts.push(Part {
             source_level: 0,
             target_level: 1,
@@ -97,11 +145,12 @@ priv fn plan_flush(
             targets: targets.clone(),
             after: if owner == 0 { .None } else { .Some(level_1[owner - 1].key_last.clone()) },
             until: if is_last { .None } else { .Some(level_1[owner].key_last.clone()) },
-            is_bottom: is_bottom(set, 1, key_first, last),
+            is_bottom: is_bottom(set, 1, first, last),
             is_move: false,
-            work: bytes + tables_bytes(targets),
+            work: share.bytes + tables_bytes(targets),
         })
     }
+    assert bytes == tables_bytes(set.flush)
     assert parts_work(parts) - work_before <= c.flush_work_max()
 }
 

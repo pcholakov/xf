@@ -27,6 +27,14 @@ pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
     m.versions.insert(key, all)
 }
 
+/// Frees up to `count` keys. For a memtable that nobody will read again.
+pub fn Memtable.shrink(mut m: Memtable, count: u64) {
+    for _ in 0..std.num.min(count, m.versions.len()) { let _ = m.versions.pop_last() }
+}
+
+/// Whether nothing was written, or `shrink` has freed it all.
+pub fn Memtable.is_empty(m: Memtable) -> bool { m.versions.is_empty() }
+
 /// Combines a key's versions at or below `lsn`, oldest first.
 priv fn collapse(
     key: Vec<u8>,

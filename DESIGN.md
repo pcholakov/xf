@@ -159,7 +159,8 @@ both a source and a target in the same half, so the jobs in a half are independe
 
 - **Flush table:** each level 1 table owns the keys after the previous table's last key, up to its
   own last key. The final table also owns everything after it. The flush is merged only into tables
-  that own at least one of its entries, so a cycle with few writes rewrites few tables.
+  that own at least one of its entries, so a cycle with few writes rewrites few tables. The flush
+  is divided while it is written. After opening a store, it is read back for this.
 - **Other levels:** while a level is over its limit, choose a table to move down. Take the one with
   the fewest overlapping bytes below it per byte of its own. Break ties by lowest key.
 - **Limits** apply to a level's bytes and to its table count, so many small tables cannot build up.
@@ -531,8 +532,9 @@ Preset `Config.small_partition()`:
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
-- **Memory.** At most two memtables (64 MiB): the active one, and the frozen one until its root is
-  published. The block cache adds 64 MiB in the preset. Table indexes and snapshots add to this.
+- **Memory.** At most two memtables (64 MiB): the active one, and the last one, which is freed a
+  part at a time while the active one fills. The block cache adds 64 MiB in the preset. Table
+  indexes and snapshots add to this.
 - **Replay.** At most the current cycle and one unpublished root: 64 MiB of writes.
 - **Manifest.** About 200 bytes per table. A 100 GiB store has about 12,800 tables and a 2.6 MB
   manifest, or about 0.08 bytes per byte received in a full cycle. A cycle that ends early still
@@ -590,7 +592,8 @@ preset is measured against.
 Working ahead shortens most checkpoints, but not that bound: a checkpoint that comes right after the
 last one still does a whole cycle's work. *Measured* on another machine with 2 GiB of records and no
 disk, it took the median checkpoint from 138 to 39 ms and the worst from 447 to 401 ms. An ordinary
-record took 0.08 ms instead of 0.03 ms at the 99th percentile. Going faster than four times would
+record took 0.08 ms instead of 0.03 ms at the 99th percentile. Not freeing the old memtable at once,
+and not reading the flush back, then brought the median to 22 ms. Going faster than four times would
 shorten more checkpoints, at the cost of slower records on a disk like EBS.
 
 If the checkpoint misses its target, try these in order. The first two leave the protocol alone:

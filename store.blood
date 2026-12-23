@@ -107,7 +107,8 @@ priv fn Store.start(
     let root = DefinedRoot.new(manifest.clone())
     let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
     errdefer ReadHandle.release(move state)
-    let job = Job.new(.First, plan(config, .First, manifest.tables, state)?)
+    let divided = FlushShares.read(config, manifest.tables, state)?
+    let job = Job.new(.First, plan(config, .First, manifest.tables, divided.shares))
     Store {
         config,
         options,
@@ -260,7 +261,7 @@ priv fn Store.compact(mut s: Store, progress: u64, lead: u64, ahead_max: u64)
         let ahead = std.num.min(s.work_due(lead), s.job.work_done + left)
         s.advance(std.num.max(s.work_due(progress), ahead))?
         if s.job.half is .Second || !s.job.is_done() { break }
-        s.start_second()?
+        s.start_second()
     }
 }
 
@@ -277,7 +278,6 @@ priv fn Store.advance(mut s: Store, work_wanted: u64)
 
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
 priv fn Store.start_second(mut s: Store)
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     assert s.job.half is .First && s.halfway is .None
     let job = std.mem.replace(mut s.job, Job.new(.Second, []))
@@ -287,7 +287,7 @@ priv fn Store.start_second(mut s: Store)
     assert set.is_valid(s.config)
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
-    s.job = Job.new(.Second, plan(s.config, .Second, set, s.state)?)
+    s.job = Job.new(.Second, plan(s.config, .Second, set, []))
     s.halfway = .Some(set)
 }
 
@@ -297,7 +297,7 @@ priv fn Store.show_first(mut s: Store)
 {
     if s.job.half is .First {
         s.advance(s.job.work)?
-        s.start_second()?
+        s.start_second()
     }
     let .Some(set) = std.mem.take(mut s.halfway) else {
         assert false
@@ -322,12 +322,13 @@ priv fn Store.show_second(mut s: Store)
 
 /// Turns the memtable into tables, defines the root and starts the next cycle.
 priv fn Store.end_cycle(mut s: Store)
-    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     assert s.published.root == s.defined.root
     assert s.visible.flush.len() == 0
     // Every table is written before the store changes, so that a failure leaves it readable.
-    let added = write_flush(s.config, s.state)?
+    let flush = write_flush(s.config, s.visible.level(1), s.state)?
+    let Flush { tables: added, shares } = move flush
     for table in added {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
@@ -350,7 +351,7 @@ priv fn Store.end_cycle(mut s: Store)
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
     s.drop_unused()
-    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.state)?)
+    s.job = Job.new(.First, plan(s.config, .First, s.visible, shares))
     assert s.job.work <= s.config.cycle_work_max()
 }
 

@@ -232,22 +232,30 @@ pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
     out
 }
 
-/// Writes a cycle's memtable as tables, cut the way compaction does.
-pub fn write_flush(c: Config, state: ReadHandle) -> Vec<Table>
+/// A cycle's memtable as tables, and how level 1 divides them.
+pub struct Flush { pub tables: Vec<Table>, pub shares: Vec<FlushShare> }
+
+/// Writes a cycle's memtable as tables, cut the way compaction does. The next cycle merges them
+/// into `level_1`.
+pub fn write_flush(c: Config, level_1: [TableInfo], state: ReadHandle) -> Flush
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     let cutter = Cutter.new()
+    let divided = FlushShares.new(level_1)
     let from: Option<Vec<u8>> = .Some([])
     while from is .Some(key) {
         let rest: Option<Vec<u8>> = .None
+        let count = cutter.pending.len()
         // In chunks, so that readers get the lock in between.
         state.with { mut s =>
             rest = s.chunk(s.now(), key, .None, c.table_bytes_target, mut cutter.pending)
         }
+        divided.add(cutter.pending, count)
         cutter.cut_full(c, state)?
         from = rest
     }
     cutter.finish(c, state)?
     let Cutter { tables, .. } = move cutter
-    tables
+    let FlushShares { shares, .. } = move divided
+    Flush { tables, shares }
 }
