@@ -1,0 +1,105 @@
+/// The contract between the store and the external log: who may forget a record, and when.
+///
+/// The caller owns the log. It appends records and may trim old ones. The store applies records in
+/// order and loses everything since its last checkpoint in a crash. The caller must therefore keep
+/// every record after `durable`, the last position a checkpoint covers.
+///
+/// Fault model: the store crashes and restarts. The log itself does not lose records.
+/// Bound: logs of up to `RECORDS_MAX` records. The result is exhaustive within that bound only.
+namespace xf
+
+const RECORDS_MAX: u8 = 6
+
+/// Positions in the log. Each one counts the records it covers, so zero means none.
+@derive(Eq, Hash, Show, Copy)
+pub struct LogState {
+    pub appended: u8,
+    pub trimmed: u8,
+    pub applied: u8,
+    pub durable: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum LogAction { Append, Apply, Checkpoint, Trim, Crash }
+
+/// How far the caller trims.
+@derive(Eq, Copy)
+pub enum TrimRule {
+    ToDurable,
+    /// Planted bug: trims records that a crash would need again.
+    ToApplied,
+}
+
+@derive(Copy)
+pub struct LogContract { pub trim_rule: TrimRule }
+
+impl verify.Model<LogState, LogAction> for LogContract {
+    fn init(_m: Self, mut out: Vec<LogState>) {
+        out.push(LogState { appended: 0, trimmed: 0, applied: 0, durable: 0 })
+    }
+
+    fn actions(_m: Self, _s: LogState, mut out: Vec<LogAction>) {
+        out.push(.Append)
+        out.push(.Apply)
+        out.push(.Checkpoint)
+        out.push(.Trim)
+        out.push(.Crash)
+    }
+
+    fn step(m: Self, s: LogState, a: LogAction) -> Option<LogState> {
+        match a {
+            .Append => if s.appended < RECORDS_MAX {
+                .Some(LogState { appended: s.appended + 1, ..s })
+            } else {
+                .None
+            }
+            .Apply => if s.applied < s.appended {
+                .Some(LogState { applied: s.applied + 1, ..s })
+            } else {
+                .None
+            }
+            .Checkpoint => if s.durable < s.applied {
+                .Some(LogState { durable: s.applied, ..s })
+            } else {
+                .None
+            }
+            .Trim => {
+                let target = match m.trim_rule {
+                    .ToDurable => s.durable
+                    .ToApplied => s.applied
+                }
+                if s.trimmed < target { .Some(LogState { trimmed: target, ..s }) } else { .None }
+            }
+            .Crash => if s.durable < s.applied {
+                .Some(LogState { applied: s.durable, ..s })
+            } else {
+                .None
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LogState, mut broken: Vec<verify.FailureId>) {
+        if s.trimmed > s.durable {
+            broken.push(verify.FailureId.invariant("trim", .Custom("lost_records")))
+        }
+    }
+}
+
+impl verify.Named<LogAction> for LogContract {
+    fn action_name(_m: Self, a: LogAction) -> str { "$a" }
+}
+
+test "trimming to the durable position never loses a record" {
+    verify.spec<LogContract, LogState, LogAction>(LogContract { trim_rule: .ToDurable })
+        .try_explore(.{ name: "log_contract" })
+        .verdict
+        .assert_proved()
+}
+
+test "trimming to the applied position is caught" {
+    let proof = verify.spec<LogContract, LogState, LogAction>(LogContract { trim_rule: .ToApplied })
+        .try_explore(.{ name: "log_contract" })
+        .verdict
+    verify.breaks("trim_to_applied", proof, op: .Some("trim"), kind: .Some(.Custom("lost_records")))
+        .assert_caught()
+}

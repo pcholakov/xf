@@ -1,0 +1,27 @@
+# Transfusion (`xf`)
+
+A small, deterministic key-value storage engine in Blood. It runs under an external log and has no
+write-ahead log of its own.
+
+## Read first
+
+1. [STYLE.md](STYLE.md): how we design, write, verify and review. It applies to every change.
+2. [TOOLCHAIN.md](TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
+
+Then load the language guide with `blood guide`. Blood is new and changes quickly, so check syntax
+with `blood guide` and `blood map --sig` instead of relying on memory.
+
+## Commands
+
+```sh
+blood check     # types, effects and ownership
+blood lint
+blood test .    # tests and models
+```
+
+## Rules for agents
+
+- Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.
+- Commit subjects are imperative, capitalised and under 72 characters. The body says why.
+- Report a check as passing only if you ran it.
+- Record design decisions in the repository, not only in a conversation.
