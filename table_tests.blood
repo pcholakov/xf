@@ -39,7 +39,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             let at: u64 = 0
             for i in 0..blocks.len() {
                 let content = built.bytes[blocks[i].start..blocks[i].end]
-                let held = table.read_block(i)?
+                let held = table.place(i).read()?
                 // Only the last may be small, and one entry is all that a block goes over by.
                 let restarts = (held.len() + 15) / 16 // Rounds up.
                 let entries_bytes = content.len() - 4 * (restarts + 1)
@@ -71,6 +71,11 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
     }
 }
 
+priv fn empty_manifest() -> Manifest {
+    let tables = TableSet.new(2)
+    Manifest { config: tiny(), operators_id: 1, lsn: Lsn { raw: 0 }, cycle: 0, tables }
+}
+
 test "a reader finds its place in a run from any key" (seed: u64) {
     provide { MemoryTables } {
         let r = Random { state: seed }
@@ -89,17 +94,18 @@ test "a reader finds its place in a run from any key" (seed: u64) {
             }
             let keys = [e.key.clone() for e in assorted_entries(mut r, 40)]
             for e in entries { keys.push(e.key.clone()) }
-            let reader = RunReader.new(run)
+            let state = ReadHandle.new(empty_manifest(), tables)
+            defer ReadHandle.release(move state)
             for key in keys {
-                reader.seek(tables, key)?
+                let reader = RunReader.starting_at(run, key)
                 for e in entries {
                     if e.key < key { continue }
-                    let .Some(seen) = reader.peek(tables)? else { assert false; return }
+                    let .Some(seen) = reader.peek(state)? else { assert false; return }
                     assert seen.key == e.key
                     assert seen.body == e.body
                     reader.skip()
                 }
-                assert reader.peek(tables)? is .None
+                assert reader.peek(state)? is .None
             }
         }
     }

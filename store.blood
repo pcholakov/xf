@@ -40,20 +40,6 @@ pub enum ApplyError {
 @derive(Copy)
 pub struct WrongOperators {}
 
-/// The snapshot outlived `LocalOptions.snapshot_cycles_max`.
-@derive(Copy)
-pub struct SnapshotTooOld {}
-
-/// A consistent view of the store after the record at `lsn`. Release it when done.
-///
-/// Holding one never changes what the store writes.
-pub struct Snapshot {
-    pub lsn: Lsn,
-    priv id: u64,
-    priv cycle: u64,
-    priv tables: TableSet,
-}
-
 /// A root's name, and the last record it covers.
 @derive(Eq, Copy)
 pub struct Root { pub id: ContentId, pub lsn: Lsn }
@@ -77,26 +63,22 @@ pub struct Traffic { pub received: u64, pub written: u64 }
 
 priv struct DefinedRoot { priv root: Root, priv manifest: Manifest }
 
-priv struct Pin { priv id: u64, priv cycle: u64, priv tables: Vec<ContentId> }
-
-pub struct Store<O> {
+/// A store. Close it when done, which also ends its snapshots.
+pub linear struct Store<O> {
     priv operators: O,
     priv config: Config,
     priv options: LocalOptions,
     priv applied: Lsn,
     priv cycle: u64,
     priv cycle_records: u64,
-    priv memtable: Memtable,
-    /// The tables reads use now.
+    /// Bytes that the cycle's records have written, counting writes that a later one replaced.
+    priv cycle_bytes: u64,
+    /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
-    priv tables: Map<ContentId, Table>,
+    priv state: ReadHandle,
     priv job: Job,
     priv defined: DefinedRoot,
     priv published: DefinedRoot,
-    priv pins: Vec<Pin>,
-    priv pin_next: u64,
-    /// Memtables of finished cycles that a snapshot still reads.
-    priv retired: Map<u64, Memtable>,
     priv work: Work,
     priv traffic: Traffic,
     /// Set while compaction runs, so it stays set if that fails.
@@ -118,7 +100,9 @@ priv fn Store.start<O: Operators>(
 {
     let config = manifest.config
     let root = DefinedRoot.new(manifest.clone())
-    let job = Job.new(.First, plan(config, .First, manifest.tables, tables)?)
+    let state = ReadHandle.new(manifest, tables)
+    errdefer ReadHandle.release(move state)
+    let job = Job.new(.First, plan(config, .First, manifest.tables, state)?)
     Store {
         operators,
         config,
@@ -126,15 +110,12 @@ priv fn Store.start<O: Operators>(
         applied: manifest.lsn,
         cycle: manifest.cycle + 1,
         cycle_records: 0,
-        memtable: Memtable.new(),
+        cycle_bytes: 0,
         visible: manifest.tables.clone(),
-        tables,
+        state,
         job,
         defined: root.clone(),
         published: root,
-        pins: [],
-        pin_next: 0,
-        retired: Map.new(),
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0 },
         traffic: Traffic { received: 0, written: 0 },
         is_compacting: false,
@@ -175,8 +156,12 @@ pub fn Store.open<O: Operators>(
     Store.start(options, operators, manifest, tables)?
 }
 
-/// The names of every table in a set.
-priv fn named(set: TableSet) -> Vec<ContentId> { [t.id for t in set.all()] }
+/// Gives everything back. Snapshots that are still held expire.
+pub fn Store.close<O>(move s: Store<O>) {
+    let Store { state, .. } = move s
+    state.with { mut shared => shared.drop_unused(std.u64.MAX, []) }
+    ReadHandle.release(move state)
+}
 
 priv fn Write.entry(w: Write) -> Entry {
     match w {
@@ -192,7 +177,7 @@ priv fn Write.entry(w: Write) -> Entry {
 /// Depends only on the cycle's records.
 priv fn Store.progress_after<O>(s: Store<O>, bytes: u64) -> u64 {
     // Both divisions round down.
-    let by_bytes = (s.memtable.bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
+    let by_bytes = (s.cycle_bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
     let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
     std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
 }
@@ -219,7 +204,8 @@ pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch)
     // At most one root waits. That bounds memory, disk use and replay.
     if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
 
-    for entry in move entries { s.memtable.write(lsn, entry) }
+    s.state.with { mut state => state.write(lsn, std.mem.take(mut entries)) }
+    s.cycle_bytes += bytes
     s.traffic.received += bytes
     s.applied = lsn
     s.cycle_records += 1
@@ -254,7 +240,7 @@ priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let before = s.job.work_done
-    s.job.advance(s.config, s.operators, s.tables, work_wanted)?
+    s.job.advance(s.config, s.operators, s.state, work_wanted)?
     let done = s.job.work_done - before
     s.work.record += done
     s.work.cycle += done
@@ -269,10 +255,11 @@ priv fn Store.finish_half<O: Operators>(mut s: Store<O>)
     let next: Half = if s.job.half is .First { .Second } else { .First }
     let job = std.mem.replace(mut s.job, Job.new(next, []))
     s.traffic.written += tables_bytes(job.outputs())
-    job.install(mut s.visible, mut s.tables)
+    let added = job.install(mut s.visible)
     assert s.visible.is_valid(s.config)
+    s.state.with { mut state => state.show(s.visible, std.mem.take(mut added)) }
     if next is .Second {
-        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.tables)?)
+        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.state)?)
     }
 }
 
@@ -283,11 +270,10 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
     assert s.published.root == s.defined.root
     assert s.visible.flush.len() == 0
     // Every table is written before the store changes, so that a failure leaves it readable.
-    let entries = s.memtable.entries(s.operators, s.applied)
-    for table in write_tables(entries, s.config, s.tables)? {
+    let added = write_flush(s.config, s.operators, s.state)?
+    for table in added {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
-        s.tables.insert(table.info.id, table.clone())
     }
     s.defined = DefinedRoot.new(Manifest {
         config: s.config,
@@ -297,39 +283,28 @@ priv fn Store.end_cycle<O: Operators>(mut s: Store<O>)
         tables: s.visible.clone(),
     })
 
-    let ended = std.mem.replace(mut s.memtable, Memtable.new())
-    let cycle = s.cycle
-    if s.is_cycle_pinned(cycle) { s.retired.insert(cycle, ended) }
+    // At once, or a reader would see the cycle's writes twice or not at all.
+    s.state.with { mut state =>
+        state.show(s.visible, std.mem.take(mut added))
+        state.next_cycle()
+    }
     s.cycle += 1
+    s.cycle_bytes = 0
     s.cycle_records = 0
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
     s.drop_unused()
-    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.tables)?)
+    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.state)?)
     assert s.job.work <= s.config.cycle_work_max()
 }
 
 /// Drops snapshots past their age, then every table and memtable that nothing needs.
 priv fn Store.drop_unused<O>(mut s: Store<O>) {
-    let cycle = s.cycle
-    let age_max = s.options.snapshot_cycles_max
-    s.pins.retain { p => p.cycle + age_max >= cycle }
-    let needed: Set<ContentId> = Set.new()
-    for id in named(s.published.manifest.tables) { needed.insert(id) }
-    for id in named(s.defined.manifest.tables) { needed.insert(id) }
-    for id in named(s.visible) { needed.insert(id) }
-    for p in s.pins { for id in p.tables { needed.insert(id) } }
-    for id in s.tables.keys_view().to_vec() {
-        if !needed.contains(id) { let _ = s.tables.remove(id) }
-    }
-    for retired in s.retired.keys_view().to_vec() {
-        if !s.is_cycle_pinned(retired) { let _ = s.retired.remove(retired) }
-    }
-}
-
-priv fn Store.is_cycle_pinned<O>(s: Store<O>, cycle: u64) -> bool {
-    for p in s.pins { if p.cycle == cycle { return true } }
-    false
+    // Stops at zero, where every snapshot is young enough.
+    let cycle_oldest = s.cycle.saturating_sub(s.options.snapshot_cycles_max)
+    let roots = s.published.manifest.tables.ids()
+    for id in s.defined.manifest.tables.ids() { roots.push(id) }
+    s.state.with { mut state => state.drop_unused(cycle_oldest, roots) }
 }
 
 /// The defined root's manifest, if it still waits to be published. The files of all its tables are
@@ -351,7 +326,8 @@ pub fn Store.mark_published<O>(mut s: Store<O>, root: Root) {
 /// be deleted.
 pub fn Store.held<O>(s: Store<O>) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
-    for id in s.tables.keys_view() { out.insert(id) }
+    let ids = s.state.with { mut state => state.table_ids() }
+    for id in ids { out.insert(id) }
     // The job skips writing an output that was held already, so such a file must stay too.
     for info in s.job.outputs() { out.insert(info.id) }
     out
@@ -379,118 +355,16 @@ pub fn Store.traffic<O>(s: Store<O>) -> Traffic { s.traffic }
 /// The tables reads use now.
 pub fn Store.tables_visible<O>(s: Store<O>) -> TableSet { s.visible.clone() }
 
-/// Pins the store's state after the last applied record.
-pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot {
-    let id = s.pin_next
-    s.pin_next += 1
-    s.pins.push(Pin { id, cycle: s.cycle, tables: named(s.visible) })
-    Snapshot { id, lsn: s.applied, cycle: s.cycle, tables: s.visible.clone() }
-}
-
-pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot) {
-    s.pins.retain { p => p.id != snapshot.id }
+/// The store after the last applied record. Release it when done.
+pub fn Store.snapshot<O: Operators + std.Clone>(s: Store<O>) -> Snapshot<O> {
+    Snapshot.new(s.state, s.operators)
 }
 
 /// The value of `key` now.
 pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    s.read(.Some(s.memtable), s.visible, s.applied, key)?
-}
-
-/// The value of `key` when the snapshot was taken.
-pub fn Store.get_at<O: Operators>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
-    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
-{
-    s.check_pinned(snapshot)?
-    s.read(s.memtable_of(snapshot), snapshot.tables, snapshot.lsn, key)?
-}
-
-/// The keys and values in `from..to` when the snapshot was taken, in key order.
-pub fn Store.scan_at<O: Operators>(
-    s: Store<O>,
-    snapshot: Snapshot,
-    from: Vec<u8>,
-    to: Vec<u8>,
-) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
-{
-    s.check_pinned(snapshot)?
-    let memtable = s.memtable_of(snapshot)
-    let keys: Vec<Vec<u8>> = if memtable is .Some(m) { m.keys_between(from, to) } else { [] }
-    let runs: Vec<Vec<TableInfo>> = snapshot.tables.levels.clone()
-    runs.push(snapshot.tables.flush.clone())
-    for run in runs {
-        let r = RunReader.new(run)
-        r.seek(s.tables, from)?
-        while r.peek(s.tables)? is .Some(entry) {
-            if to <= entry.key { break }
-            keys.push(entry.key.clone())
-            r.skip()
-        }
-    }
-    keys.sort()
-    keys.dedup()
-    let out: Vec<(Vec<u8>, Vec<u8>)> = []
-    for key in move keys {
-        if s.read(memtable, snapshot.tables, snapshot.lsn, key)? is .Some(value) {
-            out.push((key, value))
-        }
-    }
-    out
-}
-
-priv fn Store.check_pinned<O>(s: Store<O>, snapshot: Snapshot) fails { SnapshotTooOld } {
-    for p in s.pins { if p.id == snapshot.id { return } }
-    fail SnapshotTooOld {}
-}
-
-/// The memtable of the cycle a snapshot was taken in.
-priv fn Store.memtable_of<O>(s: Store<O>, snapshot: Snapshot) -> Option<view Memtable> {
-    if snapshot.cycle == s.cycle { .Some(s.memtable) } else { s.retired.get_view(snapshot.cycle) }
-}
-
-/// Combines entries for `key` from newest to oldest until one settles the value.
-priv fn Store.read<O: Operators>(
-    s: Store<O>,
-    memtable: Option<view Memtable>,
-    set: TableSet,
-    lsn: Lsn,
-    key: Vec<u8>,
-) -> Option<Vec<u8>>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    let found: Option<Entry> = if memtable is .Some(m) {
-        m.find(s.operators, key, lsn)
-    } else {
-        .None
-    }
-    for depth in 0..set.levels.len() + 1 {
-        if found is .Some(entry) && !(entry.kind is .Operand) { break }
-        let run: [TableInfo] = if depth == 0 { set.flush } else { set.levels[depth - 1] }
-        let .Some(older) = s.find_in(run, key)? else { continue }
-        found = match move found {
-            .Some(newer) => .Some(entry_combine(s.operators, older, move newer))
-            .None => .Some(older)
-        }
-    }
-    let .Some(entry) = move found else { return .None }
-    let .Some(resolved) = entry_resolve(s.operators, move entry) else { return .None }
-    .Some(resolved.body)
-}
-
-priv fn Store.find_in<O>(s: Store<O>, run: [TableInfo], key: Vec<u8>) -> Option<Entry>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    for info in run {
-        if key < info.key_first { break }
-        if key <= info.key_last {
-            let .Some(table) = s.tables.get_view(info.id) else {
-                assert false
-                return .None
-            }
-            return table.find(key)?
-        }
-    }
-    .None
+    let lookup = Lookup { found: .None, blocks: [] }
+    s.state.with { mut state => { lookup = state.find(state.now(), s.operators, key) } }
+    lookup.finish(s.operators, key)?
 }

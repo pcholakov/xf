@@ -1,0 +1,211 @@
+/// Reads of one fixed state, from any thread, while the store goes on applying records.
+namespace xf
+
+/// The snapshot outlived `LocalOptions.snapshot_cycles_max`, or its store was closed.
+@derive(Copy)
+pub struct SnapshotTooOld {}
+
+/// A consistent view of the store after the record at `lsn`.
+///
+/// It can move to another thread. Holding one never changes what the store writes. A read that
+/// fails with an `IoError` can be tried again.
+pub linear struct Snapshot<O> {
+    pub lsn: Lsn,
+    priv operators: O,
+    priv state: ReadHandle,
+    priv pin: u64,
+}
+
+/// Pins the state after the last applied record.
+pub fn Snapshot.new<O: Operators + std.Clone>(state: ReadHandle, operators: O) -> Snapshot<O> {
+    let (pin, lsn) = state.with { mut s => (s.pin(), s.now().lsn) }
+    Snapshot { lsn, operators: operators.clone(), state: state.share(), pin }
+}
+
+/// Another handle on the same view, for another thread. Each one must be released.
+pub fn Snapshot.share<O: Operators + std.Clone>(s: Snapshot<O>) -> Snapshot<O> {
+    let pin = s.pin
+    s.state.with { mut state => state.pin_again(pin) }
+    Snapshot { lsn: s.lsn, operators: s.operators.clone(), state: s.state.share(), pin }
+}
+
+pub fn Snapshot.release<O>(move s: Snapshot<O>) {
+    let Snapshot { state, pin, .. } = move s
+    state.with { mut shared => shared.unpin(pin) }
+    ReadHandle.release(move state)
+}
+
+/// Says why a read failed. The files of an expired snapshot may be gone or half written again, so
+/// only one that is still served can find damage.
+priv fn Snapshot.check_age<O>(s: Snapshot<O>) fails { SnapshotTooOld } {
+    let pin = s.pin
+    let point = s.state.with { mut state => state.pinned(pin) }
+    if point is .None { fail SnapshotTooOld {} }
+}
+
+/// The value of `key`.
+pub fn Snapshot.get<O: Operators>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let pin = s.pin
+    let found: Option<Lookup> = .None
+    s.state.with { mut state =>
+        if state.pinned(pin) is .Some(point) {
+            found = .Some(state.find(point, s.operators, key))
+        }
+    }
+    let .Some(lookup) = found else { fail SnapshotTooOld {} }
+    lookup.finish(s.operators, key) catch {
+        e => {
+            s.check_age()?
+            fail e
+        }
+    }
+}
+
+/// Reads blocks from newest to oldest until one settles the value.
+pub fn Lookup.finish<O: Operators>(l: Lookup, ops: O, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let found = l.found.clone()
+    for place in l.blocks {
+        if found is .Some(entry) && !(entry.kind is .Operand) { break }
+        for older in place.read()? {
+            if older.key != key { continue }
+            found = match move found {
+                .Some(newer) => .Some(entry_combine(ops, older, move newer))
+                .None => .Some(older.clone())
+            }
+            break
+        }
+    }
+    let .Some(entry) = move found else { return .None }
+    let .Some(resolved) = entry_resolve(ops, move entry) else { return .None }
+    .Some(resolved.body)
+}
+
+/// Goes through a range of keys in order. It holds its own share of the snapshot, one block for
+/// each run of tables, and one batch of the memtable.
+pub linear struct Scan<O> {
+    priv snapshot: Snapshot<O>,
+    /// Newest first.
+    priv runs: Vec<RunReader>,
+    /// What was copied from the memtable and not used yet, and its position.
+    priv recent: Vec<Entry>,
+    priv at: u64,
+    /// Where the memtable goes on after `recent`. `None` at its end.
+    priv rest: Option<Vec<u8>>,
+    priv to: Vec<u8>,
+}
+
+/// The keys in `from..to`. Close it when done.
+pub fn Snapshot.scan<O: Operators + std.Clone>(
+    s: Snapshot<O>,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Scan<O>
+    fails { SnapshotTooOld }
+{
+    let pin = s.pin
+    let found: Option<Vec<Vec<TableInfo>>> = s.state.with { mut state =>
+        if state.pinned(pin) is .Some(point) {
+            .Some(state.runs_between(point, from, to))
+        } else {
+            .None
+        }
+    }
+    let .Some(runs) = move found else { fail SnapshotTooOld {} }
+    Scan {
+        snapshot: s.share(),
+        runs: [RunReader.starting_at(run, from) for run in runs],
+        recent: [],
+        at: 0,
+        rest: .Some(from.clone()),
+        to: to.clone(),
+    }
+}
+
+pub fn Scan.close<O>(move s: Scan<O>) {
+    let Scan { snapshot, .. } = move s
+    Snapshot.release(move snapshot)
+}
+
+/// The next keys and values, in key order: about `bytes_max` bytes, but at least one pair. An empty
+/// batch means that the scan is over.
+///
+/// After an `IoError`, call again: nothing was skipped.
+pub fn Scan.next<O: Operators>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    s.snapshot.check_age()?
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let bytes: u64 = 0
+    while out.len() == 0 || bytes < bytes_max {
+        s.load(bytes_max) catch {
+            e => {
+                // What was read so far is right. The next call meets the failure again.
+                if out.len() > 0 { return out }
+                s.snapshot.check_age()?
+                fail e
+            }
+        }
+        let .Some(entry) = s.merge_next() else { break }
+        if entry_resolve(s.snapshot.operators, move entry) is .Some(pair) {
+            bytes += pair.key.len() + pair.body.len()
+            out.push((pair.key, pair.body))
+        }
+    }
+    out
+}
+
+/// Reads what is missing to know the next entry of every source.
+priv fn Scan.load<O: Operators>(mut s: Scan<O>, bytes_max: u64)
+    needs { TableFiles } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    while s.at == s.recent.len() && s.rest is .Some(from) {
+        let pin = s.snapshot.pin
+        let found: Option<Chunk> = .None
+        s.snapshot.state.with { mut state =>
+            if state.pinned(pin) is .Some(point) {
+                let until: Option<Vec<u8>> = .Some(s.to.clone())
+                found = .Some(state.chunk(point, s.snapshot.operators, from, until, bytes_max))
+            }
+        }
+        let .Some(Chunk { entries, rest }) = move found else { fail SnapshotTooOld {} }
+        s.recent = entries
+        s.rest = rest
+        s.at = 0
+    }
+    for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
+}
+
+/// Takes the lowest key from every source that has it. `load` must have succeeded.
+priv fn Scan.merge_next<O: Operators>(mut s: Scan<O>) -> Option<Entry> {
+    let key: Option<Vec<u8>> = .None
+    if s.at < s.recent.len() { key = .Some(s.recent[s.at].key.clone()) }
+    for r in s.runs {
+        let .Some(entry) = r.current() else { continue }
+        if entry.key >= s.to { continue }
+        if key is .Some(lowest) && lowest <= entry.key { continue }
+        key = .Some(entry.key.clone())
+    }
+    let .Some(lowest) = key else { return .None }
+    let found: Option<Entry> = .None
+    if s.at < s.recent.len() && s.recent[s.at].key == lowest {
+        found = .Some(s.recent[s.at].clone())
+        s.at += 1
+    }
+    for i in 0..s.runs.len() {
+        let older: Option<Entry> = .None
+        if s.runs[i].current() is .Some(entry) && entry.key == lowest {
+            older = .Some(entry.to_owned())
+        }
+        let .Some(entry) = move older else { continue }
+        s.runs[i].skip()
+        found = match move found {
+            .Some(newer) => .Some(entry_combine(s.snapshot.operators, entry, move newer))
+            .None => .Some(entry)
+        }
+    }
+    found
+}

@@ -12,6 +12,7 @@ priv fn small_root() -> Manifest
     needs { TableFiles, std.test.Asserts } fails { ConfigError, std.sys.IoError, Corrupt }
 {
     let s = Store.create(tiny(), local(), Tail {})?
+    defer Store.close(move s)
     apply_log(mut s, log_of(1, .Uniform, 130))
     publish(mut s)
     let set = s.tables_visible()
@@ -30,6 +31,7 @@ priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>)
 test "the root of a fixed log is pinned" {
     provide { MemoryTables } {
         let s = Store.create(tiny(), local(), Tail {})?
+        defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
         let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
         assert hex(s.root_defined().id) == pinned
@@ -40,7 +42,7 @@ test "the root of a fixed log is pinned" {
 pub fn read_root(m: Manifest) needs { TableFiles } fails { std.sys.IoError, Corrupt } {
     for info in m.tables.all() {
         let table = Table.open(info)?
-        for i in 0..table.blocks.len() { let _ = table.read_block(i)? }
+        for i in 0..table.blocks.len() { let _ = table.place(i).read()? }
     }
 }
 
@@ -126,7 +128,7 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 let opened: Option<Table> = try Table.open(damaged)
             let .Some(table) = opened else { continue }
                 for i in 0..table.blocks.len() {
-                    let _read: Option<Vec<Entry>> = try table.read_block(i)
+                    let _read: Option<Vec<Entry>> = try table.place(i).read()
                 }
             }
         }
@@ -181,7 +183,11 @@ priv fn is_manifest_refused(m: Manifest) -> bool {
 
 test "a store refuses roots written with other operators" {
     provide { MemoryTables } {
-        let refused = try { let _ = Store.open(small_root()?, local(), Counter {})?; false } catch {
+        let refused = try {
+            let s = Store.open(small_root()?, local(), Counter {})?
+            Store.close(move s)
+            false
+        } catch {
             WrongOperators {} => true
             e => fail e
         }
@@ -192,6 +198,7 @@ test "a store refuses roots written with other operators" {
 test "a refused record leaves the store unchanged" {
     provide { MemoryTables } {
         let s = Store.create(tiny(), local(), Tail {})?
+        defer Store.close(move s)
         let key = key_of(1)
         let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
         apply(mut s, Lsn { raw: 5 }, put)?

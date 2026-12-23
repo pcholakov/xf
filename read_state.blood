@@ -1,0 +1,238 @@
+/// What the store and its readers share: memtables, table indexes, and who still needs which.
+///
+/// It sits behind one lock. Nothing here reads a file, so nobody holds the lock while waiting for
+/// a disk. A reader takes it to copy out what it needs, then reads blocks without it.
+namespace xf
+
+/// Which state of the store a read sees.
+@derive(Copy)
+pub struct ReadPoint {
+    pub lsn: Lsn,
+    /// The cycle whose memtable holds the newest writes.
+    pub cycle: u64,
+    /// The set of tables below that memtable.
+    pub set: u64,
+}
+
+/// A point that readers hold on to.
+@derive(Copy)
+priv struct Pin { priv point: ReadPoint, priv holders: u64 }
+
+pub struct ReadState {
+    /// The point after the last applied record.
+    priv now: ReadPoint,
+    /// By cycle: the current one, and those that a pin needs.
+    priv memtables: Map<u64, Memtable>,
+    /// The visible tables, and older sets that a pin needs. Numbered in the order they appeared.
+    priv sets: Map<u64, TableSet>,
+    priv tables: Map<ContentId, Table>,
+    /// Snapshots that are neither released nor expired.
+    priv pins: Map<u64, Pin>,
+    priv pin_next: u64,
+}
+
+/// A counted reference to a `ReadState`. Each one must be released.
+pub linear struct ReadHandle { priv shared: std.sync.Shared<std.sync.Mutex<ReadState>> }
+
+/// The state after `manifest`'s last record. `tables` has every table that it names.
+pub fn ReadHandle.new(manifest: Manifest, move tables: Map<ContentId, Table>) -> ReadHandle {
+    let cycle = manifest.cycle + 1
+    let state = ReadState {
+        now: ReadPoint { lsn: manifest.lsn, cycle, set: 0 },
+        memtables: Map.new(),
+        sets: Map.new(),
+        tables,
+        pins: Map.new(),
+        pin_next: 0,
+    }
+    state.memtables.insert(cycle, Memtable.new())
+    state.sets.insert(0, manifest.tables.clone())
+    ReadHandle { shared: std.sync.Shared.new_mutex<ReadState>(state) }
+}
+
+pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle { ReadHandle { shared: h.shared.share() } }
+
+pub fn ReadHandle.release(move h: ReadHandle) {
+    let ReadHandle { shared } = move h
+    std.sync.Shared.release_mutex(move shared)
+}
+
+/// Runs `f` with the lock held. `f` must not take the lock again, and cannot fail.
+///
+/// The compiler takes the result for a borrow of `f`. To move it on, assign it to a variable
+/// inside `f` instead.
+pub fn ReadHandle.with<R>(h: ReadHandle, f: |mut ReadState| -> R from { f }) -> R from { f } {
+    std.sync.Shared.with_mutex<ReadState, R>(h.shared, f)
+}
+
+/// The index of a table that is held.
+pub fn ReadHandle.table(h: ReadHandle, id: ContentId) -> Option<Table> {
+    let found: Option<Table> = .None
+    h.with { mut s => { found = s.tables.lookup(id) } }
+    found
+}
+
+/// Adds the writes of the record at `lsn`, which reads see from now on.
+pub fn ReadState.write(mut s: ReadState, lsn: Lsn, move entries: Vec<Entry>) {
+    if s.memtables.remove(s.now.cycle) is .Some(memtable) {
+        for entry in move entries { memtable.write(lsn, entry) }
+        s.memtables.insert(s.now.cycle, memtable)
+    } else {
+        assert false
+    }
+    s.now.lsn = lsn
+}
+
+/// Makes `set` the visible one. `added` has the tables in it that were not held before.
+pub fn ReadState.show(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
+    for table in move added { s.tables.insert(table.info.id, table) }
+    s.now.set += 1
+    s.sets.insert(s.now.set, set.clone())
+}
+
+/// Starts the next cycle with an empty memtable. The visible set must hold the last one's writes.
+pub fn ReadState.next_cycle(mut s: ReadState) {
+    s.now.cycle += 1
+    s.memtables.insert(s.now.cycle, Memtable.new())
+}
+
+/// Expires snapshots taken before `cycle_oldest`. Then drops everything that neither they, the
+/// visible set nor `roots` needs.
+pub fn ReadState.drop_unused(mut s: ReadState, cycle_oldest: u64, roots: Vec<ContentId>) {
+    let points: Vec<ReadPoint> = [s.now]
+    for id in s.pins.keys_view().to_vec() {
+        let .Some(point) = s.pinned(id) else { continue }
+        if point.cycle < cycle_oldest { let _ = s.pins.remove(id) } else { points.push(point) }
+    }
+    let cycles: Set<u64> = Set.new()
+    let sets: Set<u64> = Set.new()
+    for point in points {
+        cycles.insert(point.cycle)
+        sets.insert(point.set)
+    }
+    for cycle in s.memtables.keys_view().to_vec() {
+        if !cycles.contains(cycle) { let _ = s.memtables.remove(cycle) }
+    }
+    let needed: Set<ContentId> = Set.new()
+    for id in roots { needed.insert(id) }
+    for number in s.sets.keys_view().to_vec() {
+        if !sets.contains(number) {
+            let _ = s.sets.remove(number)
+        } else if s.sets.get_view(number) is .Some(set) {
+            for id in set.ids() { needed.insert(id) }
+        }
+    }
+    for id in s.tables.keys_view().to_vec() {
+        if !needed.contains(id) { let _ = s.tables.remove(id) }
+    }
+}
+
+/// Holds on to the state after the last applied record. Returns the pin's number.
+pub fn ReadState.pin(mut s: ReadState) -> u64 {
+    let id = s.pin_next
+    s.pin_next += 1
+    s.pins.insert(id, Pin { point: s.now, holders: 1 })
+    id
+}
+
+/// Counts one more holder of a pin. Does nothing if it has expired.
+pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
+    if s.pins.remove(id) is .Some(pin) {
+        s.pins.insert(id, Pin { point: pin.point, holders: pin.holders + 1 })
+    }
+}
+
+/// Gives up one holder's claim. What only it needed goes with the next `drop_unused`.
+pub fn ReadState.unpin(mut s: ReadState, id: u64) {
+    if s.pins.remove(id) is .Some(pin) && pin.holders > 1 {
+        s.pins.insert(id, Pin { point: pin.point, holders: pin.holders - 1 })
+    }
+}
+
+/// The point that a pin holds on to, or `None` if it has expired.
+pub fn ReadState.pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
+    let .Some(pin) = s.pins.get_view(id) else { return .None }
+    .Some(pin.point)
+}
+
+/// Where to look for one key.
+pub struct Lookup {
+    /// What the memtable has.
+    pub found: Option<Entry>,
+    /// The one block of each run that may have the key, newest first. None if `found` settles it.
+    pub blocks: Vec<BlockPlace>,
+}
+
+pub fn ReadState.find<O: Operators>(
+    s: ReadState,
+    point: ReadPoint,
+    ops: O,
+    key: Vec<u8>,
+) -> Lookup {
+    let blocks: Vec<BlockPlace> = []
+    let found: Option<Entry> = .None
+    if s.memtables.get_view(point.cycle) is .Some(m) { found = m.find(ops, key, point.lsn) }
+    if found is .Some(entry) && !(entry.kind is .Operand) { return Lookup { found, blocks } }
+    let .Some(set) = s.sets.get_view(point.set) else {
+        assert false
+        return Lookup { found, blocks }
+    }
+    for depth in 0..set.levels.len() + 1 {
+        let run = set.run(depth)
+        let at = run_seek(run, key)
+        if at == run.len() || key < run[at].key_first { continue }
+        let .Some(table) = s.tables.get_view(run[at].id) else {
+            assert false
+            continue
+        }
+        blocks.push(table.place(table.block_for(key)))
+    }
+    Lookup { found, blocks }
+}
+
+/// For each run of a point, newest first, the tables that may have keys in `from..to`.
+pub fn ReadState.runs_between(
+    s: ReadState,
+    point: ReadPoint,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Vec<Vec<TableInfo>> {
+    let out: Vec<Vec<TableInfo>> = []
+    let .Some(set) = s.sets.get_view(point.set) else {
+        assert false
+        return out
+    }
+    for depth in 0..set.levels.len() + 1 {
+        let run = set.run(depth)
+        let some: Vec<TableInfo> = []
+        for at in run_seek(run, from)..run.len() {
+            if to <= run[at].key_first { break }
+            some.push(run[at].clone())
+        }
+        out.push(some)
+    }
+    out
+}
+
+/// A part of what a point's memtable holds: see `Memtable.chunk`.
+pub fn ReadState.chunk<O: Operators>(
+    s: ReadState,
+    point: ReadPoint,
+    ops: O,
+    from: Vec<u8>,
+    to: Option<Vec<u8>>,
+    bytes_max: u64,
+) -> Chunk {
+    let .Some(m) = s.memtables.get_view(point.cycle) else {
+        assert false
+        return Chunk { entries: [], rest: .None }
+    }
+    m.chunk(ops, point.lsn, from, to, bytes_max)
+}
+
+pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
+
+pub fn ReadState.holds(s: ReadState, id: ContentId) -> bool { s.tables.contains(id) }
+
+/// The names of all tables held.
+pub fn ReadState.table_ids(s: ReadState) -> Vec<ContentId> { s.tables.keys_view().to_vec() }

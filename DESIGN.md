@@ -218,11 +218,11 @@ value that `keep` rejects reads as absent. When compaction drops it is therefore
 Table indexes stay in memory, so a lookup reads at most one block from the flush table and one per
 level.
 
-A snapshot is an LSN plus references to both memtables and to the tables visible at that LSN, the
-flush table included. The memtable keeps every version of a key, so a snapshot reads the newest
-version at or below its LSN. Old memtables and tables stay until no snapshot needs them. Snapshots
-have a maximum age in cycles, because each one holds memory and disk space. A snapshot past that age
-fails with `SnapshotTooOld`.
+A snapshot is an LSN, that cycle's memtable, and the set of tables visible at that LSN, the flush
+table included. The memtable keeps every version of a key, so a snapshot reads the newest version at
+or below its LSN. Old memtables and tables stay until no snapshot needs them. Snapshots have a
+maximum age in cycles, because each one holds memory and disk space. A snapshot past that age fails
+with `SnapshotTooOld`. [Concurrent readers](#concurrent-readers) says how other threads use them.
 
 ### Tables and blocks
 
@@ -351,10 +351,18 @@ pub fn Store.root_published<O>(s: Store<O>) -> Root
 pub fn Store.unpublished<O>(s: Store<O>) -> Option<Manifest>
 pub fn Store.mark_published<O>(mut s: Store<O>, root: Root)
 
-pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot
-pub fn Store.get_at<O>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
-pub fn Store.scan_at<O>(s: Store<O>, snapshot: Snapshot, from: Vec<u8>, to: Vec<u8>) -> ...
-pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
+pub fn Store.get<O>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Store.snapshot<O>(s: Store<O>) -> Snapshot<O>
+pub fn Snapshot.share<O>(s: Snapshot<O>) -> Snapshot<O>
+pub fn Snapshot.get<O>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8>>
+    fails { SnapshotTooOld }
+pub fn Snapshot.scan<O>(s: Snapshot<O>, from: Vec<u8>, to: Vec<u8>) -> Scan<O>
+    fails { SnapshotTooOld }
+pub fn Scan.next<O>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    fails { SnapshotTooOld }
+pub fn Scan.close<O>(move s: Scan<O>)
+pub fn Snapshot.release<O>(move s: Snapshot<O>)
+pub fn Store.close<O>(move s: Store<O>)
 ```
 
 Every call that compacts or reads also `needs { TableFiles }`, and can fail with `IoError` or
@@ -380,51 +388,38 @@ store takes no more records, and `xf.disk` turns it into `Stopped`.
 set of operator versions that replay across a change needs. Until then a store keeps the
 configuration and operators it was created with.
 
-### Concurrent readers: proposal
+### Concurrent readers
 
-*Not built.* Today a read borrows the store that `apply` changes, so nothing can read while a record
-is applied. M2 changes the read interface anyway, for reads from files, and this is the shape it
-should take.
+One thread applies records. Any number of others read, each through its own `Snapshot`.
 
-```blood
-pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot<O>
-pub fn Snapshot.share<O>(s: Snapshot<O>) -> Snapshot<O>
-pub fn Snapshot.get<O>(s: Snapshot<O>, key: [u8]) -> Option<Vec<u8>>
-    needs { Blocks } fails { IoError, Corrupt, SnapshotTooOld }
-pub fn Snapshot.scan<O>(s: Snapshot<O>, from: [u8], to: [u8]) -> Scan<O>
-pub fn Scan.next<O>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { Blocks } fails { IoError, Corrupt, SnapshotTooOld }
-pub fn Scan.close<O>(move s: Scan<O>)
-pub fn Snapshot.release<O>(move s: Snapshot<O>)
-```
-
-- **A snapshot owns what it reads, and never touches the store again.** It holds counted references
-  to the tables it needs, which never change, and to its cycle's memtable. It can move to another
-  thread. One thread applies records; any number read.
-- **The memtable is the only thing a reader and `apply` share.** It sits behind a lock. Because it
-  keeps every version, a reader ignores what is newer than its LSN, and needs the lock only to look
-  up one key or copy one batch of a scan. That bounds how long a reader can hold up `apply`.
-- **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A
-  scan holds its own share of the snapshot, so the snapshot it came from can be released first.
-- **Age is still limited.** The store announces the oldest cycle it still serves, and every call
-  compares. An expired snapshot fails from then on. Its memory goes when it is released.
-- **Files stay until every snapshot that needs them is released or expired.** The store announces
-  that a snapshot has expired before it deletes the files. Blocks are read by table name, not
+- **The store and its readers share one small state behind a lock** (`read_state.blood`): memtables,
+  table indexes, the sets of tables that were visible, and which snapshots still need which. Nobody
+  reads a file while holding the lock. A reader takes it to look up one key or to copy one batch of
+  the memtable, then reads blocks without it. That bounds how long a reader can hold up `apply`.
+- **A reader never sees half a step.** `apply` takes the lock once to add a record, and once to
+  replace a memtable by the table that was made from it.
+- **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A scan
+  holds its own share of the snapshot, so the snapshot it came from can be released first. To read
+  from another thread, send it a share through a channel.
+- **The store decides how long a snapshot lives.** At the end of a cycle it expires those that are
+  too old, frees what only they needed, and only then may their files be deleted. So a reader that
+  forgets its snapshot cannot hold memory or disk space for longer than that. Closing the store
+  expires all of them.
+- **After any failed read, a snapshot checks its age again.** Blocks are read by table name, not
   through files that are held open, because a snapshot can need thousands of tables. So a read can
-  pass the check of its age and then find the file gone, or half written if the same table is
-  built again. **After any failed read, check the age again,** and report `SnapshotTooOld` if it has
-  expired. Only a snapshot that is still served can report a damaged or missing table.
-- **A scan returns batches,** so its memory has a limit that the caller chooses. A batch holds at
-  least one entry, even if that entry alone is larger than `bytes_max`. An empty batch means that
-  the scan is over.
+  find the file gone, or half written if the same table is being built again. If the snapshot has
+  expired by then, the error is `SnapshotTooOld`. Only one that is still served can report a damaged
+  or missing table.
+- **A scan returns batches,** so the caller chooses how much memory they take. A batch holds at
+  least one pair, even if that pair alone is larger than `bytes_max`. An empty batch means that the
+  scan is over. Besides the batch, a scan holds one block for each level.
 - **A failed read and a damaged table are different errors,** as [FAULTS.md](FAULTS.md) promises.
-  `IoError` means that the disk did not answer. `Corrupt` means that it answered with the wrong
-  bytes, or that the file is missing.
-- **`Blocks` is a service with one call:** a table's name and a block number in, bytes out. The
-  engine checks the bytes against the hash in the index. So the service can fail, but it cannot
-  change a result, and it is the only thing the engine may ask for. Compaction would use it too.
-- **Publishing can use the same references** to write tables on another thread, if measurements ask
-  for one.
+  `IoError` means that the disk did not answer; the same call can be tried again, and a scan skips
+  nothing. `Corrupt` means that it answered with the wrong bytes, or that the file is missing.
+
+*Considered instead for the tables:* a counted reference to each table in every snapshot, so that
+readers need no lock to find a block. But a snapshot of a large store would count thousands of them,
+and the store would still have to ask which tables are in use before it deletes a file.
 
 *Considered instead for the memtable:*
 

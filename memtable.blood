@@ -7,18 +7,11 @@ priv struct Version { priv lsn: Lsn, priv kind: EntryKind, priv body: Vec<u8> }
 ///
 /// It keeps every version until the cycle ends, whether or not a snapshot needs them, so its size
 /// depends only on the records.
-pub struct Memtable {
-    priv versions: std.BTreeMap<Vec<u8>, Vec<Version>>,
-    /// Bytes received, counting writes that a later one replaced.
-    pub bytes: u64,
-}
+pub struct Memtable { priv versions: std.BTreeMap<Vec<u8>, Vec<Version>> }
 
-pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), bytes: 0 } }
-
-pub fn Memtable.is_empty(m: Memtable) -> bool { m.versions.is_empty() }
+pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new() } }
 
 pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
-    m.bytes += entry.bytes_len()
     let Entry { key, kind, body } = move entry
     let all = m.versions.remove(key) ?? []
     all.push(Version { lsn, kind, body })
@@ -50,18 +43,41 @@ pub fn Memtable.find<O: Operators>(m: Memtable, ops: O, key: Vec<u8>, lsn: Lsn) 
     collapse(ops, key, versions, lsn)
 }
 
-/// One entry for each key, in key order.
-pub fn Memtable.entries<O: Operators>(m: Memtable, ops: O, lsn: Lsn) -> Vec<Entry> {
-    let out: Vec<Entry> = []
-    m.versions.for_each { key, versions =>
-        if collapse(ops, key, versions, lsn) is .Some(entry) { out.push(entry) }
-    }
-    out
+/// Part of a memtable, in key order.
+pub struct Chunk {
+    pub entries: Vec<Entry>,
+    /// The first key after them. `None` at the end.
+    pub rest: Option<Vec<u8>>,
 }
 
-/// The keys in `from..to`, written or not at a given LSN.
-pub fn Memtable.keys_between(m: Memtable, from: Vec<u8>, to: Vec<u8>) -> Vec<Vec<u8>> {
-    let out: Vec<Vec<u8>> = []
-    m.versions.for_each { key, _ => if from <= key && key < to { out.push(key.clone()) } }
-    out
+/// Stops going through a map, before `key`.
+priv struct ChunkFull { priv key: Vec<u8> }
+
+/// One entry for each key in `from..to` written at or below `lsn`, until it has looked at about
+/// `bytes_max` bytes, and at least at one key. So it takes little time even if there is nothing to
+/// find. Without `to`, it goes on to the end.
+pub fn Memtable.chunk<O: Operators>(
+    m: Memtable,
+    ops: O,
+    lsn: Lsn,
+    from: Vec<u8>,
+    to: Option<Vec<u8>>,
+    bytes_max: u64,
+) -> Chunk {
+    let entries: Vec<Entry> = []
+    let bytes: u64 = 0
+    let until: std.Bound<Vec<u8>> = if to is .Some(key) {
+        .Excluded { value: key.clone() }
+    } else {
+        .Unbounded
+    }
+    let rest: Option<Vec<u8>> = try {
+        m.versions.for_each_range(.Included { value: from.clone() }, until) { key, versions =>
+            if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
+            for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
+            if collapse(ops, key, versions, lsn) is .Some(entry) { entries.push(entry) }
+        }
+        .None
+    } catch { ChunkFull { key } => .Some(key) }
+    Chunk { entries, rest }
 }

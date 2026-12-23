@@ -21,6 +21,28 @@ pub fn TableSet.level(s: TableSet, level: u8) -> [TableInfo] requires level >= 1
     s.levels[level.to_u64() - 1]
 }
 
+/// The runs of the set, newest first: the flush at 0, then each level at its number.
+pub fn TableSet.run(s: TableSet, depth: u64) -> [TableInfo] {
+    if depth == 0 { s.flush } else { s.levels[depth - 1] }
+}
+
+/// The index of the first table that ends at or after `key`.
+pub fn run_seek(run: [TableInfo], key: Vec<u8>) -> u64 {
+    loop (low: u64 = 0, high: u64 = run.len()) {
+        if low == high { break low }
+        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
+        if run[middle].key_last < key { continue(middle + 1, high) }
+        continue(low, middle)
+    }
+}
+
+/// The names of all tables.
+pub fn TableSet.ids(s: TableSet) -> Vec<ContentId> {
+    let out: Vec<ContentId> = []
+    for depth in 0..s.levels.len() + 1 { for t in s.run(depth) { out.push(t.id) } }
+    out
+}
+
 /// Every table, newest first.
 pub fn TableSet.all(s: TableSet) -> Vec<TableInfo> {
     let out = s.flush.clone()

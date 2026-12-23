@@ -26,14 +26,17 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
             c.validate()?
             let log = log_of(r.next(), keys, 1500)
             let s = Store.create(c, local(), Tail {})?
+            defer Store.close(move s)
             let options = LocalOptions { snapshot_cycles_max: r.below(20) }
             let other = Store.create(c, options, Tail {})?
+            defer Store.close(move other)
             let last = s.root_defined()
             for record in log {
                 apply(mut s, record.0, record.1)?
                 if r.below(3) == 0 { other.compact_ahead(r.below(5000))? }
                 if r.below(400) == 0 {
-                    other = Store.open(other.manifest_published(), options, Tail {})?
+                    let next = Store.open(other.manifest_published(), options, Tail {})?
+                    Store.close(move std.mem.replace(mut other, move next))
                 }
                 for replayed in log {
                     if other.applied() < replayed.0 && replayed.0 <= record.0 {
@@ -49,7 +52,7 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
                     assert held <= c.level_bytes_max(level) + c.shed_bytes_max()
                 }
             }
-            assert_same_reads(mut s, reference_of(log))
+            assert_same_reads(s, reference_of(log))?
         }
     }
 }
@@ -121,6 +124,7 @@ test "records may be larger than the target size of a table" (seed: u64) {
         c.level_growth = 8
         for size_min in [1u64, 200, 480] {
             let s = Store.create(c, local(), Tail {})?
+            defer Store.close(move s)
             for i in 0..2000 {
                 let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
                 value[0] = 1

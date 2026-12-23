@@ -25,6 +25,7 @@ priv fn Reference.new(seed: u64, count: u64) -> Reference
     let values: Vec<Option<Vec<u8>>> = []
     provide { xf.MemoryTables } {
         let s = xf.Store.create(xf.tiny(), xf.local(), xf.Tail {})?
+        defer xf.Store.close(move s)
         for record in log {
             xf.apply(mut s, record.0, record.1)?
             roots.insert(s.root_defined().lsn, s.root_defined())
@@ -409,30 +410,92 @@ test "a table that comes back after it was dropped is stored again" {
     }
 }
 
+/// Puts each of `values` in turn at the same key, and publishes a root after each.
+priv fn overwrite(mut s: Store<xf.Tail>, values: Vec<u8>)
+    needs { std.sys.Fs } fails { RecordRefused, Stopped }
+{
+    for value in values {
+        let writes: Vec<xf.Write> = [.Put { key: xf.key_of(1), value: [value] }]
+        let next = xf.Lsn { raw: s.applied().raw + 1 }
+        s.apply(next, xf.Batch { writes, is_checkpoint: true })?
+        s.publish()?
+    }
+}
+
 test "the tables of a snapshot keep their files until it is released" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
-        let last = xf.Lsn { raw: 0 }
-        let kept: Vec<xf.ContentId> = []
-        let snapshot = s.engine.snapshot()
-        for value in 1..=12u8 {
-            last.raw += 1
-            let writes: Vec<xf.Write> = [.Put { key: xf.key_of(1), value: [value] }]
-            s.apply(last, xf.Batch { writes, is_checkpoint: true })?
-            s.publish()?
-            if value == 2 {
-                snapshot = s.engine.snapshot()
-                kept = s.engine.held().items()
-            }
-        }
+        overwrite(mut s, [1, 2])?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let kept = s.engine.held().items()
         assert kept.len() > 0
+        {
+            let shared = snapshot.share()
+            defer Snapshot.release(move shared)
+            let scan = shared.scan(xf.key_of(0), xf.key_of(9))?
+            defer Scan.close(move scan)
+            overwrite(mut s, [3, 4, 5, 6, 7, 8])?
+            for id in kept { assert has_file(id)? }
+            assert shared.get(xf.key_of(1))? == .Some([2])
+            assert scan.next(100)? == [(xf.key_of(1), [2])]
+            assert scan.next(100)?.len() == 0
+        }
+        // The first handle still needs them.
+        overwrite(mut s, [9])?
         for id in kept { assert has_file(id)? }
-        s.engine.release(snapshot)
-        last.raw += 1
-        s.apply(last, xf.Batch { writes: [], is_checkpoint: true })?
-        s.publish()?
+        assert snapshot.get(xf.key_of(1))? == .Some([2])
+    }
+}
+
+test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
+    let r = Reference.new(seed, 200)?
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        let c = Caller.new()
+        let s = wake(c)?
+        defer Store.close(move s)
+        replay(mut s, mut c, r)?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let sound: Vec<(Vec<u8>, Vec<u8>)> = []
+        for nth in 0..200u64 {
+            let scan = snapshot.scan(xf.key_of(0), xf.key_of(xf.KEY_SPACE))?
+            defer Scan.close(move scan)
+            if nth > 0 { Nemesis.inject(.ReadFails, nth) }
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+            loop {
+                let batch = scan.next(60) catch {
+                    std.sys.IoError { .. } => continue
+                    e => fail e
+                }
+                if batch.len() == 0 { break }
+                for row in move batch { rows.push(row) }
+            }
+            if nth == 0 { sound = rows } else { assert rows == sound }
+            if Nemesis.fired().len() < nth { break }
+        }
+        assert sound.len() > 10
+        assert Nemesis.fired().len() > 5
+    }
+}
+
+test "the files of an expired snapshot go, and it says that it is too old" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        let options = xf.LocalOptions { snapshot_cycles_max: 2 }
+        let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options, xf.Tail {})?
+        defer Store.close(move s)
+        overwrite(mut s, [1, 2])?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let kept = s.engine.held().items()
+        overwrite(mut s, [3, 4, 5, 6, 7])?
         for id in kept { assert !has_file(id)? }
+        let is_too_old = try { let _ = snapshot.get(xf.key_of(1))?; false } catch {
+            xf.SnapshotTooOld {} => true
+            e => fail e
+        }
+        assert is_too_old
     }
 }
 

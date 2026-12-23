@@ -16,6 +16,7 @@ priv fn rooted(count: u64) -> Vec<RootFiles>
     let out: Vec<RootFiles> = []
     provide { xf.MemoryTables } {
         let s = xf.Store.create(xf.tiny(), xf.local(), xf.Tail {})?
+        defer xf.Store.close(move s)
         let before: Set<xf.ContentId> = Set.new()
         for record in xf.log_of(1, .Uniform, 400) {
             s.apply(record.0, record.1)?

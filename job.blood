@@ -17,7 +17,7 @@ priv fn Cutter.push(
     mut cutter: Cutter,
     move entry: Entry,
     c: Config,
-    held: Map<ContentId, Table>,
+    state: ReadHandle,
 )
     needs { TableFiles } fails { std.sys.IoError }
 {
@@ -27,11 +27,11 @@ priv fn Cutter.push(
     cutter.pending_bytes += entry.bytes_len()
     cutter.pending.push(entry)
     // Repeats only after an entry larger than `target`. Each cut takes at least `target` bytes.
-    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c, held)? }
+    while cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target, c, state)? }
 }
 
 /// Builds a table from the first entries that together reach `target` bytes.
-priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config, held: Map<ContentId, Table>)
+priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
     let head: Vec<Entry> = []
@@ -47,31 +47,33 @@ priv fn Cutter.cut(mut cutter: Cutter, target: u64, c: Config, held: Map<Content
     }
     cutter.pending = tail
     cutter.pending_bytes -= head_bytes
-    cutter.tables.push(write_table(head, c, held)?)
+    cutter.tables.push(write_table(head, c, state)?)
 }
 
 /// Builds a table and writes its file, unless the store holds the same table already.
-priv fn write_table(entries: [Entry], c: Config, held: Map<ContentId, Table>) -> Table
+priv fn write_table(entries: [Entry], c: Config, state: ReadHandle) -> Table
     needs { TableFiles } fails { std.sys.IoError }
 {
     let BuiltTable { table, bytes } = Table.build(entries, c.block_bytes_target)
-    if !held.contains(table.info.id) { TableFiles.write(table.info.id, bytes)? }
+    let id = table.info.id
+    let is_held = state.with { mut s => s.holds(id) }
+    if !is_held { TableFiles.write(id, bytes)? }
     table
 }
 
 /// Builds the tables for what is left, as two halves if it is too much for one.
-priv fn Cutter.finish(mut cutter: Cutter, c: Config, held: Map<ContentId, Table>)
+priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
     let target = c.table_bytes_target
     if cutter.pending_bytes > target + target / 2 {
         // Rounds up, so the first half is not smaller.
-        cutter.cut((cutter.pending_bytes + 1) / 2, c, held)?
+        cutter.cut((cutter.pending_bytes + 1) / 2, c, state)?
     }
     if cutter.pending.len() > 0 {
         cutter.pending_bytes = 0
         let rest = std.mem.take(mut cutter.pending)
-        cutter.tables.push(write_table(rest, c, held)?)
+        cutter.tables.push(write_table(rest, c, state)?)
     }
 }
 
@@ -115,7 +117,7 @@ pub fn Job.advance<O: Operators>(
     mut j: Job,
     c: Config,
     ops: O,
-    tables: Map<ContentId, Table>,
+    state: ReadHandle,
     work_wanted: u64,
 )
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
@@ -123,17 +125,18 @@ pub fn Job.advance<O: Operators>(
     // Bounded: each pass reads an entry, starts a part or finishes one.
     while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
         if !j.is_started {
-            j.source = RunReader.new(j.parts[j.part].sources)
             if j.parts[j.part].after is .Some(key) {
-                j.source.seek(tables, key)?
-                if j.source.peek(tables)? is .Some(entry) && entry.key == key { j.source.skip() }
+                j.source = RunReader.starting_at(j.parts[j.part].sources, key)
+                if j.source.peek(state)? is .Some(entry) && entry.key == key { j.source.skip() }
+            } else {
+                j.source = RunReader.new(j.parts[j.part].sources)
             }
             j.target = RunReader.new(j.parts[j.part].targets)
             j.is_started = true
         }
-        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, tables)?
+        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, state)?
         if is_finished {
-            j.cutter.finish(c, tables)?
+            j.cutter.finish(c, state)?
             j.outputs.push(std.mem.take(mut j.cutter.tables))
             j.part += 1
             j.is_started = false
@@ -147,15 +150,15 @@ priv fn Job.merge_next<O: Operators>(
     mut j: Job,
     c: Config,
     ops: O,
-    tables: Map<ContentId, Table>,
+    state: ReadHandle,
 ) -> bool
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    let newer = j.source.peek(tables)?
+    let newer = j.source.peek(state)?
     if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && until < entry.key {
         newer = .None
     }
-    let older = j.target.peek(tables)?
+    let older = j.target.peek(state)?
     let order: std.Ordering = match (newer, older) {
         (.None, .None) => { return false }
         (.Some(_), .None) => .Less
@@ -183,17 +186,18 @@ priv fn Job.merge_next<O: Operators>(
         return false
     }
     if !j.parts[j.part].is_bottom {
-        j.cutter.push(entry, c, tables)?
+        j.cutter.push(entry, c, state)?
     } else if entry_resolve(ops, move entry) is .Some(resolved) {
-        j.cutter.push(resolved, c, tables)?
+        j.cutter.push(resolved, c, state)?
     }
     true
 }
 
-/// Makes a finished job's outputs visible, and adds its new tables to `tables`.
-pub fn Job.install(move j: Job, mut set: TableSet, mut tables: Map<ContentId, Table>) {
+/// Puts a finished job's outputs in the place of its inputs in `set`. Returns the new tables.
+pub fn Job.install(move j: Job, mut set: TableSet) -> Vec<Table> {
     assert j.is_done()
     let Job { half, parts, outputs, .. } = move j
+    let new: Vec<Table> = []
     let at: u64 = 0
     for output in move outputs {
         let part = parts[at]
@@ -201,7 +205,7 @@ pub fn Job.install(move j: Job, mut set: TableSet, mut tables: Map<ContentId, Ta
         let added: Vec<TableInfo> = if part.is_move { part.sources.clone() } else { [] }
         for table in move output {
             added.push(table.info.clone())
-            tables.insert(table.info.id, table)
+            new.push(table)
         }
         if part.source_level > 0 {
             remove_tables(mut set.levels[part.source_level.to_u64() - 1], part.sources)
@@ -212,6 +216,7 @@ pub fn Job.install(move j: Job, mut set: TableSet, mut tables: Map<ContentId, Ta
     }
     for level in mut set.levels { level.sort_by { a, b => a.key_first.cmp(b.key_first) } }
     if half is .First { set.flush = [] }
+    new
 }
 
 priv fn remove_tables(mut level: Vec<TableInfo>, gone: Vec<TableInfo>) {
@@ -230,12 +235,20 @@ pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
     out
 }
 
-/// Cuts sorted, distinct entries into tables and writes them, the way compaction does.
-pub fn write_tables(move entries: Vec<Entry>, c: Config, held: Map<ContentId, Table>) -> Vec<Table>
+/// Writes a cycle's memtable as tables, cut the way compaction does.
+pub fn write_flush<O: Operators>(c: Config, ops: O, state: ReadHandle) -> Vec<Table>
     needs { TableFiles } fails { std.sys.IoError }
 {
     let cutter = Cutter.new()
-    for entry in move entries { cutter.push(entry, c, held)? }
-    cutter.finish(c, held)?
+    let rest: Option<Vec<u8>> = .Some([])
+    while rest is .Some(from) {
+        // In chunks, so that readers get the lock in between.
+        let chunk = state.with { mut s =>
+            s.chunk(s.now(), ops, from, .None, c.table_bytes_target)
+        }
+        for entry in move chunk.entries { cutter.push(entry, c, state)? }
+        rest = chunk.rest.clone()
+    }
+    cutter.finish(c, state)?
     cutter.tables
 }
