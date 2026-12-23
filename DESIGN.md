@@ -1,7 +1,7 @@
 # Transfusion (`xf`): design note
 
-Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). No
-engine code exists yet. Two protocol models do; see [Assurance](#assurance).
+Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
+in-memory engine (M1) is built. Files, shared storage and the Rust binding are not.
 
 ## Summary
 
@@ -14,8 +14,11 @@ as a replicated log, and turns log records into immutable tables on disk.
   records since the last durable root.
 - **Checkpoints are cheap.** A root is a small manifest that names immutable tables by the hash of
   their content. Checkpoints, exports and new replicas all use that one mechanism.
-- **Replicas can share old data.** The aim is for a new machine to fetch a manifest, download the
-  small upper levels, replay the end of the log, and read the rest from shared storage on demand.
+- **Old data overflows to object storage.** The aim is for the deepest levels to live there once,
+  for all replicas. A new machine fetches a manifest, downloads the small upper levels, replays the
+  end of the log, and reads the rest on demand.
+- **No write stalls.** Compaction runs in small slices on a schedule set by the log. Each cycle has
+  a fixed budget, so work cannot pile up and then block writes.
 - **Merge operators and compaction filters are supported,** because Restate depends on both.
 
 The first use to aim for is Restate's partition store, which runs RocksDB under its own log today.
@@ -56,7 +59,9 @@ apart from keys, compression, custom key order, and any write that is not in the
    records after `lsn_durable` gives the state an uninterrupted store would have.
 4. **Snapshots.** A snapshot's contents never change, and holding one never changes a root.
 5. **Corruption is reported.** A read never returns data whose checksum does not match.
-6. **Progress.** If the caller supplies a checkpoint record, every record up to it becomes durable
+6. **Bounded work.** No cycle reads more than `Config.cycle_work_max` bytes for compaction, and no
+   record causes more than its share of that, unless it is a checkpoint record.
+7. **Progress.** If the caller supplies a checkpoint record, every record up to it becomes durable
    without further writes, provided storage keeps working.
 
 ## What the caller must provide
@@ -124,12 +129,14 @@ both a source and a target in the same half, so the jobs in a half are independe
 
 `plan` is a pure function of the manifest, the half and the keys in the flush table:
 
-- **Flush table:** merge it only with the level 1 tables that receive at least one of its entries.
-  The others stay as they are, even inside its key range, so a cycle with few writes rewrites few
-  tables.
+- **Flush table:** each level 1 table owns the keys after the previous table's last key, up to its
+  own last key. The final table also owns everything after it. The flush is merged only into tables
+  that own at least one of its entries, so a cycle with few writes rewrites few tables.
 - **Other levels:** while a level is over its limit, choose a table to move down. Take the one with
   the fewest overlapping bytes below it per byte of its own. Break ties by lowest key.
 - **Limits** apply to a level's bytes and to its table count, so many small tables cannot build up.
+  The deepest level has no limit.
+- **Budget:** one job stops choosing tables before it would exceed `Config.level_work_max`.
 - **Move without rewriting** when a table overlaps nothing below. A table moving to the bottom must
   also hold no deletes and no operands, because those are resolved there.
 
@@ -166,7 +173,13 @@ waits for it.
 
 After each record, the store does enough work to keep the fraction of the half's job completed at or
 above the fraction of the half that has passed. A checkpoint record that arrives early makes the
-store finish both halves at once. That is the longest pause, and one cycle's work bounds it.
+store finish both halves at once. That is the longest pause, and one cycle's work bounds it. The
+caller may also ask for work early with `compact_ahead`, for example while idle.
+
+**Why this rules out stalls.** RocksDB stalls when compaction falls behind and a limit is reached.
+Here a level must shed in each cycle what it received in the last one, and the budget is large
+enough for that whatever the keys are. Tests check both halves of the claim: no cycle exceeds its
+budget, and no level ends a cycle over its limit by more than one cycle's worth of data.
 
 ### Reads
 
@@ -205,7 +218,7 @@ crash; `root_lifecycle_tests.blood` finds that in 12 steps.
 This rule covers one store's own directory. Deleting from storage shared by several machines needs a
 protocol of its own. Until it is designed and checked, nothing is deleted from shared storage.
 
-### Export and sharing
+### Object storage and sharing
 
 To export a root, upload the tables the target does not have, then its manifest. The target is any
 store of named blobs: a directory first, object storage later.
@@ -213,6 +226,22 @@ store of named blobs: a directory first, object storage later.
 To open an exported root, fetch the manifest and the upper levels. Other tables are fetched when
 first read, verified against their name, and kept in a local cache. The cache never affects what
 compaction produces, only how long it takes.
+
+**Overflow.** The same mechanism lets a running store keep its deepest levels in object storage and
+only a cache of them locally. Two problems need an early answer, because they could change the
+compaction design:
+
+- **Merging into remote tables.** A job may need tables that are not in the cache. They must be
+  fetched before the record at which the job's output becomes visible, or that record waits. `plan`
+  names every input at the start of a half, so they can be requested then.
+- **Repeated work.** Every replica would download and merge the same tables. Because results are
+  identical, one replica can upload an output and the others can adopt it by name.
+
+*Measured* at 1/64 of the preset's sizes, with even keys and the deepest level counted as remote:
+each byte received costs about 1.1 bytes downloaded and 1.1 uploaded, for each replica. The remote
+level was only about twice the size of the one above. At the full growth factor of 8, expect several
+times more. Without adopting each other's results, replicas would multiply that traffic, so sharing
+results is part of making overflow affordable, not a later optimization.
 
 ### Configuration and versions
 
@@ -229,39 +258,38 @@ Settings that do not change stored bytes, such as cache size, are local.
 
 ## Interface
 
-A sketch to show the shape. Names and types settle in M1.
+As built in M1. `Store<O>` is generic over the caller's operators.
 
 ```blood
-pub fn Store.create(config: Config, operators: OperatorSet) -> Store
-pub fn Store.open(operators: OperatorSet) -> (Store, Lsn) fails { OpenError }
-pub fn Store.open_exported(
-    root: RootHash,
-    operators: OperatorSet,
-) -> (Store, Lsn) fails { OpenError }
+pub fn Store.create<O>(config: Config, move operators: O) -> Store<O> fails { ConfigError }
+pub fn Store.open<O>(image: RootImage, move operators: O) -> Store<O> fails { OpenError }
 
-pub fn Store.apply(mut store: Store, lsn: Lsn, batch: Batch) fails { ApplyError }
-pub fn Store.root_published(store: Store) -> (RootHash, Lsn)
+pub fn Store.apply<O>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError }
+pub fn Store.compact_ahead<O>(mut s: Store<O>, bytes: u64)
+pub fn Store.root_defined<O>(s: Store<O>) -> Root
+pub fn Store.root_published<O>(s: Store<O>) -> Root
 
-pub fn Store.snapshot(store: Store) -> Snapshot
-pub fn Snapshot.get(snapshot: Snapshot, key: [u8]) -> Option<Bytes> fails { ReadError }
-pub fn Snapshot.scan(snapshot: Snapshot, from: [u8], to: [u8]) -> Scan
+pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot
+pub fn Store.get_at<O>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Store.scan_at<O>(s: Store<O>, snapshot: Snapshot, from: Vec<u8>, to: Vec<u8>) -> ...
+pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
 ```
 
-- **`Batch` holds `put`, `delete`, `merge`, `checkpoint` and `configure`.** It checks sizes when it
-  is built, before the record reaches the log. `apply` checks them again, because the log is outside
-  input.
-- **`OperatorSet` holds operators by identifier and version.** Replay can cross a version change, so
-  it needs the old version up to that point and the new one after.
-- **There is no `checkpoint()` or `flush()` call.** A local call could end a cycle on one replica
-  only.
-- **`apply` fails in three ways, and callers must not confuse them.**
-  - `Rejected`: the record itself is invalid. Every replica rejects it the same way, and the store
-    is unchanged. The caller must then apply an empty batch at the same LSN. Skipping it silently
-    would give replicas different record counts, and so different roots.
-  - `Stopped`: this machine failed, for example because its disk is full or a sync failed. The
-    record is still valid. The caller must reopen the store and replay, and never skip the record.
+- **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
+- **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
+- **`compact_ahead` is safe to call at any time.** It changes when work happens, never the result.
+- **`apply` can fail in different ways, and callers must not confuse them.**
+  - `RecordTooLarge`: the record itself is invalid. Every replica rejects it the same way, and the
+    store is unchanged. The caller must then apply an empty batch at the same LSN. Skipping it
+    silently would give replicas different record counts, and so different roots.
   - `OutOfOrder`: the LSN is at or below the applied one. The store is unchanged, and the caller has
     lost its place. Replay starts exactly after `lsn_durable`.
+  - `Stopped` (M2): this machine failed, for example because its disk is full or a sync failed. The
+    record is still valid. The caller must reopen the store and replay, and never skip the record.
+
+**Not built yet:** changing the configuration or the operator version through a log record, and the
+set of operator versions that replay across a change needs. Until then a store keeps the
+configuration and operators it was created with.
 
 ### Merge operators and filters
 
@@ -283,12 +311,12 @@ The store decides when to call these, so each has a law to obey:
 - **Always return, within the size limit.** Operators have no `fails`. All replicas run the same
   operator on the same bytes, so one that traps stops all of them, and replay stops them again.
 
-A property test for these laws ships with the interface, so that every operator can be checked
-before use.
+`operators_obey` checks these laws for given inputs. Test every operator with it, on generated
+inputs, before use.
 
 ## Sizing
 
-All figures here are estimates. M3 replaces them with measurements.
+Figures are estimates unless marked as measured.
 
 Preset `Config.small_partition()`:
 
@@ -302,12 +330,23 @@ Preset `Config.small_partition()`:
 | growth factor | 8 | As in TigerBeetle. |
 | levels | 5 | About 585 GiB in total: 128 MiB, 1, 8, 64 and 512 GiB. |
 
-- **Disk writes.** With full memtables and keys spread evenly, up to about 42 bytes written per byte
-  received: 1 for the flush, 5 for level 1 and 9 for each of four deeper levels. Tables that overlap
-  little cost much less. Small cycles can cost more per byte: 65,536 records of 100 bytes make a 6
-  MiB flush, which can still touch all 128 MiB of level 1, about 20 times its size. At 50 MB/s of
-  incoming writes, 42 bytes per byte is about 2.1 GB/s, which is too much for many disks. This is
-  the figure most likely to change the design.
+- **Disk writes.** The target is to match RocksDB with Restate's settings, which work well enough in
+  practice.
+  - *Estimate:* with keys spread evenly over a full tree, up to about 42 bytes written per byte
+    received: 1 for the flush, 5 for level 1 and 9 for each of four deeper levels.
+  - *Measured* at 1/64 of this preset's sizes, against RocksDB with matching level sizes and no
+    compression. The workload is 600,000 puts of 16-byte keys and 100-byte values. Skewed means that
+    90% of writes go to 5% of keys.
+
+    | bytes written per byte received | even keys | skewed keys |
+    |---|---|---|
+    | RocksDB | 6.9 | 4.3 |
+    | `xf` | 9.9 | 5.5 |
+    | `xf`, memtable twice as large | 7.4 | 3.5 |
+
+  - RocksDB merges two flushes into level 1 at once, so it rewrites level 1 half as often. A larger
+    memtable has the same effect. The preset keeps its values until M2 measures real files.
+  - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
 - **Memory.** At most two memtables (64 MiB): the active one, and the frozen one until its root is
@@ -325,15 +364,16 @@ Preset `Config.small_partition()`:
 | The caller never trims a record it still needs | exhaustive check of a model | same, plus conformance with the store | logs of up to 6 records |
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
-| Same records, same root hash | none | by construction: `plan` and `merge` have no `needs` and their package sets `caps: []`, so the compiler rejects I/O, clocks and randomness; plus property tests | none |
-| Reads match the records applied | none | property tests against a sorted map | none |
-| Merging in any grouping gives the same reads | none | Lean proof, plus conformance | none |
-| Snapshots never change, and never change a root | none | property tests | none |
-| Compaction work per record is bounded | none | proof or exhaustive check of `plan`, plus measurement | none |
-| Corruption is always reported | none | fault injection on every byte of a small store | none |
-| Old formats stay readable | none | golden files for every format version | none |
+| Same records, same root hash | by construction for `plan` and `merge` (no `needs`, and `caps: []`, so the compiler rejects I/O, clocks and randomness); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
+| Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
+| Merging in any grouping gives the same reads | random tests with an order-sensitive operator | Lean proof, plus conformance | as above |
+| Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |
+| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof or exhaustive check that the budget always suffices | six key orders, with none, some or many checkpoints; random configurations |
+| Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
+| Old formats stay readable | one pinned root hash | golden files for every format version | current format only |
 
-Each model has planted bugs that it must catch. They show that the properties can fail.
+Each model has planted bugs that it must catch. They show that the properties can fail. The engine's
+tests were checked the same way: 16 deliberate bugs were put into it one at a time. Tests caught 14. The other two wasted space without giving wrong answers, and assertions now catch both.
 
 ### Trusted computing base
 
@@ -354,41 +394,35 @@ Each model has planted bugs that it must catch. They show that the properties ca
 | End cycles by bytes, records or a checkpoint record | A fixed number of records, as in TigerBeetle | Our records vary in size, so a fixed count does not bound memory. | Never, while sizes vary. |
 | Snapshots pin tables | Keep old versions in tables, as RocksDB does | A local reader would change what compaction writes. | Never: it breaks determinism. |
 | Name tables by content | Number them | Hashes give verification, sharing and comparison at once. | Hashing shows up in profiles. |
-| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Known risk for M5: Restate's operator for virtual-queue metadata has no partial merge. |
+| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Known risk for M4: Restate's operator for virtual-queue metadata has no partial merge. |
 | Filter only at the bottom | Filter at every level, as RocksDB does | Dropping a value higher up could expose an older one. | Garbage takes too much space. |
 | Whole-store manifest | Log of manifest changes | One small file to verify, copy and compare. | Stores grow past about 100 GiB. |
 
 ## Milestones
 
-For review. Each one answers a question. If the answer is no, we stop and rethink.
+Each one answers a question. If the answer is no, we stop and rethink.
 
-| | build | done when |
-|---|---|---|
-| **M0** | This note and the two protocol models | The design is reviewed. |
-| **M1** | In-memory engine: memtable, tables as bytes, `plan`, `merge`, snapshots, a counter operator and a drop-zero filter | The M1 tests below pass on random workloads. |
-| **M2** | Compaction in slices | Root hashes match M1 for any slicing, and work per record stays within a stated bound. |
-| **M3** | Files, publishing, recovery | It survives simulated power loss at every step, and meets a speed target set before measuring. |
-| **M4** | Export to a directory, open on demand. This is v1. | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. |
-| **M5** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. |
+| | build | done when | status |
+|---|---|---|---|
+| **M0** | This note and the two protocol models | The design is reviewed. | written, review pending |
+| **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
+| **M2** | Files, publishing, recovery | It survives simulated power loss at every step. Bytes written match RocksDB's on a realistic workload. | next |
+| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results. | |
+| **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. | |
 
-**M1 tests**
+A speed target comes later.
 
-1. Reads match a sorted map.
-2. The same records give the same root hash, however commits are grouped.
-3. Reopening from any root and replaying gives the same later roots.
-4. Holding snapshots changes no root, and each snapshot still reads its own data.
-5. Merges and filters give the same reads as applying every record to the sorted map.
-
-**After v1:** object storage, sharing compaction results between machines, deleting shared tables,
-bloom filters and compression.
+**After M4:** deleting shared tables, bloom filters and compression. A compression library's version
+must be pinned, because its output is stored bytes.
 
 ## Open questions
 
 1. **Size limits.** How large may a key and a value be? A single record must fit well inside a
    memtable. Restate's real sizes should decide this.
-2. **Speed target for M3.** Which workload, on which machine, and how close to RocksDB?
-3. **Is the write cost acceptable?** If not, the options are a larger memtable, fewer levels or a
-   smaller growth factor.
+2. **Memtable size or a second flush?** Matching RocksDB's write cost needs either a larger memtable
+   or merging two flushes at once. The first costs memory, the second costs reads.
+3. **Can level sizes follow the data?** RocksDB sizes levels from the deepest one up, which avoids
+   half-empty levels. It would stay deterministic here, because it depends only on what is stored.
 4. **Range deletes.** Restate uses a few. Can the caller scan and delete instead?
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
