@@ -1,0 +1,490 @@
+//! Milestone 2.5, item 1: whether a multithreaded Rust program can run `xf`.
+
+use std::collections::BTreeMap;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
+
+use xf_host::{
+    Config, Error, LocalOptions, LogRange, Operators, Progress, Snapshot, Stop, Store, Write,
+};
+
+const KEYS: u64 = 400;
+const READERS: u64 = 6;
+const NO_LOG: LogRange = LogRange {
+    trimmed: 0,
+    highest: 0,
+};
+const OPTIONS: LocalOptions = LocalOptions {
+    snapshot_cycles_max: 1000,
+    cache_bytes_max: 65_536,
+};
+
+/// Small, so that a few thousand records go through many compactions.
+const CONFIG: Config = Config {
+    memtable_bytes_max: 16_384,
+    cycle_records_max: 256,
+    record_bytes_max: 4096,
+    table_bytes_target: 4096,
+    block_bytes_target: 512,
+    level_1_bytes_max: 32_768,
+    level_growth: 4,
+    levels: 4,
+};
+
+/// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values.
+///
+/// Once armed, it panics on the operand `PANIC`, and breaks its laws on `OVERGROW`.
+#[derive(Clone, Default)]
+struct Tail {
+    calls: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+}
+
+const TAIL_BYTES: usize = 24;
+const PANIC: &[u8] = b"panic!";
+const OVERGROW: &[u8] = b"grow!!";
+
+fn tail_of(older: &[u8], newer: &[u8]) -> Vec<u8> {
+    let joined = [older, newer].concat();
+    joined[joined.len().saturating_sub(TAIL_BYTES)..].to_vec()
+}
+
+impl Tail {
+    fn merge(&self, older: &[u8], newer: &[u8]) -> Vec<u8> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.armed.load(Ordering::SeqCst) {
+            assert!(newer != PANIC, "the operator met its fate");
+            if newer == OVERGROW {
+                return vec![0; older.len() + newer.len() + 1];
+            }
+        }
+        tail_of(older, newer)
+    }
+}
+
+impl Operators for Tail {
+    fn id(&self) -> u64 {
+        1
+    }
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
+        self.merge(value.unwrap_or_default(), operand)
+    }
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
+        self.merge(older, newer)
+    }
+    fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
+        !value.is_empty()
+    }
+}
+
+/// A directory that is deleted at the end.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let dir = std::env::temp_dir().join(format!("xf-host-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+    fn store(&self) -> PathBuf {
+        self.0.join("store")
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// SplitMix64.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+    fn bytes(&mut self, len: u64) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+}
+
+fn key_of(n: u64) -> Vec<u8> {
+    format!("key-{n:05}").into_bytes()
+}
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
+
+enum Change {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+    Merge(Vec<u8>, Vec<u8>),
+}
+
+/// The changes of the record at `lsn`. The same on every run.
+fn record(lsn: u64) -> Vec<Change> {
+    let mut r = Random(lsn.wrapping_mul(7919));
+    let count = 1 + r.below(8);
+    (0..count)
+        .map(|_| {
+            let key = key_of(r.below(KEYS));
+            match r.below(10) {
+                0..4 => {
+                    let len = r.below(200);
+                    Change::Put(key, r.bytes(len))
+                }
+                4 => Change::Delete(key),
+                _ => {
+                    let len = 1 + r.below(16);
+                    Change::Merge(key, r.bytes(len))
+                }
+            }
+        })
+        .collect()
+}
+
+fn update(model: &mut Model, changes: &[Change]) {
+    for change in changes {
+        let (key, value) = match change {
+            Change::Put(key, value) => (key, value.clone()),
+            Change::Delete(key) => (key, Vec::new()),
+            Change::Merge(key, operand) => (
+                key,
+                tail_of(model.get(key).map_or(&[], Vec::as_slice), operand),
+            ),
+        };
+        // `Tail` rejects empty values.
+        if value.is_empty() {
+            model.remove(key);
+        } else {
+            model.insert(key.clone(), value);
+        }
+    }
+}
+
+fn write(store: &mut Store, lsn: u64, changes: &[Change]) -> Result<(), Error> {
+    let writes: Vec<Write> = changes
+        .iter()
+        .map(|change| match change {
+            Change::Put(key, value) => Write::Put { key, value },
+            Change::Delete(key) => Write::Delete { key },
+            Change::Merge(key, operand) => Write::Merge { key, operand },
+        })
+        .collect();
+    store.apply(lsn, &writes, false)
+}
+
+fn scanned(snapshot: &mut Snapshot, bytes_max: u64) -> Result<Model, Error> {
+    let mut scan = snapshot.scan(b"", b"\xff")?;
+    let mut all = Model::new();
+    loop {
+        let pairs = scan.next_batch(bytes_max)?;
+        if pairs.is_empty() {
+            return Ok(all);
+        }
+        for (key, value) in pairs {
+            assert!(all.last_key_value().is_none_or(|(last, _)| *last < key));
+            all.insert(key, value);
+        }
+    }
+}
+
+/// Reads a snapshot in every way, and returns how many reads that took.
+fn check(snapshot: &mut Snapshot, model: &Model, random: &mut Random) -> u64 {
+    for _ in 0..50 {
+        let key = key_of(random.below(KEYS + 10));
+        assert_eq!(snapshot.get(&key).unwrap().as_ref(), model.get(&key));
+    }
+    let bytes_max = 1 + random.below(20_000);
+    assert_eq!(scanned(snapshot, bytes_max).unwrap(), *model);
+    51
+}
+
+/// Applies `lsns` while other threads check a snapshot of every tenth record.
+fn run(store: &mut Store, model: &mut Model, lsns: std::ops::RangeInclusive<u64>) -> u64 {
+    let reads = AtomicU64::new(0);
+    thread::scope(|scope| {
+        let mut to_readers = Vec::new();
+        for reader in 0..READERS {
+            let (sender, receiver) = mpsc::sync_channel::<(Snapshot, Model)>(4);
+            to_readers.push(sender);
+            let reads = &reads;
+            scope.spawn(move || {
+                let mut random = Random(reader);
+                for (mut snapshot, model) in receiver {
+                    reads.fetch_add(check(&mut snapshot, &model, &mut random), Ordering::Relaxed);
+                }
+            });
+        }
+        for lsn in lsns {
+            let changes = record(lsn);
+            write(store, lsn, &changes).unwrap();
+            update(model, &changes);
+            if lsn % 10 == 0 {
+                let snapshot = store.snapshot().unwrap();
+                assert_eq!(snapshot.lsn(), lsn);
+                let reader = (lsn / 10 % READERS) as usize;
+                to_readers[reader].send((snapshot, model.clone())).unwrap();
+            }
+            if lsn % 97 == 0 {
+                store.publish().unwrap();
+            }
+        }
+    });
+    reads.into_inner()
+}
+
+#[test]
+fn readers_agree_with_a_model_while_records_are_applied() {
+    const LSN_MAX: u64 = 12_000;
+    let dir = Dir::new("model");
+    let operators = Tail::default();
+    let mut model = Model::new();
+    let mut store =
+        Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, operators.clone()).unwrap();
+    let reads = run(&mut store, &mut model, 1..=LSN_MAX);
+    let before = store.progress().unwrap();
+    assert_eq!(before.applied, LSN_MAX);
+    assert!(before.durable > 0);
+    drop(store);
+
+    // The caller replays what was not durable. The store may move to another thread for it.
+    let path = dir.store();
+    let again = operators.clone();
+    let expected = model.clone();
+    let after = thread::spawn(move || {
+        let log = LogRange {
+            trimmed: before.durable,
+            highest: LSN_MAX,
+        };
+        let mut store = Store::open(&path, log, OPTIONS, again).unwrap();
+        assert_eq!(store.progress().unwrap().applied, before.durable);
+        for lsn in before.durable + 1..=LSN_MAX {
+            write(&mut store, lsn, &record(lsn)).unwrap();
+        }
+        let mut snapshot = store.snapshot().unwrap();
+        check(&mut snapshot, &expected, &mut Random(99));
+        store.progress().unwrap()
+    })
+    .join()
+    .unwrap();
+    assert_eq!((after.root_lsn, after.root), (before.root_lsn, before.root));
+
+    // Another replica, with nobody reading, gets the same root.
+    let dir = Dir::new("replica");
+    let mut replica =
+        Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+    for lsn in 1..=LSN_MAX {
+        write(&mut replica, lsn, &record(lsn)).unwrap();
+    }
+    let Progress { root_lsn, root, .. } = replica.progress().unwrap();
+    assert_eq!((root_lsn, root), (before.root_lsn, before.root));
+
+    let calls = operators.calls.load(Ordering::Relaxed);
+    assert!(calls > 10_000);
+    println!(
+        "{reads} reads, {calls} operator calls, {} entries at the end",
+        model.len()
+    );
+}
+
+/// A store with `operand` merged into one key, on top of enough records to have tables.
+fn store_with(dir: &Dir, operators: &Tail, operand: &[u8]) -> (Store, u64) {
+    let mut store =
+        Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, operators.clone()).unwrap();
+    for lsn in 1..=1000 {
+        write(&mut store, lsn, &record(lsn)).unwrap();
+    }
+    write(
+        &mut store,
+        1001,
+        &[Change::Merge(key_of(0), operand.to_vec())],
+    )
+    .unwrap();
+    operators.armed.store(true, Ordering::SeqCst);
+    (store, 1001)
+}
+
+/// Whether `error` is what `operand` should lead to.
+fn assert_stopped(error: Error, operand: &[u8]) {
+    let Error::Stopped(stop) = error else {
+        panic!("{error:?}")
+    };
+    match stop {
+        Stop::OperatorPanicked(message) => {
+            assert_eq!(operand, PANIC);
+            assert_eq!(message, "the operator met its fate");
+        }
+        Stop::Trapped(message) => {
+            assert_eq!(operand, OVERGROW);
+            println!("trap: {message}");
+            assert!(!message.is_empty());
+        }
+    }
+}
+
+/// Fails the test, instead of hanging it, if `f` waits forever.
+fn in_time<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+    let (sender, receiver) = mpsc::channel();
+    let thread = thread::spawn(move || sender.send(f()));
+    let result = receiver
+        .recv_timeout(Duration::from_secs(30))
+        .expect("it hangs or panicked");
+    thread.join().unwrap().unwrap();
+    result
+}
+
+/// `apply` meets the operator while it compacts.
+#[test]
+fn a_failure_while_writing_stops_the_store() {
+    for operand in [PANIC, OVERGROW] {
+        let dir = Dir::new(&format!("writer-{}", operand[0]));
+        let path = dir.store();
+        in_time(move || {
+            let (mut store, last) = store_with(&dir, &Tail::default(), operand);
+            let mut old = store.snapshot().unwrap();
+            let failed = (last + 1..last + 2000)
+                .find_map(|lsn| {
+                    let mut changes = record(lsn);
+                    // No other record writes this key, so nothing drops its operands.
+                    changes.push(Change::Merge(key_of(KEYS + 1), operand.to_vec()));
+                    write(&mut store, lsn, &changes).err()
+                })
+                .expect("two operands meet within a few cycles");
+            assert_stopped(failed, operand);
+            assert_stopped(store.publish().unwrap_err(), operand);
+            assert_stopped(old.get(b"key").unwrap_err(), operand);
+            assert_stopped(store.snapshot().err().unwrap(), operand);
+            drop((store, old));
+
+            // The lock went with the call that failed.
+            let log = LogRange {
+                trimmed: 0,
+                highest: 10_000,
+            };
+            const XF_LOCKED: i32 = -6;
+            let refused = Store::open(&path, log, OPTIONS, Tail::default())
+                .err()
+                .unwrap();
+            assert_eq!(refused, Error::Refused(XF_LOCKED));
+        });
+    }
+}
+
+/// A reader meets the operator while others read and write. Nobody hangs, and all are told.
+#[test]
+fn a_failure_while_reading_stops_every_thread() {
+    for operand in [PANIC, OVERGROW] {
+        for _ in 0..20 {
+            in_time(move || {
+                let dir = Dir::new(&format!("reader-{}", operand[0]));
+                let (mut store, last) = store_with(&dir, &Tail::default(), operand);
+                let snapshots: Vec<_> = (0..4).map(|_| store.snapshot().unwrap()).collect();
+                thread::scope(|scope| {
+                    for mut snapshot in snapshots {
+                        scope.spawn(move || {
+                            let error = (0..KEYS)
+                                .rev()
+                                .cycle()
+                                .find_map(|n| snapshot.get(&key_of(n)).err())
+                                .unwrap();
+                            assert!(matches!(error, Error::Stopped(_)), "{error:?}");
+                        });
+                    }
+                    scope.spawn(move || {
+                        // Records that leave the operand alone.
+                        let error = (last + 1..)
+                            .find_map(|lsn| store.apply(lsn, &[], false).err())
+                            .unwrap();
+                        assert!(matches!(error, Error::Stopped(_)), "{error:?}");
+                    });
+                });
+            });
+        }
+    }
+}
+
+/// A failure is the matter of one store. This thread, and other stores, go on.
+#[test]
+fn other_stores_go_on() {
+    in_time(|| {
+        let (broken_dir, sound_dir) = (Dir::new("broken"), Dir::new("sound"));
+        let mut sound =
+            Store::create(&sound_dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+        let mut model = Model::new();
+        run(&mut sound, &mut model, 1..=1000);
+        let (mut broken, _) = store_with(&broken_dir, &Tail::default(), PANIC);
+        let mut snapshot = broken.snapshot().unwrap();
+        assert_stopped(snapshot.get(&key_of(0)).unwrap_err(), PANIC);
+        run(&mut sound, &mut model, 1001..=3000);
+        check(&mut sound.snapshot().unwrap(), &model, &mut Random(5));
+    });
+}
+
+/// The signals that this process handles, as the kernel sees them.
+fn signals_caught() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find(|line| line.starts_with("SigCgt"))
+        .unwrap()
+        .to_owned()
+}
+
+const BROKEN_STORE: &str = "XF_HOST_BROKEN_STORE";
+
+/// Run by the test below, and does nothing by itself.
+#[test]
+fn child_dies_with_a_trapped_store() {
+    let Some(path) = std::env::var_os(BROKEN_STORE) else {
+        return;
+    };
+    let dir = Dir(PathBuf::from(path));
+    let signals = signals_caught();
+    let (mut store, _) = store_with(&dir, &Tail::default(), OVERGROW);
+    let mut snapshot = store.snapshot().unwrap();
+    assert_stopped(snapshot.get(&key_of(0)).unwrap_err(), OVERGROW);
+    // The host keeps its own signal handlers.
+    assert_eq!(signals_caught(), signals);
+    std::process::abort();
+}
+
+#[test]
+fn a_new_process_recovers_the_store() {
+    let dir = Dir::new("reborn");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_dies_with_a_trapped_store"])
+        .env(BROKEN_STORE, &dir.0)
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(6));
+
+    let log = LogRange {
+        trimmed: 0,
+        highest: 1001,
+    };
+    let mut store = Store::open(&dir.store(), log, OPTIONS, Tail::default()).unwrap();
+    let durable = store.progress().unwrap().durable;
+    assert!(durable > 0);
+    let mut model = Model::new();
+    for lsn in 1..=1000 {
+        let changes = record(lsn);
+        update(&mut model, &changes);
+        if lsn > durable {
+            write(&mut store, lsn, &changes).unwrap();
+        }
+    }
+    check(&mut store.snapshot().unwrap(), &model, &mut Random(3));
+}

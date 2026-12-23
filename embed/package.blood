@@ -1,0 +1,11 @@
+/// The store for a program that is not written in Blood: a C interface, with operators that the
+/// program supplies.
+Package {
+    name: "xf.embed"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "xf", source: .Path { path: ".." } }
+        Dep { name: "xf.disk", source: .Path { path: "../disk" }, caps: [.Fs] }
+    ]
+    ffi: Ffi { symbols: ["xf_*"] }
+}

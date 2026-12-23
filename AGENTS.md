@@ -29,6 +29,12 @@ blood build xf.trial.main -o /tmp/xf-trial/trial
 /tmp/xf-trial/trial measure DIR MIB    # DIR must not exist, and belongs on the disk to measure
 ```
 
+`embed/host/` is a Rust crate that runs the store with operators written in Rust. In that directory:
+
+```sh
+cargo test --release
+```
+
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.

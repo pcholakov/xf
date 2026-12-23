@@ -1,0 +1,65 @@
+/// Operators that the host program implements.
+namespace xf.embed
+
+/// What the host defines. Each function gets the `context` that the store was made with.
+///
+/// `apply` and `combine` write their result to `out`, which has room for the longest one that
+/// `xf.Operators` allows, and its length to `len`. All but `id` return `HOST_FAILED` if they could
+/// not finish. The host must not unwind out of any of them.
+shareable extern service Host {
+    fn id(context: u64) -> u64 = "xf_host_id"
+    fn apply(
+        context: u64,
+        key: [u8],
+        has_value: u32,
+        value: [u8],
+        operand: [u8],
+        mut out: [u8],
+        mut len: u64,
+    ) -> i32 = "xf_host_apply"
+    fn combine(
+        context: u64,
+        key: [u8],
+        older: [u8],
+        newer: [u8],
+        mut out: [u8],
+        mut len: u64,
+    ) -> i32 = "xf_host_combine"
+    /// Returns 1 to keep the value and 0 to reject it.
+    fn keep(context: u64, key: [u8], value: [u8]) -> i32 = "xf_host_keep"
+}
+
+priv const HOST_FAILED: i32 = -1
+
+/// There is no result to go on with when the host fails, and no failure in `xf.Operators`. So this
+/// traps, which ends the call from the host that led here.
+priv fn result_of(status: i32, move out: Vec<u8>, len: u64) -> Vec<u8> {
+    assert status != HOST_FAILED
+    assert len <= out.len()
+    out.truncate(len)
+    out
+}
+
+/// Hands every call to the host, with the context of one store.
+pub layer HostOperators(context: u64): xf.Operators needs { Host } {
+    fn id() -> u64 { Host.id(context) }
+    fn apply(key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        let has_value = if value is .Some(_) { 1u32 } else { 0u32 }
+        let old: [u8] = if value is .Some(bytes) { bytes } else { key[0..0] }
+        let out = Vec.zeroed_u8(old.len() + operand.len())
+        let len: u64 = 0
+        let status = Host.apply(context, key, has_value, old, operand, mut out, mut len)
+        result_of(status, out, len)
+    }
+    fn combine(key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        let out = Vec.zeroed_u8(older.len() + newer.len())
+        let len: u64 = 0
+        let status = Host.combine(context, key, older, newer, mut out, mut len)
+        result_of(status, out, len)
+    }
+    fn keep(key: [u8], value: [u8]) -> bool {
+        let status = Host.keep(context, key, value)
+        assert status != HOST_FAILED
+        status == 1
+    }
+}

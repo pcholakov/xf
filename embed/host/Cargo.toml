@@ -1,0 +1,12 @@
+[package]
+name = "xf-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Runs an xf store inside a Rust program, with operators written in Rust."
+
+# Restate's release build unwinds too. With `panic = "abort"`, a panic in an operator ends the process.
+[profile.release]
+panic = "unwind"
+
+[workspace]

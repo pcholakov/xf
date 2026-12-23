@@ -1,0 +1,385 @@
+/// The C interface of a store. `host/src/ffi.rs` is the other side of it.
+///
+/// A store, a snapshot or a scan is a number that the host passes back. Calls on different ones may
+/// run at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
+///
+/// The operators are the host's. Every call that may need them takes the `context` they expect,
+/// which must be the same one for a store and all that came from it.
+///
+/// Every function returns a status. A trap returns `TRAPPED`, which nothing else does, and
+/// `blood_last_trap_msg` then describes it to the same thread. What the call worked on is lost: its
+/// number stays `BUSY`, and its memory, files and lock stay taken until the process ends.
+namespace xf.embed
+
+@export("XF_TRAPPED")
+pub const TRAPPED: i32 = 0
+@export("XF_OK")
+pub const OK: i32 = 1
+/// There is no value for the key, or the scan is over.
+@export("XF_NONE")
+pub const NONE: i32 = 2
+/// The buffer is too small. The length says how much room is needed. Nothing was consumed.
+@export("XF_TOO_SMALL")
+pub const TOO_SMALL: i32 = 3
+@export("XF_BUSY")
+pub const BUSY: i32 = -1
+/// Not a number that this library gave out, or already closed.
+@export("XF_INVALID")
+pub const INVALID: i32 = -2
+@export("XF_IO")
+pub const IO: i32 = -3
+@export("XF_CORRUPT")
+pub const CORRUPT: i32 = -4
+@export("XF_CONFIG")
+pub const CONFIG: i32 = -5
+@export("XF_LOCKED")
+pub const LOCKED: i32 = -6
+@export("XF_NO_MANIFEST")
+pub const NO_MANIFEST: i32 = -7
+@export("XF_EXISTS")
+pub const EXISTS: i32 = -8
+@export("XF_LOG_TRIMMED")
+pub const LOG_TRIMMED: i32 = -9
+@export("XF_LOG_BEHIND")
+pub const LOG_BEHIND: i32 = -10
+@export("XF_WRONG_OPERATORS")
+pub const WRONG_OPERATORS: i32 = -11
+@export("XF_OUT_OF_ORDER")
+pub const OUT_OF_ORDER: i32 = -12
+@export("XF_RECORD_TOO_LARGE")
+pub const RECORD_TOO_LARGE: i32 = -13
+/// The store has met a failure and takes no more records.
+@export("XF_STOPPED")
+pub const STOPPED: i32 = -14
+@export("XF_SNAPSHOT_TOO_OLD")
+pub const SNAPSHOT_TOO_OLD: i32 = -15
+/// The library can hold no more stores, snapshots and scans.
+@export("XF_TOO_MANY")
+pub const TOO_MANY: i32 = -16
+
+/// A scan, and a batch that the host has had no room for yet.
+priv linear struct HostScan { priv scan: xf.disk.Scan, priv waiting: Vec<u8> }
+
+priv fn log_range(trimmed: u64, highest: u64) -> xf.disk.LogRange {
+    xf.disk.LogRange { trimmed: xf.Lsn { raw: trimmed }, highest: xf.Lsn { raw: highest } }
+}
+
+/// Reads what the host sends as an `xf.Config`: its fields in order.
+priv fn config_of(fields: [u64]) -> xf.Config {
+    assert fields.len == 8
+    assert fields[7] < 256
+    xf.Config {
+        memtable_bytes_max: fields[0],
+        cycle_records_max: fields[1],
+        record_bytes_max: fields[2],
+        table_bytes_target: fields[3],
+        block_bytes_target: fields[4],
+        level_1_bytes_max: fields[5],
+        level_growth: fields[6],
+        levels: fields[7].to_u8(), // Fits: asserted above.
+    }
+}
+
+/// Creates a store if there is a `config`, and opens one if not.
+priv fn start(
+    path: [u8],
+    log: xf.disk.LogRange,
+    config: Option<xf.Config>,
+    options: xf.LocalOptions,
+    mut store: u64,
+) -> i32
+    needs { std.sys.Fs, xf.Operators }
+{
+    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
+    let started: xf.disk.Store = try {
+        if config is .Some(c) {
+            xf.disk.Store.create(name, log, c, options)?
+        } else {
+            xf.disk.Store.open(name, log, options)?
+        }
+    } catch {
+        xf.disk.StoreRefused.Locked => return LOCKED
+        xf.disk.StoreRefused.NoManifest => return NO_MANIFEST
+        xf.disk.StoreRefused.Exists => return EXISTS
+        xf.disk.StoreRefused.LogTrimmed => return LOG_TRIMMED
+        xf.disk.StoreRefused.LogBehind => return LOG_BEHIND
+        xf.disk.StoreRefused.Corrupt => return CORRUPT
+        xf.disk.StoreRefused.WrongOperators => return WRONG_OPERATORS
+        std.sys.IoError { .. } => return IO
+        xf.ConfigError.TooSmall => return CONFIG
+        xf.ConfigError.TooLarge => return CONFIG
+        xf.ConfigError.TooFewLevels => return CONFIG
+    }
+    match std.hot.try_box_new_shared<xf.disk.Store>(move started) {
+        .Ok(raw) => {
+            store = raw
+            OK
+        }
+        .Err(extra) => {
+            xf.disk.Store.close(move extra)
+            TOO_MANY
+        }
+    }
+}
+
+@export("xf_create")
+pub fn c_create(
+    path: [u8],
+    trimmed: u64,
+    highest: u64,
+    config: [u64],
+    snapshot_cycles_max: u64,
+    cache_bytes_max: u64,
+    context: u64,
+    mut store: u64,
+) -> i32 {
+    let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
+    let log = log_range(trimmed, highest)
+    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        start(path, log, .Some(config_of(config)), options, mut store)
+    }
+}
+
+@export("xf_open")
+pub fn c_open(
+    path: [u8],
+    trimmed: u64,
+    highest: u64,
+    snapshot_cycles_max: u64,
+    cache_bytes_max: u64,
+    context: u64,
+    mut store: u64,
+) -> i32 {
+    let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
+    let log = log_range(trimmed, highest)
+    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        start(path, log, .None, options, mut store)
+    }
+}
+
+@export("xf_close")
+pub fn c_close(store: u64) -> i32 {
+    let held = match std.hot.try_box_into_inner<xf.disk.Store>(store) {
+        .Some(s) => move s
+        .None => return INVALID
+    }
+    provide { std.sys.SystemFs } { xf.disk.Store.close(move held) }
+    OK
+}
+
+/// Reads the writes of a record as `host/src/xf.rs` lays them out.
+priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrupt } {
+    let reader = xf.ByteReader.new(bytes)
+    let writes: Vec<xf.Write> = []
+    while !reader.is_done() {
+        let kind = reader.u8()?
+        let key_len = reader.u32()?.to_u64()
+        let body_len = reader.u32()?.to_u64()
+        let key = reader.bytes(key_len)?
+        let body = reader.bytes(body_len)?
+        writes.push(match kind {
+            0 => .Put { key, value: body }
+            1 => .Delete { key }
+            2 => .Merge { key, operand: body }
+            _ => fail xf.Corrupt.BadFormat
+        })
+    }
+    xf.Batch { writes, is_checkpoint }
+}
+
+@export("xf_apply")
+pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
+    let batch = batch_of(writes, is_checkpoint != 0) catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
+    }
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        try { held.apply(xf.Lsn { raw: lsn }, batch)?; OK } catch {
+            xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
+            xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
+            xf.disk.Stopped { .. } => STOPPED
+        }
+    }
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    status
+}
+
+@export("xf_publish")
+pub fn c_publish(store: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs } {
+        try { held.publish()?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
+    }
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    status
+}
+
+/// How far the store has got. `root` receives the 32 bytes that name the newest defined root.
+@export("xf_progress")
+pub fn c_progress(
+    store: u64,
+    mut applied: u64,
+    mut durable: u64,
+    mut root_lsn: u64,
+    mut root: [u8],
+) -> i32 {
+    if root.len != 32 { return INVALID }
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    applied = held.applied().raw
+    durable = held.lsn_durable().raw
+    let defined = held.root_defined()
+    root_lsn = defined.lsn.raw
+    for i in 0..32u64 { root[i] = defined.id.raw[i] }
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    OK
+}
+
+@export("xf_snapshot")
+pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let taken = held.snapshot()
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    lsn = taken.lsn().raw
+    match std.hot.try_box_new_shared<xf.disk.Snapshot>(move taken) {
+        .Ok(raw) => {
+            snapshot = raw
+            OK
+        }
+        .Err(extra) => {
+            xf.disk.Snapshot.release(move extra)
+            TOO_MANY
+        }
+    }
+}
+
+@export("xf_snapshot_release")
+pub fn c_snapshot_release(snapshot: u64) -> i32 {
+    let held = match std.hot.try_box_into_inner<xf.disk.Snapshot>(snapshot) {
+        .Some(s) => move s
+        .None => return INVALID
+    }
+    xf.disk.Snapshot.release(move held)
+    OK
+}
+
+/// Copies `bytes` to `out` if they fit. Sets `len` in either case.
+priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
+    len = bytes.len()
+    if len > out.len { return TOO_SMALL }
+    let _ = std.slice.copy_from<u8>(mut out[0..len], bytes.view_of())
+    OK
+}
+
+@export("xf_snapshot_get")
+pub fn c_snapshot_get(
+    snapshot: u64,
+    context: u64,
+    key: [u8],
+    mut out: [u8],
+    mut len: u64,
+) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Snapshot>(snapshot) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        try {
+            if held.get(key.to_vec())? is .Some(found) {
+                give(found, mut out, mut len)
+            } else {
+                NONE
+            }
+        } catch {
+            xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
+            std.sys.IoError { .. } => IO
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
+        }
+    }
+    std.hot.box_put<xf.disk.Snapshot>(snapshot, move held)
+    status
+}
+
+/// Starts a scan of the keys in `from..to`. It keeps its own hold on the snapshot's state.
+@export("xf_scan")
+pub fn c_scan(snapshot: u64, from: [u8], to: [u8], mut scan: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Snapshot>(snapshot) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let started = try held.scan(from.to_vec(), to.to_vec())
+    std.hot.box_put<xf.disk.Snapshot>(snapshot, move held)
+    let inner = match move started {
+        .Ok(s) => move s
+        .Err(_) => return SNAPSHOT_TOO_OLD
+    }
+    match std.hot.try_box_new_shared<HostScan>(HostScan { scan: move inner, waiting: [] }) {
+        .Ok(raw) => {
+            scan = raw
+            OK
+        }
+        .Err(extra) => {
+            let HostScan { scan: unused, .. } = move extra
+            xf.disk.Scan.close(move unused)
+            TOO_MANY
+        }
+    }
+}
+
+/// The next pairs: about `bytes_max` bytes, as `host/src/xf.rs` reads them. `NONE` at the end.
+@export("xf_scan_next")
+pub fn c_scan_next(scan: u64, context: u64, bytes_max: u64, mut out: [u8], mut len: u64) -> i32 {
+    let held = match std.hot.try_box_claim<HostScan>(scan) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        try {
+            if held.waiting.is_empty() {
+                for pair in held.scan.next(bytes_max)? {
+                    held.waiting.push_u32_le(pair.0.len().to_u32()) // Fits: a record is smaller.
+                    held.waiting.push_u32_le(pair.1.len().to_u32()) // Fits: a record is smaller.
+                    held.waiting.push_bytes(pair.0)
+                    held.waiting.push_bytes(pair.1)
+                }
+            }
+            if held.waiting.is_empty() { NONE } else { give(held.waiting, mut out, mut len) }
+        } catch {
+            xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
+            std.sys.IoError { .. } => IO
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
+        }
+    }
+    if status == OK { held.waiting.clear() }
+    std.hot.box_put<HostScan>(scan, move held)
+    status
+}
+
+@export("xf_scan_close")
+pub fn c_scan_close(scan: u64) -> i32 {
+    let held = match std.hot.try_box_into_inner<HostScan>(scan) {
+        .Some(s) => move s
+        .None => return INVALID
+    }
+    let HostScan { scan: inner, .. } = move held
+    xf.disk.Scan.close(move inner)
+    OK
+}

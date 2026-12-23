@@ -344,38 +344,39 @@ and how much memory the block cache may take. Replicas may differ in them.
 
 ## Interface
 
-`Store<O>` is generic over the caller's operators. This is the engine, `xf.Store`. A caller that
-wants files uses `xf.disk.Store`, whose `create` and `open` also take a path and the range of LSNs
-that the caller's log has held, and which adds `publish`, `lsn_durable` and `close`.
+The caller's operators are a service, `Operators`, that every call which may need them takes from
+its surroundings. This is the engine, `xf.Store`. A caller that wants files uses `xf.disk.Store`,
+whose `create` and `open` also take a path and the range of LSNs that the caller's log has held, and
+which adds `publish`, `lsn_durable` and `close`.
 
 ```blood
-pub fn Store.create<O>(config: Config, options: LocalOptions, move operators: O) -> Store<O>
-pub fn Store.open<O>(move manifest: Manifest, options: LocalOptions, move operators: O) -> Store<O>
+pub fn Store.create(config: Config, options: LocalOptions) -> Store
+pub fn Store.open(move manifest: Manifest, options: LocalOptions) -> Store
 
-pub fn Store.apply<O>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError }
-pub fn Store.compact_ahead<O>(mut s: Store<O>, bytes: u64)
-pub fn Store.root_defined<O>(s: Store<O>) -> Root
-pub fn Store.root_published<O>(s: Store<O>) -> Root
-pub fn Store.unpublished<O>(s: Store<O>) -> Option<Manifest>
-pub fn Store.mark_published<O>(mut s: Store<O>, root: Root)
+pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch) fails { ApplyError }
+pub fn Store.compact_ahead(mut s: Store, bytes: u64)
+pub fn Store.root_defined(s: Store) -> Root
+pub fn Store.root_published(s: Store) -> Root
+pub fn Store.unpublished(s: Store) -> Option<Manifest>
+pub fn Store.mark_published(mut s: Store, root: Root)
 
-pub fn Store.get<O>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>>
-pub fn Store.snapshot<O>(s: Store<O>) -> Snapshot<O>
-pub fn Snapshot.share<O>(s: Snapshot<O>) -> Snapshot<O>
-pub fn Snapshot.get<O>(s: Snapshot<O>, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Store.snapshot(s: Store) -> Snapshot
+pub fn Snapshot.share(s: Snapshot) -> Snapshot
+pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
-pub fn Snapshot.scan<O>(s: Snapshot<O>, from: Vec<u8>, to: Vec<u8>) -> Scan<O>
+pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
     fails { SnapshotTooOld }
-pub fn Scan.next<O>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     fails { SnapshotTooOld }
-pub fn Scan.close<O>(move s: Scan<O>)
-pub fn Snapshot.release<O>(move s: Snapshot<O>)
-pub fn Store.close<O>(move s: Store<O>)
+pub fn Scan.close(move s: Scan)
+pub fn Snapshot.release(move s: Snapshot)
+pub fn Store.close(move s: Store)
 ```
 
-Every call that compacts or reads also `needs { TableFiles }`, and can fail with `IoError` or
-`Corrupt`. A read that failed can be tried again. After a failure in `apply` or `compact_ahead` the
-store takes no more records, and `xf.disk` turns it into `Stopped`.
+Every call that compacts or reads also `needs { TableFiles, Operators }`, and can fail with
+`IoError` or `Corrupt`. A read that failed can be tried again. After a failure in `apply` or
+`compact_ahead` the store takes no more records, and `xf.disk` turns it into `Stopped`.
 
 - **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
 - **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
@@ -447,10 +448,11 @@ core.
 ### Merge operators and filters
 
 ```blood
-pub trait Operators {
-    fn apply(ops: Self, key: [u8], value: Option<[u8]>, operand: [u8]) -> Bytes
-    fn combine(ops: Self, key: [u8], older: [u8], newer: [u8]) -> Bytes
-    fn keep(ops: Self, key: [u8], value: [u8]) -> bool
+pub shareable service Operators {
+    fn id() -> u64
+    fn apply(key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8>
+    fn combine(key: [u8], older: [u8], newer: [u8]) -> Vec<u8>
+    fn keep(key: [u8], value: [u8]) -> bool
 }
 ```
 
@@ -467,6 +469,14 @@ The store decides when to call these, so each has a law to obey:
   such as a counter, uses fixed-size operands or the shortest encoding.
 - **Always return, within the size limit.** Operators have no `fails`. All replicas run the same
   operator on the same bytes, so one that traps stops all of them, and replay stops them again.
+- **Results depend on the arguments alone.** Nothing checks this but a comparison of roots.
+
+**Why a service.** A Blood trait would let the compiler prove that operators are pure, and a store
+could own them. But Blood 0.0.19 refused each way we tried to call Rust from a trait: a layer inside
+the method, an exported function, and `needs` on the method. So operators written in Rust need a
+service. This has two costs. Purity becomes a law like the others, for operators written in Blood
+too. And a caller could pass other operators than the store was opened with: `apply` and
+`compact_ahead` trap if the identifier differs, but reads do not check it.
 
 The store traps on a result that breaks either size rule. `operators_obey` checks the laws, except
 for the record size limit, for given inputs. Test every operator with it, on generated
@@ -615,6 +625,7 @@ The other two wasted space without giving wrong answers, and assertions now catc
 | End cycles by bytes, records or a checkpoint record | A fixed number of records, as in TigerBeetle | Our records vary in size, so a fixed count does not bound memory. | Never, while sizes vary. |
 | Snapshots pin tables | Keep old versions in tables, as RocksDB does | A local reader would change what compaction writes. | Never: it breaks determinism. |
 | Name tables by content | Number them | Hashes give verification, sharing and comparison at once. | Hashing shows up in profiles. |
+| Operators are a service | A trait, which the compiler keeps pure | Only a service can call operators written in Rust. | Blood lets a trait call foreign code, or all operators we need are written in Blood. |
 | `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Restate's operator for virtual-queue metadata could not, but Restate can write the full value instead: see [M2.5](#m25-can-restate-use-it). |
 | Filter only at the bottom | Filter at every level, as RocksDB does | Dropping a value higher up could expose an older one. | Garbage takes too much space. |
 | Whole-store manifest | Log of manifest changes | One small file to verify, copy and compare. | Stores grow past about 100 GiB. |
@@ -661,6 +672,28 @@ What reading Restate's code has shown so far:
 | The gauge operators fail on overflow and on negative totals | Restate changes: wrapping arithmetic. Their sizes fit |
 | A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
+
+**Embedding in Rust works,** with a caveat about failures. `embed/` is a C interface and a Rust
+crate over it, which calls operators written in Rust. Its tests show:
+
+- **Reads beside writes.** Six threads read snapshots while a seventh applies 12,000 records. All
+  reads match a sorted map. A second replica and a store that was reopened reach the same root.
+- **A panic in an operator, and a trap in Blood, stop that store only.** The call that failed says
+  why: the panic's message, or the assertion with its file and line. Every later call on that store,
+  from any thread, gets the same answer. No thread hangs. Other stores in the process go on.
+- **Sanitizers.** The address sanitizer finds no error, and no leak unless a store trapped. The
+  thread sanitizer reports races only between accesses in Rust, where it cannot see the
+  synchronisation inside Rust's precompiled standard library.
+- **Using a store installs no signal handlers.**
+
+What it costs, or does not do:
+
+- **A trap skips cleanup.** The store's memory, files and lock stay taken until the process ends, so
+  the process cannot open that store again. A new process can, and replays the log. So using it
+  again takes a restart, which in Restate would interrupt every partition of that process.
+- **A panic can only be caught if the host unwinds.** Restate's builds do.
+- **The build needs `blood` and `clang`.**
+- **Not measured:** what a call to an operator across the two languages costs.
 
 **After M4:** deleting shared tables, bloom filters, compression, and values of several megabytes
 stored apart from their keys and named by content. A compression library's version must be pinned,
