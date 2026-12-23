@@ -1,0 +1,238 @@
+/// Decides what each half of a cycle compacts. Pure: the result depends only on the arguments.
+namespace xf
+
+/// The first half merges the flush into level 1 and moves data out of even levels. The second moves
+/// data out of odd levels. No level is both a source and a target in one half.
+@derive(Eq, Show, Copy)
+pub enum Half { First, Second }
+
+/// One independent merge. Its output replaces its inputs in `target_level`.
+pub struct Part {
+    /// Zero for the flush.
+    pub source_level: u8,
+    pub target_level: u8,
+    /// Newer inputs. For the flush, every flush table, of which the part reads only a key range.
+    pub sources: Vec<TableInfo>,
+    /// Older inputs: neighbours in `target_level`.
+    pub targets: Vec<TableInfo>,
+    /// The flush's entries after this key belong to the part. `None` starts at the first.
+    pub after: Option<Vec<u8>>,
+    /// The flush's entries up to and including this key belong to it. `None` runs to the last.
+    pub until: Option<Vec<u8>>,
+    /// No deeper level holds any of the part's keys, so deletes and operands are resolved.
+    pub is_bottom: bool,
+    /// The source tables move down unchanged, without being read.
+    pub is_move: bool,
+    /// Input bytes the merge reads.
+    pub work: u64,
+}
+
+/// The parts of one half, in the order they run.
+pub fn plan(c: Config, half: Half, set: TableSet, tables: Map<ContentId, Table>) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    if half is .First { plan_flush(mut parts, c, set, tables) }
+    let level: u8 = if half is .First { 2 } else { 1 }
+    while level < c.levels {
+        plan_level(mut parts, c, set, level)
+        level += 2
+    }
+    parts
+}
+
+priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>) -> bool {
+    for level in target_level + 1..set.levels.len().to_u8() + 1 { // Fits: at most 8 levels.
+        for t in set.level(level) {
+            if t.key_first <= last && first <= t.key_last { return false }
+        }
+    }
+    true
+}
+
+/// Each level 1 table owns the keys after its predecessor's last, up to its own last. The final one
+/// also owns everything after it. A table is rewritten only if the flush has an entry it owns.
+priv fn plan_flush(
+    mut parts: Vec<Part>,
+    c: Config,
+    set: TableSet,
+    tables: Map<ContentId, Table>,
+) {
+    if set.flush.len() == 0 { return }
+    let level_1 = set.level(1)
+    let owners = std.num.max(level_1.len(), 1)
+    let work_before = parts_work(parts)
+    // The flush's position, which only moves forward.
+    let run: u64 = 0
+    let at: u64 = 0
+    for owner in 0..owners {
+        let is_last = owner + 1 == owners
+        let bytes: u64 = 0
+        let first: Option<Vec<u8>> = .None
+        let last: Vec<u8> = []
+        while run < set.flush.len() {
+            let .Some(table) = tables.get_view(set.flush[run].id) else {
+                assert false
+                return
+            }
+            if at == table.entries.len() {
+                run += 1
+                at = 0
+                continue
+            }
+            let entry = table.entries[at]
+            if !is_last && level_1[owner].key_last < entry.key { break }
+            bytes += entry.bytes_len()
+            if first is .None { first = .Some(entry.key.clone()) }
+            last = entry.key.clone()
+            at += 1
+        }
+        let .Some(key_first) = move first else { continue }
+        let targets: Vec<TableInfo> = []
+        if level_1.len() > 0 {
+            let target = level_1[owner]
+            if target.key_first < key_first { key_first = target.key_first.clone() }
+            if last < target.key_last { last = target.key_last.clone() }
+            targets.push(target.clone())
+        }
+        parts.push(Part {
+            source_level: 0,
+            target_level: 1,
+            sources: set.flush.clone(),
+            targets: targets.clone(),
+            after: if owner == 0 { .None } else { .Some(level_1[owner - 1].key_last.clone()) },
+            until: if is_last { .None } else { .Some(level_1[owner].key_last.clone()) },
+            is_bottom: is_bottom(set, 1, key_first, last),
+            is_move: false,
+            work: bytes + tables_bytes(targets),
+        })
+    }
+    assert parts_work(parts) - work_before <= c.flush_work_max()
+}
+
+pub fn parts_work(parts: Vec<Part>) -> u64 {
+    let total: u64 = 0
+    for p in parts { total += p.work }
+    total
+}
+
+/// The tables one level below that a table overlaps: `low..high`, and their bytes.
+@derive(Copy)
+priv struct Overlap { priv low: u64, priv high: u64, priv bytes: u64 }
+
+priv fn overlaps_of(sources: [TableInfo], targets: [TableInfo]) -> Vec<Overlap> {
+    let out: Vec<Overlap> = []
+    let low: u64 = 0
+    for s in sources {
+        while low < targets.len() && targets[low].key_last < s.key_first { low += 1 }
+        let high = low
+        let bytes: u64 = 0
+        while high < targets.len() && targets[high].key_first <= s.key_last {
+            bytes += targets[high].entry_bytes
+            high += 1
+        }
+        out.push(Overlap { low, high, bytes })
+    }
+    out
+}
+
+/// Chooses tables until `level` is within its limits or the job's budget is spent.
+priv fn choose(c: Config, level: u8, sources: [TableInfo], overlaps: Vec<Overlap>) -> Vec<bool> {
+    let chosen: Vec<bool> = []
+    for _ in sources { chosen.push(false) }
+    let bytes = tables_bytes(sources)
+    let count = sources.len()
+    let work: u64 = 0
+    // Bounded: each pass chooses one table or stops.
+    for _ in 0..sources.len() {
+        let is_over_bytes = bytes > c.level_bytes_max(level)
+        let is_over_count = count > c.level_tables_max(level)
+        if !is_over_bytes && !is_over_count { break }
+        let best: Option<u64> = .None
+        for i in 0..sources.len() {
+            if chosen[i] { continue }
+            let .Some(b) = best else {
+                best = .Some(i)
+                continue
+            }
+            // Over on bytes: least rewriting per byte moved. Over on count: least rewriting. Ties
+            // go to the lowest key, because `i` only grows.
+            let cost = overlaps[i].bytes
+            let cost_best = overlaps[b].bytes
+            let is_better = if is_over_bytes {
+                cost * sources[b].entry_bytes < cost_best * sources[i].entry_bytes
+            } else {
+                cost < cost_best
+            }
+            if is_better { best = .Some(i) }
+        }
+        let .Some(b) = best else { break }
+        let cost = sources[b].entry_bytes + overlaps[b].bytes
+        if work + cost > c.level_work_max() { break }
+        work += cost
+        bytes -= sources[b].entry_bytes
+        count -= 1
+        chosen[b] = true
+    }
+    chosen
+}
+
+/// Moves tables from `level` into the next one. Chosen tables that share a target form one part.
+priv fn plan_level(mut parts: Vec<Part>, c: Config, set: TableSet, level: u8) {
+    let sources = set.level(level)
+    let targets = set.level(level + 1)
+    let overlaps = overlaps_of(sources, targets)
+    let chosen = choose(c, level, sources, overlaps)
+    let at: u64 = 0
+    while at < sources.len() {
+        if !chosen[at] {
+            at += 1
+            continue
+        }
+        let members: Vec<TableInfo> = [sources[at].clone()]
+        let low = overlaps[at].low
+        let high = overlaps[at].high
+        let next = at + 1
+        while next < sources.len() {
+            if chosen[next] {
+                if overlaps[next].low >= high || overlaps[next].low == overlaps[next].high { break }
+                members.push(sources[next].clone())
+                high = std.num.max(high, overlaps[next].high)
+            }
+            next += 1
+        }
+        push_level_part(mut parts, set, level, move members, targets[low..high].to_vec())
+        at = next
+    }
+}
+
+priv fn push_level_part(
+    mut parts: Vec<Part>,
+    set: TableSet,
+    level: u8,
+    move sources: Vec<TableInfo>,
+    move targets: Vec<TableInfo>,
+) {
+    let first = sources[0].key_first.clone()
+    let last = sources[sources.len() - 1].key_last.clone()
+    if targets.len() > 0 {
+        let target_last = targets[targets.len() - 1].key_last.clone()
+        if targets[0].key_first < first { first = targets[0].key_first.clone() }
+        if last < target_last { last = target_last }
+    }
+    let bottom = is_bottom(set, level + 1, first, last)
+    let unresolved: u64 = 0
+    for s in sources { unresolved += s.deletes + s.operands }
+    // A table that reaches the bottom must have its deletes and operands resolved, so it is read.
+    let is_move = targets.len() == 0 && !(bottom && unresolved > 0)
+    let work = if is_move { 0 } else { tables_bytes(sources) + tables_bytes(targets) }
+    parts.push(Part {
+        source_level: level,
+        target_level: level + 1,
+        sources,
+        targets,
+        after: .None,
+        until: .None,
+        is_bottom: bottom,
+        is_move,
+        work,
+    })
+}

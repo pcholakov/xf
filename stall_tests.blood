@@ -1,0 +1,109 @@
+/// No write stalls: compaction work is bounded for every cycle and every record, and the backlog
+/// stays bounded, whatever order keys arrive in.
+namespace xf
+
+priv const STALL_KEYS: u64 = 12_000
+
+/// What a run did, at its worst.
+@derive(Copy)
+priv struct Extremes {
+    /// The most any cycle read, in thousandths of its budget.
+    priv cycle_work: u64,
+    /// The most any record read, in thousandths of its share of the budget.
+    priv record_work: u64,
+    /// The most any level but the deepest was over its limit when a cycle ended, in bytes.
+    priv excess: u64,
+    priv written: u64,
+    priv received: u64,
+    priv cycles: u64,
+    priv depth: u64,
+}
+
+priv fn stall_key(mut r: Random, keys: Keys, i: u64) -> u64 {
+    match keys {
+        .Uniform => r.below(STALL_KEYS)
+        .Rising => i % STALL_KEYS
+        .Falling => STALL_KEYS - 1 - i % STALL_KEYS
+        .Hot => if r.below(10) < 8 { r.below(100) } else { r.below(STALL_KEYS) }
+        .Ends => if i % 2 == 0 { i / 2 % 6000 } else { STALL_KEYS - 1 - i / 2 % 6000 }
+        .Strided => i * 4999 % STALL_KEYS
+    }
+}
+
+/// `checkpoint_one_in` of zero sends no checkpoint records.
+priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -> Extremes
+    needs { std.test.Asserts }
+{
+    let c = tiny()
+    let r = Random { state: seed }
+    let worst = Extremes {
+        cycle_work: 0,
+        record_work: 0,
+        excess: 0,
+        written: 0,
+        received: 0,
+        cycles: 0,
+        depth: 0,
+    }
+    let s = Store.create(c, Tail {}) catch { _ => { assert false; return worst } }
+    let last = s.root_defined()
+    for i in 0..count {
+        let bytes: u64 = 0
+        let writes: Vec<Write> = []
+        for _ in 0..r.below(4) {
+            let key = key_of(stall_key(mut r, keys, i))
+            if r.below(8) == 0 {
+                bytes += ENTRY_HEADER_BYTES + key.len()
+                writes.push(.Delete { key })
+            } else {
+                let value = body_of(mut r)
+                bytes += ENTRY_HEADER_BYTES + key.len() + value.len()
+                writes.push(.Put { key, value })
+            }
+        }
+        let is_checkpoint = checkpoint_one_in > 0 && r.below(checkpoint_one_in) == 0
+        s.apply(Lsn { raw: i + 1 }, Batch { writes, is_checkpoint }) catch { _ => assert false }
+
+        // A checkpoint record finishes the cycle at once, so only the cycle's bound applies to it.
+        if !is_checkpoint {
+            let by_bytes = bytes * PROGRESS_FULL / c.memtable_bytes_max
+            let by_records = PROGRESS_FULL / c.cycle_records_max
+            let share = std.num.max(by_bytes, by_records) + 1
+            // Work is paced over halves, so a record's share of one half is twice its share of the
+            // cycle. Each half may overshoot by the two entries it merges last.
+            let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
+            let allowed = 2 * share * c.cycle_work_max() / PROGRESS_FULL + 4 * entry_max
+            assert s.work().record <= allowed
+            worst.record_work = std.num.max(worst.record_work, s.work().record * 1000 / allowed)
+        }
+        if s.root_defined() == last { continue }
+        last = s.root_defined()
+        worst.cycles += 1
+        assert s.work().cycle_last <= c.cycle_work_max()
+        let used = s.work().cycle_last * 1000 / c.cycle_work_max()
+        worst.cycle_work = std.num.max(worst.cycle_work, used)
+        let set = s.tables_visible()
+        for level in 1..c.levels + 1 {
+            let bytes_held = tables_bytes(set.level(level))
+            if bytes_held > 0 { worst.depth = std.num.max(worst.depth, level.to_u64()) }
+            let limit = c.level_bytes_max(level)
+            if level < c.levels && bytes_held > limit {
+                worst.excess = std.num.max(worst.excess, bytes_held - limit)
+            }
+        }
+        // Even levels receive data in the second half and shed it in the next first half.
+        assert worst.excess <= c.shed_bytes_max()
+    }
+    worst.written = s.traffic().written
+    worst.received = s.traffic().received
+    worst
+}
+
+test "work and backlog stay bounded for every key order" (seed: u64) {
+    for keys in KEYS_ALL {
+        let steady = extremes_of(seed, keys, 12_000, 0)
+        assert steady.depth == 4
+        let _ = extremes_of(seed, keys, 6000, 15)
+        let _ = extremes_of(seed, keys, 3000, 2)
+    }
+}

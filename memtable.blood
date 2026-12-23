@@ -1,0 +1,67 @@
+namespace xf
+
+/// One write to a key. A key's versions are in the order they were applied.
+priv struct Version { priv lsn: Lsn, priv kind: EntryKind, priv body: Vec<u8> }
+
+/// The writes of one cycle, sorted by key.
+///
+/// It keeps every version until the cycle ends, whether or not a snapshot needs them, so its size
+/// depends only on the records.
+pub struct Memtable {
+    priv versions: std.BTreeMap<Vec<u8>, Vec<Version>>,
+    /// Bytes received, counting writes that a later one replaced.
+    pub bytes: u64,
+}
+
+pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), bytes: 0 } }
+
+pub fn Memtable.is_empty(m: Memtable) -> bool { m.versions.is_empty() }
+
+pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
+    m.bytes += entry.bytes_len()
+    let Entry { key, kind, body } = move entry
+    let all = m.versions.remove(key) ?? []
+    all.push(Version { lsn, kind, body })
+    m.versions.insert(key, all)
+}
+
+/// Combines a key's versions at or below `lsn`, oldest first.
+priv fn collapse<O: Operators>(
+    ops: O,
+    key: Vec<u8>,
+    versions: Vec<Version>,
+    lsn: Lsn,
+) -> Option<Entry> {
+    let result: Option<Entry> = .None
+    for v in versions {
+        if v.lsn > lsn { break }
+        let next = Entry { key: key.clone(), kind: v.kind, body: v.body.clone() }
+        result = match move result {
+            .Some(older) => .Some(entry_combine(ops, older, move next))
+            .None => .Some(next)
+        }
+    }
+    result
+}
+
+/// The single entry that stands for every write to `key` at or below `lsn`.
+pub fn Memtable.find<O: Operators>(m: Memtable, ops: O, key: Vec<u8>, lsn: Lsn) -> Option<Entry> {
+    let .Some(versions) = m.versions.get_view(key) else { return .None }
+    collapse(ops, key, versions, lsn)
+}
+
+/// One entry for each key, in key order.
+pub fn Memtable.entries<O: Operators>(m: Memtable, ops: O, lsn: Lsn) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    m.versions.for_each { key, versions =>
+        if collapse(ops, key, versions, lsn) is .Some(entry) { out.push(entry) }
+    }
+    out
+}
+
+/// The keys in `from..to`, written or not at a given LSN.
+pub fn Memtable.keys_between(m: Memtable, from: Vec<u8>, to: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    m.versions.for_each { key, _ => if from <= key && key < to { out.push(key.clone()) } }
+    out
+}

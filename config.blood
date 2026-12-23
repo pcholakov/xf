@@ -1,0 +1,106 @@
+namespace xf
+
+/// Position of a record in the caller's log. Zero precedes every record.
+@derive(Eq, Ord, Hash, Show, Copy)
+pub struct Lsn { pub raw: u64 }
+
+/// The progress of a cycle is counted in this many steps.
+pub const PROGRESS_FULL: u64 = 65_536
+pub const PROGRESS_HALF: u64 = 32_768
+
+/// Bytes an entry takes in a table beyond its key and value: kind, key length, value length.
+pub const ENTRY_HEADER_BYTES: u64 = 9
+
+/// Everything that decides which bytes are stored. Every replica must use the same values, so they
+/// are part of the manifest.
+@derive(Eq, Copy)
+pub struct Config {
+    /// A cycle ends once its records have written this many bytes.
+    pub memtable_bytes_max: u64,
+    /// A cycle ends once it has this many records.
+    pub cycle_records_max: u64,
+    /// The most bytes one record may write. It bounds how far a memtable can overshoot.
+    pub record_bytes_max: u64,
+    /// The size at which compaction cuts its output. Tables end up between about three quarters and
+    /// one and a half times this, unless a job has less to write.
+    pub table_bytes_target: u64,
+    /// The most bytes level 1 holds at the end of a cycle.
+    pub level_1_bytes_max: u64,
+    /// Each level may hold this many times more than the one above it.
+    pub level_growth: u64,
+    /// The deepest level has no limit, so the others must be sized for the data.
+    pub levels: u8,
+    /// How many cycles a snapshot may outlive the one it was taken in.
+    pub snapshot_cycles_max: u64,
+}
+
+@derive(Copy)
+pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }
+
+/// For partitions of up to roughly 600 GiB. DESIGN.md "Sizing" explains the values.
+pub fn Config.small_partition() -> Config {
+    Config {
+        memtable_bytes_max: 33_554_432,
+        cycle_records_max: 65_536,
+        record_bytes_max: 4_194_304,
+        table_bytes_target: 8_388_608,
+        level_1_bytes_max: 134_217_728,
+        level_growth: 8,
+        levels: 5,
+        snapshot_cycles_max: 64,
+    }
+}
+
+/// Checks the limits the rest of the store relies on.
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.levels < 2 { fail ConfigError.TooFewLevels }
+    if c.levels > 8 { fail ConfigError.TooLarge }
+    if c.cycle_records_max == 0 || c.record_bytes_max < 32 { fail ConfigError.TooSmall }
+    if c.table_bytes_target < 32 || c.level_growth < 2 { fail ConfigError.TooSmall }
+    if c.record_bytes_max > c.memtable_bytes_max { fail ConfigError.TooLarge }
+    if c.memtable_bytes_max > c.level_1_bytes_max { fail ConfigError.TooSmall }
+    // These keep every product in `plan` and in pacing below 2^64.
+    if c.level_1_bytes_max > 1_099_511_627_776 { fail ConfigError.TooLarge }
+    if c.table_bytes_target > 16_777_216 || c.level_growth > 16 { fail ConfigError.TooLarge }
+    if c.cycle_records_max > 4_294_967_296 { fail ConfigError.TooLarge }
+}
+
+/// The most bytes `level` holds at the end of a cycle. Level 1 is the newest.
+pub fn Config.level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
+    let limit = c.level_1_bytes_max
+    for _ in 1..level { limit = limit * c.level_growth }
+    limit
+}
+
+/// The most tables `level` holds at the end of a cycle, so that small tables cannot pile up.
+pub fn Config.level_tables_max(c: Config, level: u8) -> u64 {
+    // Rounds up.
+    (2 * c.level_bytes_max(level) + c.table_bytes_target - 1) / c.table_bytes_target
+}
+
+/// The largest table compaction writes.
+pub fn Config.table_bytes_max(c: Config) -> u64 {
+    c.table_bytes_target + c.table_bytes_target / 2 + c.record_bytes_max
+}
+
+/// The most bytes a level may receive in one cycle, and must therefore be able to shed: a memtable,
+/// plus the tables by which choosing whole tables can overshoot.
+pub fn Config.shed_bytes_max(c: Config) -> u64 {
+    c.memtable_bytes_max + c.record_bytes_max + 2 * c.table_bytes_max()
+}
+
+/// The most input bytes one job may read when it moves data out of a level.
+///
+/// Every byte shed may rewrite `level_growth` bytes below it, and more where table edges do not
+/// line up.
+pub fn Config.level_work_max(c: Config) -> u64 { c.shed_bytes_max() * (c.level_growth + 6) }
+
+/// The most input bytes the job that merges a flush into level 1 may read.
+pub fn Config.flush_work_max(c: Config) -> u64 {
+    c.memtable_bytes_max + c.record_bytes_max + c.level_1_bytes_max
+}
+
+/// The compaction budget: no cycle reads more input than this, whatever the keys are.
+pub fn Config.cycle_work_max(c: Config) -> u64 {
+    c.flush_work_max() + (c.levels.to_u64() - 1) * c.level_work_max()
+}

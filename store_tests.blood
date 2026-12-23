@@ -1,0 +1,163 @@
+/// The store against a plain sorted map, and against itself under a different schedule.
+///
+/// Every test takes a seed, so a failure replays with `blood test NAME --seed S`.
+namespace xf
+
+/// The specification of the store: a sorted map, with every write applied at once.
+pub struct Reference<O> { pub ops: O, pub values: std.BTreeMap<Vec<u8>, Vec<u8>> }
+
+priv fn Reference.apply<O: Operators>(mut m: Reference<O>, batch: Batch) {
+    for w in batch.writes {
+        match w {
+            .Put { key, value } => m.set(key, value.clone())
+            .Delete { key } => { let _ = m.values.remove(key) }
+            .Merge { key, operand } => {
+                let next = if m.values.get_view(key) is .Some(v) {
+                    Operators.apply(m.ops, key, .Some(v.view_of()), operand)
+                } else {
+                    Operators.apply(m.ops, key, .None, operand)
+                }
+                m.set(key, next)
+            }
+        }
+    }
+}
+
+priv fn Reference.set<O: Operators>(mut m: Reference<O>, key: Vec<u8>, move value: Vec<u8>) {
+    if Operators.keep(m.ops, key, value) {
+        m.values.insert(key.clone(), value)
+    } else {
+        let _ = m.values.remove(key)
+    }
+}
+
+pub fn reference_of(log: Vec<(Lsn, Batch)>) -> Reference<Tail> {
+    let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
+    for record in log { m.apply(record.1) }
+    m
+}
+
+/// Checks point reads and a full scan against the reference.
+pub fn assert_same_reads<O: Operators>(mut s: Store<O>, m: Reference<O>)
+    needs { std.test.Asserts }
+{
+    for n in 0..KEY_SPACE {
+        let key = key_of(n)
+        assert s.get(key) == m.values.get_cloned(key)
+    }
+    let snapshot = s.snapshot()
+    let rows = s.scan_at(snapshot, key_of(0), key_of(KEY_SPACE)) catch {
+        SnapshotTooOld {} => { assert false; return }
+    }
+    assert rows == m.values.entries_cloned()
+    s.release(snapshot)
+}
+
+priv fn check_reads<O: Operators + std.Copy>(ops: O, seed: u64) needs { std.test.Asserts } {
+    for keys in KEYS_ALL {
+        let s = Store.create(tiny(), ops.clone()) catch { _ => { assert false; return } }
+        let m = Reference { ops: ops.clone(), values: std.BTreeMap.new() }
+        let log = log_of(seed, keys, 1500)
+        for i in 0..log.len() {
+            s.apply(log[i].0, log[i].1) catch { _ => assert false }
+            m.apply(log[i].1)
+            if i % 499 == 0 { assert_same_reads(mut s, m) }
+        }
+        assert_same_reads(mut s, m)
+    }
+}
+
+test "reads match a sorted map, with an order-sensitive operator" (seed: u64) {
+    check_reads(Tail {}, seed)
+}
+
+test "reads match a sorted map, with a counter" (seed: u64) { check_reads(Counter {}, seed) }
+
+/// The roots a store defines, one for each cycle.
+priv fn roots_of<O: Operators>(mut s: Store<O>, log: Vec<(Lsn, Batch)>) -> Vec<Root>
+    needs { std.test.Asserts }
+{
+    let roots: Vec<Root> = []
+    let last = s.root_defined()
+    for record in log {
+        s.apply(record.0, record.1) catch { _ => assert false }
+        if s.root_defined() != last {
+            last = s.root_defined()
+            roots.push(last)
+        }
+    }
+    roots
+}
+
+/// Runs the log on a store that crashes, compacts early and serves readers, all at random.
+/// Returns the root at each LSN where one was defined, and how many times it crashed.
+priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
+    needs { std.test.Asserts }
+{
+    let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return ([], 0) } }
+    let by_lsn: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
+    let held: Vec<Snapshot> = []
+    let crashes: u64 = 0
+    let last = s.root_defined()
+    let at: u64 = 0
+    while at < log.len() {
+        s.apply(log[at].0, log[at].1) catch { _ => assert false }
+        at += 1
+        if s.root_defined() != last {
+            last = s.root_defined()
+            // A replayed cycle must define the same root again.
+            if by_lsn.get_cloned(last.lsn) is .Some(before) { assert before == last }
+            by_lsn.insert(last.lsn, last)
+        }
+        let event = r.below(100)
+        if event < 20 {
+            s.compact_ahead(r.below(3000))
+        } else if event < 25 {
+            s.publish()
+        } else if event < 30 {
+            held.push(s.snapshot())
+        } else if event < 33 {
+            if held.try_pop() is .Some(snapshot) { s.release(snapshot) }
+        } else if event == 33 && crashes < 25 {
+            crashes += 1
+            held.clear()
+            let image = s.image()
+            s = Store.open(image, Tail {}) catch { _ => { assert false; return ([], 0) } }
+            last = s.root_defined()
+            assert last == image.root
+            at = 0
+            while at < log.len() && log[at].0 <= image.root.lsn { at += 1 }
+        }
+    }
+    ([pair.1 for pair in by_lsn.entries_cloned()], crashes)
+}
+
+test "crashes, early work and readers never change a root" (seed: u64) {
+    for keys in KEYS_ALL {
+        let log = log_of(seed, keys, 1500)
+        let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return } }
+        let undisturbed = roots_of(mut s, log)
+        let r = Random { state: seed + 1000 }
+        let (disturbed, crashes) = disturbed_roots(mut r, log)
+        assert undisturbed.len() > 20
+        assert crashes > 0
+        assert disturbed == undisturbed
+    }
+}
+
+test "a snapshot keeps its contents" (seed: u64) {
+    let r = Random { state: seed }
+    let s = Store.create(tiny(), Tail {}) catch { _ => { assert false; return } }
+    let m = Reference { ops: Tail {}, values: std.BTreeMap.new() }
+    let held: Vec<(Snapshot, Vec<(Vec<u8>, Vec<u8>)>)> = []
+    for record in log_of(seed, .Uniform, 1500) {
+        s.apply(record.0, record.1) catch { _ => assert false }
+        m.apply(record.1)
+        if r.below(60) == 0 { held.push((s.snapshot(), m.values.entries_cloned())) }
+    }
+    assert held.len() > 5
+    for pair in held {
+        let rows = s.scan_at(pair.0, key_of(0), key_of(KEY_SPACE))?
+        assert rows == pair.1
+    }
+}

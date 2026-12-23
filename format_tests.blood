@@ -1,0 +1,138 @@
+/// Stored bytes: they stay the same between versions and machines, and damage is always noticed.
+namespace xf
+
+priv fn hex(id: ContentId) -> str {
+    let out: Vec<u8> = []
+    for b in id.raw { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// An image of a small store that has a flush and at least one level.
+priv fn small_image() -> RootImage needs { std.test.Asserts } {
+    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    apply_log(mut s, log_of(1, .Uniform, 130))
+    s.publish()
+    let set = s.tables_visible()
+    assert set.level(1).len() > 0
+    s.image()
+}
+
+/// Only reached if `tiny` stops being valid, which its own test reports.
+priv fn unreachable_store() -> Store<Tail> {
+    Store.create(Config.small_partition(), Tail {}) ?? unreachable_store()
+}
+
+priv fn apply_log(mut s: Store<Tail>, log: Vec<(Lsn, Batch)>) needs { std.test.Asserts } {
+    for record in log { s.apply(record.0, record.1) catch { _ => assert false } }
+}
+
+/// If this hash changes, stores written before and after the change no longer agree. That needs a
+/// new format version, not a new expected value.
+test "the root of a fixed log is pinned" {
+    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    apply_log(mut s, log_of(1, .Uniform, 3000))
+    let pinned = "3144d84244f71da38d87577af1b0d7925de19f869c016551a29bfdcb945ff525"
+    assert hex(s.root_defined().id) == pinned
+}
+
+priv fn is_refused(image: RootImage) -> bool {
+    try { let _ = Store.open(image, Tail {})?; false } catch {
+        OpenError.Corrupt => true
+        OpenError.WrongOperators => false
+    }
+}
+
+test "every damaged byte is noticed" {
+    let image = small_image()
+    assert !is_refused(image)
+    for i in 0..image.manifest.len() {
+        let damaged = image.clone()
+        damaged.manifest[i] = damaged.manifest[i] ^ 1
+        assert is_refused(damaged)
+    }
+    for id in image.tables.keys_view() {
+        let .Some(bytes) = image.tables.get_cloned(id) else { continue }
+        for i in 0..bytes.len() {
+            let changed = bytes.clone()
+            changed[i] = changed[i] ^ 0x80
+            let damaged = image.clone()
+            damaged.tables.insert(id, changed)
+            assert is_refused(damaged)
+        }
+        let missing = image.clone()
+        let _ = missing.tables.remove(id)
+        assert is_refused(missing)
+    }
+}
+
+/// Bytes whose hash is right but whose content makes no sense must fail, not trap.
+test "nonsense with a valid name is refused" (seed: u64) {
+    let r = Random { state: seed }
+    let image = small_image()
+    for _ in 0..3000 {
+        let bytes = image.manifest.clone()
+        for _ in 0..1 + r.below(3) {
+            let at = r.below(bytes.len())
+            bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
+        }
+        if r.below(4) == 0 { bytes.truncate(r.below(bytes.len())) }
+        // Either outcome is allowed: some changes leave a valid manifest. A trap is not.
+        let _ = try Manifest.decode(bytes, ContentId.of(bytes))
+        for id in image.tables.keys_view() {
+            let .Some(table) = image.tables.get_cloned(id) else { continue }
+            let at = r.below(table.len())
+            table[at] = (r.next() % 256).to_u8() // Fits: % 256.
+            let _ = try Table.decode(table, ContentId.of(table))
+        }
+    }
+}
+
+test "a store refuses roots written with other operators" {
+    let refused = try { let _ = Store.open(small_image(), Counter {})?; false } catch {
+        OpenError.WrongOperators => true
+        OpenError.Corrupt => false
+    }
+    assert refused
+}
+
+test "a refused record leaves the store unchanged" {
+    let s = Store.create(tiny(), Tail {}) ?? unreachable_store()
+    let key = key_of(1)
+    let put = Batch { writes: [.Put { key: key.clone(), value: [7] }], is_checkpoint: false }
+    s.apply(Lsn { raw: 5 }, put)?
+    let stale = try { s.apply(Lsn { raw: 5 }, put)?; false } catch {
+        ApplyError.OutOfOrder => true
+        ApplyError.RecordTooLarge => false
+    }
+    assert stale
+    let large = Batch {
+        writes: [
+            .Delete { key: key.clone() },
+            .Put { key: key.clone(), value: Vec.zeroed_u8(500) },
+        ],
+        is_checkpoint: true,
+    }
+    let refused = try { s.apply(Lsn { raw: 6 }, large)?; false } catch {
+        ApplyError.RecordTooLarge => true
+        ApplyError.OutOfOrder => false
+    }
+    assert refused
+    assert s.applied() == Lsn { raw: 5 }
+    assert s.get(key) == .Some([7])
+    s.apply(Lsn { raw: 6 }, Batch { writes: [], is_checkpoint: false })?
+}
+
+test "presets are valid" {
+    tiny().validate()?
+    Config.small_partition().validate()?
+}
+
+test "the test operators obey the laws" {
+    verify.property(seed: 11, trials: 3000) { mut t =>
+        let v = t.bytes(TAIL_BYTES)
+        let a = t.bytes(TAIL_BYTES)
+        let b = t.bytes(TAIL_BYTES)
+        let c = t.bytes(TAIL_BYTES)
+        operators_obey(Tail {}, [], v, a, b, c) && operators_obey(Counter {}, [], v, a, b, c)
+    }
+}

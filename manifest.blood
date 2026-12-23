@@ -1,0 +1,156 @@
+namespace xf
+
+priv const MANIFEST_MAGIC: u32 = 0x314d_4658
+
+/// The tables a read consults, newest first: the last cycle's flush, then each level.
+pub struct TableSet {
+    /// The last cycle's writes, not yet merged into level 1. Sorted, with distinct keys.
+    pub flush: Vec<TableInfo>,
+    /// Level 1 is at index 0. Tables in a level are sorted and do not overlap.
+    pub levels: Vec<Vec<TableInfo>>,
+}
+
+pub fn TableSet.new(levels: u8) -> TableSet {
+    let all: Vec<Vec<TableInfo>> = []
+    for _ in 0..levels { all.push([]) }
+    TableSet { flush: [], levels: all }
+}
+
+/// The tables of `level`, where level 1 is the newest.
+pub fn TableSet.level(s: TableSet, level: u8) -> [TableInfo] requires level >= 1 {
+    s.levels[level.to_u64() - 1]
+}
+
+/// Every table, newest first.
+pub fn TableSet.all(s: TableSet) -> Vec<TableInfo> {
+    let out = s.flush.clone()
+    for level in s.levels { for t in level { out.push(t.clone()) } }
+    out
+}
+
+pub fn tables_bytes(tables: [TableInfo]) -> u64 {
+    let total: u64 = 0
+    for t in tables { total += t.entry_bytes }
+    total
+}
+
+/// Traps unless every run of tables is sorted and free of overlaps, no table is too large, and the
+/// deepest level holds only values.
+pub fn TableSet.assert_valid(s: TableSet, c: Config) {
+    assert s.levels.len() == c.levels.to_u64()
+    assert_run_valid(s.flush, c)
+    for level in s.levels { assert_run_valid(level, c) }
+    for t in s.levels[s.levels.len() - 1] {
+        assert t.deletes == 0
+        assert t.operands == 0
+    }
+}
+
+priv fn assert_run_valid(run: [TableInfo], c: Config) {
+    for i in 0..run.len() {
+        assert run[i].entry_bytes <= c.table_bytes_max()
+        assert run[i].key_first <= run[i].key_last
+        if i > 0 { assert run[i - 1].key_last < run[i].key_first }
+    }
+}
+
+/// Everything needed to rebuild a store's state from its tables.
+pub struct Manifest {
+    pub config: Config,
+    pub operators_id: u64,
+    /// The last record the root covers.
+    pub lsn: Lsn,
+    pub cycle: u64,
+    pub tables: TableSet,
+}
+
+priv fn push_table(mut out: Vec<u8>, t: TableInfo) {
+    out.push_bytes(t.id.raw)
+    out.push_u64_le(t.entry_bytes)
+    out.push_u64_le(t.entries)
+    out.push_u64_le(t.deletes)
+    out.push_u64_le(t.operands)
+    out.push_u64_le(t.key_first.len())
+    out.push_bytes(t.key_first)
+    out.push_u64_le(t.key_last.len())
+    out.push_bytes(t.key_last)
+}
+
+priv fn push_run(mut out: Vec<u8>, run: [TableInfo]) {
+    out.push_u64_le(run.len())
+    for t in run { push_table(mut out, t) }
+}
+
+/// The manifest's bytes. Their hash is the root hash.
+pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(MANIFEST_MAGIC)
+    let c = m.config
+    out.push_u64_le(c.memtable_bytes_max)
+    out.push_u64_le(c.cycle_records_max)
+    out.push_u64_le(c.record_bytes_max)
+    out.push_u64_le(c.table_bytes_target)
+    out.push_u64_le(c.level_1_bytes_max)
+    out.push_u64_le(c.level_growth)
+    out.push_byte(c.levels)
+    out.push_u64_le(c.snapshot_cycles_max)
+    out.push_u64_le(m.operators_id)
+    out.push_u64_le(m.lsn.raw)
+    out.push_u64_le(m.cycle)
+    push_run(mut out, m.tables.flush)
+    for level in m.tables.levels { push_run(mut out, level) }
+    out
+}
+
+priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
+    let id_bytes = r.bytes(32)?
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32u64 { raw[i] = id_bytes[i] }
+    let entry_bytes = r.u64()?
+    let entries = r.u64()?
+    let deletes = r.u64()?
+    let operands = r.u64()?
+    let first_len = r.u64()?
+    let key_first = r.bytes(first_len)?
+    let last_len = r.u64()?
+    let key_last = r.bytes(last_len)?
+    let id = ContentId { raw }
+    TableInfo { id, entry_bytes, entries, deletes, operands, key_first, key_last }
+}
+
+priv fn read_run(mut r: ByteReader) -> Vec<TableInfo> fails { Corrupt } {
+    let count = r.u64()?
+    let run: Vec<TableInfo> = []
+    for i in 0..count {
+        run.push(read_table(mut r)?)
+        if !(run[i].key_first <= run[i].key_last) { fail Corrupt.BadFormat }
+        if i > 0 && !(run[i - 1].key_last < run[i].key_first) { fail Corrupt.BadFormat }
+    }
+    run
+}
+
+/// Parses a manifest and checks it against its root hash.
+pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt } {
+    if ContentId.of(bytes) != id { fail Corrupt.BadHash }
+    let r = ByteReader.new(bytes)
+    if r.u32()? != MANIFEST_MAGIC { fail Corrupt.BadFormat }
+    let config = Config {
+        memtable_bytes_max: r.u64()?,
+        cycle_records_max: r.u64()?,
+        record_bytes_max: r.u64()?,
+        table_bytes_target: r.u64()?,
+        level_1_bytes_max: r.u64()?,
+        level_growth: r.u64()?,
+        levels: r.u8()?,
+        snapshot_cycles_max: r.u64()?,
+    }
+    config.validate() catch { _ => fail Corrupt.BadFormat }
+    let operators_id = r.u64()?
+    let lsn = Lsn { raw: r.u64()? }
+    let cycle = r.u64()?
+    let flush = read_run(mut r)?
+    let levels: Vec<Vec<TableInfo>> = []
+    for _ in 0..config.levels { levels.push(read_run(mut r)?) }
+    if !r.is_done() { fail Corrupt.BadFormat }
+    Manifest { config, operators_id, lsn, cycle, tables: TableSet { flush, levels } }
+}

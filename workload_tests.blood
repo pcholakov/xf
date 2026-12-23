@@ -1,0 +1,152 @@
+/// Keys, values and operators that the store's tests share.
+namespace xf
+
+/// A small splitmix64 generator, so workloads are the same on every machine and compiler version.
+@derive(Copy)
+pub struct Random { pub state: u64 }
+
+@overflow(wrap)
+pub fn Random.next(mut r: Random) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+pub fn Random.below(mut r: Random, limit: u64) -> u64 { r.next() % limit }
+
+/// Keeps the last `TAIL_BYTES` bytes ever merged. Unlike a counter, it exposes a wrong order.
+@derive(Copy)
+pub struct Tail {}
+
+pub const TAIL_BYTES: u64 = 12
+
+pub fn tail_of(older: [u8], newer: [u8]) -> Vec<u8> {
+    let all = older.to_vec()
+    all.push_bytes(newer)
+    let from = if all.len() > TAIL_BYTES { all.len() - TAIL_BYTES } else { 0 }
+    all.view_range(from, all.len()).to_vec()
+}
+
+/// Rejects empty values, so an empty put is garbage for the filter to drop.
+impl Operators for Tail {
+    fn id(_ops: Self) -> u64 { 1 }
+    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { tail_of(v, operand) } else { tail_of([], operand) }
+    }
+    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        tail_of(older, newer)
+    }
+    fn keep(_ops: Self, _key: [u8], value: [u8]) -> bool { value.len() > 0 }
+}
+
+/// Adds little-endian integers. Rejects zero, like Restate's aggregated statistics.
+@derive(Copy)
+pub struct Counter {}
+
+pub fn count_of(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(bytes.len(), 8) { n = n | (bytes[i].to_u64() << (8 * i)) }
+    n
+}
+
+pub fn count_bytes(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(n)
+    out
+}
+
+impl Operators for Counter {
+    fn id(_ops: Self) -> u64 { 2 }
+    fn apply(_ops: Self, _key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        let base = if value is .Some(v) { count_of(v) } else { 0 }
+        // Wraps: a negative change is a large addend.
+        count_bytes(base.wrapping_add(count_of(operand)))
+    }
+    fn combine(_ops: Self, _key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        // Wraps, as above.
+        count_bytes(count_of(older).wrapping_add(count_of(newer)))
+    }
+    fn keep(_ops: Self, _key: [u8], value: [u8]) -> bool { count_of(value) != 0 }
+}
+
+/// Small enough that a few thousand records fill every level.
+pub fn tiny() -> Config {
+    Config {
+        memtable_bytes_max: 1024,
+        cycle_records_max: 48,
+        record_bytes_max: 160,
+        table_bytes_target: 256,
+        level_1_bytes_max: 2048,
+        level_growth: 3,
+        levels: 4,
+        snapshot_cycles_max: 1000,
+    }
+}
+
+/// How a workload picks its keys.
+@derive(Copy, Eq, Show)
+pub enum Keys {
+    Uniform,
+    Rising,
+    Falling,
+    /// Most writes go to a few keys.
+    Hot,
+    /// Alternates between both ends of the key space, so every flush spans all of it.
+    Ends,
+    /// Sweeps in large steps, so that successive writes land in different tables.
+    Strided,
+}
+
+pub const KEYS_ALL: [Keys; 6] = [.Uniform, .Rising, .Falling, .Hot, .Ends, .Strided]
+
+pub const KEY_SPACE: u64 = 1500
+
+pub fn key_of(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    // Big-endian, so that keys sort like their numbers. Fits: `n` is below KEY_SPACE.
+    out.push_u32_be(n.to_u32())
+    out
+}
+
+pub fn body_of(mut r: Random) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..r.below(TAIL_BYTES + 1) { out.push_byte((r.next() % 256).to_u8()) } // Fits: % 256.
+    out
+}
+
+pub fn pick(mut r: Random, keys: Keys, i: u64) -> u64 {
+    match keys {
+        .Uniform => r.below(KEY_SPACE)
+        .Rising => i % KEY_SPACE
+        .Falling => KEY_SPACE - 1 - i % KEY_SPACE
+        .Hot => if r.below(10) < 8 { r.below(20) } else { r.below(KEY_SPACE) }
+        .Ends => if i % 2 == 0 { i / 2 % 700 } else { KEY_SPACE - 1 - i / 2 % 700 }
+        .Strided => i * 619 % KEY_SPACE
+    }
+}
+
+/// A log of `count` records. LSNs have gaps. Few records ask for a checkpoint.
+pub fn log_of(seed: u64, keys: Keys, count: u64) -> Vec<(Lsn, Batch)> {
+    let r = Random { state: seed }
+    let out: Vec<(Lsn, Batch)> = []
+    let lsn: u64 = 0
+    for i in 0..count {
+        lsn += 1 + r.below(3)
+        let writes: Vec<Write> = []
+        for _ in 0..r.below(4) {
+            let key = key_of(pick(mut r, keys, i))
+            let choice = r.below(10)
+            if choice < 5 {
+                writes.push(.Put { key, value: body_of(mut r) })
+            } else if choice < 7 {
+                writes.push(.Delete { key })
+            } else {
+                writes.push(.Merge { key, operand: body_of(mut r) })
+            }
+        }
+        out.push((Lsn { raw: lsn }, Batch { writes, is_checkpoint: r.below(200) == 0 }))
+    }
+    out
+}

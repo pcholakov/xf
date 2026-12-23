@@ -1,0 +1,455 @@
+/// The store: applies log records, compacts on a schedule set by the log, and defines roots.
+///
+/// In-memory milestone. "Published" stands for "would survive a crash": `publish` moves a root
+/// there at once, where a later milestone writes and syncs files.
+namespace xf
+
+/// One change to a key.
+pub enum Write {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+    /// Changes the value through the merge operator.
+    Merge { key: Vec<u8>, operand: Vec<u8> },
+}
+
+/// The writes of one log record, applied atomically and in order.
+pub struct Batch {
+    pub writes: Vec<Write>,
+    /// Ends the cycle after this record, so that a quiet log still becomes durable.
+    pub is_checkpoint: bool,
+}
+
+@derive(Copy)
+pub enum ApplyError {
+    /// The LSN is at or below the applied one. Replay starts after the published root's LSN.
+    OutOfOrder,
+    /// The record writes more than `record_bytes_max`. Every replica rejects it. The caller applies
+    /// an empty batch at the same LSN instead.
+    RecordTooLarge,
+}
+
+@derive(Copy)
+pub enum OpenError {
+    Corrupt,
+    /// The root was written with other operators.
+    WrongOperators,
+}
+
+/// The snapshot outlived `Config.snapshot_cycles_max`.
+@derive(Copy)
+pub struct SnapshotTooOld {}
+
+/// A consistent view of the store after the record at `lsn`. Release it when done.
+///
+/// Holding one never changes what the store writes.
+pub struct Snapshot {
+    pub lsn: Lsn,
+    priv id: u64,
+    priv cycle: u64,
+    priv tables: TableSet,
+}
+
+/// A root's name, and the last record it covers.
+@derive(Eq, Copy)
+pub struct Root { pub id: ContentId, pub lsn: Lsn }
+
+/// A root as bytes: what survives a crash, or is sent to another machine.
+pub struct RootImage {
+    pub root: Root,
+    pub manifest: Vec<u8>,
+    pub tables: Map<ContentId, Vec<u8>>,
+}
+
+/// Input bytes compaction has read. The bounds on these are what rule out write stalls.
+@derive(Copy)
+pub struct Work {
+    /// By the last record applied.
+    pub record: u64,
+    /// By the cycle in progress.
+    pub cycle: u64,
+    /// By the whole of the last finished cycle.
+    pub cycle_last: u64,
+    /// By the store since it was opened.
+    pub total: u64,
+}
+
+/// The bytes a store has received and written since it was opened.
+@derive(Copy)
+pub struct Traffic { pub received: u64, pub written: u64 }
+
+priv struct DefinedRoot { priv root: Root, priv manifest: Manifest }
+
+priv struct Pin { priv id: u64, priv cycle: u64, priv tables: Vec<ContentId> }
+
+pub struct Store<O> {
+    priv operators: O,
+    priv config: Config,
+    priv applied: Lsn,
+    priv cycle: u64,
+    priv cycle_records: u64,
+    priv memtable: Memtable,
+    /// The tables reads use now.
+    priv visible: TableSet,
+    priv tables: Map<ContentId, Table>,
+    priv job: Job,
+    priv defined: DefinedRoot,
+    priv published: DefinedRoot,
+    priv pins: Vec<Pin>,
+    priv pin_next: u64,
+    /// Memtables of finished cycles that a snapshot still reads.
+    priv retired: Map<u64, Memtable>,
+    priv work: Work,
+    priv traffic: Traffic,
+}
+
+priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
+    let root = Root { id: ContentId.of(manifest.encode()), lsn: manifest.lsn }
+    DefinedRoot { root, manifest }
+}
+
+priv fn Store.start<O: Operators>(
+    move operators: O,
+    move manifest: Manifest,
+    move tables: Map<ContentId, Table>,
+) -> Store<O> {
+    let config = manifest.config
+    let root = DefinedRoot.new(manifest.clone())
+    let job = Job.new(.First, plan(config, .First, manifest.tables, tables))
+    Store {
+        operators,
+        config,
+        applied: manifest.lsn,
+        cycle: manifest.cycle + 1,
+        cycle_records: 0,
+        memtable: Memtable.new(),
+        visible: manifest.tables.clone(),
+        tables,
+        job,
+        defined: root.clone(),
+        published: root,
+        pins: [],
+        pin_next: 0,
+        retired: Map.new(),
+        work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0 },
+        traffic: Traffic { received: 0, written: 0 },
+    }
+}
+
+/// An empty store.
+pub fn Store.create<O: Operators>(config: Config, move operators: O) -> Store<O>
+    fails { ConfigError }
+{
+    config.validate()?
+    let manifest = Manifest {
+        config,
+        operators_id: Operators.id(operators),
+        lsn: Lsn { raw: 0 },
+        cycle: 0,
+        tables: TableSet.new(config.levels),
+    }
+    Store.start(operators, manifest, Map.new())
+}
+
+/// The store as of `image`'s root. Verifies every byte. The caller replays the records after its
+/// LSN.
+pub fn Store.open<O: Operators>(image: RootImage, move operators: O) -> Store<O>
+    fails { OpenError }
+{
+    let manifest = Manifest.decode(image.manifest, image.root.id) catch {
+        _ => fail OpenError.Corrupt
+    }
+    if manifest.operators_id != Operators.id(operators) { fail OpenError.WrongOperators }
+    let tables: Map<ContentId, Table> = Map.new()
+    for info in manifest.tables.all() {
+        let .Some(bytes) = image.tables.get_view(info.id) else { fail OpenError.Corrupt }
+        let table = Table.decode(bytes.view_of(), info.id) catch { _ => fail OpenError.Corrupt }
+        if table.info != info { fail OpenError.Corrupt }
+        tables.insert(info.id, table)
+    }
+    Store.start(operators, manifest, tables)
+}
+
+/// The names of every table in a set.
+priv fn named(set: TableSet) -> Vec<ContentId> { [t.id for t in set.all()] }
+
+priv fn Write.entry(w: Write) -> Entry {
+    match w {
+        .Put { key, value } => Entry { key: key.clone(), kind: .Value, body: value.clone() }
+        .Delete { key } => Entry { key: key.clone(), kind: .Delete, body: [] }
+        .Merge { key, operand } => {
+            Entry { key: key.clone(), kind: .Operand, body: operand.clone() }
+        }
+    }
+}
+
+/// How far the cycle is, in steps of `PROGRESS_FULL`. Depends only on the cycle's records.
+priv fn Store.progress<O>(s: Store<O>) -> u64 {
+    // Both divisions round down.
+    let by_bytes = s.memtable.bytes * PROGRESS_FULL / s.config.memtable_bytes_max
+    let by_records = s.cycle_records * PROGRESS_FULL / s.config.cycle_records_max
+    std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
+}
+
+/// Applies the record at `lsn`, then does its share of compaction.
+///
+/// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root.
+pub fn Store.apply<O: Operators>(mut s: Store<O>, lsn: Lsn, batch: Batch) fails { ApplyError } {
+    if lsn <= s.applied { fail ApplyError.OutOfOrder }
+    let entries: Vec<Entry> = []
+    let bytes: u64 = 0
+    for w in batch.writes {
+        let entry = w.entry()
+        bytes += entry.bytes_len()
+        entries.push(entry)
+    }
+    if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+
+    for entry in move entries { s.memtable.write(lsn, entry) }
+    s.traffic.received += bytes
+    s.applied = lsn
+    s.cycle_records += 1
+    s.work.record = 0
+
+    let progress = s.progress()
+    let is_ending = batch.is_checkpoint || progress == PROGRESS_FULL
+    if s.job.half is .First && (is_ending || progress >= PROGRESS_HALF) { s.finish_half() }
+    if is_ending {
+        s.finish_half()
+        s.end_cycle()
+    } else {
+        let into_half = if s.job.half is .First { progress } else { progress - PROGRESS_HALF }
+        // Rounds up, so that work never falls behind the records.
+        let wanted = (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
+        s.advance(wanted)
+    }
+}
+
+/// Does up to about `bytes` of the current half's work early, for example while the store is idle.
+/// It never changes a root.
+pub fn Store.compact_ahead<O: Operators>(mut s: Store<O>, bytes: u64) {
+    s.advance(std.num.min(s.job.work_done + bytes, s.job.work))
+}
+
+priv fn Store.advance<O: Operators>(mut s: Store<O>, work_wanted: u64) {
+    let before = s.job.work_done
+    s.job.advance(s.config, s.operators, s.tables, work_wanted)
+    let done = s.job.work_done - before
+    s.work.record += done
+    s.work.cycle += done
+    s.work.total += done
+}
+
+/// Completes the current half, makes its output visible and plans the next one.
+priv fn Store.finish_half<O: Operators>(mut s: Store<O>) {
+    s.advance(s.job.work)
+    let next: Half = if s.job.half is .First { .Second } else { .First }
+    let job = std.mem.replace(mut s.job, Job.new(next, []))
+    s.traffic.written += job.output_bytes()
+    job.install(mut s.visible, mut s.tables)
+    s.visible.assert_valid(s.config)
+    if next is .Second {
+        s.job = Job.new(.Second, plan(s.config, .Second, s.visible, s.tables))
+    }
+}
+
+/// Turns the memtable into tables, defines the root and starts the next cycle.
+priv fn Store.end_cycle<O: Operators>(mut s: Store<O>) {
+    // At most one root may wait to be published.
+    if s.published.root != s.defined.root { s.publish() }
+    assert s.visible.flush.len() == 0
+    let target = s.config.table_bytes_target
+    for table in cut_tables(s.memtable.entries(s.operators, s.applied), target) {
+        s.traffic.written += table.info.entry_bytes
+        s.visible.flush.push(table.info.clone())
+        s.tables.insert(table.info.id, table.clone())
+    }
+    s.defined = DefinedRoot.new(Manifest {
+        config: s.config,
+        operators_id: Operators.id(s.operators),
+        lsn: s.applied,
+        cycle: s.cycle,
+        tables: s.visible.clone(),
+    })
+
+    let ended = std.mem.replace(mut s.memtable, Memtable.new())
+    let cycle = s.cycle
+    if s.is_cycle_pinned(cycle) { s.retired.insert(cycle, ended) }
+    s.cycle += 1
+    s.cycle_records = 0
+    s.work.cycle_last = s.work.cycle
+    s.work.cycle = 0
+    s.drop_unused()
+    s.job = Job.new(.First, plan(s.config, .First, s.visible, s.tables))
+    assert s.job.work <= s.config.cycle_work_max()
+}
+
+/// Drops snapshots past their age, then every table and memtable that nothing needs.
+priv fn Store.drop_unused<O>(mut s: Store<O>) {
+    let cycle = s.cycle
+    let age_max = s.config.snapshot_cycles_max
+    s.pins.retain { p => p.cycle + age_max >= cycle }
+    let needed: Set<ContentId> = Set.new()
+    for id in named(s.published.manifest.tables) { needed.insert(id) }
+    for id in named(s.defined.manifest.tables) { needed.insert(id) }
+    for id in named(s.visible) { needed.insert(id) }
+    for p in s.pins { for id in p.tables { needed.insert(id) } }
+    for id in s.tables.keys_view().to_vec() {
+        if !needed.contains(id) { let _ = s.tables.remove(id) }
+    }
+    for retired in s.retired.keys_view().to_vec() {
+        if !s.is_cycle_pinned(retired) { let _ = s.retired.remove(retired) }
+    }
+}
+
+priv fn Store.is_cycle_pinned<O>(s: Store<O>, cycle: u64) -> bool {
+    for p in s.pins { if p.cycle == cycle { return true } }
+    false
+}
+
+/// Makes the newest defined root the one that survives a crash.
+pub fn Store.publish<O>(mut s: Store<O>) { s.published = s.defined.clone() }
+
+/// The newest root whose content is fixed. Compare it between replicas at the same LSN.
+pub fn Store.root_defined<O>(s: Store<O>) -> Root { s.defined.root }
+
+/// The newest root that survives a crash. The caller keeps every record after its LSN.
+pub fn Store.root_published<O>(s: Store<O>) -> Root { s.published.root }
+
+/// The published root's bytes.
+pub fn Store.image<O>(s: Store<O>) -> RootImage {
+    let tables: Map<ContentId, Vec<u8>> = Map.new()
+    for id in named(s.published.manifest.tables) {
+        let .Some(table) = s.tables.get_view(id) else {
+            assert false
+            continue
+        }
+        tables.insert(id, table.bytes.clone())
+    }
+    RootImage { root: s.published.root, manifest: s.published.manifest.encode(), tables }
+}
+
+pub fn Store.applied<O>(s: Store<O>) -> Lsn { s.applied }
+
+pub fn Store.work<O>(s: Store<O>) -> Work { s.work }
+
+pub fn Store.traffic<O>(s: Store<O>) -> Traffic { s.traffic }
+
+/// The tables reads use now.
+pub fn Store.tables_visible<O>(s: Store<O>) -> TableSet { s.visible.clone() }
+
+/// How many tables the store holds, for readers and roots included.
+pub fn Store.tables_held<O>(s: Store<O>) -> u64 { s.tables.len() }
+
+/// Pins the store's state after the last applied record.
+pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot {
+    let id = s.pin_next
+    s.pin_next += 1
+    s.pins.push(Pin { id, cycle: s.cycle, tables: named(s.visible) })
+    Snapshot { id, lsn: s.applied, cycle: s.cycle, tables: s.visible.clone() }
+}
+
+pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot) {
+    s.pins.retain { p => p.id != snapshot.id }
+}
+
+/// The value of `key` now.
+pub fn Store.get<O: Operators>(s: Store<O>, key: Vec<u8>) -> Option<Vec<u8>> {
+    s.read(.Some(s.memtable), s.visible, s.applied, key)
+}
+
+/// The value of `key` when the snapshot was taken.
+pub fn Store.get_at<O: Operators>(s: Store<O>, snapshot: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+    fails { SnapshotTooOld }
+{
+    s.check_pinned(snapshot)?
+    s.read(s.memtable_of(snapshot), snapshot.tables, snapshot.lsn, key)
+}
+
+/// The keys and values in `from..to` when the snapshot was taken, in key order.
+pub fn Store.scan_at<O: Operators>(
+    s: Store<O>,
+    snapshot: Snapshot,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Vec<(Vec<u8>, Vec<u8>)>
+    fails { SnapshotTooOld }
+{
+    s.check_pinned(snapshot)?
+    let memtable = s.memtable_of(snapshot)
+    let keys: Vec<Vec<u8>> = if memtable is .Some(m) { m.keys_between(from, to) } else { [] }
+    let runs: Vec<Vec<TableInfo>> = snapshot.tables.levels.clone()
+    runs.push(snapshot.tables.flush.clone())
+    for run in runs {
+        for info in run {
+            if info.key_last < from || to <= info.key_first { continue }
+            let .Some(table) = s.tables.get_view(info.id) else {
+                assert false
+                continue
+            }
+            for i in table.seek(from)..table.entries.len() {
+                if to <= table.entries[i].key { break }
+                keys.push(table.entries[i].key.clone())
+            }
+        }
+    }
+    keys.sort()
+    keys.dedup()
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for key in move keys {
+        if s.read(memtable, snapshot.tables, snapshot.lsn, key) is .Some(value) {
+            out.push((key, value))
+        }
+    }
+    out
+}
+
+priv fn Store.check_pinned<O>(s: Store<O>, snapshot: Snapshot) fails { SnapshotTooOld } {
+    for p in s.pins { if p.id == snapshot.id { return } }
+    fail SnapshotTooOld {}
+}
+
+/// The memtable of the cycle a snapshot was taken in.
+priv fn Store.memtable_of<O>(s: Store<O>, snapshot: Snapshot) -> Option<view Memtable> {
+    if snapshot.cycle == s.cycle { .Some(s.memtable) } else { s.retired.get_view(snapshot.cycle) }
+}
+
+/// Combines entries for `key` from newest to oldest until one settles the value.
+priv fn Store.read<O: Operators>(
+    s: Store<O>,
+    memtable: Option<view Memtable>,
+    set: TableSet,
+    lsn: Lsn,
+    key: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let found: Option<Entry> = if memtable is .Some(m) {
+        m.find(s.operators, key, lsn)
+    } else {
+        .None
+    }
+    for depth in 0..set.levels.len() + 1 {
+        if found is .Some(entry) && !(entry.kind is .Operand) { break }
+        let run: [TableInfo] = if depth == 0 { set.flush } else { set.levels[depth - 1] }
+        let .Some(older) = s.find_in(run, key) else { continue }
+        found = match move found {
+            .Some(newer) => .Some(entry_combine(s.operators, older, move newer))
+            .None => .Some(older)
+        }
+    }
+    let .Some(entry) = move found else { return .None }
+    let .Some(resolved) = entry_resolve(s.operators, move entry) else { return .None }
+    .Some(resolved.body)
+}
+
+priv fn Store.find_in<O>(s: Store<O>, run: [TableInfo], key: Vec<u8>) -> Option<Entry> {
+    for info in run {
+        if key < info.key_first { break }
+        if key <= info.key_last {
+            let .Some(table) = s.tables.get_view(info.id) else {
+                assert false
+                return .None
+            }
+            return table.find(key)
+        }
+    }
+    .None
+}

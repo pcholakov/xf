@@ -1,0 +1,238 @@
+/// Runs a planned half in slices. How the work is sliced never changes the output.
+namespace xf
+
+/// A position in a sorted run of tables.
+@derive(Copy)
+priv struct Cursor { priv table: u64, priv entry: u64 }
+
+/// Cuts a sorted stream of entries into tables.
+///
+/// A table is cut only while enough is held back that the last table cannot be a small remainder.
+priv struct Cutter {
+    priv pending: Vec<Entry>,
+    priv pending_bytes: u64,
+    priv tables: Vec<Table>,
+}
+
+priv fn Cutter.new() -> Cutter { Cutter { pending: [], pending_bytes: 0, tables: [] } }
+
+priv fn Cutter.push(mut cutter: Cutter, move entry: Entry, target: u64) {
+    cutter.pending_bytes += entry.bytes_len()
+    cutter.pending.push(entry)
+    if cutter.pending_bytes >= 2 * target + target / 2 { cutter.cut(target) }
+}
+
+/// Builds a table from the first entries that together reach `target` bytes.
+priv fn Cutter.cut(mut cutter: Cutter, target: u64) {
+    let head: Vec<Entry> = []
+    let tail: Vec<Entry> = []
+    let head_bytes: u64 = 0
+    for entry in move std.mem.take(mut cutter.pending) {
+        if head_bytes < target {
+            head_bytes += entry.bytes_len()
+            head.push(entry)
+        } else {
+            tail.push(entry)
+        }
+    }
+    cutter.pending = tail
+    cutter.pending_bytes -= head_bytes
+    cutter.tables.push(Table.build(head))
+}
+
+/// Builds the tables for what is left, as two halves if it is too much for one.
+priv fn Cutter.finish(mut cutter: Cutter, target: u64) {
+    if cutter.pending_bytes > target + target / 2 {
+        cutter.cut((cutter.pending_bytes + 1) / 2) // Rounds up, so the first half is not smaller.
+    }
+    if cutter.pending.len() > 0 {
+        cutter.pending_bytes = 0
+        cutter.tables.push(Table.build(std.mem.take(mut cutter.pending)))
+    }
+}
+
+/// The compaction of one half of a cycle.
+pub struct Job {
+    pub half: Half,
+    pub parts: Vec<Part>,
+    /// Input bytes to read in total, and read so far.
+    pub work: u64,
+    pub work_done: u64,
+    priv part: u64,
+    priv is_started: bool,
+    priv source: Cursor,
+    priv target: Cursor,
+    priv cutter: Cutter,
+    /// Finished tables of each finished part.
+    priv outputs: Vec<Vec<Table>>,
+}
+
+pub fn Job.new(half: Half, move parts: Vec<Part>) -> Job {
+    let work = parts_work(parts)
+    Job {
+        half,
+        parts,
+        work,
+        work_done: 0,
+        part: 0,
+        is_started: false,
+        source: Cursor { table: 0, entry: 0 },
+        target: Cursor { table: 0, entry: 0 },
+        cutter: Cutter.new(),
+        outputs: [],
+    }
+}
+
+pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
+
+/// The entry at a position, moving the position over the end of a table. `None` at the run's end.
+priv fn peek(run: [TableInfo], tables: Map<ContentId, Table>, mut at: Cursor) -> Option<Entry> {
+    while at.table < run.len() {
+        let .Some(table) = tables.get_view(run[at.table].id) else {
+            assert false
+            return .None
+        }
+        if at.entry < table.entries.len() { return .Some(table.entries[at.entry].clone()) }
+        at = Cursor { table: at.table + 1, entry: 0 }
+    }
+    .None
+}
+
+/// The position of the first entry after `key`.
+priv fn seek_after(run: [TableInfo], tables: Map<ContentId, Table>, key: Vec<u8>) -> Cursor {
+    for i in 0..run.len() {
+        if key < run[i].key_last {
+            let .Some(table) = tables.get_view(run[i].id) else {
+                assert false
+                break
+            }
+            let entry = table.seek(key)
+            let is_equal = entry < table.entries.len() && table.entries[entry].key == key
+            return Cursor { table: i, entry: if is_equal { entry + 1 } else { entry } }
+        }
+    }
+    Cursor { table: run.len(), entry: 0 }
+}
+
+/// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
+/// overshoot by the two entries it merges last.
+pub fn Job.advance<O: Operators>(
+    mut j: Job,
+    c: Config,
+    ops: O,
+    tables: Map<ContentId, Table>,
+    work_wanted: u64,
+) {
+    // Bounded: each pass reads an entry, starts a part or finishes one.
+    while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
+        if !j.is_started {
+            j.source = match j.parts[j.part].after {
+                .Some(key) => seek_after(j.parts[j.part].sources, tables, key)
+                .None => Cursor { table: 0, entry: 0 }
+            }
+            j.target = Cursor { table: 0, entry: 0 }
+            j.is_started = true
+        }
+        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, ops, tables)
+        if is_finished {
+            j.cutter.finish(c.table_bytes_target)
+            j.outputs.push(std.mem.take(mut j.cutter.tables))
+            j.part += 1
+            j.is_started = false
+        }
+    }
+    if j.is_done() { assert j.work_done == j.work }
+}
+
+/// Merges the next key of the current part. Returns false when the part has no more input.
+priv fn Job.merge_next<O: Operators>(
+    mut j: Job,
+    c: Config,
+    ops: O,
+    tables: Map<ContentId, Table>,
+) -> bool {
+    let newer = peek(j.parts[j.part].sources, tables, mut j.source)
+    if newer is .Some(entry) && j.parts[j.part].until is .Some(until) && until < entry.key {
+        newer = .None
+    }
+    let older = peek(j.parts[j.part].targets, tables, mut j.target)
+    let order: std.Ordering = match (newer, older) {
+        (.None, .None) => { return false }
+        (.Some(_), .None) => .Less
+        (.None, .Some(_)) => .Greater
+        (.Some(n), .Some(o)) => n.key.cmp(o.key)
+    }
+    if !(order is .Greater) {
+        if newer is .Some(entry) { j.work_done += entry.bytes_len() }
+        j.source.entry += 1
+    }
+    if !(order is .Less) {
+        if older is .Some(entry) { j.work_done += entry.bytes_len() }
+        j.target.entry += 1
+    }
+    let merged: Option<Entry> = match order {
+        .Less => newer
+        .Greater => older
+        .Equal => match (move newer, move older) {
+            (.Some(n), .Some(o)) => .Some(entry_combine(ops, o, move n))
+            _ => .None
+        }
+    }
+    let .Some(entry) = move merged else {
+        assert false
+        return false
+    }
+    if !j.parts[j.part].is_bottom {
+        j.cutter.push(entry, c.table_bytes_target)
+    } else if entry_resolve(ops, move entry) is .Some(resolved) {
+        j.cutter.push(resolved, c.table_bytes_target)
+    }
+    true
+}
+
+/// Makes a finished job's outputs visible, and stores its new tables.
+pub fn Job.install(move j: Job, mut set: TableSet, mut tables: Map<ContentId, Table>) {
+    assert j.is_done()
+    let Job { half, parts, outputs, .. } = move j
+    let at: u64 = 0
+    for output in move outputs {
+        let part = parts[at]
+        at += 1
+        let added: Vec<TableInfo> = if part.is_move { part.sources.clone() } else { [] }
+        for table in move output {
+            added.push(table.info.clone())
+            tables.insert(table.info.id, table)
+        }
+        if part.source_level > 0 {
+            remove_tables(mut set.levels[part.source_level.to_u64() - 1], part.sources)
+        }
+        let target = part.target_level.to_u64() - 1
+        remove_tables(mut set.levels[target], part.targets)
+        for info in move added { set.levels[target].push(info) }
+    }
+    for level in mut set.levels { level.sort_by { a, b => a.key_first.cmp(b.key_first) } }
+    if half is .First { set.flush = [] }
+}
+
+priv fn remove_tables(mut level: Vec<TableInfo>, gone: Vec<TableInfo>) {
+    level.retain { t =>
+        let is_kept = true
+        for g in gone { if g.id == t.id { is_kept = false } }
+        is_kept
+    }
+}
+
+/// Entry bytes the finished job wrote.
+pub fn Job.output_bytes(j: Job) -> u64 {
+    let total: u64 = 0
+    for output in j.outputs { for table in output { total += table.info.entry_bytes } }
+    total
+}
+
+/// Cuts sorted, distinct entries into tables, the way compaction does.
+pub fn cut_tables(move entries: Vec<Entry>, target: u64) -> Vec<Table> {
+    let cutter = Cutter.new()
+    for entry in move entries { cutter.push(entry, target) }
+    cutter.finish(target)
+    cutter.tables
+}

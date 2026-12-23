@@ -1,0 +1,90 @@
+namespace xf
+
+/// What a table or memtable holds for a key.
+@derive(Eq, Copy)
+pub enum EntryKind {
+    Value,
+    Delete,
+    /// An argument to the merge operator, waiting to be combined with an older entry.
+    Operand,
+}
+
+pub struct Entry {
+    pub key: Vec<u8>,
+    pub kind: EntryKind,
+    /// The value or operand. Empty for a delete.
+    pub body: Vec<u8>,
+}
+
+/// Bytes the entry takes in a table. Limits and compaction work are counted in these.
+pub fn Entry.bytes_len(e: Entry) -> u64 { ENTRY_HEADER_BYTES + e.key.len() + e.body.len() }
+
+/// The merge operator and the compaction filter the caller installs.
+///
+/// The store decides when to call these, so they must obey laws:
+/// - `apply(apply(v, a), b) == apply(v, combine(a, b))`
+/// - `combine` is associative.
+/// - If `keep` rejects `v`, then `apply(v, a) == apply(none, a)`.
+/// - Every call returns, and no result is larger than a record may be.
+///
+/// All replicas run the same operators on the same bytes. One that traps stops all of them.
+pub trait Operators {
+    /// Identifies the operators and their version. A change to what they return needs a new one.
+    fn id(ops: Self) -> u64
+    /// The value after merging `operand` into `value`, which is `None` for an absent key.
+    fn apply(ops: Self, key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> from {}
+    /// One operand with the effect of `older` followed by `newer`.
+    fn combine(ops: Self, key: [u8], older: [u8], newer: [u8]) -> Vec<u8> from {}
+    /// Whether `value` still counts. A rejected value reads as absent, and compaction may drop it.
+    fn keep(ops: Self, key: [u8], value: [u8]) -> bool
+}
+
+/// The single entry that has the effect of `older` followed by `newer`.
+pub fn entry_combine<O: Operators>(ops: O, older: Entry, move newer: Entry) -> Entry {
+    assert older.key == newer.key
+    if !(newer.kind is .Operand) { return newer }
+    let Entry { key, kind: _, body: operand } = move newer
+    match older.kind {
+        .Value => {
+            let body = Operators.apply(ops, key, .Some(older.body.view_of()), operand)
+            Entry { key, kind: .Value, body }
+        }
+        .Delete => {
+            let body = Operators.apply(ops, key, .None, operand)
+            Entry { key, kind: .Value, body }
+        }
+        .Operand => {
+            let body = Operators.combine(ops, key, older.body, operand)
+            Entry { key, kind: .Operand, body }
+        }
+    }
+}
+
+/// What `entry` reads as when nothing older exists for its key: a value, or nothing.
+pub fn entry_resolve<O: Operators>(ops: O, move entry: Entry) -> Option<Entry> {
+    let Entry { key, kind, body } = move entry
+    let value = match kind {
+        .Delete => { return .None }
+        .Value => body
+        .Operand => Operators.apply(ops, key, .None, body)
+    }
+    if !Operators.keep(ops, key, value) { return .None }
+    .Some(Entry { key, kind: .Value, body: value })
+}
+
+/// Whether operators obey their laws for these inputs: a value and three operands.
+///
+/// Test any operators with generated inputs before installing them.
+pub fn operators_obey<O: Operators>(ops: O, key: [u8], v: [u8], a: [u8], b: [u8], c: [u8]) -> bool {
+    let ab = Operators.combine(ops, key, a, b)
+    let bc = Operators.combine(ops, key, b, c)
+    let v_a = Operators.apply(ops, key, .Some(v), a)
+    let none_a = Operators.apply(ops, key, .None, a)
+    let is_combinable = Operators.apply(ops, key, .Some(v_a.view_of()), b)
+        == Operators.apply(ops, key, .Some(v), ab)
+        && Operators.apply(ops, key, .Some(none_a.view_of()), b)
+            == Operators.apply(ops, key, .None, ab)
+    let is_associative = Operators.combine(ops, key, ab, c) == Operators.combine(ops, key, a, bc)
+    let is_filter_sound = Operators.keep(ops, key, v) || v_a == none_a
+    is_combinable && is_associative && is_filter_sound
+}

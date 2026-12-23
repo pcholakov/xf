@@ -1,0 +1,49 @@
+/// The guarantees hold for any configuration `validate` accepts, not only for the presets.
+namespace xf
+
+/// A random configuration, small enough for a short log to fill it.
+priv fn random_config(mut r: Random) -> Config {
+    let memtable = 200 + r.below(3000)
+    Config {
+        memtable_bytes_max: memtable,
+        cycle_records_max: 1 + r.below(100),
+        // Large enough for the largest record a workload writes.
+        record_bytes_max: 150 + r.below(50),
+        table_bytes_target: 32 + r.below(2000),
+        level_1_bytes_max: memtable + r.below(6000),
+        level_growth: 2 + r.below(6),
+        levels: (2 + r.below(5)).to_u8(), // Fits: at most 6.
+        snapshot_cycles_max: r.below(20),
+    }
+}
+
+test "reads, roots and work bounds hold for random configurations" (seed: u64) {
+    let r = Random { state: seed }
+    for keys in KEYS_ALL {
+        let c = random_config(mut r)
+        c.validate()?
+        let log = log_of(r.next(), keys, 1500)
+        let s = Store.create(c, Tail {})?
+        let other = Store.create(c, Tail {})?
+        let last = s.root_defined()
+        for record in log {
+            s.apply(record.0, record.1)?
+            if r.below(3) == 0 { other.compact_ahead(r.below(5000)) }
+            if r.below(400) == 0 { other = Store.open(other.image(), Tail {})? }
+            for replayed in log {
+                if other.applied() < replayed.0 && replayed.0 <= record.0 {
+                    other.apply(replayed.0, replayed.1)?
+                }
+            }
+            assert s.root_defined() == other.root_defined()
+            if s.root_defined() == last { continue }
+            last = s.root_defined()
+            assert s.work().cycle_last <= c.cycle_work_max()
+            for level in 1..c.levels {
+                let held = tables_bytes(s.tables_visible().level(level))
+                assert held <= c.level_bytes_max(level) + c.shed_bytes_max()
+            }
+        }
+        assert_same_reads(mut s, reference_of(log))
+    }
+}
