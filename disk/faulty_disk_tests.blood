@@ -45,6 +45,8 @@ pub enum Fault {
     BitFlips,
     /// The process dies: this step and every later call fail, until `restart` or `power_loss`.
     Halts,
+    /// Just before the call that locks it, another process replaces the file by a new one.
+    LockReplaced,
 }
 
 pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced, .BitFlips]
@@ -59,6 +61,7 @@ pub enum FaultPoint {
     Read,
     /// Any call that changes something, syncs included.
     Step,
+    Lock,
 }
 
 pub fn Fault.point(f: Fault) -> FaultPoint {
@@ -68,6 +71,7 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
         .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
         .Halts => .Step
+        .LockReplaced => .Lock
     }
 }
 
@@ -511,6 +515,11 @@ priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     fails { std.sys.IoError }
 {
     let h = d.handle(fd)?
+    if d.strike(.Lock) is .Some(_) {
+        let _ = d.names.remove(h.path)
+        d.changes.push(.Unbind { path: h.path.clone() })
+        let _ = d.create(h.path, false)?
+    }
     let is_locked: bool = match how {
         .ExclusiveNonBlocking => true
         .Unlock => false
