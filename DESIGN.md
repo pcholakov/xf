@@ -35,7 +35,7 @@ One store holds one partition: one ordered key space, one writer, any number of 
 | entry | What a table or memtable holds for a key: a value, a delete, or a merge operand. |
 | operand | An argument to the merge operator, waiting to be combined with an older entry. |
 | memtable | The in-memory, sorted writes of one cycle. *Active* while it takes writes, *frozen* after. |
-| table | An immutable, sorted file, named by the BLAKE3 hash of its bytes. |
+| table | An immutable, sorted file of blocks. Its name is the BLAKE3 hash of its index and footer, and the index has the hash of every block. |
 | flush table | The frozen memtable written as a table. |
 | level | A set of tables whose key ranges do not overlap. Level 1 is the newest. |
 | manifest | The list of a root's tables, with its LSN, configuration, and format and operator versions. |
