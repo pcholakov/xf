@@ -114,11 +114,13 @@ pub fn Table.build(move entries: Vec<Entry>, block_bytes_target: u64) -> Table {
     Table { info, entries, bytes }
 }
 
-/// Parses a table's tail and checks it against the table's name. What it returns can be trusted to
-/// say where each block is and what it hashes to.
-pub fn tail_blocks(tail: [u8], id: ContentId) -> Vec<BlockInfo> fails { Corrupt } {
-    if ContentId.of(tail) != id { fail Corrupt.BadHash }
-    if tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
+/// Parses a table's tail and checks it against what the manifest says. What it returns can be
+/// trusted to say where each block is and what it hashes to. There is at least one block, they fill
+/// the file up to the tail, and their lower bounds increase, so they can be searched by bisection.
+pub fn tail_blocks(tail: [u8], info: TableInfo) -> Vec<BlockInfo> fails { Corrupt } {
+    if ContentId.of(tail) != info.id { fail Corrupt.BadHash }
+    if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
+    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
     let index_bytes = tail.len() - FOOTER_BYTES
     let footer = ByteReader.new(tail[index_bytes..tail.len()])
     if footer.u64()? != index_bytes || footer.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
@@ -132,9 +134,16 @@ pub fn tail_blocks(tail: [u8], id: ContentId) -> Vec<BlockInfo> fails { Corrupt 
         if end <= start { fail Corrupt.BadFormat }
         let lower_bytes = r.u32()?
         let lower = r.bytes(lower_bytes.to_u64())?
+        let is_in_order = if blocks.len() == 0 {
+            lower.len() == 0
+        } else {
+            blocks[blocks.len() - 1].lower < lower
+        }
+        if !is_in_order { fail Corrupt.BadFormat }
         blocks.push(BlockInfo { id: block, start, end, lower })
         start = end
     }
+    if blocks.len() == 0 || start != info.file_bytes - info.tail_bytes { fail Corrupt.BadFormat }
     blocks
 }
 
@@ -147,8 +156,7 @@ pub fn Table.decode(bytes: [u8], info: TableInfo, block_bytes_target: u64) -> Ta
     }
     let tail_start = info.file_bytes - info.tail_bytes
     let entries: Vec<Entry> = []
-    for block in tail_blocks(bytes[tail_start..bytes.len()], info.id)? {
-        if block.end > tail_start { fail Corrupt.BadFormat }
+    for block in tail_blocks(bytes[tail_start..bytes.len()], info)? {
         let content = bytes[block.start..block.end]
         if ContentId.of(content) != block.id { fail Corrupt.BadHash }
         for entry in block_entries(content)? {
@@ -158,9 +166,7 @@ pub fn Table.decode(bytes: [u8], info: TableInfo, block_bytes_target: u64) -> Ta
             entries.push(entry.clone())
         }
     }
-    if entries.len() == 0 { fail Corrupt.BadFormat }
-    // There is one way to write these entries. Anything else did not come from `build`, bytes that
-    // belong to no block included.
+    // There is one way to write these entries. Anything else did not come from `build`.
     let table = Table.build(entries, block_bytes_target)
     if table.info != info { fail Corrupt.BadFormat }
     table

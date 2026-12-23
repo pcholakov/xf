@@ -113,6 +113,8 @@ pub fn Store.open<O: xf.Operators>(
     }
     if manifest.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
     if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
+    // `from_root` checks this too, but only after every table has been read.
+    if manifest.operators_id != xf.Operators.id(operators) { fail StoreRefused.WrongOperators }
 
     let tables = directory.read_tables(manifest) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt

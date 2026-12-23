@@ -41,7 +41,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
         let table = Table.build(entries.clone(), target)
         let info = table.info.clone()
         let tail_start = info.file_bytes - info.tail_bytes
-        let blocks = tail_blocks(table.bytes[tail_start..table.bytes.len()], info.id)?
+        let blocks = tail_blocks(table.bytes[tail_start..table.bytes.len()], info)?
         let at: u64 = 0
         for i in 0..blocks.len() {
             let content = table.bytes[blocks[i].start..blocks[i].end]
@@ -93,11 +93,66 @@ test "a restart needs nothing before it" {
     let offsets = ByteReader.new(block[restarts_start..block.len() - 4])
     for i in 0..count {
         let at = offsets.u32()?.to_u64()
-        // The entries from here on, as a block with no restarts of its own.
+        // The entries from here on, as a block with one restart.
         let rest = block[at..restarts_start].to_vec()
         rest.push_u32_le(0)
+        rest.push_u32_le(1)
         let read = block_entries(rest)?
         assert read[0].key == entries[16 * i].key
         assert read.len() == entries.len() - 16 * i
     }
+}
+
+priv struct IndexLine { priv end: u64, priv lower: Vec<u8> }
+
+/// Whether `tail_blocks` accepts an index with these lines, under a name that matches it.
+priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
+    let tail: Vec<u8> = []
+    for line in lines {
+        tail.push_bytes(ContentId.of([]).raw)
+        tail.push_u64_le(line.end)
+        tail.push_u32_le(line.lower.len().to_u32())
+        tail.push_bytes(line.lower)
+    }
+    let index_bytes = tail.len()
+    tail.push_u64_le(index_bytes)
+    tail.push_u32_le(TABLE_MAGIC)
+    let whole = Table.build([Entry { key: [1], kind: .Value, body: [] }], 64)
+    let info = TableInfo {
+        id: ContentId.of(tail), file_bytes: file_bytes + tail.len(), tail_bytes: tail.len(),
+        ..whole.info
+    }
+    try { let _ = tail_blocks(tail, info)?; true } catch {
+        Corrupt.BadFormat => false
+        Corrupt.BadHash | Corrupt.Missing => false
+    }
+}
+
+priv fn line(end: u64, lower: Vec<u8>) -> IndexLine { IndexLine { end, lower: lower.clone() } }
+
+test "an index that a search could trip over is refused" {
+    assert is_index_accepted([line(10, []), line(20, [1]), line(30, [1, 0])], 30)
+    assert !is_index_accepted([], 0)
+    assert !is_index_accepted([line(10, [0])], 10)
+    assert !is_index_accepted([line(10, []), line(20, [])], 20)
+    assert !is_index_accepted([line(10, []), line(20, [2]), line(30, [1])], 30)
+    assert !is_index_accepted([line(10, []), line(10, [1])], 10)
+    assert !is_index_accepted([line(10, [])], 11)
+    assert !is_index_accepted([line(10, [])], 9)
+}
+
+priv fn is_block_refused(bytes: Vec<u8>) -> bool {
+    try { let _ = block_entries(bytes)?; false } catch {
+        Corrupt.BadFormat => true
+        Corrupt.BadHash | Corrupt.Missing => false
+    }
+}
+
+test "a block that no builder makes is refused" {
+    // One entry: nothing shared, a key of one byte, and the body's length with the kind.
+    assert !is_block_refused([0, 1, 0, 9, 0, 0, 0, 0, 1, 0, 0, 0])
+    assert is_block_refused([0, 0, 0, 0, 1, 0, 0, 0])
+    assert is_block_refused([0, 1, 0, 9, 0, 0, 0, 0])
+    assert !is_block_refused([0, 1, 1, 9, 0, 0, 0, 0, 1, 0, 0, 0])
+    assert is_block_refused([0, 1, 5, 9, 7, 0, 0, 0, 0, 1, 0, 0, 0])
 }

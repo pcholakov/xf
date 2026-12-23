@@ -263,21 +263,28 @@ test "a store refuses a log that does not fit, and changes nothing" {
     }
 }
 
+priv fn creation_refusal(c: Caller) -> Option<StoreRefused> needs { std.sys.Fs } {
+    try {
+        let s = Store.create(STORE_PATH, c.log, xf.tiny(), xf.local(), xf.Tail {})?
+        Store.close(move s)
+        .None
+    } catch {
+        std.sys.IoError { .. } => .None
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => .None
+        why => .Some(why)
+    }
+}
+
 test "creating a store never replaces one or hides a loss" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
         let c = Caller.new()
+        // A stranger's file may have the name.
+        write_new(STORE_PATH, [1])?
+        assert creation_refusal(c) == .Some(.Exists)
+        std.sys.Fs.remove(STORE_PATH)?
         let created = wake(c)?
         Store.close(move created)
-        let again: Option<StoreRefused> = try {
-            let s = Store.create(STORE_PATH, c.log, xf.tiny(), xf.local(), xf.Tail {})?
-            Store.close(move s)
-            .None
-        } catch {
-            std.sys.IoError { .. } => .None
-            xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => .None
-            why => .Some(why)
-        }
-        assert again == .Some(.Exists)
+        assert creation_refusal(c) == .Some(.Exists)
         // The manifest is lost, but the log was trimmed, so an empty store would hide the loss.
         std.sys.Fs.remove("/store/manifest")?
         c.log.trimmed = xf.Lsn { raw: 5 }

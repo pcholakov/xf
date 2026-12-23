@@ -74,7 +74,7 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
     bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
     let tail_start = bytes.len() - info.tail_bytes
     // Each index entry starts with its block's hash. None is read if the damage is in the tail.
-    let blocks = tail_blocks(bytes[tail_start..bytes.len()], info.id) ?? []
+    let blocks = tail_blocks(bytes[tail_start..bytes.len()], info) ?? []
     if at < tail_start && blocks.len() > 0 {
         let entry_at = tail_start
         for block in blocks {

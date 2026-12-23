@@ -69,12 +69,13 @@ pub fn BlockBuilder.finish(move b: BlockBuilder) -> Vec<u8> {
     bytes
 }
 
-/// The entries of a block. It does not check that they are spelled the way `BlockBuilder` would.
+/// The entries of a block, at least one. It does not check that they are spelled the way
+/// `BlockBuilder` would.
 pub fn block_entries(bytes: [u8]) -> Vec<Entry> fails { Corrupt } {
     if bytes.len() < 4 { fail Corrupt.BadFormat }
     let end = ByteReader.new(bytes[bytes.len() - 4..bytes.len()])
     let restarts = end.u32()?.to_u64()
-    if restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
+    if restarts == 0 || restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
     let r = ByteReader.new(bytes[0..bytes.len() - 4 * (restarts + 1)])
     let entries: Vec<Entry> = []
     let key_last: Vec<u8> = []
@@ -95,7 +96,9 @@ pub fn block_entries(bytes: [u8]) -> Vec<Entry> fails { Corrupt } {
         if entries.len() > 0 && key <= key_last { fail Corrupt.BadFormat }
         key_last = key.clone()
         let length = body / 4 // Rounds down: the remainder is the kind.
+        if kind is .Delete && length > 0 { fail Corrupt.BadFormat }
         entries.push(Entry { key, kind, body: r.bytes(length)? })
     }
+    if entries.len() == 0 { fail Corrupt.BadFormat }
     entries
 }
