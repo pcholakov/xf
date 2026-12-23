@@ -1,0 +1,588 @@
+/// A disk that fails, forgets, lies and corrupts, for tests of everything that touches files.
+///
+/// It takes the place of `std.sim.SimDisk` below `std.sys.SimFs`, so the code under test sees an
+/// ordinary `std.sys.Fs`. FAULTS.md "Why we need our own faulty disk" says what it adds.
+///
+/// Each file has the bytes programs see, in the cache, and the bytes a power loss leaves, on the
+/// disk. Directories have the same two sides. Only a sync, or luck in a power loss, moves anything
+/// from the first to the second. After a failed sync the two sides differ and nothing is waiting to
+/// be written, which is what Linux does: programs see the new contents, another sync succeeds, and
+/// a power loss destroys them.
+///
+/// It is harsher than most file systems: syncing a file does not sync its name, and unsynced
+/// changes reach the disk in any order. Paths are absolute. It has only the calls the store needs;
+/// any other call fails with `ENOTSUP`.
+namespace xf
+
+/// The unit in which file contents reach the disk. Far smaller than a real page, so that even small
+/// files tear.
+const BLOCK_BYTES: u64 = 16
+
+/// Keeps simulated descriptors away from any real one.
+const HANDLE_BASE: u64 = 1_000_000
+
+@derive(Eq, Copy, Show)
+pub enum Fault {
+    /// The sync fails, and its data will never be written unless it changes again.
+    SyncFails,
+    /// The same, but the sync reports success.
+    SyncLies,
+    /// The sync reports success, but the file's data lands in another file. For a directory this is
+    /// the same as `SyncLies`.
+    SyncMisplaced,
+    /// Nothing is written.
+    WriteFails,
+    /// Half of the bytes are written, then the call fails.
+    WriteShort,
+    ReadFails,
+    /// The read returns what the name held before, or zeros if it is new.
+    ReadStale,
+    /// The read returns another file's contents.
+    ReadMisplaced,
+    /// One bit of the file changes for good, just before the read.
+    BitFlips,
+    /// The process dies: this step and every later call fail, until `restart` or `power_loss`.
+    Halts,
+}
+
+pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced, .BitFlips]
+
+/// Where a fault can strike.
+@derive(Eq, Copy)
+pub enum FaultPoint {
+    Sync,
+    Write,
+    Read,
+    /// Any call that changes something, syncs included.
+    Step,
+}
+
+pub fn Fault.point(f: Fault) -> FaultPoint {
+    match f {
+        .SyncFails | .SyncLies | .SyncMisplaced => .Sync
+        .WriteFails | .WriteShort => .Write
+        .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
+        .Halts => .Step
+    }
+}
+
+/// A fault that strikes once, after `remaining - 1` more calls it could have struck.
+@derive(Copy)
+pub struct Injection { pub fault: Fault, pub remaining: u64 }
+
+pub struct DiskFile {
+    pub is_dir: bool,
+    /// What programs see.
+    pub cached: Vec<u8>,
+    /// What a power loss leaves.
+    pub on_disk: Vec<u8>,
+    /// The blocks of `cached` that the next sync writes.
+    pub dirty: Set<u64>,
+    /// What the file's name held before it.
+    pub former: Option<Vec<u8>>,
+}
+
+/// A change to a directory that has not reached the disk. Each one is atomic.
+pub enum NameChange {
+    Bind { path: str, file: u64 },
+    Unbind { path: str },
+    Rename { from: str, to: str, file: u64 },
+}
+
+pub struct Handle {
+    pub file: u64,
+    pub path: str,
+    pub at: u64,
+    pub can_write: bool,
+    pub is_locked: bool,
+}
+
+pub struct FaultyDisk {
+    /// Never shrinks. A file's index is its inode number.
+    pub files: Vec<DiskFile>,
+    pub names: std.BTreeMap<str, u64>,
+    pub names_on_disk: std.BTreeMap<str, u64>,
+    /// In the order they were made.
+    pub changes: Vec<NameChange>,
+    /// Never shrinks, so a descriptor from before a restart is never valid after it.
+    pub handles: Vec<Option<Handle>>,
+    pub injections: Vec<Injection>,
+    pub fired: Vec<Fault>,
+    pub is_halted: bool,
+    pub random: Random,
+}
+
+/// Steers the disk that the code under test uses.
+pub shareable service Nemesis {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError }
+    /// Makes `fault` strike the `nth` call from now that it can strike. Counts from one.
+    fn inject(fault: Fault, nth: u64)
+    /// The faults that have struck, in order.
+    fn fired() -> Vec<Fault>
+    /// The process dies and starts again. The cache survives.
+    fn restart()
+    /// The machine loses power. The cache is lost, except for what luck wrote in time.
+    fn power_loss()
+}
+
+/// An empty, honest disk. `seed` decides everything that is left to chance.
+pub layer Nemesis.Fresh(seed: u64): Nemesis {
+    let disk: std.sync.Shared<std.sync.Mutex<FaultyDisk>> = FaultyDisk.shared(seed)
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Ok(std.sim.SimOut.Done)
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
+            got = try d.run(op)
+        })
+        match got {
+            .Ok(out) => out
+            .Err(e) => fail e
+        }
+    }
+    fn inject(fault: Fault, nth: u64) {
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
+            assert nth > 0
+            d.injections.push(Injection { fault, remaining: nth })
+        })
+    }
+    fn fired() -> Vec<Fault> {
+        let out: Vec<Fault> = []
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| {
+            out = d.fired.clone()
+        })
+        out
+    }
+    fn restart() {
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| { d.restart() })
+    }
+    fn power_loss() {
+        std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| { d.power_loss() })
+    }
+}
+
+/// Puts the faulty disk where `std.sys.SimFs` expects Blood's own.
+pub layer Nemesis.Disk: std.sim.Disk needs { Nemesis } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } { Nemesis.run(op)? }
+    fn crash(_seed: u64) { Nemesis.power_loss() }
+    fn crash_from(mut _t: std.Tape) { Nemesis.power_loss() }
+    // Faults come from `Nemesis.inject` only.
+    fn faults(_f: std.sim.SimFsFaults) { assert false }
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) { assert false }
+}
+
+pub fn FaultyDisk.new(seed: u64) -> FaultyDisk {
+    FaultyDisk {
+        files: [],
+        names: std.BTreeMap.new(),
+        names_on_disk: std.BTreeMap.new(),
+        changes: [],
+        handles: [],
+        injections: [],
+        fired: [],
+        is_halted: false,
+        random: Random { state: seed },
+    }
+}
+
+priv fn FaultyDisk.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<FaultyDisk>> {
+    std.sync.Shared.new_mutex<FaultyDisk>(FaultyDisk.new(seed))
+}
+
+/// Counts one call at `point`, and returns the fault that strikes it.
+priv fn FaultyDisk.strike(mut d: FaultyDisk, point: FaultPoint) -> Option<Fault> {
+    let struck: Option<Fault> = .None
+    for i in 0..d.injections.len() {
+        if d.injections[i].fault.point() != point { continue }
+        d.injections[i].remaining -= 1
+        // If two are due at once, the later one strikes the next call.
+        if d.injections[i].remaining == 0 {
+            if struck is .None {
+                struck = .Some(d.injections[i].fault)
+            } else {
+                d.injections[i].remaining = 1
+            }
+        }
+    }
+    d.injections.retain { i => i.remaining > 0 }
+    if struck is .Some(fault) { d.fired.push(fault) }
+    struck
+}
+
+priv fn eio(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EIO, path) }
+
+/// Counts one call that changes something.
+priv fn FaultyDisk.step(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
+    if d.strike(.Step) is .Some(_) {
+        d.is_halted = true
+        fail eio(path)
+    }
+}
+
+pub fn parent_of(path: str) -> str { std.path.parent(path) ?? "/" }
+
+priv fn FaultyDisk.find(d: FaultyDisk, path: str) -> u64 fails { std.sys.IoError } {
+    let .Some(file) = d.names.get_cloned(path) else {
+        fail std.sys.io(std.sys.IoKind.NotFound, path)
+    }
+    file
+}
+
+priv fn FaultyDisk.is_dir(d: FaultyDisk, path: str) -> bool {
+    if path == "/" { return true }
+    if d.names.get_cloned(path) is .Some(file) { d.files[file].is_dir } else { false }
+}
+
+/// Makes an empty file or directory with a new name.
+priv fn FaultyDisk.create(mut d: FaultyDisk, path: str, is_dir: bool) -> u64
+    fails { std.sys.IoError }
+{
+    if d.names.contains(path) { fail std.sys.io(std.sys.IoKind.Exists, path) }
+    if !d.is_dir(parent_of(path)) { fail std.sys.io(std.sys.IoKind.NotFound, path) }
+    d.step(path)?
+    let file = d.files.len()
+    d.files.push(DiskFile { is_dir, cached: [], on_disk: [], dirty: Set.new(), former: .None })
+    d.names.insert(path.clone(), file)
+    d.changes.push(.Bind { path: path.clone(), file })
+    file
+}
+
+priv fn FaultyDisk.open(mut d: FaultyDisk, path: str, how: std.sys.OpenHow) -> u64
+    fails { std.sys.IoError }
+{
+    if path == "/" {
+        // The root has no inode of its own. Nothing but a sync of its names uses this handle.
+        d.handles.push(.Some(Handle {
+            file: std.u64.MAX, path: "/", at: 0, can_write: false, is_locked: false,
+        }))
+        return d.handles.len() - 1
+    }
+    let file: u64 = match how {
+        .Read => d.find(path)?
+        .CreateNew | .ReadWriteCreateNew => d.create(path, false)?
+        .ReadWriteCreate => if d.names.contains(path) {
+            d.find(path)?
+        } else {
+            d.create(path, false)?
+        }
+        _ => { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    }
+    let can_write = !(how is .Read)
+    if can_write && d.files[file].is_dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
+    d.handles.push(.Some(Handle { file, path: path.clone(), at: 0, can_write, is_locked: false }))
+    d.handles.len() - 1
+}
+
+priv fn handle_index(fd: i32) -> u64 { fd.to_u64() - HANDLE_BASE }
+
+priv fn FaultyDisk.handle(d: FaultyDisk, fd: i32) -> Handle fails { std.sys.IoError } {
+    if d.handles.get_view(handle_index(fd)) is .Some(slot) {
+        if slot is .Some(h) { return h.clone() }
+    }
+    fail std.sys.io_of(std.os.EBADF, "")
+}
+
+/// Copies block `block` of `from` over the same place in `to`, which grows if it must.
+priv fn copy_block(from: Vec<u8>, mut to: Vec<u8>, block: u64) {
+    let start = block * BLOCK_BYTES
+    let end = std.num.min(start + BLOCK_BYTES, from.len())
+    if to.len() < end { to.resize_u8(end, 0) }
+    for i in start..end { to[i] = from[i] }
+}
+
+priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std.sys.IoError } {
+    let h = d.handle(fd)?
+    if !h.can_write { fail std.sys.io_of(std.os.EBADF, h.path) }
+    d.step(h.path)?
+    let struck = d.strike(.Write)
+    let count: u64 = match struck {
+        .Some(.WriteFails) => 0
+        .Some(.WriteShort) => bytes.len() / 2 // Rounds down, so at least one byte is missing.
+        _ => bytes.len()
+    }
+    if count > 0 {
+        let end = h.at + count
+        if d.files[h.file].cached.len() < end { d.files[h.file].cached.resize_u8(end, 0) }
+        for i in 0..count { d.files[h.file].cached[h.at + i] = bytes[i] }
+        for block in h.at / BLOCK_BYTES..(end - 1) / BLOCK_BYTES + 1 {
+            d.files[h.file].dirty.insert(block)
+        }
+        d.handles[handle_index(fd)] = .Some(Handle { at: end, ..h.clone() })
+    }
+    if struck is .Some(_) { fail eio(h.path) }
+}
+
+/// Another file's index, if there is one.
+priv fn FaultyDisk.other_file(mut d: FaultyDisk, file: u64) -> Option<u64> {
+    let others: Vec<u64> = []
+    for pair in d.names.entries_cloned() {
+        if pair.1 != file && !d.files[pair.1].is_dir { others.push(pair.1) }
+    }
+    if others.len() == 0 { return .None }
+    .Some(others[d.random.below(others.len())])
+}
+
+priv fn FaultyDisk.sync_file(mut d: FaultyDisk, file: u64, struck: Option<Fault>) {
+    // Sorted, because a set's order is not part of its meaning.
+    let blocks = d.files[file].dirty.items()
+    blocks.sort()
+    d.files[file].dirty.clear()
+    let target: Option<u64> = match struck {
+        .Some(.SyncFails) | .Some(.SyncLies) => .None
+        .Some(.SyncMisplaced) => d.other_file(file)
+        _ => .Some(file)
+    }
+    let .Some(to) = target else { return }
+    let cached = d.files[file].cached.clone()
+    for block in blocks { copy_block(cached, mut d.files[to].on_disk, block) }
+}
+
+priv fn NameChange.dir(c: NameChange) -> str {
+    match c {
+        .Bind { path, .. } => parent_of(path)
+        .Unbind { path } => parent_of(path)
+        .Rename { to, .. } => parent_of(to)
+    }
+}
+
+priv fn NameChange.land(c: NameChange, mut names: std.BTreeMap<str, u64>) {
+    match c {
+        .Bind { path, file } => names.insert(path.clone(), file)
+        .Unbind { path } => { let _ = names.remove(path) }
+        .Rename { from, to, file } => {
+            let _ = names.remove(from)
+            names.insert(to.clone(), file)
+        }
+    }
+}
+
+priv fn FaultyDisk.sync_dir(mut d: FaultyDisk, dir: str, struck: Option<Fault>) {
+    let waiting: Vec<NameChange> = []
+    let changes = std.mem.replace(mut d.changes, [])
+    for change in move changes {
+        if change.dir() != dir {
+            waiting.push(change)
+        } else if struck is .None {
+            change.land(mut d.names_on_disk)
+        }
+    }
+    d.changes = waiting
+}
+
+priv fn FaultyDisk.sync(mut d: FaultyDisk, fd: i32) fails { std.sys.IoError } {
+    let h = d.handle(fd)?
+    d.step(h.path)?
+    let struck = d.strike(.Sync)
+    if d.is_dir(h.path) { d.sync_dir(h.path, struck) } else { d.sync_file(h.file, struck) }
+    if struck is .Some(.SyncFails) { fail eio(h.path) }
+}
+
+/// The bytes a read of `file` sees. Counts one read.
+priv fn FaultyDisk.contents(mut d: FaultyDisk, file: u64, path: str) -> Vec<u8>
+    fails { std.sys.IoError }
+{
+    if d.files[file].is_dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
+    let bytes = d.files[file].cached.clone()
+    let zeros = Vec.zeroed_u8(bytes.len())
+    match d.strike(.Read) {
+        .Some(.ReadFails) => fail eio(path)
+        .Some(.ReadStale) => d.files[file].former.clone() ?? zeros
+        .Some(.ReadMisplaced) => match d.other_file(file) {
+            .Some(other) => d.files[other].cached.clone()
+            .None => zeros
+        }
+        .Some(.BitFlips) => {
+            if bytes.len() == 0 { return bytes }
+            let at = d.random.below(bytes.len())
+            let mask = (1u64 << d.random.below(8)).to_u8() // Fits: at most 128.
+            bytes[at] = bytes[at] ^ mask
+            d.files[file].cached[at] = bytes[at]
+            if at < d.files[file].on_disk.len() {
+                d.files[file].on_disk[at] = d.files[file].on_disk[at] ^ mask
+            }
+            bytes
+        }
+        _ => bytes
+    }
+}
+
+priv fn FaultyDisk.read_at(mut d: FaultyDisk, h: Handle, at: u64, count: u64) -> Vec<u8>
+    fails { std.sys.IoError }
+{
+    let bytes = d.contents(h.file, h.path)?
+    let start = std.num.min(at, bytes.len())
+    let end = start + std.num.min(count, bytes.len() - start)
+    bytes.view_range(start, end).to_vec()
+}
+
+priv fn FaultyDisk.read_next(mut d: FaultyDisk, fd: i32, count: u64) -> Vec<u8>
+    fails { std.sys.IoError }
+{
+    let h = d.handle(fd)?
+    let bytes = d.read_at(h, h.at, count)?
+    d.handles[handle_index(fd)] = .Some(Handle { at: h.at + bytes.len(), ..h })
+    bytes
+}
+
+priv fn FaultyDisk.rename(mut d: FaultyDisk, from: str, to: str) fails { std.sys.IoError } {
+    let file = d.find(from)?
+    if d.files[file].is_dir || parent_of(from) != parent_of(to) {
+        fail std.sys.io_of(std.os.ENOTSUP, from)
+    }
+    if d.is_dir(to) { fail std.sys.io(std.sys.IoKind.IsDir, to) }
+    d.step(from)?
+    if d.names.get_cloned(to) is .Some(replaced) {
+        d.files[file].former = .Some(d.files[replaced].cached.clone())
+    }
+    let change: NameChange = .Rename { from: from.clone(), to: to.clone(), file }
+    change.land(mut d.names)
+    d.changes.push(change)
+}
+
+priv fn FaultyDisk.remove(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
+    let file = d.find(path)?
+    if d.files[file].is_dir { fail std.sys.io_of(std.os.ENOTSUP, path) }
+    d.step(path)?
+    let change: NameChange = .Unbind { path: path.clone() }
+    change.land(mut d.names)
+    d.changes.push(change)
+}
+
+/// An exclusive lock that never waits. Anyone else's lock makes it fail.
+priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
+    fails { std.sys.IoError }
+{
+    let h = d.handle(fd)?
+    let is_locked: bool = match how {
+        .ExclusiveNonBlocking => true
+        .Unlock => false
+        _ => { fail std.sys.io_of(std.os.ENOTSUP, h.path) }
+    }
+    if is_locked {
+        for i in 0..d.handles.len() {
+            if d.handles[i] is .Some(other) {
+                if i != handle_index(fd) && other.file == h.file && other.is_locked {
+                    fail std.sys.io(std.sys.IoKind.WouldBlock, h.path)
+                }
+            }
+        }
+    }
+    d.handles[handle_index(fd)] = .Some(Handle { is_locked, ..h })
+}
+
+priv fn FaultyDisk.list(d: FaultyDisk, dir: str) -> Vec<std.sys.DirEntry>
+    fails { std.sys.IoError }
+{
+    if !d.is_dir(dir) { fail std.sys.io(std.sys.IoKind.NotFound, dir) }
+    let prefix = if dir == "/" { "/" } else { "$dir/" }
+    let out: Vec<std.sys.DirEntry> = []
+    for pair in d.names.entries_cloned() {
+        if parent_of(pair.0) != dir { continue }
+        let name: str = pair.0[prefix.len()..pair.0.len()].clone()
+        let kind: std.sys.FileKind = if d.files[pair.1].is_dir { .Dir } else { .File }
+        out.push(std.sys.DirEntry { name, kind })
+    }
+    out
+}
+
+priv fn FaultyDisk.stat(d: FaultyDisk, path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    let modified = std.time.Timestamp { ns: 0 }
+    if path == "/" {
+        return std.sys.Stat { kind: .Dir, len: 0, modified, inode: std.u64.MAX }
+    }
+    let file = d.find(path)?
+    let kind: std.sys.FileKind = if d.files[file].is_dir { .Dir } else { .File }
+    std.sys.Stat { kind, len: d.files[file].cached.len(), modified, inode: file }
+}
+
+/// Runs one call, as the operating system would.
+pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
+    fails { std.sys.IoError }
+{
+    if op is .Close { fd } {
+        // Works even when halted, so that the code under test can always give a handle back.
+        let _ = d.handle(fd)?
+        d.handles[handle_index(fd)] = .None
+        return .Done
+    }
+    if d.is_halted { fail eio("") }
+    match op {
+        .Read { path } => {
+            let file = d.find(path)?
+            .Bytes { bytes: d.contents(file, path)? }
+        }
+        .List { path } => .Entries { entries: d.list(path)? }
+        .Stat { path } => .Meta { stat: d.stat(path)? }
+        .Exists { path } => .Flag { yes: path == "/" || d.names.contains(path) }
+        // There are no links, so a path is its own resolution.
+        .Resolve { path } => .Text { text: path.clone() }
+        .Remove { path } => { d.remove(path)?; .Done }
+        .Rename { from, to } => { d.rename(from, to)?; .Done }
+        .CreateDir { path } => { let _ = d.create(path, true)?; .Done }
+        .Open { path, how } => {
+            let index = d.open(path, how)?
+            .Fd { raw: (HANDLE_BASE + index).to_i32() } // Fits: no test opens 2^30 files.
+        }
+        .ReadSome { fd } => .Bytes { bytes: d.read_next(fd, std.sys.READ_SPARE)? }
+        .ReadSomeMax { fd, max_bytes } => .Bytes { bytes: d.read_next(fd, max_bytes)? }
+        .ReadAt { fd, at, len } => {
+            let h = d.handle(fd)?
+            .Bytes { bytes: d.read_at(h, at, len)? }
+        }
+        .WriteFd { fd, bytes } => { d.write(fd, bytes)?; .Done }
+        .Sync { fd } => { d.sync(fd)?; .Done }
+        // Asks for a weaker kind of sync, which this disk does not have.
+        .OrderedVolatile => .Flag { yes: false }
+        .Lock { fd, how } => { d.lock(fd, how)?; .Done }
+        .StatFd { fd } => {
+            let h = d.handle(fd)?
+            .Meta { stat: std.sys.Stat { inode: h.file, ..d.stat(h.path)? } }
+        }
+        _ => fail std.sys.io_of(std.os.ENOTSUP, "faulty disk")
+    }
+}
+
+pub fn FaultyDisk.restart(mut d: FaultyDisk) {
+    d.is_halted = false
+    for i in 0..d.handles.len() { d.handles[i] = .None }
+}
+
+/// How much of the unsynced data luck saves in one power loss.
+@derive(Copy)
+priv enum Luck { Nothing, Everything, Some }
+
+priv fn FaultyDisk.is_lucky(mut d: FaultyDisk, luck: Luck) -> bool {
+    match luck {
+        .Nothing => false
+        .Everything => true
+        .Some => d.random.below(2) == 1
+    }
+}
+
+pub fn FaultyDisk.power_loss(mut d: FaultyDisk) {
+    let luck: Luck = match d.random.below(4) {
+        0 => .Nothing
+        1 => .Everything
+        _ => .Some
+    }
+    let changes = std.mem.replace(mut d.changes, [])
+    for change in changes {
+        if d.is_lucky(luck) { change.land(mut d.names_on_disk) }
+    }
+    // A name is lost with the directory that holds it. Parents sort before what they hold.
+    for path in d.names_on_disk.keys_cloned() {
+        let dir = parent_of(path)
+        if dir != "/" && !d.names_on_disk.contains(dir) { let _ = d.names_on_disk.remove(path) }
+    }
+    d.names = d.names_on_disk.clone()
+    for i in 0..d.files.len() {
+        let blocks = d.files[i].dirty.items()
+        blocks.sort()
+        let cached = d.files[i].cached.clone()
+        for block in blocks {
+            if d.is_lucky(luck) { copy_block(cached, mut d.files[i].on_disk, block) }
+        }
+        d.files[i].dirty.clear()
+        d.files[i].cached = d.files[i].on_disk.clone()
+    }
+    d.restart()
+}

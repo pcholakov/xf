@@ -1,0 +1,348 @@
+/// Checks that the faulty disk is faulty in the right way, before any storage code relies on it.
+///
+/// A tiny writer publishes numbered roots by the rules in FAULTS.md, or with one rule broken. The
+/// sound writer must survive everything an honest disk can do. Each broken one must be caught.
+namespace xf
+
+const WRITER_DIR: str = "/writer"
+const WRITER_ROOT: str = "/writer/root"
+const WRITER_TEMPORARY: str = "/writer/root.new"
+
+@derive(Eq, Copy, Show)
+pub enum WriterRule {
+    Sound,
+    /// Breaks rule 2: calls sync again after it failed.
+    RetrySync,
+    /// Breaks rule 3: reopens on a root it can see, without publishing it again.
+    TrustVisibleRoot,
+    /// Breaks rule 5: opens without comparing its root with the caller's log.
+    IgnoreTrim,
+}
+
+/// The writer will not open: its root is missing, damaged or older than the log.
+@derive(Copy)
+pub struct WriterRefused {}
+
+priv fn writer_table_path(root: u64) -> str { "$WRITER_DIR/table-$root" }
+
+/// Long enough to span several blocks.
+priv fn writer_table(root: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..10u64 { out.push_u64_le(root * 1000 + i) }
+    out
+}
+
+/// The root's number, its table's hash, and a hash of both.
+priv fn writer_root(root: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_le(root)
+    out.push_bytes(ContentId.of(writer_table(root)).raw)
+    let id = ContentId.of(out)
+    out.push_bytes(id.raw)
+    out
+}
+
+priv fn writer_sync(rule: WriterRule, fd: std.os.Fd)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let is_synced = try { std.sys.Fs.sync(fd, .Stable)?; true } catch {
+        e => if rule == .RetrySync { false } else { fail e }
+    }
+    if !is_synced { std.sys.Fs.sync(fd, .Stable)? }
+}
+
+priv fn writer_sync_dir(rule: WriterRule, dir: str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let fd: std.os.Fd = std.sys.Fs.open(dir, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    writer_sync(rule, fd)?
+}
+
+/// Writes and syncs a new file, never an old one with the same name.
+priv fn writer_write(rule: WriterRule, path: str, bytes: Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    writer_sync(rule, fd)?
+}
+
+priv fn writer_point_at(rule: WriterRule, root: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    writer_write(rule, WRITER_TEMPORARY, writer_root(root))?
+    std.sys.Fs.rename(WRITER_TEMPORARY, WRITER_ROOT)?
+    writer_sync_dir(rule, WRITER_DIR)?
+}
+
+/// Once this returns, `root` is reported as durable.
+priv fn writer_publish(rule: WriterRule, root: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    writer_write(rule, writer_table_path(root), writer_table(root))?
+    writer_sync_dir(rule, WRITER_DIR)?
+    writer_point_at(rule, root)?
+}
+
+/// Reads a file that the writer cannot do without.
+priv fn writer_read(path: str) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError, WriterRefused }
+{
+    if !std.sys.Fs.exists(path)? { fail WriterRefused {} }
+    std.sys.Fs.read(path)?
+}
+
+/// Returns the root it opened, which is then reported as durable. `trimmed` is the newest root
+/// whose records the caller's log no longer has.
+priv fn writer_open(rule: WriterRule, trimmed: u64) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, WriterRefused }
+{
+    let bytes = writer_read(WRITER_ROOT)?
+    if bytes.len() < 8 { fail WriterRefused {} }
+    let root = count_of(bytes)
+    // Only small numbers are ever written. Others are damage, and would overflow below.
+    if root > 2 || bytes != writer_root(root) { fail WriterRefused {} }
+    if root < trimmed && rule != .IgnoreTrim { fail WriterRefused {} }
+    if writer_read(writer_table_path(root))? != writer_table(root) { fail WriterRefused {} }
+    if rule != .TrustVisibleRoot { writer_point_at(rule, root)? }
+    for entry in std.sys.Fs.list(WRITER_DIR)? {
+        let path = "$WRITER_DIR/${entry.name}"
+        if path != WRITER_ROOT && path != writer_table_path(root) { std.sys.Fs.remove(path)? }
+    }
+    root
+}
+
+@derive(Eq, Copy, Show)
+pub enum WriterOutcome {
+    /// Every reported root survived.
+    Kept,
+    Refused,
+    /// The writer opened on an older root than it had reported, and did not say so.
+    Lost,
+}
+
+/// Opens the writer, starting again whenever a fault stops it. Each fault strikes once, so a few
+/// attempts are enough.
+priv fn writer_reopen(rule: WriterRule, reported: u64) -> u64
+    needs { std.sys.Fs, Nemesis, std.test.Asserts } fails { WriterRefused }
+{
+    for _ in 0..5u64 {
+        let opened: Option<u64> = try { .Some(writer_open(rule, reported)?) } catch {
+            std.sys.IoError { .. } => .None
+            WriterRefused {} => fail WriterRefused {}
+        }
+        if opened is .Some(root) { return root }
+        Nemesis.restart()
+    }
+    assert false
+    fail WriterRefused {}
+}
+
+/// Publishes root 2 over root 1 while `faults` strike, reopens after a restart or a power loss,
+/// then loses power once more and reopens again.
+priv fn writer_run(rule: WriterRule, faults: Vec<(Fault, u64)>, loses_power: bool) -> WriterOutcome
+    needs { std.sys.Fs, Nemesis, std.test.Asserts }
+{
+    try {
+        std.sys.Fs.create_dir(WRITER_DIR)?
+        writer_sync_dir(.Sound, "/")?
+        writer_publish(.Sound, 1)?
+    } catch { std.sys.IoError { .. } => assert false }
+    for pair in faults { Nemesis.inject(pair.0, pair.1) }
+    let reported: u64 = try { writer_publish(rule, 2)?; 2 } catch { std.sys.IoError { .. } => 1 }
+    if loses_power { Nemesis.power_loss() } else { Nemesis.restart() }
+    try {
+        for _ in 0..2u64 {
+            let root = writer_reopen(rule, reported)?
+            if root < reported { return .Lost }
+            reported = root
+            Nemesis.power_loss()
+        }
+        WriterOutcome.Kept
+    } catch { WriterRefused {} => .Refused }
+}
+
+/// How often each outcome came up.
+@derive(Copy)
+pub struct WriterTally { pub kept: u64, pub refused: u64, pub lost: u64, pub struck: u64 }
+
+/// Runs the writer with `fault` at every sync, a crash at every step, and both together.
+priv fn writer_sweep(rule: WriterRule, fault: Fault) -> WriterTally needs { std.test.Asserts } {
+    let tally = WriterTally { kept: 0, refused: 0, lost: 0, struck: 0 }
+    // A run has 8 syncs and 20 steps. Zero means that there is no such fault.
+    for sync in 0..9u64 {
+        for step in 0..21u64 {
+            for loses_power in [false, true] {
+                for seed in 0..6u64 {
+                    let faults: Vec<(Fault, u64)> = []
+                    if sync > 0 { faults.push((fault, sync)) }
+                    if step > 0 { faults.push((.Halts, step)) }
+                    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+                        match writer_run(rule, faults, loses_power) {
+                            .Kept => tally.kept += 1
+                            .Refused => tally.refused += 1
+                            .Lost => tally.lost += 1
+                        }
+                        if Nemesis.fired().contains(fault) { tally.struck += 1 }
+                    }
+                }
+            }
+        }
+    }
+    tally
+}
+
+test "a sound writer keeps every reported root through failed syncs and crashes" {
+    let tally = writer_sweep(.Sound, .SyncFails)
+    assert tally.refused == 0
+    assert tally.lost == 0
+    assert tally.struck > 1000
+}
+
+test "a writer that syncs again after a failure is caught" {
+    let tally = writer_sweep(.RetrySync, .SyncFails)
+    assert tally.refused + tally.lost > 0
+}
+
+test "a writer that trusts a root it can see is caught" {
+    let tally = writer_sweep(.TrustVisibleRoot, .SyncFails)
+    assert tally.refused + tally.lost > 0
+}
+
+test "a lying disk makes a sound writer refuse, but never lose a root silently" {
+    let tally = writer_sweep(.Sound, .SyncLies)
+    assert tally.lost == 0
+    assert tally.refused > 0
+    assert writer_sweep(.IgnoreTrim, .SyncLies).lost > 0
+}
+
+priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    writer_write(.Sound, path, bytes)?
+}
+
+test "each corruption changes what is read, once" (seed: u64) {
+    for fault in CORRUPTIONS {
+        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+            write_file("/other", writer_table(8))?
+            if fault == .SyncMisplaced { Nemesis.inject(fault, 1) }
+            write_file("/file", writer_table(9))?
+            writer_sync_dir(.Sound, "/")?
+            if fault == .SyncMisplaced { Nemesis.power_loss() } else { Nemesis.inject(fault, 1) }
+            assert std.sys.Fs.read("/file")? != writer_table(9)
+            assert Nemesis.fired() == [fault]
+            // Damage stays. A read that went wrong does not.
+            let is_damaged = fault == .SyncMisplaced || fault == .BitFlips
+            assert (std.sys.Fs.read("/file")? != writer_table(9)) == is_damaged
+            assert (std.sys.Fs.read("/other")? != writer_table(8)) == (fault == .SyncMisplaced)
+            Nemesis.power_loss()
+            assert (std.sys.Fs.read("/file")? != writer_table(9)) == is_damaged
+        }
+    }
+}
+
+test "after a failed sync, only the cache has the data" (seed: u64) {
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+        let fd: std.os.Fd = std.sys.Fs.open("/file", .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        writer_sync_dir(.Sound, "/")?
+        std.sys.Fs.write_all(fd, writer_table(1))?
+        Nemesis.inject(.SyncFails, 1)
+        assert (try std.sys.Fs.sync(fd, .Stable)) is .Err(_)
+        std.sys.Fs.sync(fd, .Stable)?
+        Nemesis.restart()
+        assert std.sys.Fs.read("/file")? == writer_table(1)
+        Nemesis.power_loss()
+        assert std.sys.Fs.read("/file")?.len() == 0
+    }
+}
+
+test "a dead process can do nothing until it restarts" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        Nemesis.inject(.Halts, 2)
+        std.sys.Fs.create_dir("/a")?
+        assert (try std.sys.Fs.create_dir("/b")) is .Err(_)
+        assert (try std.sys.Fs.create_dir("/b")) is .Err(_)
+        assert (try std.sys.Fs.list("/")) is .Err(_)
+        Nemesis.restart()
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "a file is lost with the directory that holds it" {
+    let lost: u64 = 0
+    for seed in 0..32u64 {
+        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } {
+            std.sys.Fs.create_dir("/a")?
+            write_file("/a/file", writer_table(1))?
+            writer_sync_dir(.Sound, "/a")?
+            Nemesis.power_loss()
+            // The directory's own name was never synced.
+            assert std.sys.Fs.exists("/a")? == std.sys.Fs.exists("/a/file")?
+            if !std.sys.Fs.exists("/a")? { lost += 1 }
+        }
+    }
+    assert lost > 0
+    assert lost < 32
+}
+
+test "writes and reads fail as asked" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs } {
+        Nemesis.inject(.WriteShort, 1)
+        assert (try write_file("/file", writer_table(1))) is .Err(_)
+        assert std.sys.Fs.read("/file")?.len() == writer_table(1).len() / 2
+        Nemesis.inject(.WriteFails, 1)
+        assert (try write_file("/file", writer_table(1))) is .Err(_)
+        assert std.sys.Fs.read("/file")?.len() == 0
+        Nemesis.inject(.ReadFails, 2)
+        assert (try std.sys.Fs.read("/file")) is .Ok(_)
+        assert (try std.sys.Fs.read("/file")) is .Err(_)
+        assert (try std.sys.Fs.read("/file")) is .Ok(_)
+    }
+}
+
+/// What a program sees while it makes random calls, and after everything is synced and power fails.
+priv fn disk_transcript(seed: u64) -> Vec<str>
+    needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError }
+{
+    let r = Random { state: seed }
+    let out: Vec<str> = []
+    std.sys.Fs.create_dir("/d")?
+    for _ in 0..300u64 {
+        let path = "/d/${r.below(6)}"
+        let line = try {
+            match r.below(6) {
+                0 | 1 => { write_file(path, body_of(mut r))?; "written" }
+                2 => { std.sys.Fs.rename(path, "/d/${r.below(6)}")?; "renamed" }
+                3 => { std.sys.Fs.remove(path)?; "removed" }
+                4 => "${std.sys.Fs.read(path)?}"
+                _ => {
+                    let fd: std.os.Fd = std.sys.Fs.open(path, .CreateNew)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    for _ in 0..3u64 { std.sys.Fs.write_all(fd, body_of(mut r))? }
+                    std.sys.Fs.sync(fd, .Stable)?
+                    "${std.sys.Fs.size(fd)?}"
+                }
+            }
+        } catch { std.sys.IoError { kind, .. } => "failed ${kind is .NotFound} ${kind is .Exists}" }
+        out.push(line)
+    }
+    writer_sync_dir(.Sound, "/")?
+    writer_sync_dir(.Sound, "/d")?
+    std.sim.Disk.crash(seed)
+    let names = [e.name.clone() for e in std.sys.Fs.list("/d")?]
+    names.sort()
+    for name in names { out.push("$name ${std.sys.Fs.read("/d/$name")?}") }
+    out
+}
+
+test "without faults, it agrees with Blood's simulated disk" (seed: u64) {
+    let ours: Vec<str> = []
+    let theirs: Vec<str> = []
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs } { ours = disk_transcript(seed)? }
+    provide { std.sim.SimDisk, std.sys.SimFs } { theirs = disk_transcript(seed)? }
+    assert ours.len() > 300
+    assert ours == theirs
+}
