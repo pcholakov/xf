@@ -554,7 +554,7 @@ The other two wasted space without giving wrong answers, and assertions now catc
 | End cycles by bytes, records or a checkpoint record | A fixed number of records, as in TigerBeetle | Our records vary in size, so a fixed count does not bound memory. | Never, while sizes vary. |
 | Snapshots pin tables | Keep old versions in tables, as RocksDB does | A local reader would change what compaction writes. | Never: it breaks determinism. |
 | Name tables by content | Number them | Hashes give verification, sharing and comparison at once. | Hashing shows up in profiles. |
-| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Known risk, settled in M2.5: Restate's operator for virtual-queue metadata has no partial merge. Joining its updates into one list would obey the laws, but the list needs a size limit. |
+| `combine` is required | Keep lists of operands | Bounds the entry for each key and keeps `merge` simple. | An operator we need cannot implement it. Restate's operator for virtual-queue metadata could not, but Restate can write the full value instead: see [M2.5](#m25-can-restate-use-it). |
 | Filter only at the bottom | Filter at every level, as RocksDB does | Dropping a value higher up could expose an older one. | Garbage takes too much space. |
 | Whole-store manifest | Log of manifest changes | One small file to verify, copy and compare. | Stores grow past about 100 GiB. |
 
@@ -595,7 +595,9 @@ What reading Restate's code has shown so far:
 | Index backfills and online migrations write in local slices, at a different pace on each replica | Restate changes: each slice becomes a log record |
 | Some state is local to a replica, such as the seal marker, job history and a count of bytes written | Restate changes: a separate local store |
 | The filter compares expired migration jobs with the wall clock | Restate changes: job history leaves the store, or a log record deletes it |
-| The virtual-queue operator has no partial merge, and fails when no value exists | open: see `combine` under [Alternatives considered](#alternatives-considered). Operators here cannot fail. |
+| The virtual-queue operator has no partial merge, and fails when no value exists. A random choice on each replica can replace a merge with a full write | Restate changes: it always writes the full value, as it does by default, and drops the operator and the setting |
+| The blob operator turns an update to a missing blob into a header longer than the update | Restate changes: missing and dead blobs become an empty value, which `keep` rejects |
+| The gauge operators fail on overflow and on negative totals | Restate changes: wrapping arithmetic. Their sizes fit |
 | A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
 
