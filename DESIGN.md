@@ -365,6 +365,54 @@ pub fn Store.release<O>(mut s: Store<O>, move snapshot: Snapshot)
 set of operator versions that replay across a change needs. Until then a store keeps the
 configuration and operators it was created with.
 
+### Concurrent readers: proposal
+
+*Not built.* Today a read borrows the store that `apply` changes, so nothing can read while a record
+is applied. M2 changes the read interface anyway, for reads from files, and this is the shape it
+should take.
+
+```blood
+pub fn Store.snapshot<O>(mut s: Store<O>) -> Snapshot<O>
+pub fn Snapshot.share<O>(s: Snapshot<O>) -> Snapshot<O>
+pub fn Snapshot.get<O>(s: Snapshot<O>, key: [u8]) -> Option<Vec<u8>>
+    needs { Blocks } fails { ReadFailed, SnapshotTooOld }
+pub fn Snapshot.scan<O>(s: Snapshot<O>, from: [u8], to: [u8]) -> Scan<O>
+pub fn Scan.next<O>(mut s: Scan<O>, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { Blocks } fails { ReadFailed, SnapshotTooOld }
+pub fn Snapshot.release<O>(move s: Snapshot<O>)
+```
+
+- **A snapshot owns what it reads, and never touches the store again.** It holds counted references
+  to the tables it needs, which never change, and to its cycle's memtable. It can move to another
+  thread. One thread applies records; any number read.
+- **The memtable is the only thing a reader and `apply` share.** It sits behind a lock. Because it
+  keeps every version, a reader ignores what is newer than its LSN, and needs the lock only to look
+  up one key or copy one batch of a scan. That bounds how long a reader can hold up `apply`.
+- **`Snapshot` is linear,** so the compiler rejects one that is never released.
+- **Age is still limited.** The store publishes the oldest cycle it still serves, and every call
+  compares. An expired snapshot fails from then on. Its memory goes when it is released. Its files
+  can go at once, because an open file outlives its name.
+- **A scan returns batches,** so its memory has a limit that the caller chooses.
+- **`Blocks` is a service with one call:** a table's name and a block number in, bytes out. The
+  engine checks the bytes against the hash in the index. So the service can fail, but it cannot
+  change a result, and it is the only thing the engine may ask for. Compaction would use it too.
+- **Publishing can use the same references** to write tables on another thread, if measurements ask
+  for one.
+
+*Considered instead for the memtable:*
+
+- *A tree that copies the changed path on each write.* Readers need no lock at all, but every write
+  allocates. This is the next step if the lock shows up in measurements, and callers would not
+  notice the change.
+- *Copying the memtable into each snapshot.* Simple, but it copies up to 36 MiB on the thread that
+  applies.
+- *A concurrent skip list, as RocksDB has.* Fast, but it needs unsafe code, which the engine does
+  without so far.
+
+*Considered instead for the whole:* one thread that takes turns between records and reads. It needs
+no sharing, but a slow read from disk would delay `apply`, and reads could not use more than one
+core.
+
 ### Merge operators and filters
 
 ```blood
