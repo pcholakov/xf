@@ -288,7 +288,7 @@ priv fn FaultyDisk.open(mut d: FaultyDisk, path: str, how: std.sys.OpenHow) -> u
         return d.handles.len() - 1
     }
     let file: u64 = match how {
-        .Read => d.find(path)?
+        .Read | .WriteOnly => d.find(path)?
         .CreateNew | .ReadWriteCreateNew => d.create(path, false)?
         .ReadWriteCreate => if d.names.contains(path) {
             d.find(path)?
@@ -341,6 +341,16 @@ priv fn FaultyDisk.fitting(mut d: FaultyDisk, file: u64, at: u64, count: u64) ->
     }
     let free = capacity.saturating_sub(d.bytes_used())
     count - std.num.min(count, grown.saturating_sub(free))
+}
+
+priv fn FaultyDisk.write_at(mut d: FaultyDisk, fd: i32, at: u64, bytes: Vec<u8>)
+    fails { std.sys.IoError }
+{
+    let h = d.handle(fd)?
+    // A hole would read back as zeros. Nothing that the store writes has one.
+    if at > d.files[h.file].cached.len() { fail std.sys.io_of(std.os.ENOTSUP, h.path) }
+    d.handles[handle_index(fd)] = .Some(Handle { at, ..h })
+    d.write(fd, bytes)?
 }
 
 priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std.sys.IoError } {
@@ -633,6 +643,7 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
             .Bytes { bytes: d.read_at(h, at, len)? }
         }
         .WriteFd { fd, bytes } => { d.write(fd, bytes)?; .Done }
+        .WriteAt { fd, at, bytes } => { d.write_at(fd, at, bytes)?; .Done }
         .Sync { fd } => { d.sync(fd)?; .Done }
         // Asks for a weaker kind of sync, which this disk does not have.
         .OrderedVolatile => .Flag { yes: false }

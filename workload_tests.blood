@@ -100,17 +100,47 @@ pub fn local_brief() -> LocalOptions {
     LocalOptions { snapshot_disk_bytes_max: 0, snapshot_memory_bytes_max: 0, cache_bytes_max: 0 }
 }
 
-priv struct FileMap { priv files: Map<ContentId, Vec<u8>> }
+priv struct FileMap {
+    priv files: Map<ContentId, Vec<u8>>,
+    priv unfinished: Map<u64, Vec<u8>>,
+    priv started: u64,
+}
 
 /// Keeps the files of tables in memory. Nothing is ever deleted.
 pub layer MemoryTables: TableFiles {
     let shared: std.sync.Shared<std.sync.Mutex<FileMap>> =
-        std.sync.Shared.new_mutex<FileMap>(FileMap { files: Map.new() })
-
-    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex<FileMap, ()>(shared, |mut m: FileMap| {
-            m.files.insert(id, bytes.to_vec())
+        std.sync.Shared.new_mutex<FileMap>(FileMap {
+            files: Map.new(),
+            unfinished: Map.new(),
+            started: 0,
         })
+
+    fn start() -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(shared) { mut m =>
+            m.started += 1
+            m.unfinished.insert(m.started, [])
+            m.started
+        }
+    }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(shared) { mut m =>
+            if m.unfinished.remove(file) is .Some(held) {
+                assert held.len() == at
+                held.push_bytes(bytes)
+                m.unfinished.insert(file, held)
+            } else {
+                assert false
+            }
+        }
+    }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(shared) { mut m =>
+            if m.unfinished.remove(file) is .Some(held) {
+                m.files.insert(id, held)
+            } else {
+                assert false
+            }
+        }
     }
     fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
         let found: Option<Vec<u8>> = .None

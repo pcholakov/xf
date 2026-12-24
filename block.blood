@@ -17,19 +17,19 @@ priv const RESTART_INTERVAL: u64 = 16
 
 /// Writes blocks one after another.
 pub struct BlockBuilder {
-    /// The finished blocks, then the entries of the one in progress.
+    /// The finished blocks that nobody took yet, then the entries of the one in progress.
     priv bytes: Vec<u8>,
     /// Where the block in progress starts.
     priv start: u64,
     priv restarts: Vec<u64>,
     priv entries: u64,
+    /// Whether no entry was ever added. `key_last` is that of the last one.
+    priv is_new: bool,
     priv key_last: Vec<u8>,
 }
 
-/// Expects to write about `bytes` bytes.
-pub fn BlockBuilder.new(bytes: u64) -> BlockBuilder {
-    let room = Vec.with_capacity<u8>(bytes)
-    BlockBuilder { bytes: room, start: 0, restarts: [], entries: 0, key_last: [] }
+pub fn BlockBuilder.new() -> BlockBuilder {
+    BlockBuilder { bytes: [], start: 0, restarts: [], entries: 0, is_new: true, key_last: [] }
 }
 
 /// The bytes that the entries of the block in progress take.
@@ -37,7 +37,8 @@ pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() - b.start 
 
 /// Adds an entry, whose key is after the last one added.
 pub fn BlockBuilder.push(mut b: BlockBuilder, key: [u8], kind: EntryKind, body: [u8]) {
-    assert b.bytes.len() == 0 || is_key_before(b.key_last, key)
+    assert b.is_new || is_key_before(b.key_last, key)
+    b.is_new = false
     let shared: u64 = 0
     if b.entries % RESTART_INTERVAL == 0 {
         b.restarts.push(b.bytes_len())
@@ -73,11 +74,23 @@ pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     b.bytes[start..b.bytes.len()]
 }
 
-/// All blocks. The last one must be finished.
-pub fn BlockBuilder.finish(move b: BlockBuilder) -> Vec<u8> {
-    assert b.entries == 0
-    let BlockBuilder { bytes, .. } = move b
-    bytes
+/// The key of the last entry added. Empty before the first.
+pub fn BlockBuilder.key_last(b: BlockBuilder) -> [u8] { b.key_last }
+
+/// Whether a block is in progress.
+pub fn BlockBuilder.is_open(b: BlockBuilder) -> bool { b.entries > 0 }
+
+/// The bytes that nobody took yet. No block may be in progress.
+pub fn BlockBuilder.finished(b: BlockBuilder) -> [u8] {
+    assert !b.is_open()
+    b.bytes
+}
+
+/// Drops what `finished` returned.
+pub fn BlockBuilder.take_finished(mut b: BlockBuilder) {
+    assert !b.is_open()
+    b.bytes.clear()
+    b.start = 0
 }
 
 /// A block that was checked from end to end, so that parts of it can be read without looking at

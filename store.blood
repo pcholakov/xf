@@ -32,7 +32,7 @@ pub enum ApplyError {
     /// an empty batch at the same LSN instead.
     RecordTooLarge,
     /// The record ends a cycle while the last root still waits to be published. Publish it, then
-    /// apply the same record again.
+    /// apply the same record again. This call may have been the one that defined that root.
     RootWaiting,
 }
 
@@ -55,6 +55,8 @@ pub struct Work {
     pub cycle_last: u64,
     /// By the store since it was opened.
     pub total: u64,
+    /// Not compaction: bytes of a memtable that the last record applied turned into tables.
+    pub record_flush: u64,
 }
 
 /// The bytes a store has received and written since it was opened.
@@ -75,6 +77,9 @@ pub linear struct Store {
     /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
     priv state: ReadHandle,
+    /// The last cycle's memtable, on its way into tables. Its root is defined once that is done.
+    /// There is no compaction until then, and `job` is empty.
+    priv flush: Option<Flush>,
     /// The visible tables with the first half's outputs in place. `None` until those are written,
     /// and again once they are visible.
     priv halfway: Option<TableSet>,
@@ -84,12 +89,15 @@ pub linear struct Store {
     priv published: DefinedRoot,
     priv work: Work,
     priv traffic: Traffic,
+    /// The cycle's progress when its compaction could start, from where it works ahead. Starting
+    /// from zero after a late start would mean a burst of work.
+    priv lead_from: u64,
     /// Set while compaction runs, so it stays set if that fails.
     priv is_compacting: bool,
 }
 
 /// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
-priv const LEAD: u64 = 4
+priv const LEAD: u64 = 2
 
 priv fn DefinedRoot.new(move manifest: Manifest) -> DefinedRoot {
     let root = Root { id: ContentId.of(manifest.encode()), lsn: manifest.lsn }
@@ -108,7 +116,7 @@ priv fn Store.start(
     let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
     errdefer ReadHandle.release(move state)
     let divided = FlushShares.read(config, manifest.tables, state)?
-    let job = Job.new(.First, plan(config, .First, manifest.tables, divided.shares))
+    let job = Job.new(config, .First, plan(config, .First, manifest.tables, divided.shares))
     Store {
         config,
         options,
@@ -118,12 +126,14 @@ priv fn Store.start(
         cycle_bytes: 0,
         visible: manifest.tables.clone(),
         state,
+        flush: .None,
         halfway: .None,
         job,
         defined: root.clone(),
         published: root,
-        work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0 },
+        work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
         traffic: Traffic { received: 0, written: 0 },
+        lead_from: 0,
         is_compacting: false,
     }
 }
@@ -186,11 +196,14 @@ priv fn Store.progress_after(s: Store, bytes: u64) -> u64 {
     std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
 }
 
-/// Applies the record at `lsn`, then does its share of compaction.
+/// Applies the record at `lsn`, then does its share of the work.
 ///
-/// The cycle ends after a record that fills it or asks for a checkpoint. That defines a new root,
-/// which waits to be published. After an `ApplyError` the store is as it was before the call.
-/// The operators must be the ones that the store was opened with.
+/// The cycle ends after a record that fills it or asks for a checkpoint. That fixes a new root,
+/// which then waits to be published. After a checkpoint the root is defined at once. Otherwise that
+/// takes a fixed number of further records, because the memtable has to be written first.
+///
+/// After an `ApplyError` the store has the same contents as before the call. The operators must be
+/// the ones that the store was opened with.
 pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
@@ -207,28 +220,54 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
     let progress = s.progress_after(bytes)
     let is_ending = batch.is_checkpoint || progress == PROGRESS_FULL
+    s.is_compacting = true
+    s.work.record = 0
+    s.work.record_flush = 0
     // At most one root waits. That bounds memory, disk use and replay.
-    if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
+    if is_ending { s.finish_flush()? }
+    if is_ending && s.published.root != s.defined.root {
+        s.is_compacting = false
+        fail ApplyError.RootWaiting
+    }
 
     s.state.with { mut state => state.write(lsn, std.mem.take(mut entries)) }
     s.cycle_bytes += bytes
     s.traffic.received += bytes
     s.applied = lsn
     s.cycle_records += 1
-    s.work.record = 0
-
-    s.is_compacting = true
-    let before = s.work.total
-    let is_first = s.job.half is .First || s.halfway is .Some(_)
-    if is_first && (is_ending || progress >= PROGRESS_HALF) { s.show_first()? }
     if is_ending {
-        s.show_second()?
         s.end_cycle()?
+        if batch.is_checkpoint { s.finish_flush()? }
     } else {
-        let lead = std.num.min(progress * LEAD, PROGRESS_FULL)
-        s.compact(progress, lead, before + s.config.record_ahead_max())?
+        s.work_for(progress)?
     }
     s.is_compacting = false
+}
+
+/// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
+/// not end it.
+priv fn Store.work_for(mut s: Store, progress: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    if progress < PROGRESS_FLUSH && s.flush is .Some(flush) {
+        // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
+        let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
+        s.advance_flush(wanted)?
+        return
+    }
+    if s.flush is .Some(_) {
+        s.finish_flush()?
+        s.lead_from = progress
+    }
+    let total_max = s.work.total + s.config.record_ahead_max()
+    if s.is_first_hidden() && progress >= PROGRESS_HALF { s.show_first()? }
+    let lead = std.num.min(s.lead_from + (progress - s.lead_from) * LEAD, PROGRESS_FULL)
+    s.compact(progress, lead, total_max)?
+}
+
+/// Whether the first half's output has yet to become visible in this cycle.
+priv fn Store.is_first_hidden(s: Store) -> bool {
+    s.job.half is .First || s.halfway is .Some(_)
 }
 
 /// Does up to about `bytes` of the cycle's work early, for example while the store is idle. It
@@ -239,16 +278,26 @@ pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     assert !s.is_compacting
     assert Operators.id() == s.defined.manifest.operators_id
     s.is_compacting = true
-    s.compact(0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
+    if s.flush is .Some(flush) {
+        // Its root is defined at a fixed record, and compaction can start only then.
+        s.advance_flush(flush.work_done.saturating_add(bytes))?
+    } else {
+        s.compact(0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
+    }
     s.is_compacting = false
 }
 
 /// How much of the current job must be done when the cycle is at `progress`.
 priv fn Store.work_due(s: Store, progress: u64) -> u64 {
-    let start: u64 = if s.job.half is .First { 0 } else { PROGRESS_HALF }
-    let into_half = std.num.min(progress.saturating_sub(start), PROGRESS_HALF)
+    let (start, end): (u64, u64) = if s.job.half is .First {
+        (PROGRESS_FLUSH, PROGRESS_HALF)
+    } else {
+        (PROGRESS_HALF, PROGRESS_FULL)
+    }
+    let steps = end - start
+    let done = std.num.min(progress.saturating_sub(start), steps)
     // Rounds up, so that work never falls behind the records.
-    (s.job.work * into_half + PROGRESS_HALF - 1) / PROGRESS_HALF
+    (s.job.work * done + steps - 1) / steps
 }
 
 /// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as
@@ -280,14 +329,14 @@ priv fn Store.advance(mut s: Store, work_wanted: u64)
 priv fn Store.start_second(mut s: Store)
 {
     assert s.job.half is .First && s.halfway is .None
-    let job = std.mem.replace(mut s.job, Job.new(.Second, []))
+    let job = std.mem.replace(mut s.job, Job.new(s.config, .Second, []))
     s.traffic.written += tables_bytes(job.outputs())
     let set = s.visible.clone()
     let added = job.install(mut set)
     assert set.is_valid(s.config)
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
-    s.job = Job.new(.Second, plan(s.config, .Second, set, []))
+    s.job = Job.new(s.config, .Second, plan(s.config, .Second, set, []))
     s.halfway = .Some(set)
 }
 
@@ -313,22 +362,54 @@ priv fn Store.show_second(mut s: Store)
 {
     assert s.job.half is .Second && s.halfway is .None
     s.advance(s.job.work)?
-    let job = std.mem.replace(mut s.job, Job.new(.First, []))
+    let job = std.mem.replace(mut s.job, Job.new(s.config, .First, []))
     s.traffic.written += tables_bytes(job.outputs())
     let added = job.install(mut s.visible)
     assert s.visible.is_valid(s.config)
     s.state.with { mut state => state.show(s.visible, std.mem.take(mut added)) }
 }
 
-/// Turns the memtable into tables, defines the root and starts the next cycle.
+/// Finishes the cycle's compaction and starts the next cycle. The memtable is written later.
 priv fn Store.end_cycle(mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    assert s.published.root == s.defined.root && s.flush is .None
+    if s.is_first_hidden() { s.show_first()? }
+    s.show_second()?
+    assert s.visible.flush.len() == 0
+    let level_1 = s.visible.level(1)
+    s.flush = .Some(Flush.new(s.config, level_1, s.applied, s.cycle, s.cycle_bytes))
+    s.state.with { mut state => state.next_cycle() }
+    s.cycle += 1
+    s.cycle_bytes = 0
+    s.cycle_records = 0
+    s.lead_from = 0
+    s.work.cycle_last = s.work.cycle
+    s.work.cycle = 0
+    s.drop_unused()
+}
+
+priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
-    assert s.published.root == s.defined.root
-    assert s.visible.flush.len() == 0
-    // Every table is written before the store changes, so that a failure leaves it readable.
-    let flush = write_flush(s.config, s.visible.level(1), s.state)?
-    let Flush { tables: added, shares } = move flush
+    let .Some(flush) = std.mem.take(mut s.flush) else { return }
+    let before = flush.work_done
+    let result = try flush.advance(s.config, s.state, work_wanted)
+    s.work.record_flush += flush.work_done - before
+    s.flush = .Some(flush)
+    result?
+}
+
+/// Finishes writing the last cycle's memtable, if that is not done, and defines its root. The first
+/// half of compaction can then start.
+priv fn Store.finish_flush(mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError }
+{
+    if s.flush is .None { return }
+    s.advance_flush(std.u64.MAX)?
+    let .Some(flush) = std.mem.take(mut s.flush) else { return }
+    let (lsn, cycle) = (flush.lsn, flush.cycle)
+    let (added, shares) = Flush.finish(move flush)
     for table in added {
         s.traffic.written += table.info.entry_bytes
         s.visible.flush.push(table.info.clone())
@@ -338,22 +419,13 @@ priv fn Store.end_cycle(mut s: Store)
     s.defined = DefinedRoot.new(Manifest {
         config: s.config,
         operators_id: Operators.id(),
-        lsn: s.applied,
-        cycle: s.cycle,
+        lsn,
+        cycle,
         tables: s.visible.clone(),
     })
-
-    s.state.with { mut state =>
-        state.show(s.visible, std.mem.take(mut added))
-        state.next_cycle()
-    }
-    s.cycle += 1
-    s.cycle_bytes = 0
-    s.cycle_records = 0
-    s.work.cycle_last = s.work.cycle
-    s.work.cycle = 0
+    s.state.with { mut state => state.show_flush(s.visible, std.mem.take(mut added)) }
     s.drop_unused()
-    s.job = Job.new(.First, plan(s.config, .First, s.visible, shares))
+    s.job = Job.new(s.config, .First, plan(s.config, .First, s.visible, shares))
     assert s.job.work <= s.visible.grown(s.config).cycle_work_max()
 }
 
@@ -386,9 +458,21 @@ pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
     let ids = s.state.with { mut state => state.table_ids() }
     for id in ids { out.insert(id) }
-    // The job skips writing an output that was held already, so such a file must stay too.
+    // An output that was held already is not written again, so such a file must stay too.
     for info in s.job.outputs() { out.insert(info.id) }
+    if s.flush is .Some(flush) { for info in flush.outputs() { out.insert(info.id) } }
     out
+}
+
+/// Whether `held` has table `id`.
+pub fn Store.is_held(s: Store, id: ContentId) -> bool {
+    let is_shown = s.state.with { mut state => state.holds(id) }
+    if is_shown { return true }
+    for info in s.job.outputs() { if info.id == id { return true } }
+    if s.flush is .Some(flush) {
+        for info in flush.outputs() { if info.id == id { return true } }
+    }
+    false
 }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.

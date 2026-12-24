@@ -27,7 +27,7 @@ pub enum RecordRefused {
 pub enum StopCause {
     Failed { error: std.sys.IoError },
     /// The disk is full. Reads go on, and the store can be opened again at once. But make room
-    /// before replaying, or it stops again in the same place.
+    /// before replaying, or it stops again in about the same place.
     DiskFull,
     /// A table's file is damaged or missing. Opening the store again does not help: it needs a copy
     /// of its root from another machine.
@@ -72,8 +72,9 @@ pub linear struct Store {
     priv directory: Directory,
     /// Set once a record or a root has met a failure.
     priv stopped: Option<StopCause>,
-    /// The last root could not delete every file that nothing needs.
-    priv has_leftovers: bool,
+    /// Files that nothing needed when the last root was published. Deleting one takes a moment, so
+    /// each record deletes one.
+    priv leftovers: Vec<xf.ContentId>,
 }
 
 /// Makes a store in `path`, and its empty root durable. The directory above must exist and be
@@ -109,7 +110,7 @@ pub fn Store.create(
     directory.write_manifest(engine.manifest_defined())?
     // An import may have left the directory.
     directory.unmark()?
-    Store { engine, directory, stopped: .None, has_leftovers: false }
+    Store { engine, directory, stopped: .None, leftovers: [] }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -157,9 +158,10 @@ pub fn Store.open(
     directory.write_manifest_again(manifest)?
     directory.unmark()?
     // Leftovers may be what filled the disk, so they go before the reserve needs room.
-    directory.delete_leftovers(engine.held())?
+    directory.delete_unfinished()?
+    for id in directory.leftovers(engine.held())? { directory.delete_table(id)? }
     directory.reserve_again(manifest)?
-    Store { engine, directory, stopped: .None, has_leftovers: false }
+    Store { engine, directory, stopped: .None, leftovers: [] }
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
@@ -186,10 +188,12 @@ pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
     needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
-    if s.apply_once(lsn, batch)? { return }
-    s.publish()?
-    let is_applied = s.apply_once(lsn, batch)?
-    assert is_applied // No root waits after `publish`.
+    if !s.apply_once(lsn, batch)? {
+        s.publish()?
+        let is_applied = s.apply_once(lsn, batch)?
+        assert is_applied // No root waits after `publish`.
+    }
+    let _ = s.delete_leftover()
 }
 
 /// Applies a record, unless it has to wait until a root is published. Returns whether it did.
@@ -231,10 +235,24 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
         error => fail s.stop(StopCause.of(error))
     }
     s.engine.mark_published(s.engine.root_defined())
-    // A failure costs only space, so it does not stop the store. The next root tries again.
-    s.has_leftovers = try { s.directory.delete_leftovers(s.engine.held())?; false } catch {
-        std.sys.IoError { .. } => true
+    // Files must not build up, however few records a cycle has.
+    while s.leftovers.len() > 0 && s.delete_leftover() {}
+    s.leftovers = s.directory.leftovers(s.engine.held()) catch { std.sys.IoError { .. } => [] }
+}
+
+/// Deletes a file that nothing needs, if there is one. Returns whether it is gone: a failure costs
+/// only space, so it does not stop the store, and is tried again later.
+priv fn Store.delete_leftover(mut s: Store) -> bool needs { std.sys.Fs } {
+    let id = s.leftovers.pop() catch { std.NotFound => return false }
+    // The engine may have written the same table again.
+    if s.engine.is_held(id) { return true }
+    s.directory.delete_table(id) catch {
+        std.sys.IoError { .. } => {
+            s.leftovers.push(id)
+            return false
+        }
     }
+    true
 }
 
 /// Every record up to this one survives a crash. The caller may trim them from its log.
@@ -248,6 +266,10 @@ pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined(s: Store) -> xf.Root { s.engine.root_defined() }
+
+/// The root that opening the store again would find. One call of `apply` can define two roots, when
+/// a checkpoint comes soon after the end of a cycle. The first of them is then this one.
+pub fn Store.root_published(s: Store) -> xf.Root { s.engine.root_published() }
 
 /// What the store received and wrote since it was opened, less the manifests.
 pub fn Store.traffic(s: Store) -> xf.Traffic { s.engine.traffic() }
@@ -314,8 +336,12 @@ pub struct WouldBlock {}
 
 /// Has no files to read, so that the engine gets no further than what is in memory.
 priv layer MemoryOnly: xf.TableFiles {
-    fn write(_id: xf.ContentId, _bytes: [u8]) fails { std.sys.IoError } {
-        fail std.sys.io(std.sys.IoKind.WouldBlock, "")
+    fn start() -> u64 fails { std.sys.IoError } { fail std.sys.io(.WouldBlock, "") }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    fn finish(_file: u64, _id: xf.ContentId) fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "")
     }
     fn read(_id: xf.ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
         fail std.sys.io(std.sys.IoKind.WouldBlock, "")

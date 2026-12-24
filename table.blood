@@ -43,9 +43,6 @@ pub struct TableInfo {
     pub key_last: Vec<u8>,
 }
 
-/// A table on its way to its file.
-pub struct BuiltTable { pub table: Table, pub bytes: Vec<u8> }
-
 /// What the index says about a block.
 @derive(Eq)
 pub struct BlockInfo {
@@ -57,63 +54,103 @@ pub struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// Builds the table that holds the first `count` of `entries`, which are sorted by key and
-/// distinct. A block ends once it has `block_bytes_target` bytes.
-pub fn Table.build(entries: EntryList, count: u64, block_bytes_target: u64) -> BuiltTable {
-    assert count > 0
-    let entry_bytes = entries.bytes_between(0, count)
-    // The file is smaller than what budgets count, unless keys share little and bodies are tiny.
-    let builder = BlockBuilder.new(entry_bytes + entry_bytes / 32)
-    let index: Vec<u8> = []
-    let blocks: Vec<BlockInfo> = []
-    let lower: Vec<u8> = []
-    let start: u64 = 0
-    let deletes: u64 = 0
-    let operands: u64 = 0
-    for i in 0..count {
-        let key = entries.key(i)
-        let kind = entries.kind(i)
-        if kind is .Delete { deletes += 1 }
-        if kind is .Operand { operands += 1 }
-        builder.push(key, kind, entries.body(i))
-        let is_last = i + 1 == count
-        if !is_last && builder.bytes_len() < block_bytes_target { continue }
+/// Builds a table from entries that are added in key order. Its bytes can be taken while it grows, so
+/// that memory never holds all of them.
+pub struct TableBuilder {
+    priv block_bytes_target: u64,
+    priv builder: BlockBuilder,
+    priv blocks: Vec<BlockInfo>,
+    /// The lower bound of the block in progress.
+    priv lower: Vec<u8>,
+    priv entry_bytes: u64,
+    priv entries: u64,
+    priv deletes: u64,
+    priv operands: u64,
+    priv key_first: Vec<u8>,
+}
 
-        let block = builder.end_block()
-        let id = ContentId.of(block)
-        let end = start + block.len()
-        blocks.push(BlockInfo { id, start, end, lower: lower.clone() })
-        index.push_bytes(id.raw)
-        index.push_u64_le(end)
-        index.push_u32_le(lower.len().to_u32()) // Fits: `Config.validate` limits keys.
-        index.push_bytes(lower)
-        start = end
-        if !is_last {
-            let next = entries.key(i + 1)
-            let shared = std.bytes.common_prefix_len(key, next)
-            lower = bytes_copy(next[0..shared + 1])
-        }
+/// A block ends once it has `block_bytes_target` bytes.
+pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
+    TableBuilder {
+        block_bytes_target,
+        builder: BlockBuilder.new(),
+        blocks: [],
+        lower: [],
+        entry_bytes: 0,
+        entries: 0,
+        deletes: 0,
+        operands: 0,
+        key_first: [],
     }
-    let tail = move index
+}
+
+/// Adds an entry, whose key is after the last one added.
+pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: [u8]) {
+    if t.entries == 0 {
+        t.key_first = bytes_copy(key)
+    } else if !t.builder.is_open() {
+        let shared = std.bytes.common_prefix_len(t.builder.key_last(), key)
+        t.lower = bytes_copy(key[0..shared + 1]) // The key is after the last, so it goes on.
+    }
+    t.builder.push(key, kind, body)
+    t.entry_bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
+    t.entries += 1
+    if kind is .Delete { t.deletes += 1 }
+    if kind is .Operand { t.operands += 1 }
+    if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
+}
+
+priv fn TableBuilder.end_block(mut t: TableBuilder) {
+    let block = t.builder.end_block()
+    let id = ContentId.of(block)
+    let start: u64 = if t.blocks.len() == 0 { 0 } else { t.blocks[t.blocks.len() - 1].end }
+    let end = start + block.len()
+    t.blocks.push(BlockInfo { id, start, end, lower: std.mem.take(mut t.lower) })
+}
+
+/// `TableInfo.entry_bytes` so far.
+pub fn TableBuilder.entry_bytes(t: TableBuilder) -> u64 { t.entry_bytes }
+
+/// The next bytes of the file, if they can be taken now. While a block is in progress, there are
+/// none.
+pub fn TableBuilder.finished(t: TableBuilder) -> [u8] {
+    if t.builder.is_open() { return [] }
+    t.builder.finished()
+}
+
+/// Drops what `finished` returned.
+pub fn TableBuilder.take_finished(mut t: TableBuilder) { t.builder.take_finished() }
+
+/// Ends the table, which must have an entry. Returns it with the rest of its file.
+pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
+    assert t.entries > 0
+    if t.builder.is_open() { t.end_block() }
+    let tail: Vec<u8> = []
+    for block in t.blocks {
+        tail.push_bytes(block.id.raw)
+        tail.push_u64_le(block.end)
+        tail.push_u32_le(block.lower.len().to_u32()) // Fits: `Config.validate` limits keys.
+        tail.push_bytes(block.lower)
+    }
     let index_bytes = tail.len()
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
-    let bytes = builder.finish()
-    bytes.push_bytes(tail)
     let info = TableInfo {
         id: ContentId.of(tail),
-        entry_bytes,
-        entries: count,
-        deletes,
-        operands,
-        file_bytes: bytes.len(),
+        entry_bytes: t.entry_bytes,
+        entries: t.entries,
+        deletes: t.deletes,
+        operands: t.operands,
+        file_bytes: t.blocks[t.blocks.len() - 1].end + tail.len(),
         tail_bytes: tail.len(),
-        key_first: bytes_copy(entries.key(0)),
-        key_last: bytes_copy(entries.key(count - 1)),
+        key_first: t.key_first.clone(),
+        key_last: bytes_copy(t.builder.key_last()),
     }
-    BuiltTable { table: Table { info, blocks }, bytes }
+    let rest = bytes_copy(t.builder.finished())
+    rest.push_bytes(tail)
+    let TableBuilder { blocks, .. } = move t
+    (Table { info, blocks }, rest)
 }
-
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be
 /// trusted to say where each block is and what it hashes to. There is at least one block, they fill
 /// the file up to the tail, and their lower bounds increase, so they can be searched by bisection.

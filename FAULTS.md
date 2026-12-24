@@ -29,8 +29,10 @@ breaks the rule, and the model catches it.
    only after that delete tables the new root does not need. When creating a store, also sync the
    directory that contains it.
    Tables may be written and synced long before the root that names them, since nothing reads them
-   after a crash. A failed delete does not stop the store. The file is a leftover, and the next root
-   tries again.
+   after a crash. A table is written in pieces to the file `new`, each synced before the file is
+   closed again, and gets its name once it is whole. Tables that nothing needs any more are deleted
+   one with each record, after checking again that nothing needs them, and the last ones with the
+   next root. A failed delete does not stop the store. The file is a leftover, and is tried again.
    (Model: `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
@@ -40,10 +42,11 @@ breaks the rule, and the model catches it.
    the manifest to a new temporary file, sync it, rename it and sync the directory. Only then report
    the root. (Model: `trust_visible_root`.)
 4. **Never reuse a leftover file.** It can read back correctly from the cache and still be missing
-   from the disk. Before writing a table, delete any file that has its name. On open, delete every
-   table and temporary file that the root does not name. Do this after rule 3, not before: until the
-   visible root is on disk, the previous root may be the only one that survives, and it needs its
-   tables. Leave the lock file alone. (Model: `reuse_leftovers`, `delete_old_first`.)
+   from the disk. Write every table anew, and rename it over any file that has its name. On open,
+   delete every table and temporary file that the root does not name. Do this after rule 3, not
+   before: until the visible root is on disk, the previous root may be the only one that survives,
+   and it needs its tables. Leave the lock file alone. (Model: `reuse_leftovers`,
+   `delete_old_first`.)
 5. **Compare the root with the caller's log on open.** The caller passes the highest LSN it has
    trimmed, and the highest it has ever held; both are zero for a new log, and equal for one that is
    fully trimmed. Refuse if the root is older than the trimmed LSN or newer than the highest. Check
@@ -151,7 +154,7 @@ import finds.
 | Sync of a file or directory fails | stops; reopen and replay | rules 2, 3 and 4 |
 | Write fails, or is short and cannot be finished | stops; reopen and replay | the file is a leftover (rule 4) |
 | Interrupted system call | tolerated, with a gap for syncs | retry the call; see [Known gaps](#known-gaps) |
-| Disk full | stops, with `DiskFull`; it can be opened again at once, and the replay fits where it did before | rule 10 |
+| Disk full | stops, with `DiskFull`; it can be opened again at once, and the replay fits about as far as it did before | rule 10 |
 | Read fails | stops | reported as a read error, not as corruption |
 | Bits change on disk | stops, when the data is read | rule 6 |
 | A write lands in the wrong place, or a read comes from it | stops, when the data is read | rule 6 |
@@ -198,7 +201,7 @@ Each step fakes less than the one before, and finds different bugs.
 | 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
-| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 68 were killed, and unsynced data dropped after 135 of them. 39 stores were made from exports, and all 893 exports that were reported could be imported |
+| 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 108 were killed, and unsynced data dropped after 135 of them. 20 stores were made from exports, and all 479 exports that were reported could be imported |
 | 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | next, beside M3; needs a machine on which we are root |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 

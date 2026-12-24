@@ -133,6 +133,43 @@ test "reads match a sorted map, with a counter" (seed: u64) {
     provide { MemoryTables, Counter } { check_reads(seed)? }
 }
 
+/// Merges are the hard case, because their order shows.
+test "reads see the last cycle's writes while they are turned into tables" {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let m = Reference { values: std.BTreeMap.new() }
+        let old: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move old)
+        let before = m.values.clone()
+        // Two cycles, then the first record of the third.
+        for i in 0..2 * c.cycle_records_max + 1 {
+            if i == 2 * c.cycle_records_max {
+                before = m.values.clone()
+                old.push_linear(s.snapshot())
+            }
+            // The last records of a cycle and the first of the next write the same keys.
+            let write: Write = .Merge { key: key_of(i % 4), operand: [(i % 200).to_u8()] }
+            let batch = Batch { writes: [write], is_checkpoint: false }
+            apply(mut s, Lsn { raw: i + 1 }, batch)?
+            m.apply(batch)
+            if i >= 2 * c.cycle_records_max - 1 { assert s.flush is .Some(_) }
+            assert_same_reads(s, m)?
+        }
+        // Its memtable stays, and it does not see newer writes.
+        for i in 0..5 {
+            let batch = Batch { writes: [.Delete { key: key_of(i) }], is_checkpoint: false }
+            apply(mut s, Lsn { raw: s.applied().raw + 1 }, batch)?
+        }
+        assert s.flush is .None
+        let snapshot = old.pop_linear()?
+        defer Snapshot.release(move snapshot)
+        let r = Random { state: 1 }
+        assert holds(snapshot, before, mut r)?
+    }
+}
+
 /// The roots a store defines, one for each cycle.
 priv fn roots_of(mut s: Store, log: Vec<(Lsn, Batch)>) -> Vec<Root>
     needs { TableFiles, std.test.Asserts, Operators }
@@ -247,9 +284,11 @@ test "idle time can take all compaction off a checkpoint" (seed: u64) {
             publish(mut idle)
             idle.compact_ahead(std.u64.MAX)?
             assert idle.tables_visible().ids() == visible
+            // Compaction cannot start before the last memtable is in tables.
+            let is_flushing = idle.flush is .Some(_)
             apply(mut s, lsn, batch)?
             apply(mut idle, lsn, batch)?
-            assert idle.work().record == 0
+            assert is_flushing || idle.work().record == 0
             assert idle.root_defined() == s.root_defined()
             assert idle.tables_visible().ids() == s.tables_visible().ids()
             work_most = std.num.max(work_most, s.work().cycle_last)
@@ -504,7 +543,11 @@ priv fn large_value(size: u64) -> Vec<u8> {
 
 /// Counts the bytes that are read from tables.
 layer CountedTables(count: std.sync.Shared<std.sync.Mutex<u64>>): TableFiles needs { TableFiles } {
-    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError } { TableFiles.write(id, bytes)? }
+    fn start() -> u64 fails { std.sys.IoError } { TableFiles.start()? }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        TableFiles.add(file, at, bytes)?
+    }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError } { TableFiles.finish(file, id)? }
     fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
         std.sync.Shared.with_mutex(count) { mut c => { c += end - start } }
         TableFiles.read(id, start, end)?
@@ -525,7 +568,7 @@ test "compaction reads each input once, even a block that many parts need" {
         let large: Vec<Write> = []
         let small: Vec<Write> = []
         for i in 0..40 {
-            large.push(.Put { key: key_of(i), value: large_value(1000) })
+            large.push(.Put { key: key_of(i), value: large_value(1024) })
             small.push(.Put { key: key_of(i), value: [2] })
         }
         apply(mut s, Lsn { raw: 1 }, Batch { writes: large, is_checkpoint: true })?
@@ -550,7 +593,9 @@ test "compaction reads each input once, even a block that many parts need" {
 layer ExpiringTables(
     state: std.sync.Shared<std.sync.Mutex<ReadState>>,
 ): TableFiles {
-    fn write(_id: ContentId, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn start() -> u64 fails { std.sys.IoError } { 0 }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {}
     fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
         std.sync.Shared.with_mutex(state) { mut s => { s.pins = Map.new() } }
         fail std.sys.io(std.sys.IoKind.NotFound, "")

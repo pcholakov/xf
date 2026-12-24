@@ -99,28 +99,32 @@ pub fn Lookup.finish(
     for place in l.blocks {
         if found is .Some(entry) && !(entry.kind is .Operand) { break }
         let .Some(older) = state.find_in_block(place, key)? else { continue }
-        found = match move found {
-            .Some(newer) => .Some(entry_combine(older, move newer))
-            .None => .Some(older)
-        }
+        found = merge_older(move found, move older)
     }
     let .Some(entry) = move found else { return .None }
     let .Some(resolved) = entry_resolve(move entry) else { return .None }
     .Some(resolved.body)
 }
 
+/// Goes through one cycle's memtable, a batch at a time.
+priv struct MemtableReader {
+    priv cycle: u64,
+    /// What was copied and not used yet, in the order of the scan.
+    priv batch: EntryList,
+    /// Where the memtable goes on after `batch`: at this key, or if the scan goes backward, at the
+    /// last one before it. `None` at its end.
+    priv rest: Option<Vec<u8>>,
+}
+
 /// Goes through a range of keys in order, or in the opposite one. It holds its own share of the
-/// snapshot, one block for each run of tables, and one batch of the memtable.
+/// snapshot, one block for each run of tables, and one batch of each memtable.
 pub linear struct Scan {
     priv snapshot: Snapshot,
     priv direction: Direction,
+    /// Newest first. They are newer than `runs`.
+    priv memtables: Vec<MemtableReader>,
     /// Newest first.
     priv runs: Vec<RunReader>,
-    /// What was copied from the memtable and not used yet, in the order of the scan.
-    priv recent: EntryList,
-    /// Where the memtable goes on after `recent`: at this key, or if the scan goes backward, at
-    /// the last one before it. `None` at its end.
-    priv rest: Option<Vec<u8>>,
     priv from: Vec<u8>,
     priv to: Vec<u8>,
 }
@@ -152,20 +156,27 @@ priv fn Snapshot.scan_towards(
     fails { SnapshotTooOld }
 {
     let pin = s.pin
-    let found: Option<Vec<Vec<TableInfo>>> = s.state.with { mut state =>
+    let found: Option<(ReadPoint, Vec<Vec<TableInfo>>)> = s.state.with { mut state =>
         if state.pinned(pin) is .Some(point) {
-            .Some(state.runs_between(point, from, to))
+            .Some((point, state.runs_between(point, from, to)))
         } else {
             .None
         }
     }
-    let .Some(runs) = move found else { fail SnapshotTooOld {} }
+    let .Some((point, runs)) = move found else { fail SnapshotTooOld {} }
+    let memtables: Vec<MemtableReader> = []
+    for age in 0..point.cycle - point.cycle_oldest + 1 {
+        memtables.push(MemtableReader {
+            cycle: point.cycle - age,
+            batch: EntryList.new(),
+            rest: .Some(if direction is .Forward { from.clone() } else { to.clone() }),
+        })
+    }
     Scan {
         snapshot: s.share(),
         direction,
+        memtables,
         runs: [RunReader.between(run, from, to, direction) for run in runs],
-        recent: EntryList.new(),
-        rest: .Some(if direction is .Forward { from.clone() } else { to.clone() }),
         from: from.clone(),
         to: to.clone(),
     }
@@ -204,33 +215,45 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     out
 }
 
-/// Reads what is missing to know the next entry of every source.
-priv fn Scan.load(mut s: Scan, bytes_max: u64)
-    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+/// Copies the next entries of a memtable, unless some are left. After a failure the snapshot has
+/// expired, so the scan is over for good.
+priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
+    needs { Operators } fails { SnapshotTooOld }
 {
-    while s.recent.len() == 0 {
-        // If this fails, the snapshot has expired, and the scan is over for good.
-        let .Some(at) = std.mem.take(mut s.rest) else { break }
+    // Bounded: each pass moves `rest` on.
+    while s.memtables[index].batch.len() == 0 {
+        let .Some(at) = std.mem.take(mut s.memtables[index].rest) else { return }
         let pin = s.snapshot.pin
-        let recent = std.mem.replace(mut s.recent, EntryList.new())
+        let cycle = s.memtables[index].cycle
+        let batch = std.mem.replace(mut s.memtables[index].batch, EntryList.new())
         let is_served = false
         let rest: Option<Vec<u8>> = .None
         s.snapshot.state.with { mut state =>
             if state.pinned(pin) is .Some(point) {
+                let lsn = point.lsn
                 rest = match s.direction {
                     .Forward => {
                         let until: Option<Vec<u8>> = .Some(s.to.clone())
-                        state.chunk(point, at, until, bytes_max, mut recent)
+                        state.chunk(cycle, lsn, at, until, bytes_max, mut batch).rest
                     }
-                    .Backward => state.chunk_back(point, s.from, at, bytes_max, mut recent)
+                    .Backward => {
+                        state.chunk_back(cycle, lsn, s.from, at, bytes_max, mut batch)
+                    }
                 }
                 is_served = true
             }
         }
         if !is_served { fail SnapshotTooOld {} }
-        s.recent = recent
-        s.rest = rest
+        s.memtables[index].batch = batch
+        s.memtables[index].rest = rest
     }
+}
+
+/// Reads what is missing to know the next entry of every source.
+priv fn Scan.load(mut s: Scan, bytes_max: u64)
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    for i in 0..s.memtables.len() { s.load_memtable(i, bytes_max)? }
     for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
 }
 
@@ -253,7 +276,11 @@ priv fn Scan.is_past_end(s: Scan, key: [u8]) -> bool {
 /// Takes the next key from every source that has it. `load` must have succeeded.
 priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
     let key: Option<Vec<u8>> = .None
-    if s.recent.len() > 0 { key = .Some(bytes_copy(s.recent.key(0))) }
+    for m in s.memtables {
+        if m.batch.len() == 0 { continue }
+        if key is .Some(first) && !s.is_first(m.batch.key(0), first) { continue }
+        key = .Some(bytes_copy(m.batch.key(0)))
+    }
     for r in s.runs {
         if r.is_end() || s.is_past_end(r.key()) { continue }
         if key is .Some(first) && !s.is_first(r.key(), first) { continue }
@@ -261,9 +288,11 @@ priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
     }
     let .Some(next) = key else { return .None }
     let found: Option<Entry> = .None
-    if s.recent.len() > 0 && std.bytes.eq(s.recent.key(0), next) {
-        found = .Some(s.recent.entry(0))
-        s.recent.drop_front(1)
+    for i in 0..s.memtables.len() {
+        let batch_len = s.memtables[i].batch.len()
+        if batch_len == 0 || !std.bytes.eq(s.memtables[i].batch.key(0), next) { continue }
+        found = merge_older(move found, s.memtables[i].batch.entry(0))
+        s.memtables[i].batch.drop_front(1)
     }
     for i in 0..s.runs.len() {
         if s.runs[i].is_end() || !std.bytes.eq(s.runs[i].key(), next) { continue }
@@ -271,11 +300,17 @@ priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
             s.runs[i].skip() // Nothing older counts.
             continue
         }
-        let older = s.runs[i].take()
-        found = match move found {
-            .Some(newer) => .Some(entry_combine(older, move newer))
-            .None => .Some(older)
-        }
+        found = merge_older(move found, s.runs[i].take())
     }
     found
+}
+
+/// What `newer` and an older entry for the same key come to.
+priv fn merge_older(move newer: Option<Entry>, move older: Entry) -> Option<Entry>
+    needs { Operators }
+{
+    match move newer {
+        .Some(entry) => .Some(entry_combine(older, move entry))
+        .None => .Some(older)
+    }
 }

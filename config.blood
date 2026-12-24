@@ -7,6 +7,8 @@ pub struct Lsn { pub raw: u64 }
 /// The progress of a cycle is counted in this many steps.
 pub const PROGRESS_FULL: u64 = 65_536
 pub const PROGRESS_HALF: u64 = 32_768
+/// By then, the memtable of the cycle before must be in tables.
+pub const PROGRESS_FLUSH: u64 = 4096
 
 /// Bytes counted for each entry beyond its key and body. Tables store most entries in fewer.
 pub const ENTRY_HEADER_BYTES: u64 = 9
@@ -21,8 +23,8 @@ pub struct Config {
     pub cycle_records_max: u64,
     /// The most bytes one record may write. It bounds how far a memtable can overshoot.
     pub record_bytes_max: u64,
-    /// The size at which compaction cuts its output. Tables end up between about three quarters and
-    /// one and a half times this, unless a job has less to write.
+    /// The size at which compaction cuts its output. Tables end up between this and one and a half
+    /// times this, except for the last one of a part of the key range, which may be smaller.
     pub table_bytes_target: u64,
     /// A block ends once it has this many bytes. A read fetches and checks one block at a time.
     pub block_bytes_target: u64,

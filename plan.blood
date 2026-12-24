@@ -75,9 +75,9 @@ pub fn FlushShares.new(level_1: [TableInfo]) -> FlushShares {
     FlushShares { edges, owner: 0, shares: [] }
 }
 
-/// Counts the entries from number `from` on. Their keys must come after all those counted before.
-pub fn FlushShares.add(mut f: FlushShares, entries: EntryList, from: u64) {
-    let at = from
+/// Counts `entries`, whose keys must come after all those counted before.
+pub fn FlushShares.add(mut f: FlushShares, entries: EntryList) {
+    let at: u64 = 0
     while at < entries.len() {
         let key = entries.key(at)
         while f.owner < f.edges.len() && is_key_before(f.edges[f.owner], key) { f.owner += 1 }
@@ -114,8 +114,8 @@ pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushSha
             if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
         }
         if entries.len() == 0 { break }
-        out.add(entries, 0)
-        entries.drop_front(entries.len())
+        out.add(entries)
+        entries.clear()
     }
     let bytes: u64 = 0
     for share in out.shares { bytes += share.bytes }

@@ -144,6 +144,12 @@ priv fn contents(s: xf.disk.Store) -> xf.ContentId
 
 priv fn hex(id: xf.ContentId) -> str { std.enc.hex_32(id.raw) }
 
+priv fn write_root(trace: std.os.Fd, root: xf.Root)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
+}
+
 /// Exports the published root, and says so once that was reported.
 priv fn export_now(s: xf.disk.Store, to: str, trace: std.os.Fd)
     needs { std.sys.Fs }
@@ -165,16 +171,18 @@ priv fn replay(mut s: xf.disk.Store, trace: std.os.Fd, records: u64, exports: Op
     }
 {
     let root = s.root_defined()
-    write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
+    write_root(trace, root)?
     let durable = s.lsn_durable()
     for lsn in s.applied().raw + 1..=records {
         write_line(trace, "applying $lsn")?
         s.apply(xf.Lsn { raw: lsn }, record_at(lsn))?
+        // The same `apply` may have defined another root after this one.
+        if s.root_published() != root { write_root(trace, s.root_published())? }
         // Not always, so that `apply` publishes some roots by itself.
         if lsn % 3 == 0 || lsn == records { s.publish()? }
         if s.root_defined() != root {
             root = s.root_defined()
-            write_line(trace, "root ${root.lsn.raw} ${hex(root.id)}")?
+            write_root(trace, root)?
         }
         if durable < s.lsn_durable() {
             durable = s.lsn_durable()

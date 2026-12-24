@@ -34,7 +34,7 @@ test "the root of a fixed log is pinned" {
         let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
-        let pinned = "bd30100f32e1038c77f53f867873cc176d328ff3bdfa8e89fdaba5f05d8a34ea"
+        let pinned = "c0bd109aa109abab744970a169dcd4271ed53ca3a39add5e96e31e081e4372c0"
         assert hex(s.root_defined().id) == pinned
     }
 }
@@ -63,14 +63,14 @@ test "every damaged byte is noticed" {
             for i in 0..file.len() {
                 let damaged = file.clone()
                 damaged[i] = damaged[i] ^ 0x80
-                TableFiles.write(info.id, damaged)?
+                table_write(info.id, damaged)?
                 assert is_damaged(root)?
             }
             for length in [0u64, 1, file.len() - 1] {
-                TableFiles.write(info.id, file[0..length])?
+                table_write(info.id, file[0..length])?
                 assert is_damaged(root)?
             }
-            TableFiles.write(info.id, file)?
+            table_write(info.id, file)?
             assert !is_damaged(root)?
             let missing = root.clone()
             missing.tables.flush[0].id = ContentId.of([])
@@ -137,7 +137,7 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 let file = TableFiles.read(info.id, 0, info.file_bytes)?
                 let damaged = info.clone()
                 damage_table(mut r, mut file, mut damaged)
-                TableFiles.write(damaged.id, file)?
+                table_write(damaged.id, file)?
                 let opened: Option<Table> = try Table.open(damaged)
             let .Some(table) = opened else { continue }
                 for i in 0..table.blocks.len() {

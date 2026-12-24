@@ -134,11 +134,17 @@ priv fn push_collapsed(mut out: EntryList, key: Vec<u8>, versions: Vec<Version>,
 /// Stops going through a map, before `key`.
 priv struct ChunkFull { priv key: Vec<u8> }
 
+/// How far a chunk got.
+pub struct ChunkEnd {
+    /// The first key after it, or `None` at the end.
+    pub rest: Option<Vec<u8>>,
+    /// `Entry.bytes_len` of all the writes that it looked at.
+    pub bytes: u64,
+}
+
 /// Adds one entry to `out` for each key in `from..to` written at or below `lsn`, until it has
 /// looked at about `bytes_max` bytes, and at least at one key. So it takes little time even if
 /// there is nothing to find. Without `to`, it goes on to the end.
-///
-/// Returns the first key after them, or `None` at the end.
 pub fn Memtable.chunk(
     m: Memtable,
     lsn: Lsn,
@@ -146,14 +152,14 @@ pub fn Memtable.chunk(
     to: Option<Vec<u8>>,
     bytes_max: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> needs { Operators } {
+) -> ChunkEnd needs { Operators } {
     let bytes: u64 = 0
     let until: std.Bound<MemtableKey> = if to is .Some(key) {
         .Excluded { value: MemtableKey { raw: key.clone() } }
     } else {
         .Unbounded
     }
-    try {
+    let rest: Option<Vec<u8>> = try {
         let first = MemtableKey { raw: from.clone() }
         m.versions.for_each_range(.Included { value: first }, until) { held, versions =>
             let key = held.raw
@@ -163,6 +169,7 @@ pub fn Memtable.chunk(
         }
         .None
     } catch { ChunkFull { key } => .Some(key) }
+    ChunkEnd { rest, bytes }
 }
 
 /// The same from the other end: the keys of `from..to` from the last to the first, at least one of

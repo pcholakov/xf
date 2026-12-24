@@ -81,6 +81,7 @@ priv fn replay(mut s: Store, mut c: Caller, r: Reference)
     // The caller may only trim what is durable, so a store never comes back without it.
     assert s.lsn_durable() >= c.log.trimmed
     assert s.applied() == s.lsn_durable()
+    assert !std.sys.Fs.exists(std.path.join(STORE_PATH, FILE_NAME_NEW))?
     for record in r.log {
         if record.0 <= s.applied() { continue }
         // Durable in the log before it is applied.
@@ -102,17 +103,13 @@ priv fn replay(mut s: Store, mut c: Caller, r: Reference)
     for i in 0..r.values.len() { assert s.get(xf.key_of(i))? == r.values[i] }
 }
 
-/// Every table that is held has its file, and no other file is left, unless deleting one failed.
+/// Every table that is held has its file, and any other file is about to be deleted.
 priv fn assert_no_waste(s: Store)
     needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
 {
-    let tables: u64 = 0
-    for entry in std.sys.Fs.list(STORE_PATH)? {
-        if entry.name.ends_with(TABLE_SUFFIX) { tables += 1 }
-    }
     let held = s.engine.held()
     for id in held.items_view() { assert has_file(id)? }
-    assert s.has_leftovers || tables == held.len()
+    for id in s.directory.leftovers(held)? { assert s.leftovers.contains(id) }
 }
 
 priv fn has_file(id: xf.ContentId) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -268,8 +265,9 @@ test "a full disk loses nothing, and never keeps the store from opening" (seed: 
                 }
                 end = live(mut c, r)
                 assert end == .Full
-                // The replay fits where it did before.
-                assert c.reached >= reached
+                // The replay fits where it did before, less a sixteenth of a cycle, of 3 records
+                // with LSNs up to 3 apart. That is how much sooner compaction starts after opening.
+                assert c.reached.raw + 9 >= reached.raw
                 full += 1
             }
             Nemesis.limit(.None)
@@ -495,6 +493,22 @@ priv fn overwrite(mut s: Store, values: Vec<u8>)
     }
 }
 
+test "a table that is written again before its old file is deleted stays" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let rescued: u64 = 0
+        for i in 0..40u64 {
+            let leftovers = s.leftovers.clone()
+            // Equal writes make equal tables.
+            overwrite(mut s, [(i % 3).to_u8()])?
+            for id in leftovers { if s.engine.is_held(id) { rescued += 1 } }
+            assert_no_waste(s)?
+        }
+        assert rescued > 5
+    }
+}
+
 test "the tables of a snapshot keep their files until its last share is released" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
@@ -521,7 +535,8 @@ test "the tables of a snapshot keep their files until its last share is released
             for id in kept { assert has_file(id)? }
             assert snapshot.get(xf.key_of(1))? == .Some([2])
         }
-        overwrite(mut s, [10])?
+        // The second one deletes what is left.
+        overwrite(mut s, [10, 11])?
         for id in kept { assert !has_file(id)? }
     }
 }

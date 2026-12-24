@@ -55,18 +55,6 @@ pub fn EntryList.bytes_between(l: EntryList, from: u64, to: u64) -> u64 {
     ENTRY_HEADER_BYTES * (to - from) + bytes
 }
 
-/// The fewest entries from the front that together have `bytes` bytes, which must not be more than
-/// there are.
-pub fn EntryList.count_to_reach(l: EntryList, bytes: u64) -> u64 {
-    assert bytes <= l.bytes_between(0, l.len())
-    loop (low: u64 = 0, high: u64 = l.len()) {
-        if low == high { break low }
-        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
-        if l.bytes_between(0, middle) < bytes { continue(middle + 1, high) }
-        continue(low, middle)
-    }
-}
-
 /// The first entry of `from..len` whose key is after `key`, or `len`. The keys must be sorted.
 pub fn EntryList.seek_after(l: EntryList, from: u64, key: [u8]) -> u64 {
     loop (low: u64 = from, high: u64 = l.len()) {
@@ -104,3 +92,6 @@ pub fn EntryList.drop_front(mut l: EntryList, count: u64) {
     l.slots = slots
     l.first = 0
 }
+
+/// Drops all entries, but keeps the memory for others.
+pub fn EntryList.clear(mut l: EntryList) { l.drop_front(l.len()) }

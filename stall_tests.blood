@@ -30,6 +30,12 @@ priv fn stall_key(mut r: Random, keys: Keys, i: u64) -> u64 {
     }
 }
 
+/// The most compaction that falls due while a cycle advances by `share` steps. The first half has
+/// the least time for its work, since it starts once the last memtable is in tables.
+priv fn due_max(c: Config, share: u64) -> u64 {
+    share * c.cycle_work_max() / (PROGRESS_HALF - PROGRESS_FLUSH)
+}
+
 /// `checkpoint_one_in` of zero sends no checkpoint records.
 priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -> Extremes
     needs { TableFiles, std.test.Asserts, Operators }
@@ -78,13 +84,14 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
             let by_bytes = bytes * PROGRESS_FULL / c.memtable_bytes_max
             let by_records = PROGRESS_FULL / c.cycle_records_max
             let share = std.num.max(by_bytes, by_records) + 1
-            // Work is paced over halves, so a record's share of one half is twice its share of the
-            // cycle, unless it works ahead. Each half may overshoot by the two entries it merges
-            // last.
+            // Each half may overshoot by the two entries it merges last.
             let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
-            let due = 2 * share * now.cycle_work_max() / PROGRESS_FULL
-            let allowed = std.num.max(due, c.record_ahead_max()) + 4 * entry_max
+            let allowed = std.num.max(due_max(now, share), c.record_ahead_max()) + 4 * entry_max
             assert s.work().record <= allowed
+            // The writes to one key are taken together.
+            let flush_bytes = c.memtable_bytes_max + c.record_bytes_max
+            let flush_due = share * flush_bytes / PROGRESS_FLUSH
+            assert s.work().record_flush <= flush_due + 32 * entry_max
             worst.record_work = std.num.max(worst.record_work, s.work().record * 1000 / allowed)
         }
         if s.root_defined() == last { continue }
@@ -206,7 +213,7 @@ test "a record that follows a large one works ahead no more than allowed" {
             apply(mut s, Lsn { raw: lsn }, Batch { writes: puts(key, 64), is_checkpoint: false })?
             key += 64
             let share = 64 * 16 * PROGRESS_FULL / c.memtable_bytes_max
-            let due = 2 * share * c.cycle_work_max() / PROGRESS_FULL
+            let due = due_max(c, share)
             // Each half may overshoot by the two entries it merges last.
             assert s.work().record <= std.num.max(due, c.record_ahead_max()) + 4 * 16
             most = std.num.max(most, s.work().record)

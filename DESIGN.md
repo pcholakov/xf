@@ -69,7 +69,8 @@ encryption belongs in Restate.
 6. **Bounded work.** No cycle merges more than `Config.cycle_work_max` bytes in compaction, and it
    reads each input once. No record causes more than its share of that or `Config.record_ahead_max`
    bytes, whichever is more, unless it is a checkpoint record. Entries are merged whole, so each
-   half may add the last two: at most twice `record_bytes_max`.
+   half may add the last two: at most twice `record_bytes_max`. During the first sixteenth of a
+   cycle, a record writes its share of the last cycle's memtable instead.
 7. **Progress.** If the caller supplies a checkpoint record, every record up to it becomes durable
    without further writes, provided storage keeps working.
 
@@ -115,10 +116,11 @@ it.
 
 They meet in two places:
 
-- **Tables.** The engine writes a table as soon as it is built, and reads it back one block at a
-  time, through the service `TableFiles`. It has two calls: write a table, and read part of one. The
-  engine names tables by their hash and checks every byte it reads, so the service can fail but
-  cannot change a result. The signatures show that the engine asks for nothing else.
+- **Tables.** The engine writes a table in pieces while it is built, and reads it back one block at
+  a time, through the service `TableFiles`. It has calls to start a file, add to it, name it, and
+  read part of it. The engine names tables by their hash and checks every byte it reads, so the
+  service can fail but cannot change a result. The signatures show that the engine asks for nothing
+  else.
 - **The root.** After a cycle ends, `Store.unpublished` returns the manifest to store. Once it is
   durable, `Store.mark_published` says so. A record that would end the next cycle before that fails
   with `RootWaiting` and changes nothing, so the engine never waits.
@@ -133,9 +135,10 @@ publishing is where durability is decided, and it is easier to check when it sta
 ### One cycle
 
 ```text
-cycle n      records → active memtable → (cycle ends) → flush table n
-cycle n+1    first half:   flush table n → L1,   L2 → L3,   L4 → L5
-             second half:  L1 → L2,   L3 → L4
+cycle n      records → active memtable n → (cycle ends) → frozen memtable n
+cycle n+1    1st sixteenth: frozen memtable n → flush table n, which defines root n
+             rest of half:  flush table n → L1,   L2 → L3,   L4 → L5
+             second half:   L1 → L2,   L3 → L4
 ```
 
 1. **Apply.** Each record goes into the active memtable.
@@ -146,13 +149,15 @@ cycle n+1    first half:   flush table n → L1,   L2 → L3,   L4 → L5
    - the memtable has received `memtable_bytes_max` bytes;
    - the cycle has `cycle_records_max` records;
    - the record is a checkpoint record.
-4. **Define.** The memtable freezes. Its table and the cycle's compaction outputs define a new root.
+4. **Define.** The memtable freezes. It and the cycle's compaction outputs are the contents of a new
+   root. The root is defined, with its hash, once the memtable is written as a flush table. That
+   happens over the first sixteenth of the next cycle, or at once after a checkpoint record.
 5. **Publish.** The tables were written and synced when they were built. Sync their names, then
    write the manifest.
 
-The next cycle starts at once. If it reaches its end before this root is published, that record has
-to wait. The cycle still ends at the same record. At most one root is ever waiting, which bounds
-memory, disk use and replay.
+The next cycle starts at once, but its compaction waits for the flush table. If the cycle reaches
+its end before the last root is published, that record has to wait. The cycle still ends at the same
+record. At most one root is ever waiting, which bounds memory, disk use and replay.
 
 **Bytes received** counts every write, including one that replaces an earlier write in the same
 cycle. It therefore depends on the records alone, and it also bounds the memtable's memory.
@@ -208,10 +213,16 @@ For each key, entries combine from oldest to newest:
 At the bottom, what is left is resolved: a delete disappears, and an operand becomes `apply(none,
 operand)`. The filter then sees each remaining value and may drop it.
 
-Outputs are cut into tables by encoded size. The last two are balanced, so that small tails do not
-build up.
+Outputs are cut into tables by encoded size, while they are written. A table ends at the target
+size, unless the job has less than half of that left to read for this part of the key range. The
+rest then goes into the same table, so that small tails do not build up. If the merge drops much of
+that input, the last table can still be small.
 
 ### Pacing
+
+The last cycle's memtable is turned into tables while the first sixteenth of a cycle's limit is used
+up, each record doing its share. The root that this defines is there from a fixed record on, so
+replicas define it at the same one. Compaction starts then, and has the rest of the first half.
 
 Each half's outputs become visible at a fixed record. For the first half, it is the first record at
 which the cycle has used half of either limit, bytes or records. For the second half, it is the
@@ -223,8 +234,8 @@ After each record, the store does enough work to keep the fraction of the half's
 above the fraction of the half that has passed. A checkpoint record that arrives early makes the
 store finish both halves at once. That is the longest pause, and one cycle's work bounds it.
 
-So that a checkpoint finds less to do, the store works ahead: it goes four times as fast as it must,
-and has usually compacted everything once a quarter of the cycle has passed. A record reads at most
+So that a checkpoint finds less to do, the store works ahead: it goes twice as fast as it must, and
+has usually compacted everything once little more than half of the cycle has passed. A record reads at most
 `Config.record_ahead_max` bytes this way, 1 MiB in the preset. The caller may also ask for work
 early with `compact_ahead`, for example while idle.
 
@@ -239,7 +250,7 @@ budget, and no level ends a cycle over its limit by more than one cycle's worth 
 
 ### Reads
 
-A read looks in the active memtable, then the newest cycle's writes that are not yet in level 1 (the
+A read looks in the active memtable, then the last cycle's writes until they are in level 1 (the
 frozen memtable, or its flush table once written), then each level, newest first. It stops at the
 first value or delete, and combines any operands found on the way. Reads also apply the filter: a
 value that `keep` rejects reads as absent. When compaction drops it is therefore never visible.
@@ -254,11 +265,12 @@ leave soon and do not push out the ones that are used often. Compaction leaves t
 *Considered instead:* a cache below `TableFiles`, which the engine would not know about. It would be
 simpler, but it would hold bytes before anyone checked them, so one bad read would keep coming back.
 
-A snapshot is an LSN, that cycle's memtable, and the set of tables visible at that LSN, the flush
-table included. The memtable keeps every version of a key, so a snapshot reads the newest version at
-or below its LSN. Old memtables and tables stay until no snapshot needs them. That takes memory and
-disk space, so `LocalOptions` limits both. Once snapshots keep more, the oldest ones fail with
-`SnapshotTooOld`. [Concurrent readers](#concurrent-readers) says how other threads use them.
+A snapshot is an LSN, that cycle's memtable, the frozen one if it is not in tables yet, and the set
+of tables visible at that LSN, the flush table included. The memtable keeps every version of a key,
+so a snapshot reads the newest version at or below its LSN. Old memtables and tables stay until no
+snapshot needs them. That takes memory and disk space, so `LocalOptions` limits both. Once snapshots
+keep more, the oldest ones fail with `SnapshotTooOld`. [Concurrent readers](#concurrent-readers)
+says how other threads use them.
 
 ### Tables and blocks
 
@@ -833,8 +845,18 @@ Working ahead shortens most checkpoints, but not that bound: a checkpoint that c
 last one still does a whole cycle's work. *Measured* on another machine with 2 GiB of records and no
 disk, it took the median checkpoint from 138 to 39 ms and the worst from 447 to 401 ms. An ordinary
 record took 0.08 ms instead of 0.03 ms at the 99th percentile. Not freeing the old memtable at once,
-and not reading the flush back, then brought the median to 22 ms. Going faster than four times would
-shorten more checkpoints, at the cost of slower records on a disk like EBS.
+and not reading the flush back, then brought the median to 22 ms. All of that was at four times the
+pace that compaction must keep.
+
+**Decision: work ahead at twice that pace.** A faster one helps checkpoints, but puts the work of a
+cycle in one place, where records queue behind it. *Measured* with the comparison's workload on
+NVMe, 4,000 records a second and 400,000 of them, from when a record arrives until it is committed.
+The checkpoints are from `trial measure`, with 1.5 GiB of records and no disk:
+
+| milliseconds | four times | twice | no faster |
+|---|---|---|---|
+| record, 99% / 99.9% / worst | 6.7 / 15 / 21 | 3.1 / 11 / 21 | 2.7 / 9.4 / 21 |
+| checkpoint, half within / worst | 20 / 374 | 28 / 364 | 84 / 369 |
 
 If the checkpoint misses its target, try these in order. The first two leave the protocol alone:
 
@@ -846,13 +868,17 @@ If the checkpoint misses its target, try these in order. The first two leave the
 3. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
    so it comes last.
 
-The rare slow ordinary record builds a table, then writes and syncs it before it goes on. Building
-is most of that on NVMe and about half on EBS: one in a thousand takes 9 ms without a disk, 13 ms on
-NVMe and 19 ms on EBS. The syncs could wait until `publish`, which would still finish them before it
-syncs the names and writes the manifest. That changes neither the protocol nor rule 1 of
-[FAULTS.md](FAULTS.md). Two things to settle first: `publish` would have up to a whole cycle's
-tables to sync, so the pause may only move there. And each file would have to stay open until its
-sync, since Linux can forget a failed write once a file is closed, which rule 2 relies on seeing.
+**What ordinary records wait for.** No record builds a whole table, or a cycle's memtable, any more:
+
+- A table is written and synced in four pieces while it is built, so a record waits for 2 MiB at a
+  time. The last piece also gives the file its name.
+- The memtable of a cycle becomes tables over the first sixteenth of the next one.
+- Files that nothing needs are deleted one per record, not all by `publish`.
+
+What is left is the sync of a piece, and the compaction that is due. Moving the syncs to `publish`
+would only move the pause there. Doing them on another thread, while `apply` goes on, is an
+[open question](#open-questions): how a failed write is noticed would change, and rule 2 of
+[FAULTS.md](FAULTS.md) relies on that.
 
 ## Assurance
 
@@ -1061,3 +1087,8 @@ What it costs, or does not do:
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
 6. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.
+7. **Compute and sync on another thread?** What a job writes depends only on its inputs, and becomes
+   visible at a fixed record, which would wait if the thread is late. So roots stay the same. But a
+   failed write or sync would be noticed later, on another thread, while records go on. Which
+   records may still be applied then, and how `publish` learns of it, needs new rules in
+   [FAULTS.md](FAULTS.md).

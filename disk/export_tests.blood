@@ -138,7 +138,8 @@ test "an export keeps its tables while the store goes on, and only until it is r
             assert export.root() == root
             let _ = export.copy_to(EXPORT_PATH)?
         }
-        overwrite(mut s, [10])?
+        // The second one deletes what is left.
+        overwrite(mut s, [10, 11])?
         for id in tables { assert !has_file(id)? }
         assert_no_waste(s)?
         // The next one can begin.

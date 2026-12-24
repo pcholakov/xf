@@ -26,17 +26,29 @@ priv fn assorted_entries(mut r: Random, count: u64) -> Vec<Entry> {
     entries
 }
 
+/// A table and its whole file.
+priv struct BuiltTable { priv table: Table, priv bytes: Vec<u8> }
+
+/// Takes the file's bytes as soon as it can.
 priv fn build_table(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
-    let list = EntryList.new()
-    for e in entries { list.push(e.key, e.kind, e.body) }
-    Table.build(list, list.len(), block_bytes_target)
+    let builder = TableBuilder.new(block_bytes_target)
+    let bytes: Vec<u8> = []
+    for e in entries {
+        builder.push(e.key, e.kind, e.body)
+        if builder.finished().len() > 0 {
+            bytes.push_bytes(builder.finished())
+            builder.take_finished()
+        }
+    }
+    let (table, rest) = TableBuilder.finish(move builder)
+    bytes.push_bytes(rest)
+    BuiltTable { table, bytes }
 }
 
 priv fn block_of_entries(entries: [Entry]) -> Vec<u8> {
-    let builder = BlockBuilder.new(0)
+    let builder = BlockBuilder.new()
     for e in entries { builder.push(e.key, e.kind, e.body) }
-    let _ = builder.end_block()
-    builder.finish()
+    bytes_copy(builder.end_block())
 }
 
 test "a table's tail leads to the one block that may hold a key" (seed: u64) {
@@ -46,7 +58,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             let entries = assorted_entries(mut r, 1 + r.below(120))
             let target = 32 + r.below(400)
             let built = build_table(entries, target)
-            TableFiles.write(built.table.info.id, built.bytes)?
+            table_write(built.table.info.id, built.bytes)?
             let table = Table.open(built.table.info)?
             let blocks = table.blocks.clone()
             let at: u64 = 0
@@ -113,7 +125,7 @@ test "a reader finds its place in a run from any key" (seed: u64) {
             while start < entries.len() {
                 let end = std.num.min(start + 1 + r.below(50), entries.len())
                 let built = build_table(entries[start..end], 32 + r.below(400))
-                TableFiles.write(built.table.info.id, built.bytes)?
+                table_write(built.table.info.id, built.bytes)?
                 run.push(built.table.info.clone())
                 tables.insert(built.table.info.id, built.table)
                 start = end

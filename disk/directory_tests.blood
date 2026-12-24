@@ -42,7 +42,7 @@ priv fn write_root(d: Directory, root: RootFiles)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     provide { DirectoryTables(d.path) } {
-        for table in root.tables { xf.TableFiles.write(table.0.id, table.1)? }
+        for table in root.tables { xf.table_write(table.0.id, table.1)? }
     }
     d.sync_tables()?
     d.write_manifest(root.manifest)?

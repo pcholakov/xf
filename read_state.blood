@@ -10,7 +10,9 @@ pub struct ReadPoint {
     pub lsn: Lsn,
     /// The cycle whose memtable holds the newest writes.
     pub cycle: u64,
-    /// The set of tables below that memtable.
+    /// The first cycle whose writes the tables lack. It is `cycle`, or the one before it.
+    pub cycle_oldest: u64,
+    /// The set of tables below the memtables.
     pub set: u64,
 }
 
@@ -21,7 +23,7 @@ priv struct Pin { priv point: ReadPoint, priv holders: u64 }
 pub struct ReadState {
     /// The point after the last applied record.
     priv now: ReadPoint,
-    /// By cycle: the current one, and those that a pin needs.
+    /// By cycle: those that `now` or a pin needs.
     priv memtables: Map<u64, Memtable>,
     /// Memtables that nothing needs. Freeing one takes long, so each write frees a part. That is
     /// more than it adds, so they do not build up.
@@ -51,7 +53,7 @@ pub fn ReadHandle.new(
 ) -> ReadHandle {
     let cycle = manifest.cycle + 1
     let state = ReadState {
-        now: ReadPoint { lsn: manifest.lsn, cycle, set: 0 },
+        now: ReadPoint { lsn: manifest.lsn, cycle, cycle_oldest: cycle, set: 0 },
         memtables: Map.new(),
         retired: [],
         sets: Map.new(),
@@ -198,8 +200,17 @@ pub fn ReadState.show(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
     s.sets.insert(s.now.set, set.clone())
 }
 
-/// Starts the next cycle with an empty memtable. The visible set must hold the last one's writes.
+/// Makes `set` the visible one, which holds the last cycle's writes in tables. So reads no longer
+/// need that cycle's memtable.
+pub fn ReadState.show_flush(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
+    s.show(set, move added)
+    s.now.cycle_oldest = s.now.cycle
+}
+
+/// Starts the next cycle with an empty memtable. Reads still need the last one's, until
+/// `show_flush`. The one before that must be in tables.
 pub fn ReadState.next_cycle(mut s: ReadState) {
+    assert s.now.cycle_oldest == s.now.cycle
     s.now.cycle += 1
     s.memtables.insert(s.now.cycle, Memtable.new())
 }
@@ -216,6 +227,11 @@ priv struct Needed {
     priv tables: Set<ContentId>,
 }
 
+/// Counts the memtables that reads at `point` need.
+priv fn Needed.add_cycles(mut n: Needed, point: ReadPoint) {
+    for cycle in point.cycle_oldest..point.cycle + 1 { n.cycles.insert(cycle) }
+}
+
 /// What one more snapshot would keep that nothing else needs.
 priv struct KeptOnly {
     priv tables: Vec<ContentId>,
@@ -225,8 +241,9 @@ priv struct KeptOnly {
 
 priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> KeptOnly {
     let out = KeptOnly { tables: [], disk_bytes: 0, memory_bytes: 0 }
-    if !needed.cycles.contains(point.cycle) {
-        if s.memtables.get_view(point.cycle) is .Some(m) { out.memory_bytes += m.bytes() }
+    for cycle in point.cycle_oldest..point.cycle + 1 {
+        if needed.cycles.contains(cycle) { continue }
+        if s.memtables.get_view(cycle) is .Some(m) { out.memory_bytes += m.bytes() }
     }
     if needed.sets.contains(point.set) { return out }
     let .Some(set) = s.sets.get_view(point.set) else {
@@ -249,7 +266,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
 /// everything that neither they, the visible set, the root on hold nor `roots` needs.
 pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, roots: Vec<ContentId>) {
     let needed = Needed { cycles: Set.new(), sets: Set.new(), tables: Set.new() }
-    needed.cycles.insert(s.now.cycle)
+    needed.add_cycles(s.now)
     needed.sets.insert(s.now.set)
     for id in roots { needed.tables.insert(id) }
     if s.root_held is .Some(ids) { for id in ids { needed.tables.insert(id) } }
@@ -270,7 +287,7 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, roots: Vec
             if kept.disk_bytes <= disk_left && kept.memory_bytes <= memory_left {
                 disk_left -= kept.disk_bytes
                 memory_left -= kept.memory_bytes
-                needed.cycles.insert(point.cycle)
+                needed.add_cycles(point)
                 needed.sets.insert(point.set)
                 for table in kept.tables { needed.tables.insert(table) }
                 continue
@@ -340,7 +357,7 @@ pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
 /// Where to look for one key.
 pub struct Lookup {
-    /// What the memtable has.
+    /// What the memtables have.
     pub found: Option<Entry>,
     /// The one block of each run that may have the key, newest first. None if `found` settles it.
     pub blocks: Vec<BlockPlace>,
@@ -353,8 +370,15 @@ pub fn ReadState.find(
 ) -> Lookup needs { Operators } {
     let blocks: Vec<BlockPlace> = []
     let found: Option<Entry> = .None
-    if s.memtables.get_view(point.cycle) is .Some(m) { found = m.find(key, point.lsn) }
-    if found is .Some(entry) && !(entry.kind is .Operand) { return Lookup { found, blocks } }
+    for age in 0..point.cycle - point.cycle_oldest + 1 {
+        let .Some(m) = s.memtables.get_view(point.cycle - age) else {
+            assert false
+            continue
+        }
+        let .Some(older) = m.find(key, point.lsn) else { continue }
+        found = merge_older(move found, move older)
+        if found is .Some(entry) && !(entry.kind is .Operand) { return Lookup { found, blocks } }
+    }
     let .Some(set) = s.sets.get_view(point.set) else {
         assert false
         return Lookup { found, blocks }
@@ -401,33 +425,36 @@ pub fn ReadState.runs_between(
 /// The same as `chunk`, from the other end: see `Memtable.chunk_back`.
 pub fn ReadState.chunk_back(
     s: ReadState,
-    point: ReadPoint,
+    cycle: u64,
+    lsn: Lsn,
     from: Vec<u8>,
     to: Vec<u8>,
     bytes_max: u64,
     mut out: EntryList,
 ) -> Option<Vec<u8>> needs { Operators } {
-    let .Some(m) = s.memtables.get_view(point.cycle) else {
+    let .Some(m) = s.memtables.get_view(cycle) else {
         assert false
         return .None
     }
-    m.chunk_back(point.lsn, from, to, bytes_max, mut out)
+    m.chunk_back(lsn, from, to, bytes_max, mut out)
 }
 
-/// Adds a part of what a point's memtable holds to `out`: see `Memtable.chunk`.
+/// Adds a part of what a cycle's memtable holds to `out`: see `Memtable.chunk`. Something must need
+/// that memtable.
 pub fn ReadState.chunk(
     s: ReadState,
-    point: ReadPoint,
+    cycle: u64,
+    lsn: Lsn,
     from: Vec<u8>,
     to: Option<Vec<u8>>,
     bytes_max: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> needs { Operators } {
-    let .Some(m) = s.memtables.get_view(point.cycle) else {
+) -> ChunkEnd needs { Operators } {
+    let .Some(m) = s.memtables.get_view(cycle) else {
         assert false
-        return .None
+        return ChunkEnd { rest: .None, bytes: 0 }
     }
-    m.chunk(point.lsn, from, to, bytes_max, mut out)
+    m.chunk(lsn, from, to, bytes_max, mut out)
 }
 
 pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }

@@ -6,12 +6,24 @@ namespace xf
 /// The engine checks every byte that it gets back against hashes it already has. So an
 /// implementation can fail, but it cannot change a result.
 pub shareable service TableFiles {
-    /// Keeps `bytes` as the file of table `id`. The engine writes only tables that it does not
+    /// Starts a file whose table has no name yet. A store writes one file at a time, so one that it
+    /// started before and did not finish is of no more use. Returns the file's number.
+    fn start() -> u64 fails { std.sys.IoError }
+    /// Adds `bytes` to an unfinished file that has `at` bytes so far.
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError }
+    /// Makes an unfinished file that of table `id`. The engine writes only tables that it does not
     /// hold, so a file that is already there is a leftover, to be replaced and never reused.
-    fn write(id: ContentId, bytes: [u8]) fails { std.sys.IoError }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError }
     /// The bytes `start..end` of a table's file. Fails with `NotFound` if there is no such file,
     /// and with `UnexpectedEof` if it ends too early.
     fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError }
+}
+
+/// Keeps `bytes` as the whole file of table `id`.
+pub fn table_write(id: ContentId, bytes: [u8]) needs { TableFiles } fails { std.sys.IoError } {
+    let file = TableFiles.start()?
+    TableFiles.add(file, 0, bytes)?
+    TableFiles.finish(file, id)?
 }
 
 /// Tells a damaged file from a failed read.
