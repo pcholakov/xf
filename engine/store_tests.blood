@@ -678,6 +678,60 @@ test "no operator runs while the lock that apply needs is held" {
     }
 }
 
+/// Replicas agree on roots only if each has them at the same record, and pauses stay short only if
+/// each record does its share.
+test "a flush is spread over its records, and what is visible changes at exact ones" {
+    provide { MemoryTables, Tail } {
+        let is_refused = try {
+            Store.close(move Store.create(Config { levels: 0, ..tiny() }, local())?)
+            false
+        } catch {
+            ConfigError.TooFewLevels => true
+            e => fail e
+        }
+        assert is_refused
+
+        // Record 4 is exactly at PROGRESS_FLUSH, and record 32 at PROGRESS_HALF.
+        let c = Config { cycle_records_max: 64, ..tiny() }
+        let s = Store.create(c, local_brief())?
+        defer Store.close(move s)
+        let dropped: u64 = 0
+        for cycle in 0..20 {
+            let received = s.traffic().received
+            for i in 1..65 {
+                let at = cycle * 64 + i
+                let write: Write = .Put { key: key_of(at * 619 % KEY_SPACE), value: [1] }
+                let visible = s.tables_visible().ids()
+                s.apply(Lsn { raw: at }, Batch { writes: [write], is_checkpoint: false })?
+                if cycle == 0 { continue }
+                let end_last = Lsn { raw: cycle * 64 }
+                assert (s.root_defined().lsn == end_last) == (i >= 4)
+                assert (s.tables_visible().flush.len() > 0) == (i >= 4 && i < 32)
+                // Every record writes as much.
+                let entry = received / cycle / 64
+                let flushed = s.work().record_flush
+                if cycle % 2 == 1 {
+                    if i <= 4 { assert flushed >= 15 * entry && flushed <= 17 * entry }
+                } else if i == 1 {
+                    s.compact_ahead(std.u64.MAX)?
+                } else {
+                    assert flushed == 0
+                }
+                if i == 64 {
+                    // What the first half wrote and the second read is gone at once.
+                    let needed = Set.new()
+                    for id in s.manifest_published().tables.ids() { needed.insert(id) }
+                    for id in s.tables_visible().ids() { needed.insert(id) }
+                    assert s.held().len() == needed.len()
+                    for id in visible { if !needed.contains(id) { dropped += 1 } }
+                }
+                publish(mut s)
+            }
+        }
+        assert dropped > 0
+    }
+}
+
 test "a record that ends a cycle waits until the last root is published" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?
