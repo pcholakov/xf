@@ -117,7 +117,7 @@ on each. It turns `<` into `<=`, `==` into `!=` and `&&` into `||`, drops `+ 1`,
 deletes calls and assertions. A bug that no test notices needs a test, or a line in
 [`gate/survivors.tsv`](gate/survivors.tsv) that says why it cannot matter.
 
-It takes about an hour, so it is not part of the gate. Run it after a change to one of those modules,
+It takes about half an hour, so it is not part of the gate. Run it after a change to one of those modules,
 with the module's name to try only its bugs.
 
 ### Enforced now, or deferred

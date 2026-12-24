@@ -128,3 +128,39 @@ test "a helper that is too slow holds up many records a little, and none for lon
         assert waiting > 1000
     }
 }
+
+/// The store asks for a loan from an exact place in the cycle on, or it would trap at that record.
+test "a loan is wanted back exactly where its results become visible" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        let (flushes, firsts): (u64, u64) = (0, 0)
+        for (lsn, batch) in log_of(seed, .Uniform, 1500) {
+            assert s.lent == Lent.Nothing
+            h.borrow(mut s)
+            let edge: Option<u64> = match s.lent {
+                .Nothing => .None
+                .Flush => { flushes += 1; .Some(PROGRESS_FLUSH) }
+                .Compaction => if s.job.half is .First {
+                    firsts += 1
+                    .Some(PROGRESS_HALF)
+                } else {
+                    .None
+                }
+            }
+            if edge is .Some(at) {
+                assert !s.needs_loan(at - 1, false)
+                assert s.needs_loan(at, false)
+            }
+            if s.lent != Lent.Nothing { assert s.needs_loan(0, true) }
+            h.advance(mut s, std.u64.MAX)?
+            while s.is_waiting(batch) { h.borrow(mut s); h.advance(mut s, std.u64.MAX)? }
+            publish(mut s)
+            apply(mut s, lsn, batch)?
+        }
+        assert flushes > 5
+        assert firsts > 5
+    }
+}

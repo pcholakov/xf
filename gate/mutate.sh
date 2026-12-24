@@ -21,7 +21,18 @@ trap 'rm -rf "$copies"' EXIT
 
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
 # A bug can make a loop endless, and one that grows a list would take all memory.
-tests() { (ulimit -v 16777216 && timeout 600 blood test --release --fail-fast .); }
+limited() { (ulimit -v 16777216 && timeout 600 blood test --fail-fast "$@"); }
+# Prints what the tests say. The release build is much faster, but refuses the tests that a fuzzer
+# can drive. Those run in the development build. Fails if any other test was refused.
+tests() {
+    limited fuzz_tests.blood disk/fuzz_tests.blood embed/fuzz_tests.blood || return 1
+    local said
+    said=$(limited --release . 2>&1) && { echo "$said"; return; }
+    echo "$said"
+    local fuzzed
+    fuzzed=$(grep -c '^refused .*require VM execution$' <<< "$said") || return 1
+    grep -q "^listed=.* failed=0 .* refused=$fuzzed\\b" <<< "$said"
+}
 
 blood build xf.gate.main -o "$copies/gate" > /dev/null
 # So that the first run of each copy finds its verdicts, and to be sure that the tests pass at all.
@@ -41,7 +52,8 @@ try() {
     "$gate" plant "$number"
     if ! blood check > "$out/logs/$number" 2>&1; then
         verdict=invalid
-    elif tests > "$out/logs/$number" 2>&1; then
+    # A test that sometimes fails would hide a bug that no other notices, so one failure is too few.
+    elif tests > "$out/logs/$number" 2>&1 || tests > "$out/logs/$number" 2>&1; then
         verdict=survived
     fi
     echo "$number $verdict" >> "$out/verdicts" # One short write, so jobs do not mix.

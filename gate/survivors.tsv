@@ -14,3 +14,11 @@ plan.blood	push_level_part	if last < target_last { last = target_last }	if last 
 manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
 snapshot.blood	Scan.next	while out.len() == 0 || bytes < bytes_max {	while out.len() == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
 plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.
+plan.blood	groups_of	g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }	g = Group { low: i + 1, high: i, entry_bytes: 0, overlap_bytes: 0 }	The next pass sets `high` before anything reads it.
+loan.blood	Store.lend	assert !s.is_compacting		An assertion about the caller, or about the engine. No test can see a trap.
+loan.blood	Store.lend	if s.job.half is .First && s.job.is_done() { s.start_second() }	if s.job.half is .First && s.job.is_done() {}	The next record does the same, so the second half is only lent one record later.
+loan.blood	Store.take_back	assert is_done		An assertion about the caller, or about the engine. No test can see a trap.
+loan.blood	Store.take_back	assert s.lent == Lent.Flush		An assertion about the caller, or about the engine. No test can see a trap.
+loan.blood	Store.take_back	assert s.lent == Lent.Compaction		An assertion about the caller, or about the engine. No test can see a trap.
+loan.blood	Store.take_back	assert s.job.half == job.half		An assertion about the caller, or about the engine. No test can see a trap.
+loan.blood	Store.is_waiting	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
