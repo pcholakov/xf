@@ -2,12 +2,12 @@
 /// list only shrinks by itself.
 namespace xf.gate
 
-/// A line of `exceptions.tsv`: a rule, a path, an item and a reason, with tabs between them.
+/// A line of `exceptions.tsv`: a rule, a path, an item and a reason, with tabs between them. Only
+/// people read the reason.
 pub struct Exception {
     pub rule: str,
     pub path: str,
     pub item: str,
-    pub reason: str,
     /// Counted from 1.
     pub line: u64,
 }
@@ -41,7 +41,6 @@ pub fn exceptions_of(text: str, mut out: Vec<Finding>) -> Vec<Exception> {
             rule: parts[0].clone(),
             path: parts[1].clone(),
             item: parts[2].clone(),
-            reason: parts[3].clone(),
             line,
         })
     }

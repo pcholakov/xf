@@ -322,11 +322,6 @@ pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u6
     if f.is_done() { assert f.work_done == f.work }
 }
 
-/// The tables written so far. None is visible yet.
-pub fn Flush.outputs(f: Flush) -> Vec<TableInfo> {
-    [table.info.clone() for table in f.cutter.tables]
-}
-
 /// The tables of a flush that is done, and how level 1 divides them.
 pub fn Flush.finish(move f: Flush) -> (Vec<Table>, Vec<FlushShare>) {
     assert f.is_done()

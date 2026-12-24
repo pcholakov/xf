@@ -66,18 +66,6 @@ pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { Corrupt } {
 /// The next eight bytes, little-endian.
 pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { Corrupt } { r.integer(8)? }
 
-/// Reads what `push_varint` wrote. It also accepts longer encodings of the same value, so a caller
-/// that needs one spelling must compare.
-pub fn ByteReader.varint(mut r: ByteReader) -> u64 fails { Corrupt } {
-    let value: u64 = 0
-    for i in 0..VARINT_BYTES_MAX {
-        let byte = r.u8()?.to_u64()
-        value = value | ((byte % 128) << (7 * i))
-        if byte < 128 { return value }
-    }
-    fail Corrupt.BadFormat
-}
-
 /// The next 32 bytes, as a name.
 pub fn ByteReader.content_id(mut r: ByteReader) -> ContentId fails { Corrupt } {
     let bytes = r.bytes(32)?

@@ -48,11 +48,6 @@ pub fn EntryList.body(l: EntryList, i: u64) -> [u8] {
     l.bytes[slot.body_start..slot.end]
 }
 
-/// A copy of one entry.
-pub fn EntryList.entry(l: EntryList, i: u64) -> Entry {
-    Entry { key: bytes_copy(l.key(i)), kind: l.kind(i), body: bytes_copy(l.body(i)) }
-}
-
 /// The sum of `Entry.bytes_len` over the entries `from..to`.
 pub fn EntryList.bytes_between(l: EntryList, from: u64, to: u64) -> u64 {
     assert from <= to
