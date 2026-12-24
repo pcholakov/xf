@@ -71,6 +71,17 @@ The branch [`tenant-groups`](https://github.com/pcholakov/xf/tree/tenant-groups)
 prototype and all measurements. Reconsider it if many small tenants must share a partition and still
 move on their own.
 
+Neon, an outside reviewer, reported these problems in the prototype. We have not checked them, and
+whoever picks the branch up should do so first:
+
+- `disk/group.blood:69` writes the manifest on open without `reserve` or `write_manifest_again`,
+  which breaks rule 10 of [FAULTS.md](FAULTS.md) on a full disk.
+- `disk/group.blood:160` and `206-216` stop the group when a leftover cannot be deleted, which
+  breaks rule 1.
+- `decode` in `disk/group.blood:134-139` accepts any byte for `is_resting`, and does not validate
+  `level_1_goal`.
+- `group.blood:229` changes state before it validates the indices of members.
+
 ## Restoring one tenant out of a snapshot
 
 Status: worked out, **not built**. It matters only if tenants share a partition. Then one of them
