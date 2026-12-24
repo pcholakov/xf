@@ -7,6 +7,9 @@
 #   gate/run.sh commits [RANGE]    the messages and changes of these commits, by default those that
 #                          `origin/main` does not have
 #   gate/run.sh message FILE       the commit about to be made, with its message in FILE
+#   gate/run.sh push       puts your commits on top of `origin/main` and pushes them, which runs
+#                          everything. One at a time on each machine, so that nobody else's push
+#                          makes yours start again
 #   gate/run.sh install    makes Git run `quick` and `message` before each commit, and everything
 #                          before each push, in every worktree of this repository
 #
@@ -101,7 +104,15 @@ case ${1:-all} in
     commits) build; commits "${2:-origin/main..HEAD}" ;;
     message) file=$(realpath "$2"); build; message "$file" ;;
     install) install ;;
-    *) sed -n '4,13p' "$0" >&2; exit 2 ;;
+    push)
+        exec 9> "$(git rev-parse --git-common-dir)/gate-push.lock"
+        flock 9
+        git fetch --quiet origin main
+        git rebase --quiet --autostash origin/main
+        git push origin HEAD:main
+        exit
+        ;;
+    *) sed -n '3,18p' "$0" >&2; exit 2 ;;
 esac
 [ $status = 0 ] && echo "gate: passed"
 exit $status

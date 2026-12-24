@@ -63,7 +63,7 @@ as you say.
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.
-- Push to `main`. There are no pull requests for now.
+- Push to `main` with `gate/run.sh push`. There are no pull requests for now.
 - Tune performance only in the order of [DESIGN.md](DESIGN.md#speed), and measure each change on the
   recorded workload in `compare/`.
 - Commit subjects are imperative, capitalised and under 72 characters. The body says why.
