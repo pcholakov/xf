@@ -89,13 +89,15 @@ priv fn config_of(fields: [u64]) -> xf.Config {
     }
 }
 
-/// Creates a store if there is a `config`, and opens one if not.
+/// Creates a store if there is a `config`, and opens one if not. After a call that trapped, the host
+/// has to close `lock` in place of `xf_close`: see `xf.disk.Store.lock_raw`.
 priv fn start(
     path: [u8],
     log: xf.disk.LogRange,
     config: Option<xf.Config>,
     options: xf.LocalOptions,
     mut store: u64,
+    mut lock: i32,
 ) -> i32
     needs { std.sys.Fs, xf.Operators }
 {
@@ -119,6 +121,7 @@ priv fn start(
         xf.ConfigError.TooLarge => return CONFIG
         xf.ConfigError.TooFewLevels => return CONFIG
     }
+    lock = started.lock_raw()
     match std.hot.try_box_new_shared<xf.disk.Store>(move started) {
         .Ok(raw) => {
             store = raw
@@ -141,11 +144,12 @@ pub fn c_create(
     cache_bytes_max: u64,
     context: u64,
     mut store: u64,
+    mut lock: i32,
 ) -> i32 {
     let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
-        start(path, log, .Some(config_of(config)), options, mut store)
+        start(path, log, .Some(config_of(config)), options, mut store, mut lock)
     }
 }
 
@@ -158,11 +162,12 @@ pub fn c_open(
     cache_bytes_max: u64,
     context: u64,
     mut store: u64,
+    mut lock: i32,
 ) -> i32 {
     let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
-        start(path, log, .None, options, mut store)
+        start(path, log, .None, options, mut store, mut lock)
     }
 }
 
@@ -229,6 +234,60 @@ pub fn c_publish(store: u64) -> i32 {
     }
     std.hot.box_put<xf.disk.Store>(store, move held)
     status
+}
+
+/// Why the store returned `STOPPED`: `kind` is one of the three below, and `out` gets a text for
+/// people. `NONE` if the store has not stopped.
+@export("xf_stop_cause")
+pub fn c_stop_cause(store: u64, mut kind: u32, mut out: [u8], mut len: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let cause = held.stop_cause()
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    let text = match cause {
+        .None => return NONE
+        .Some(.DiskFull) => {
+            kind = STOP_DISK_FULL
+            ""
+        }
+        .Some(.Failed { error }) => {
+            kind = STOP_FAILED
+            "${io_reason(error.kind)}: ${error.path}"
+        }
+        .Some(.Damaged { how }) => {
+            kind = STOP_DAMAGED
+            match how {
+                .Missing => "a table is missing"
+                .BadHash => "a block of a table does not match its hash"
+                .BadFormat => "a table has a wrong format"
+            }
+        }
+    }
+    give(std.bytes.of_str(text), mut out, mut len)
+}
+
+pub const STOP_DISK_FULL: u32 = 0
+pub const STOP_FAILED: u32 = 1
+pub const STOP_DAMAGED: u32 = 2
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .Exists => "it exists already"
+        .NotDir => "not a directory"
+        .IsDir => "a directory"
+        .Invalid => "invalid argument"
+        .Other { code } => "OS error $code"
+        .NotEmpty => "a directory that is not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "the file is too short"
+        .WouldBlock => "it would block"
+    }
 }
 
 /// How far the store has got. `root` receives the 32 bytes that name the newest defined root.

@@ -1,6 +1,7 @@
 //! The calls between Rust and Blood. `store.blood` and `operators.blood` are the other side.
 
 use std::ffi::{CStr, c_char};
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::slice;
 
@@ -10,17 +11,22 @@ const TRAPPED: i32 = 0;
 const OK: i32 = 1;
 const NONE: i32 = 2;
 const TOO_SMALL: i32 = 3;
+const STOPPED: i32 = -14;
 const WOULD_BLOCK: i32 = -17;
+const STOP_DISK_FULL: u32 = 0;
+const STOP_FAILED: u32 = 1;
+const STOP_DAMAGED: u32 = 2;
 const HOST_OK: i32 = 0;
 const HOST_FAILED: i32 = -1;
 
 #[rustfmt::skip]
 unsafe extern "C" {
-    fn xf_create(path: *const u8, path_len: usize, trimmed: u64, highest: u64, config: *const u64, config_len: usize, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64) -> i32;
-    fn xf_open(path: *const u8, path_len: usize, trimmed: u64, highest: u64, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64) -> i32;
+    fn xf_create(path: *const u8, path_len: usize, trimmed: u64, highest: u64, config: *const u64, config_len: usize, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
+    fn xf_open(path: *const u8, path_len: usize, trimmed: u64, highest: u64, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
     fn xf_close(store: u64) -> i32;
     fn xf_apply(store: u64, context: u64, lsn: u64, writes: *const u8, writes_len: usize, is_checkpoint: u32) -> i32;
     fn xf_publish(store: u64) -> i32;
+    fn xf_stop_cause(store: u64, kind: *mut u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
     fn xf_progress(store: u64, applied: *mut u64, durable: *mut u64, root_lsn: *mut u64, root: *mut u8, root_len: usize) -> i32;
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
@@ -80,7 +86,7 @@ pub fn create(
     log: LogRange,
     c: Config,
     options: LocalOptions,
-) -> Result<u64, Error> {
+) -> Result<(u64, RawFd), Error> {
     let path = path.as_os_str().as_encoded_bytes();
     let config = [
         c.memtable_bytes_max,
@@ -92,7 +98,7 @@ pub fn create(
         c.level_growth,
         c.levels,
     ];
-    let mut store = 0;
+    let (mut store, mut lock) = (0, -1);
     // SAFETY: the pointers cover live slices. `shared` outlives the call, as `context` must.
     call(shared, || unsafe {
         xf_create(
@@ -106,9 +112,10 @@ pub fn create(
             options.cache_bytes_max,
             context_of(shared),
             &mut store,
+            &mut lock,
         )
     })?;
-    Ok(store)
+    Ok((store, lock))
 }
 
 pub fn open(
@@ -116,9 +123,9 @@ pub fn open(
     path: &Path,
     log: LogRange,
     options: LocalOptions,
-) -> Result<u64, Error> {
+) -> Result<(u64, RawFd), Error> {
     let path = path.as_os_str().as_encoded_bytes();
-    let mut store = 0;
+    let (mut store, mut lock) = (0, -1);
     // SAFETY: as in `create`.
     call(shared, || unsafe {
         xf_open(
@@ -130,16 +137,24 @@ pub fn open(
             options.cache_bytes_max,
             context_of(shared),
             &mut store,
+            &mut lock,
         )
     })?;
-    Ok(store)
+    Ok((store, lock))
 }
 
-/// A stopped store is not closed, because a lock in it may be lost. The same goes for the other
-/// two below: their memory stays taken.
-pub fn close(shared: &Shared, store: u64) {
-    // SAFETY: takes no pointers.
-    let _ = call(shared, || unsafe { xf_close(store) });
+/// Returns whether the store was closed. One that has stopped for good is not, because a lock in it
+/// may be lost. The same goes for the other two below: their memory stays taken.
+pub fn close(shared: &Shared, store: u64) -> bool {
+    let mut is_closed = false;
+    // The result does not tell: another thread can stop the store after this has closed it.
+    let _ = call(shared, || {
+        // SAFETY: takes no pointers.
+        let status = unsafe { xf_close(store) };
+        is_closed = status == OK;
+        status
+    });
+    is_closed
 }
 
 pub fn snapshot_release(shared: &Shared, snapshot: u64) {
@@ -171,7 +186,8 @@ pub fn apply(
             writes.len(),
             is_checkpoint.into(),
         )
-    })?;
+    })
+    .map_err(|e| explained(shared, store, e))?;
     Ok(())
 }
 
@@ -193,8 +209,32 @@ pub fn encode(write: &Write, out: &mut Vec<u8>) {
 
 pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
-    call(shared, || unsafe { xf_publish(store) })?;
+    call(shared, || unsafe { xf_publish(store) }).map_err(|e| explained(shared, store, e))?;
     Ok(())
+}
+
+/// Finds out why the store takes no more records, if that is what `error` says.
+fn explained(shared: &Shared, store: u64, error: Error) -> Error {
+    if error != Error::Refused(STOPPED) {
+        return error;
+    }
+    let mut kind = 0;
+    let mut text = vec![0; 4096];
+    // SAFETY: as in `snapshot_get`, and `kind` is separate.
+    let asked = fill(shared, &mut text, |out, len| unsafe {
+        let (at, room) = (out.as_mut_ptr(), out.len());
+        xf_stop_cause(store, &mut kind, at, room, len)
+    });
+    if let Err(other) = asked {
+        return other;
+    }
+    let text = String::from_utf8_lossy(&text).into_owned();
+    Error::Stopped(match kind {
+        STOP_DISK_FULL => Stop::DiskFull,
+        STOP_FAILED => Stop::DiskFailed(text),
+        STOP_DAMAGED => Stop::Damaged(text),
+        _ => unreachable!("store.blood has no other kinds"),
+    })
 }
 
 pub fn record_bytes_max(shared: &Shared, store: u64) -> Result<u64, Error> {
@@ -263,7 +303,7 @@ pub fn snapshot_get(
 fn fill(
     shared: &Shared,
     out: &mut Vec<u8>,
-    f: impl Fn(&mut [u8], &mut u64) -> i32,
+    mut f: impl FnMut(&mut [u8], &mut u64) -> i32,
 ) -> Result<i32, Error> {
     let mut len = 0;
     let mut status = call(shared, || f(out, &mut len))?;
@@ -385,7 +425,7 @@ unsafe fn give(result: &[u8], out: *mut u8, room: usize, len: *mut u64) -> i32 {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn xf_host_id(context: u64) -> u64 {
     // SAFETY: Blood passes the context on as it got it.
-    unsafe { operate(context, 0, |s| s.operators.id()) }
+    unsafe { operate(context, 0, |s| s.id) }
 }
 
 #[unsafe(no_mangle)]

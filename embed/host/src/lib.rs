@@ -11,6 +11,7 @@
 mod ffi;
 mod transaction;
 
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -32,7 +33,7 @@ pub trait Operators: Send + Sync + 'static {
     fn keep(&self, key: &[u8], value: &[u8]) -> bool;
 }
 
-/// Why a store stopped for good.
+/// Why a store stopped. Drop it, open it again and replay from its root. Never skip a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stop {
     /// An operator panicked, with this message.
@@ -40,11 +41,18 @@ pub enum Stop {
     /// An assertion or another check in the store failed. If several threads met it at once, this
     /// may describe what the others saw of it.
     Trapped(String),
+    /// The disk is full. Reads go on. Make room before replaying, or it stops in the same place.
+    DiskFull,
+    /// The disk did not do what it was asked, and what reached it is unknown. Reads go on.
+    DiskFailed(String),
+    /// A table is damaged or missing. Opening the store again does not help: it needs a copy of its
+    /// root from another machine.
+    Damaged(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The store must not be used again in this process.
+    /// The store takes no more records. After a panic or a trap, it does not answer reads either.
     Stopped(Stop),
     /// Any other refusal: one of the negative `XF_` statuses in `store.blood`.
     Refused(i32),
@@ -106,11 +114,15 @@ pub struct Progress {
 /// What a store shares with its snapshots and scans. The store gets its address as `context`.
 struct Shared {
     operators: Box<dyn Operators>,
+    /// What `operators` says, asked once.
+    id: u64,
     stop: OnceLock<Stop>,
 }
 
 pub struct Store {
     raw: u64,
+    /// What locks the directory. The store closes it, unless it has stopped for good.
+    lock: RawFd,
     shared: Arc<Shared>,
     record_bytes_max: u64,
     /// For the next transaction.
@@ -143,8 +155,8 @@ impl Store {
         operators: impl Operators,
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
-        let raw = ffi::create(&shared, path, log, config, options)?;
-        Store::new(raw, shared)
+        let (raw, lock) = ffi::create(&shared, path, log, config, options)?;
+        Store::new(raw, lock, shared)
     }
 
     pub fn open(
@@ -154,13 +166,14 @@ impl Store {
         operators: impl Operators,
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
-        let raw = ffi::open(&shared, path, log, options)?;
-        Store::new(raw, shared)
+        let (raw, lock) = ffi::open(&shared, path, log, options)?;
+        Store::new(raw, lock, shared)
     }
 
-    fn new(raw: u64, shared: Arc<Shared>) -> Result<Store, Error> {
+    fn new(raw: u64, lock: RawFd, shared: Arc<Shared>) -> Result<Store, Error> {
         let mut store = Store {
             raw,
+            lock,
             shared,
             record_bytes_max: 0,
             spare: transaction::Buffer::default(),
@@ -260,7 +273,12 @@ impl Scan {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        ffi::close(&self.shared, self.raw);
+        if !ffi::close(&self.shared, self.raw) {
+            // The store can now be opened again. Its files are as after a crash, and nobody else
+            // writes them: that takes `&mut Store`.
+            // SAFETY: `lock` is open, since only `ffi::close` closes it, and nothing uses it now.
+            drop(unsafe { OwnedFd::from_raw_fd(self.lock) });
+        }
     }
 }
 
@@ -279,6 +297,7 @@ impl Drop for Scan {
 impl Shared {
     fn new(operators: impl Operators) -> Arc<Shared> {
         Arc::new(Shared {
+            id: operators.id(),
             operators: Box::new(operators),
             stop: OnceLock::new(),
         })

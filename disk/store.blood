@@ -162,6 +162,14 @@ pub fn Store.open(
     Store { engine, directory, stopped: .None, has_leftovers: false }
 }
 
+/// The descriptor that locks the directory. A call that traps loses the store without closing it.
+/// The host can then close this, so that the store can be opened again. Whatever the call was doing
+/// is left as after a crash. Nobody may use the lost store, except to read.
+pub fn Store.lock_raw(s: Store) -> i32 { s.directory.lock_raw() }
+
+/// What stopped the store. `None` while it takes records.
+pub fn Store.stop_cause(s: Store) -> Option<StopCause> { s.stopped.clone() }
+
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time. Snapshots
 /// that are still held expire.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {

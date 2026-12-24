@@ -194,6 +194,9 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move lock)
 }
 
+/// The descriptor that holds the lock, for a host that has to close it itself: see `Store.lock_raw`.
+pub fn Directory.lock_raw(d: Directory) -> i32 { d.lock.borrow().raw_fd() }
+
 priv fn table_name(id: xf.ContentId) -> str { "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX" }
 
 /// Whether `name` is that of some table, as `table_name` writes it.

@@ -922,6 +922,12 @@ crate over it, which calls operators written in Rust. Its tests show:
 - **A panic in an operator, and a trap in Blood, stop that store only.** The call that failed says
   why: the panic's message, or the assertion with its file and line. Every later call on that store,
   from any thread, gets the same answer. No thread hangs. Other stores in the process go on.
+- **The same process can open that store again,** once the host has dropped it, and replay takes it
+  to the same roots. The host closes the descriptor that locks the directory, which it got when it
+  opened the store. The files are as after a crash, so opening them again needs no rules of its own.
+  Only a trap while a store is being created or opened still leaves the directory locked.
+- **A store that stops without a trap says why:** the disk is full, it failed, or a table is damaged.
+  Reads go on.
 - **Sanitizers.** The address sanitizer finds no error, and no leak unless a store trapped. The
   thread sanitizer reports races only between accesses in Rust, where it cannot see the
   synchronisation inside Rust's precompiled standard library.
@@ -929,9 +935,9 @@ crate over it, which calls operators written in Rust. Its tests show:
 
 What it costs, or does not do:
 
-- **A trap skips cleanup.** The store's memory, files and lock stay taken until the process ends, so
-  the process cannot open that store again. A new process can, and replays the log. So using it
-  again takes a restart, which in Restate would interrupt every partition of that process.
+- **A trap skips cleanup.** The memory of that store stays taken until the process ends: up to its
+  memtables, its cache and its table indexes. So a host should not open a store again and again that
+  traps each time.
 - **A panic can only be caught if the host unwinds.** Restate's builds do.
 - **The build needs `blood` and `clang`.**
 - **Not measured:** what a call to an operator across the two languages costs.

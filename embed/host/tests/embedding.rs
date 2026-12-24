@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
@@ -397,6 +397,7 @@ fn assert_stopped(error: Error, operand: &[u8]) {
             println!("trap: {message}");
             assert!(!message.is_empty());
         }
+        other => panic!("{other:?}"),
     }
 }
 
@@ -411,6 +412,44 @@ fn in_time<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
     result
 }
 
+/// The log of a store that merges `operand` with every record after 1000. No other record writes the
+/// key, so nothing drops its operands.
+fn record_with(lsn: u64, operand: &[u8]) -> Vec<Change> {
+    match lsn {
+        ..=1000 => record(lsn),
+        1001 => vec![Change::Merge(key_of(0), operand.to_vec())],
+        _ => {
+            let mut changes = record(lsn);
+            changes.push(Change::Merge(key_of(KEYS + 1), operand.to_vec()));
+            changes
+        }
+    }
+}
+
+/// Opens a store that has stopped, with sound operators, and checks that replay takes it to the same
+/// root as one that never failed.
+fn check_reopened(path: &Path, operand: &[u8]) {
+    const END: u64 = 5000;
+    let log = LogRange {
+        trimmed: 0,
+        highest: END,
+    };
+    let other = Dir::new(&format!("sound-{}", operand[0]));
+    let stores = [
+        Store::open(path, log, OPTIONS, Tail::default()),
+        Store::create(&other.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()),
+    ];
+    let [reopened, sound] = stores.map(|store| {
+        let mut store = store.unwrap();
+        for lsn in store.progress().unwrap().applied + 1..=END {
+            write(&mut store, lsn, &record_with(lsn, operand)).unwrap();
+        }
+        store.publish().unwrap();
+        store.progress().unwrap()
+    });
+    assert_eq!(reopened, sound);
+}
+
 /// `apply` meets the operator while it compacts.
 #[test]
 fn a_failure_while_writing_stops_the_store() {
@@ -421,29 +460,16 @@ fn a_failure_while_writing_stops_the_store() {
             let (mut store, last) = store_with(&dir, &Tail::default(), operand);
             let mut old = store.snapshot().unwrap();
             let failed = (last + 1..last + 2000)
-                .find_map(|lsn| {
-                    let mut changes = record(lsn);
-                    // No other record writes this key, so nothing drops its operands.
-                    changes.push(Change::Merge(key_of(KEYS + 1), operand.to_vec()));
-                    write(&mut store, lsn, &changes).err()
-                })
+                .find_map(|lsn| write(&mut store, lsn, &record_with(lsn, operand)).err())
                 .expect("two operands meet within a few cycles");
             assert_stopped(failed, operand);
             assert_stopped(store.publish().unwrap_err(), operand);
             assert_stopped(old.get(b"key").unwrap_err(), operand);
             assert_stopped(store.snapshot().err().unwrap(), operand);
-            drop((store, old));
-
-            // The lock went with the call that failed.
-            let log = LogRange {
-                trimmed: 0,
-                highest: 10_000,
-            };
-            const XF_LOCKED: i32 = -6;
-            let refused = Store::open(&path, log, OPTIONS, Tail::default())
-                .err()
-                .unwrap();
-            assert_eq!(refused, Error::Refused(XF_LOCKED));
+            drop(store);
+            // The same process can open it again, while a snapshot of the lost one is still held.
+            check_reopened(&path, operand);
+            assert_stopped(old.get(b"key").unwrap_err(), operand);
         });
     }
 }
@@ -476,12 +502,66 @@ fn a_failure_while_reading_stops_every_thread() {
                         assert!(matches!(error, Error::Stopped(_)), "{error:?}");
                     });
                 });
+                let log = LogRange {
+                    trimmed: 0,
+                    highest: u64::MAX,
+                };
+                let mut store = Store::open(&dir.store(), log, OPTIONS, Tail::default()).unwrap();
+                store.snapshot().unwrap().get(&key_of(0)).unwrap();
             });
         }
     }
 }
 
 /// A failure is the matter of one store. This thread, and other stores, go on.
+/// Harms the files of a store with `harm`, and returns why it stops.
+fn stopped_by(name: &str, harm: impl FnOnce(&Path)) -> Stop {
+    let dir = Dir::new(name);
+    let options = LocalOptions {
+        cache_bytes_max: 0,
+        ..OPTIONS
+    };
+    let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, options, Tail::default()).unwrap();
+    for lsn in 1..=1000 {
+        write(&mut store, lsn, &record(lsn)).unwrap();
+    }
+    harm(&dir.store());
+    let error = (1001..3000)
+        .find_map(|lsn| write(&mut store, lsn, &record(lsn)).err())
+        .unwrap();
+    assert_eq!(store.publish().unwrap_err(), error);
+    // The memtable can still be read.
+    let newest = store.progress().unwrap().applied;
+    assert_eq!(store.snapshot().unwrap().lsn(), newest);
+    let Error::Stopped(stop) = error else {
+        panic!("{error:?}")
+    };
+    stop
+}
+
+#[test]
+fn a_store_says_why_it_stopped() {
+    let tables = |path: &Path| {
+        let entries = std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path());
+        entries.filter(|p| p.extension().is_some_and(|e| e == "table"))
+    };
+    let stop = stopped_by("damaged", |path| {
+        for table in tables(path) {
+            let len = std::fs::metadata(&table).unwrap().len() as usize;
+            std::fs::write(&table, vec![7; len]).unwrap();
+        }
+    });
+    assert!(
+        matches!(&stop, Stop::Damaged(text) if text.contains("hash")),
+        "{stop:?}"
+    );
+    let stop = stopped_by("failed", |path| std::fs::remove_dir_all(path).unwrap());
+    assert!(
+        matches!(&stop, Stop::DiskFailed(text) if text.contains("store")),
+        "{stop:?}"
+    );
+}
+
 #[test]
 fn other_stores_go_on() {
     in_time(|| {
