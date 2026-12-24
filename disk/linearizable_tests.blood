@@ -1,0 +1,239 @@
+/// Snapshots on several threads against `apply`, `publish` and `close` on another.
+///
+/// The threads run freely here, unlike in `simulation_tests.blood`. Each call notes when it began
+/// and when it returned. `pkg/verify` then looks for one order of all calls that explains what each
+/// of them saw. In it, a call takes effect at one moment between its beginning and its return.
+namespace xf.disk
+
+/// What a snapshot can tell about the store.
+@derive(Eq, Hash, Show, Copy)
+priv struct Served { priv applied: u64, priv is_open: bool }
+
+@derive(Eq, Hash, Show, Copy)
+priv enum Service {
+    Apply { lsn: u64 },
+    Publish,
+    Close,
+    /// A snapshot had this LSN. A read of it, at any time later, found the value of this record.
+    Look { lsn: u64, read: u64 },
+    /// The store was closed already.
+    Refused,
+}
+
+/// A store with one key, whose value is the LSN of the last record.
+@derive(Copy)
+priv struct Serving {}
+
+impl verify.Model<Served, Service> for Serving {
+    fn init(_m: Self, mut out: Vec<Served>) { out.push(Served { applied: 0, is_open: true }) }
+    fn actions(_m: Self, _s: Served, mut _out: Vec<Service>) {}
+    fn step(_m: Self, s: Served, a: Service) -> Option<Served> {
+        let is_right = match a {
+            .Apply { lsn } => s.is_open && lsn == s.applied + 1
+            .Publish | .Close => s.is_open
+            .Look { lsn, read } => s.is_open && lsn == s.applied && read == lsn
+            .Refused => !s.is_open
+        }
+        if !is_right { return .None }
+        match a {
+            .Apply { lsn } => .Some(Served { applied: lsn, ..s })
+            .Close => .Some(Served { is_open: false, ..s })
+            .Publish | .Look { .. } | .Refused => .Some(s)
+        }
+    }
+    fn check(_m: Self, _s: Served, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Service> for Serving {
+    fn action_name(_m: Self, a: Service) -> str { "$a" }
+}
+
+/// What a thread does wrong on purpose.
+@derive(Copy, Eq)
+priv enum Slip {
+    None,
+    /// Hands out its first snapshot again and again.
+    StaleSnapshot,
+    /// Reads through every snapshot what the store holds by then.
+    ReadsOn,
+}
+
+priv const SERVED_LSN: u64 = 24
+/// Each reader stops after this many, so that a history stays small.
+priv const LOOKS_MAX: u64 = 60
+
+priv const SERVED_LOG: LogRange = LogRange {
+    trimmed: xf.Lsn { raw: 0 },
+    highest: xf.Lsn { raw: SERVED_LSN },
+}
+
+/// Time as the calls see it: how many beginnings and returns there were before.
+priv fn tick(clock: std.sync.Atomic<u64>) -> u64 { clock.fetch_add(1, .SeqCst) }
+
+/// The thread of the store. Applies the whole log, publishes now and then, and closes the store.
+priv fn serve_all(move s: Store, clock: std.sync.Atomic<u64>) -> Vec<verify.Call<Service>>
+    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let calls: Vec<verify.Call<Service>> = []
+    {
+        errdefer Store.close(move s)
+        for lsn in 1..=SERVED_LSN {
+            let writes: Vec<xf.Write> = [.Put { key: [1], value: [lsn.to_u8()] }] // Fits: few.
+            let begun = tick(clock)
+            s.apply(xf.Lsn { raw: lsn }, xf.Batch { writes, is_checkpoint: lsn % 5 == 0 })?
+            calls.push(verify.Call.completed(0, begun, tick(clock), 0, .Apply { lsn }))
+            if lsn % 7 == 0 {
+                let begun = tick(clock)
+                s.publish()?
+                calls.push(verify.Call.completed(0, begun, tick(clock), 0, .Publish))
+            }
+        }
+    }
+    let begun = tick(clock)
+    Store.close(move s)
+    calls.push(verify.Call.completed(0, begun, tick(clock), 0, .Close))
+    calls
+}
+
+/// The LSN that a snapshot of the one key reads. Zero if there is no value yet.
+priv fn read_lsn(s: Snapshot) -> u64
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    let value = s.get([1])? ?? []
+    if value.len() == 0 { 0 } else { value[0].to_u64() }
+}
+
+/// The thread of one reader: takes snapshots until the store is closed.
+priv fn look_often(
+    readers: std.sync.Channel<Reader>,
+    client: u16,
+    clock: std.sync.Atomic<u64>,
+    slip: Slip,
+) -> Vec<verify.Call<Service>>
+    needs { std.sys.Fs, xf.Operators }
+{
+    let .Ok(reader) = readers.try_recv() else { return [] }
+    defer Reader.release(move reader)
+    let calls: Vec<verify.Call<Service>> = []
+    let first: Option<u64> = .None
+    for _ in 0..LOOKS_MAX {
+        let begun = tick(clock)
+        let s = reader.snapshot() catch {
+            xf.StoreClosed {} => {
+                calls.push(verify.Call.completed(client, begun, tick(clock), 0, .Refused))
+                return calls
+            }
+        }
+        let returned = tick(clock)
+        defer Snapshot.release(move s)
+        let lsn = s.lsn().raw
+        // Closing the store expires its snapshots, which says nothing about what they saw.
+        let read = read_lsn(s) catch {
+            xf.SnapshotTooOld {} => lsn
+            // The disk is honest, so no order explains these.
+            std.sys.IoError { .. } => std.u64.MAX
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => std.u64.MAX
+        }
+        if slip is .StaleSnapshot {
+            if first is .None { first = .Some(lsn) }
+            lsn = first ?? lsn
+            read = lsn
+        }
+        if slip is .ReadsOn {
+            let later = reader.snapshot() catch { xf.StoreClosed {} => return calls }
+            defer Snapshot.release(move later)
+            read = later.lsn().raw
+        }
+        calls.push(verify.Call.completed(client, begun, returned, 0, .Look { lsn, read }))
+    }
+    calls
+}
+
+/// Lets the threads run once, and returns all their calls.
+priv fn serve_history(slip: Slip) -> Vec<verify.Call<Service>>
+    needs { std.tasks.Tasks }
+    fails {
+        std.sys.IoError,
+        StoreRefused,
+        xf.ConfigError,
+        RecordRefused,
+        Stopped,
+    }
+{
+    let clock = std.sync.Atomic.new(0u64)
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = Store.create(STORE_PATH, SERVED_LOG, xf.tiny(), xf.local())?
+        let readers: std.sync.Channel<Reader> = std.sync.Channel.new(2)
+        defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
+        offer_reader(readers, s.reader())
+        offer_reader(readers, s.reader())
+        scope {
+            let a = fork { look_often(readers, 1, clock, slip) }
+            errdefer std.tasks.Task.cancel(move a)
+            let b = fork { look_often(readers, 2, clock, slip) }
+            errdefer std.tasks.Task.cancel(move b)
+            let calls = serve_all(move s, clock)?
+            for call in std.tasks.Task.join_ok(move a) { calls.push(call) }
+            for call in std.tasks.Task.join_ok(move b) { calls.push(call) }
+            calls
+        }
+    }
+}
+
+priv fn explained(move calls: Vec<verify.Call<Service>>) -> verify.Proof<verify.Call<Service>> {
+    verify.spec<Serving, Served, Service>(Serving {}).try_linearizable(calls, name: "snapshots")
+}
+
+priv fn end_of(call: verify.Call<Service>) -> u64 { call.return_t ?? std.u64.MAX }
+
+/// How many snapshots were taken while a record was applied.
+priv fn overlaps(calls: Vec<verify.Call<Service>>) -> u64 {
+    let out: u64 = 0
+    for look in calls {
+        if !(look.op is .Look { .. }) { continue }
+        for a in calls {
+            let is_amid = a.invoke_t < end_of(look) && look.invoke_t < end_of(a)
+            if a.op is .Apply { .. } && is_amid { out += 1 }
+        }
+    }
+    out
+}
+
+priv const HISTORIES: u64 = 20
+
+test "snapshots on other threads see the store as if every call were instant" {
+    let amid: u64 = 0
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..HISTORIES {
+            let calls = serve_history(.None)?
+            amid += overlaps(calls)
+            explained(move calls).assert_proved()
+        }
+    }
+    // Otherwise the threads never met, and this showed nothing.
+    assert amid > 0
+}
+
+/// Whether some history has no order that explains it.
+priv fn is_caught(slip: Slip) -> bool
+    needs { std.tasks.Tasks }
+    fails {
+        std.sys.IoError,
+        StoreRefused,
+        xf.ConfigError,
+        RecordRefused,
+        Stopped,
+    }
+{
+    for _ in 0..HISTORIES {
+        if explained(move serve_history(slip)?) is .Violated { .. } { return true }
+    }
+    false
+}
+
+test "a snapshot that is stale, or reads on, has no place in any order" {
+    provide { std.tasks.PoolTasks } {
+        assert is_caught(.StaleSnapshot)?
+        assert is_caught(.ReadsOn)?
+    }
+}

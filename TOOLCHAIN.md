@@ -40,7 +40,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Impossible by construction | Blood's types, `linear`, `needs`, `caps: []`, `const` assertions |
 | Deductive proof | Lean, for models and algorithms. Nothing proves Blood code directly. |
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
-| Conformance between model and code | `pkg/verify`: `conform`, `refine` and `linearizable` |
+| Conformance between model and code | `pkg/verify`: `refine`, through `disk/replay_tests.blood`, which runs the code again for each step of a model; `linearizable` for calls on several threads. Where one call takes several steps of a model, follow every state it could be in: `disk/lifecycle_conformance_tests.blood` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz`, which is guided by coverage: `trial/fuzz.sh` |
 | Simulation | `disk/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds |
 | Example tests | `blood test`; golden stores for disk formats, see [below](#golden-stores) |

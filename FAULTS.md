@@ -33,7 +33,7 @@ breaks the rule, and the model catches it.
    closed again, and gets its name once it is whole. Tables that nothing needs any more are deleted
    one with each record, after checking again that nothing needs them, and the last ones with the
    next root. A failed delete does not stop the store. The file is a leftover, and is tried again.
-   (Model: `rename_early`, `report_early`, `skip_table_name`.)
+   (Model: `rename_unsynced`, `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
    (Model: `retry_sync`.)
@@ -203,7 +203,7 @@ Each step fakes less than the one before, and finds different bugs.
 
 | | method | finds | status |
 |---|---|---|---|
-| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports |
+| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports; the code is held to both, see below |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 108 were killed, and unsynced data dropped after 135 of them. 20 stores were made from exports, and all 479 exports that were reported could be imported. With a helper thread in a random half of the lives: three more seeds, 180 lives of which 163 were killed, and all 842 exports could be imported |
@@ -219,17 +219,23 @@ is a bug.
 
 It publishes one root with one table, under up to three faults of any kind at any step: a failed
 sync, a restart that keeps the page cache, a power loss that drops it, or a log that loses its end.
-A table's contents and its name in the directory are synced, lost and saved apart. That is 109
-states, all checked. The eight planted bugs above break it on an honest disk. A second version adds syncs that
-report success and do nothing. There, the store may refuse to open, but never serves a gap; without
-rule 5, it does.
+A table's contents and its name in the directory are synced, lost and saved apart. That is 223
+states, all checked. The nine planted bugs above break it on an honest disk. A second version adds
+syncs that report success and do nothing. There, the store may refuse to open, but never serves a
+gap; without rule 5, it does.
 
-It assumes that a rename is atomic and that a completed sync is permanent. It does not cover the
-engine's code, more than two roots, creating a store, corruption or running out of space.
+It assumes that a rename is atomic and that a completed sync is permanent. It does not cover more
+than two roots, creating a store, corruption or running out of space.
 
-The model of exports puts one export on top of two, under the same three faults: 4,854 states. The
+The model of exports puts one export on top of two, under the same three faults: 1,232 states. The
 new export may also be older than those two. The seven planted bugs named above break it. It does not
 cover making the directory, the mark, or imports.
+
+The code is held to both models. `disk/publish_conformance_tests.blood` and
+`disk/export_conformance_tests.blood` run the real store and the real export on a disk that follows a
+script. From every state of the model, the code takes every step that the model has, and the disk
+must then hold what the model says. A change to the order of the steps in the code fails there until
+the model changes too, and the model then has to pass its own checks.
 
 ### Why we need our own faulty disk
 
