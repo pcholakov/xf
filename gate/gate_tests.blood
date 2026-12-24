@@ -104,6 +104,10 @@ test "density counts assertions in functions that do something" {
     d.add(Source.of("a.blood", "priv fn f() {\n$body}\n\npriv fn g() {\n    assert a\n}\n"))
     assert d.functions == 1
     assert d.assertions == 1
+    let exits = "    let .Some(a) = b else { assert false }\n    _ => assert false\n"
+    d.add(Source.of("b.blood", "priv fn f() {\n$exits${repeated("    g()\n", 5)}}\n"))
+    assert d.functions == 2
+    assert d.assertions == 3
 }
 
 test "a package keeps its share of assertions" {

@@ -80,7 +80,6 @@ priv fn Cutter.finish(mut cutter: Cutter, state: ReadHandle)
 
 /// The compaction of one half of a cycle.
 pub struct Job {
-    pub half: Half,
     pub parts: Vec<Part>,
     /// Input bytes to read in total, and read so far.
     pub work: u64,
@@ -97,10 +96,9 @@ pub struct Job {
 }
 
 /// A job that has read nothing yet.
-pub fn Job.new(c: Config, half: Half, move parts: Vec<Part>) -> Job {
+pub fn Job.new(c: Config, move parts: Vec<Part>) -> Job {
     let work = parts_work(parts)
     Job {
-        half,
         parts,
         work,
         work_done: 0,
@@ -216,10 +214,11 @@ priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: boo
     }
 }
 
-/// Puts a finished job's outputs in the place of its inputs in `set`. Returns the new tables.
+/// Puts a finished job's outputs in the place of its inputs in `set`, but leaves the flush tables
+/// there. Returns the new tables.
 pub fn Job.install(move j: Job, mut set: TableSet) -> Vec<Table> {
     assert j.is_done()
-    let Job { half, parts, outputs, .. } = move j
+    let Job { parts, outputs, .. } = move j
     let new: Vec<Table> = []
     let at: u64 = 0
     for output in move outputs {
@@ -238,7 +237,6 @@ pub fn Job.install(move j: Job, mut set: TableSet) -> Vec<Table> {
         for info in move added { set.levels[target].push(info) }
     }
     for level in mut set.levels { level.sort_by { a, b => a.key_first.cmp(b.key_first) } }
-    if half is .First { set.flush = [] }
     new
 }
 

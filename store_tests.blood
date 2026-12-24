@@ -156,7 +156,7 @@ test "reads see the last cycle's writes while they are turned into tables" {
             let batch = Batch { writes: [write], is_checkpoint: false }
             apply(mut s, Lsn { raw: i + 1 }, batch)?
             m.apply(batch)
-            if i >= 2 * c.cycle_records_max - 1 { assert s.flush is .Some(_) }
+            if i >= 2 * c.cycle_records_max - 1 { assert s.phase is .Flush(_) }
             assert_same_reads(s, m)?
         }
         // Its memtable stays, and it does not see newer writes.
@@ -164,7 +164,7 @@ test "reads see the last cycle's writes while they are turned into tables" {
             let batch = Batch { writes: [.Delete { key: key_of(i) }], is_checkpoint: false }
             apply(mut s, Lsn { raw: s.applied().raw + 1 }, batch)?
         }
-        assert s.flush is .None
+        assert !(s.phase is .Flush(_))
         let snapshot = old.pop_linear()?
         defer Snapshot.release(move snapshot)
         let r = Random { state: 1 }
@@ -287,7 +287,7 @@ test "idle time can take all compaction off a checkpoint" (seed: u64) {
             idle.compact_ahead(std.u64.MAX)?
             assert idle.tables_visible().ids() == visible
             // Compaction cannot start before the last memtable is in tables.
-            let is_flushing = idle.flush is .Some(_)
+            let is_flushing = idle.phase is .Flush(_)
             apply(mut s, lsn, batch)?
             apply(mut idle, lsn, batch)?
             assert is_flushing || idle.work().record == 0
@@ -388,7 +388,7 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
     for id in s.published.manifest.tables.ids() { needed.insert(id) }
     for id in s.defined.manifest.tables.ids() { needed.insert(id) }
     for id in s.visible.ids() { needed.insert(id) }
-    if s.halfway is .Some(set) { for id in set.ids() { needed.insert(id) } }
+    for id in s.ids_halfway() { needed.insert(id) }
     s.state.with { mut state =>
         let files: u64 = 0
         for id in state.table_ids() {

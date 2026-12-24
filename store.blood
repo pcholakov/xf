@@ -113,18 +113,7 @@ pub linear struct Store {
     /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
     priv state: ReadHandle,
-    /// The last cycle's memtable, on its way into tables. Its root is defined once that is done.
-    /// There is no compaction until then, and `job` is empty.
-    priv flush: Option<Flush>,
-    /// The visible tables with the first half's outputs in place. `None` until those are written,
-    /// and again once they are visible.
-    priv halfway: Option<TableSet>,
-    /// The half being compacted. It may be the second before the first is visible.
-    priv job: Job,
-    /// The work that is out: `flush`, which is then `None`, or `job`, which is then empty.
-    priv lent: Lent,
-    /// All the work of what is lent, done or not.
-    priv lent_work: u64,
+    priv phase: Phase,
     /// Set once work was lent. The store then leaves what is not due to the next loan.
     priv is_lending: bool,
     priv defined: DefinedRoot,
@@ -134,8 +123,24 @@ pub linear struct Store {
     /// The cycle's progress when its compaction could start, from where it works ahead. Starting
     /// from zero after a late start would mean a burst of work.
     priv lead_from: u64,
-    /// Set while compaction runs, so it stays set if that fails.
-    priv is_compacting: bool,
+}
+
+/// Which work comes next, and who has it. Each cycle goes through the first three in this order.
+///
+/// `halfway` is the visible tables with the first half's outputs in place. The second half can
+/// begin before the record at which readers may see those, and `halfway` is `None` from then on.
+priv enum Phase {
+    /// The last cycle's memtable, on its way into tables. Its root is defined once that is done.
+    Flush(Flush),
+    First(Job),
+    Second { job: Job, halfway: Option<TableSet> },
+    /// A `Loan` has the flush. `work` is all of it, done or not, as in the next two.
+    FlushLent { work: u64 },
+    FirstLent { work: u64 },
+    SecondLent { work: u64, halfway: Option<TableSet> },
+    /// Whoever does a step takes the work out of the store, and only puts it back if that went
+    /// well. So this stays after a failure, and the store can then only be read and closed.
+    Taken,
 }
 
 /// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
@@ -158,7 +163,7 @@ priv fn Store.start(
     let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
     errdefer ReadHandle.release(move state)
     let divided = FlushShares.read(config, manifest.tables, state)?
-    let job = Job.new(config, .First, plan(config, .First, manifest.tables, divided.shares))
+    let job = Job.new(config, plan(config, .First, manifest.tables, divided.shares))
     Store {
         config,
         options,
@@ -168,18 +173,13 @@ priv fn Store.start(
         cycle_bytes: 0,
         visible: manifest.tables.clone(),
         state,
-        flush: .None,
-        halfway: .None,
-        job,
-        lent: .Nothing,
-        lent_work: 0,
+        phase: .First(job),
         is_lending: false,
         defined: root.clone(),
         published: root,
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
         traffic: Traffic { received: 0, written: 0 },
         lead_from: 0,
-        is_compacting: false,
     }
 }
 
@@ -217,10 +217,10 @@ pub fn Store.open(
 
 /// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
 pub fn Store.close(move s: Store) {
-    let Store { state, lent, .. } = move s
+    assert !s.is_lent() // The loan would find that everything is gone.
+    let Store { state, .. } = move s
     state.clear()
     ReadHandle.release(move state)
-    assert lent == Lent.Nothing // It would find that everything is gone.
 }
 
 /// What the record counts for in a cycle and against `record_bytes_max`.
@@ -266,7 +266,7 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
 pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
-    assert !s.is_compacting
+    assert !(s.phase is .Taken)
     assert Operators.id() == s.defined.manifest.operators_id
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
     let bytes = record.bytes
@@ -275,15 +275,11 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let progress = s.progress_after(bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
     assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.
-    s.is_compacting = true
     s.work.record = 0
     s.work.record_flush = 0
     // At most one root waits. That bounds memory, disk use and replay.
     if is_ending { s.finish_flush()? }
-    if is_ending && s.published.root != s.defined.root {
-        s.is_compacting = false
-        fail ApplyError.RootWaiting
-    }
+    if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
 
     let entries = std.mem.take(mut record.entries)
     record.bytes = 0
@@ -298,7 +294,6 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     } else {
         s.work_for(progress)?
     }
-    s.is_compacting = false
 }
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
@@ -306,28 +301,28 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
 priv fn Store.work_for(mut s: Store, progress: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    if s.lent == Lent.Flush { return }
-    if progress < PROGRESS_FLUSH && s.flush is .Some(flush) {
-        // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
-        let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
-        s.advance_flush(wanted)?
-        return
-    }
-    if s.flush is .Some(_) {
+    if s.phase is .FlushLent { .. } { return }
+    if s.phase is .Flush(flush) {
+        if progress < PROGRESS_FLUSH {
+            // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
+            let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
+            s.advance_flush(wanted)?
+            return
+        }
         s.finish_flush()?
         s.lead_from = progress
     }
     let total_max = s.work.total + s.config.record_ahead_max()
-    if s.is_first_hidden() && progress >= PROGRESS_HALF { s.show_first()? }
-    if s.lent == Lent.Compaction { return }
+    if progress >= PROGRESS_HALF { s.show_first()? }
+    if s.is_lent() { return }
     let ahead = if s.is_lending { 1 } else { LEAD }
     let lead = std.num.min(s.lead_from + (progress - s.lead_from) * ahead, PROGRESS_FULL)
     s.compact(progress, lead, total_max)?
 }
 
-/// Whether the first half's output has yet to become visible in this cycle.
-priv fn Store.is_first_hidden(s: Store) -> bool {
-    s.job.half is .First || s.halfway is .Some(_)
+/// Whether a `Loan` has the work.
+pub fn Store.is_lent(s: Store) -> bool {
+    s.phase is .FlushLent { .. } | .FirstLent { .. } | .SecondLent { .. }
 }
 
 /// Does up to about `bytes` of the cycle's work early. It never changes a root, which is what the
@@ -336,30 +331,27 @@ priv fn Store.is_first_hidden(s: Store) -> bool {
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    assert !s.is_compacting
+    assert !(s.phase is .Taken)
     assert Operators.id() == s.defined.manifest.operators_id
-    if s.lent != Lent.Nothing { return }
-    s.is_compacting = true
-    if s.flush is .Some(flush) {
+    if s.is_lent() { return }
+    if s.phase is .Flush(flush) {
         // Its root is defined at a fixed record, and compaction can start only then.
         s.advance_flush(flush.work_done.saturating_add(bytes))?
     } else {
         s.compact(0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
     }
-    s.is_compacting = false
 }
 
-/// How much of the current job must be done when the cycle is at `progress`.
-priv fn Store.work_due(s: Store, progress: u64) -> u64 {
-    let (start, end): (u64, u64) = if s.job.half is .First {
-        (PROGRESS_FLUSH, PROGRESS_HALF)
-    } else {
-        (PROGRESS_HALF, PROGRESS_FULL)
+/// How much of `job` must be done when the cycle is at `progress`.
+priv fn work_due(job: Job, half: Half, progress: u64) -> u64 {
+    let (start, end): (u64, u64) = match half {
+        .First => (PROGRESS_FLUSH, PROGRESS_HALF)
+        .Second => (PROGRESS_HALF, PROGRESS_FULL)
     }
     let steps = end - start
     let done = std.num.min(progress.saturating_sub(start), steps)
     // Rounds up, so that work never falls behind the records.
-    (s.job.work * done + steps - 1) / steps
+    (job.work * done + steps - 1) / steps
 }
 
 /// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as
@@ -367,66 +359,96 @@ priv fn Store.work_due(s: Store, progress: u64) -> u64 {
 priv fn Store.compact(mut s: Store, progress: u64, lead: u64, total_max: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    loop {
-        let left = total_max.saturating_sub(s.work.total)
-        let ahead = std.num.min(s.work_due(lead), s.job.work_done + left)
-        s.advance(std.num.max(s.work_due(progress), ahead))?
-        if s.job.half is .Second || !s.job.is_done() { break }
-        s.start_second()
+    if s.phase is .First(_) {
+        let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
+        s.advance_due(mut job, .First, progress, lead, total_max)?
+        if !job.is_done() {
+            s.phase = .First(job)
+            return
+        }
+        s.start_second(move job)
     }
+    let .Second { job, halfway } = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
+    s.advance_due(mut job, .Second, progress, lead, total_max)?
+    s.phase = .Second { job, halfway }
 }
 
-priv fn Store.advance(mut s: Store, work_wanted: u64)
+/// The part of `compact` that is one job's.
+priv fn Store.advance_due(
+    mut s: Store,
+    mut job: Job,
+    half: Half,
+    progress: u64,
+    lead: u64,
+    total_max: u64,
+)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let before = s.job.work_done
-    s.job.advance(s.config, s.state, work_wanted)?
-    let done = s.job.work_done - before
+    let left = total_max.saturating_sub(s.work.total)
+    let ahead = std.num.min(work_due(job, half, lead), job.work_done + left)
+    s.advance(mut job, std.num.max(work_due(job, half, progress), ahead))?
+}
+
+priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let before = job.work_done
+    job.advance(s.config, s.state, work_wanted)?
+    let done = job.work_done - before
     s.work.record += done
     s.work.cycle += done
     s.work.total += done
 }
 
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
-pub fn Store.start_second(mut s: Store)
-{
-    assert s.job.half is .First
-    assert s.halfway is .None
-    let job = std.mem.replace(mut s.job, Job.new(s.config, .Second, []))
-    s.traffic.written += tables_bytes(job.outputs())
+pub fn Store.start_second(mut s: Store, move first: Job) {
+    s.traffic.written += tables_bytes(first.outputs())
     let set = s.visible.clone()
-    let added = job.install(mut set)
+    let added = first.install(mut set)
+    set.flush = [] // The first half has merged it into level 1.
     assert set.is_valid(s.config)
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
-    s.job = Job.new(s.config, .Second, plan(s.config, .Second, set, []))
-    s.halfway = .Some(set)
+    let job = Job.new(s.config, plan(s.config, .Second, set, []))
+    s.phase = .Second { job, halfway: .Some(set) }
 }
 
-/// Makes the first half's output visible, after finishing it if need be.
+/// Makes the first half's output visible, after finishing it if need be. Does nothing if it is.
 priv fn Store.show_first(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    if s.job.half is .First {
-        s.advance(s.job.work)?
-        s.start_second()
+    if s.phase is .First(_) {
+        let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
+        s.advance(mut job, job.work)?
+        s.start_second(move job)
     }
-    let .Some(set) = std.mem.take(mut s.halfway) else {
-        assert false
-        return
+    match std.mem.replace(mut s.phase, Phase.Taken) {
+        .Second { job, halfway } => {
+            s.phase = .Second { job, halfway: .None }
+            s.show_halfway(move halfway)
+        }
+        .SecondLent { work, halfway } => {
+            s.phase = .SecondLent { work, halfway: .None }
+            s.show_halfway(move halfway)
+        }
+        _ => assert false
     }
+}
+
+priv fn Store.show_halfway(mut s: Store, move halfway: Option<TableSet>) {
+    let .Some(set) = move halfway else { return }
     s.visible = set
     s.state.with { mut state => state.show(s.visible, []) }
 }
 
-/// Makes the second half's output visible, after finishing it if need be.
+/// Finishes the second half and makes its output visible. That of the first must be.
 priv fn Store.show_second(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    assert s.job.half is .Second
-    assert s.halfway is .None
-    s.advance(s.job.work)?
-    let job = std.mem.replace(mut s.job, Job.new(s.config, .First, []))
+    let .Second { job, halfway: .None } = std.mem.replace(mut s.phase, Phase.Taken) else {
+        assert false
+    }
+    s.advance(mut job, job.work)?
     s.traffic.written += tables_bytes(job.outputs())
     let added = job.install(mut s.visible)
     assert s.visible.is_valid(s.config)
@@ -438,12 +460,11 @@ priv fn Store.end_cycle(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert s.published.root == s.defined.root
-    assert s.flush is .None
-    if s.is_first_hidden() { s.show_first()? }
+    s.show_first()?
     s.show_second()?
     assert s.visible.flush.len() == 0
     let level_1 = s.visible.level(1)
-    s.flush = .Some(Flush.new(s.config, level_1, s.applied, s.cycle, s.cycle_bytes))
+    s.phase = .Flush(Flush.new(s.config, level_1, s.applied, s.cycle, s.cycle_bytes))
     s.state.with { mut state => state.next_cycle() }
     s.cycle += 1
     s.cycle_bytes = 0
@@ -454,15 +475,16 @@ priv fn Store.end_cycle(mut s: Store)
     s.drop_unused()
 }
 
+/// Does nothing unless there is a flush here.
 priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
-    let .Some(flush) = std.mem.take(mut s.flush) else { return }
+    if !(s.phase is .Flush(_)) { return }
+    let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let before = flush.work_done
-    let result = try flush.advance(s.config, s.state, work_wanted)
+    flush.advance(s.config, s.state, work_wanted)?
     s.work.record_flush += flush.work_done - before
-    s.flush = .Some(flush)
-    result?
+    s.phase = .Flush(flush)
 }
 
 /// Finishes writing the last cycle's memtable, if that is not done, and defines its root. The first
@@ -470,9 +492,9 @@ priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
 priv fn Store.finish_flush(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
-    if s.flush is .None { return }
+    if !(s.phase is .Flush(_)) { return }
     s.advance_flush(std.u64.MAX)?
-    let .Some(flush) = std.mem.take(mut s.flush) else { return }
+    let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
     let (added, shares) = Flush.finish(move flush)
     for table in added {
@@ -490,16 +512,26 @@ priv fn Store.finish_flush(mut s: Store)
     })
     s.state.with { mut state => state.show_flush(s.visible, std.mem.take(mut added)) }
     s.drop_unused()
-    s.job = Job.new(s.config, .First, plan(s.config, .First, s.visible, shares))
-    assert s.job.work <= s.visible.grown(s.config).cycle_work_max()
+    let job = Job.new(s.config, plan(s.config, .First, s.visible, shares))
+    assert job.work <= s.visible.grown(s.config).cycle_work_max()
+    s.phase = .First(job)
 }
 
 /// Expires snapshots that keep too much, then drops every table and memtable that nothing needs.
 priv fn Store.drop_unused(mut s: Store) {
     let roots = s.published.manifest.tables.ids()
     for id in s.defined.manifest.tables.ids() { roots.push(id) }
-    if s.halfway is .Some(set) { for id in set.ids() { roots.push(id) } }
+    for id in s.ids_halfway() { roots.push(id) }
     s.state.with { mut state => state.drop_unused(s.options, roots) }
+}
+
+/// The tables that will be visible once the first half's output is, if that is still to come.
+pub fn Store.ids_halfway(s: Store) -> Vec<ContentId> {
+    match s.phase {
+        .Second { halfway: .Some(set), .. } => set.ids()
+        .SecondLent { halfway: .Some(set), .. } => set.ids()
+        _ => []
+    }
 }
 
 /// The defined root's manifest, if it still waits to be published. The files of all its tables are

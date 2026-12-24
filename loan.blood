@@ -22,10 +22,6 @@ priv enum Task {
     Lost,
 }
 
-/// What a store has lent, and so cannot do itself.
-@derive(Copy, Eq)
-priv enum Lent { Nothing, Flush, Compaction }
-
 /// Whether there is nothing left to do. Only then can the store take the loan back.
 pub fn Loan.is_done(l: Loan) -> bool {
     match l.task {
@@ -70,25 +66,41 @@ priv fn Loan.report(l: Loan) {
 ///
 /// Until it is back, `is_waiting` says which records cannot be applied. All else goes on.
 pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
-    assert !s.is_compacting
-    if s.lent != Lent.Nothing { return .None }
-    if s.flush is .Some(flush) {
-        // The root is defined at a fixed record, and compaction can start only then.
-        if flush.is_done() { return .None }
-        s.lent = .Flush
-        s.lent_work = flush.work
-        let work_before = flush.work_done
-        let .Some(own) = std.mem.take(mut s.flush) else { return .None }
-        return .Some(s.loan(.Flush(own), work_before))
+    if s.phase is .First(first) && first.is_done() {
+        let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
+        s.start_second(move job)
     }
-    if s.job.half is .First && s.job.is_done() { s.start_second() }
-    if s.job.is_done() && !is_wanted { return .None }
-    s.lent = .Compaction
-    s.lent_work = s.job.work
-    let half = s.job.half
-    let job = std.mem.replace(mut s.job, Job.new(s.config, half, []))
-    let work_before = job.work_done
-    .Some(s.loan(.Compaction(job), work_before))
+    match std.mem.replace(mut s.phase, Phase.Taken) {
+        .Flush(flush) => {
+            // The root is defined at a fixed record, and compaction can start only then.
+            if flush.is_done() {
+                s.phase = .Flush(flush)
+                return .None
+            }
+            s.phase = .FlushLent { work: flush.work }
+            let work_before = flush.work_done
+            .Some(s.loan(.Flush(flush), work_before))
+        }
+        .First(job) => {
+            s.phase = .FirstLent { work: job.work }
+            let work_before = job.work_done
+            .Some(s.loan(.Compaction(job), work_before))
+        }
+        .Second { job, halfway } => {
+            if job.is_done() && !is_wanted {
+                s.phase = .Second { job, halfway }
+                return .None
+            }
+            s.phase = .SecondLent { work: job.work, halfway }
+            let work_before = job.work_done
+            .Some(s.loan(.Compaction(job), work_before))
+        }
+        .Taken => assert false
+        lent => {
+            s.phase = lent
+            .None
+        }
+    }
 }
 
 priv fn Store.loan(mut s: Store, move task: Task, work_before: u64) -> Loan {
@@ -106,20 +118,21 @@ pub fn Store.take_back(mut s: Store, move l: Loan) {
     assert is_done
     match move task {
         .Flush(flush) => {
-            assert s.lent == Lent.Flush
-            s.flush = .Some(flush)
+            assert s.phase is .FlushLent { .. }
+            s.phase = .Flush(flush)
         }
         .Compaction(job) => {
-            assert s.lent == Lent.Compaction
-            assert s.job.half == job.half
             let done = job.work_done - work_before
             s.work.cycle += done
             s.work.total += done
-            s.job = job
+            match std.mem.replace(mut s.phase, Phase.Taken) {
+                .FirstLent { .. } => { s.phase = .First(job) }
+                .SecondLent { halfway, .. } => { s.phase = .Second { job, halfway } }
+                _ => assert false
+            }
         }
         .Lost => assert false
     }
-    s.lent = .Nothing
 }
 
 /// Drops work that met a failure, or that is not worth finishing. After this, the store can only be
@@ -127,8 +140,7 @@ pub fn Store.take_back(mut s: Store, move l: Loan) {
 pub fn Store.give_up(mut s: Store, move l: Loan) {
     let Loan { state, .. } = move l
     ReadHandle.release(move state)
-    s.lent = .Nothing
-    s.is_compacting = true
+    s.phase = .Taken
 }
 
 /// Whether `batch` should wait, either until the loan is back or until more of it is done.
@@ -147,7 +159,7 @@ pub fn Store.is_record_waiting(s: Store, record: Record) -> bool {
 priv fn Store.is_waiting_for(s: Store, bytes: u64, is_checkpoint: bool) -> bool {
     let progress = s.progress_after(bytes)
     if s.needs_loan(progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
-    if s.lent == Lent.Nothing { return false }
+    if !s.is_lent() { return false }
     let due = s.lent_due(progress)
     let done = std.u64.MAX
     s.state.with { mut state => { done = state.lent_done } }
@@ -157,26 +169,24 @@ priv fn Store.is_waiting_for(s: Store, bytes: u64, is_checkpoint: bool) -> bool 
 /// How much of what is lent should be done when the cycle is at `progress`. It starts late, so that
 /// a short delay holds up nobody, and catches up until the loan has to be back.
 priv fn Store.lent_due(s: Store, progress: u64) -> u64 {
-    let (start, end): (u64, u64) = match s.lent {
-        .Nothing => return 0
-        .Flush => (0, PROGRESS_FLUSH)
-        .Compaction => if s.job.half is .First {
-            (PROGRESS_FLUSH, PROGRESS_HALF)
-        } else {
-            (PROGRESS_HALF, PROGRESS_FULL)
-        }
+    let (work, start, end): (u64, u64, u64) = match s.phase {
+        .FlushLent { work } => (work, 0, PROGRESS_FLUSH)
+        .FirstLent { work } => (work, PROGRESS_FLUSH, PROGRESS_HALF)
+        .SecondLent { work, .. } => (work, PROGRESS_HALF, PROGRESS_FULL)
+        _ => return 0
     }
     let late = (end - start) / 8
     let steps = end - start - late
     let done = std.num.min(progress.saturating_sub(start + late), steps)
-    s.lent_work * done / steps // Rounds down.
+    work * done / steps // Rounds down.
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
 pub fn Store.needs_loan(s: Store, progress: u64, is_ending: bool) -> bool {
-    match s.lent {
-        .Nothing => false
-        .Flush => is_ending || progress >= PROGRESS_FLUSH
-        .Compaction => is_ending || progress >= PROGRESS_HALF && s.job.half is .First
+    match s.phase {
+        .FlushLent { .. } => is_ending || progress >= PROGRESS_FLUSH
+        .FirstLent { .. } => is_ending || progress >= PROGRESS_HALF
+        .SecondLent { .. } => is_ending
+        _ => false
     }
 }

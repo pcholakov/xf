@@ -163,6 +163,11 @@ priv fn executable_lines(s: Source, item: Item) -> u64 {
     count
 }
 
+/// Whether the line says that the case it ends with cannot happen.
+priv fn is_exit_asserted(code: str) -> bool {
+    code.ends_with("else { assert false }") || code.ends_with("=> assert false")
+}
+
 /// How many functions a package has that are not trivial, and how many assertions are in them.
 pub struct Density { pub package: str, pub functions: u64, pub assertions: u64 }
 
@@ -172,7 +177,8 @@ pub fn Density.add(mut d: Density, s: Source) {
         if item.kind != .Function || executable_lines(s, item) <= TRIVIAL_LINES_MAX { continue }
         d.functions += 1
         for at in item.start..item.end + 1 {
-            if is_assertion(s.lines[at].code) { d.assertions += 1 }
+            let code = s.lines[at].code
+            if is_assertion(code) || is_exit_asserted(code) { d.assertions += 1 }
         }
     }
 }
