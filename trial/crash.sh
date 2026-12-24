@@ -36,13 +36,15 @@ blocks_per_page=1
 log_all_operations=false
 logfile="$work/lazyfs.log"
 TOML
-(cd /lazyfs/lazyfs && ./scripts/mount-lazyfs.sh -c $work/lazyfs.toml -m $work/mnt -r $work/root)
+# With several threads of its own, LazyFS can deadlock when a store and its helper use it at once.
+(cd /lazyfs/lazyfs &&
+    ./scripts/mount-lazyfs.sh --single-thread -c $work/lazyfs.toml -m $work/mnt -r $work/root)
 for _ in $(seq 50); do mountpoint -q $work/mnt && break; sleep 0.1; done
 mountpoint -q $work/mnt || fail "LazyFS is not mounted"
 # Held open all the time, because LazyFS opens it once.
 exec 9<> $work/faults.done
 
-/program/trial crash $work/sound $work/trace.sound "$records" || fail "the undisturbed store"
+/program/trial crash $work/sound $work/trace.sound "$records" 0 || fail "the undisturbed store"
 
 roots() { grep '^root ' "$1" | sort -u; }
 
@@ -59,12 +61,19 @@ check_import() {
     imported=$((imported + 1))
 }
 
-store=(crash $work/mnt/store $work/trace "$records")
-import=(crash-import $work/mnt/import $work/trace.import "$records" $work/mnt/store-exports
-    $work/trace)
+# Sets the program of a life: of the store or of an import, and with a helper thread or without.
+choose() {
+    case $1 in
+        store) program=(crash $work/mnt/store $work/trace "$records" "$2") ;;
+        import) program=(crash-import $work/mnt/import $work/trace.import "$records" "$2"
+            $work/mnt/store-exports $work/trace) ;;
+    esac
+}
 killed=0 dropped=0
 for life in $(seq "$lives"); do
-    if [ $((life % 3)) = 0 ]; then program=("${import[@]}"); else program=("${store[@]}"); fi
+    # Lives with a helper follow lives without one, and the other way round.
+    if [ $((life % 3)) = 0 ]; then from=import; else from=store; fi
+    choose $from $((RANDOM % 2))
     /program/trial "${program[@]}" &
     child=$!
     sleep "$((RANDOM % 2)).$(printf %03d $((RANDOM % 1000)))"
@@ -82,8 +91,10 @@ for life in $(seq "$lives"); do
         dropped=$((dropped + 1))
     fi
 done
-/program/trial "${store[@]}" || fail "the last life"
-/program/trial "${import[@]}" || fail "the last life after an import"
+choose store 1
+/program/trial "${program[@]}" || fail "the last life"
+choose import 1
+/program/trial "${program[@]}" || fail "the last life after an import"
 check_import
 reported=$(/program/trial import-each $work/mnt/store-exports $work/trace $work/mnt/each) ||
     fail "an export that was reported"

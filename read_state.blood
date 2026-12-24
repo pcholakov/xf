@@ -38,6 +38,9 @@ pub struct ReadState {
     priv pin_next: u64,
     /// The tables of the root that a `RootHold` keeps, if there is one.
     priv root_held: Option<Vec<ContentId>>,
+    /// The tables that work in progress has written, or found to be held. Their files must stay.
+    /// Each moves on to `tables` when the work is done.
+    priv claimed: Set<ContentId>,
 }
 
 /// A counted reference to a `ReadState`. Each one must be released.
@@ -63,6 +66,7 @@ pub fn ReadHandle.new(
         pins: Map.new(),
         pin_next: 0,
         root_held: .None,
+        claimed: Set.new(),
     }
     state.memtables.insert(cycle, Memtable.new())
     state.sets.insert(0, manifest.tables.clone())
@@ -166,6 +170,7 @@ pub fn ReadHandle.clear(h: ReadHandle) {
         s.tables = Map.new()
         s.pins = Map.new()
         s.release_root()
+        s.claimed = Set.new()
     }
     std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
@@ -194,7 +199,20 @@ priv fn ReadState.shrink_retired(mut s: ReadState, count: u64) {
 
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
 pub fn ReadState.hold(mut s: ReadState, move added: Vec<Table>) {
-    for table in move added { s.tables.insert(table.info.id, table) }
+    for table in move added {
+        let _ = s.claimed.remove(table.info.id)
+        s.tables.insert(table.info.id, table)
+    }
+}
+
+/// Makes sure that the file of table `id` stays, from now until the work that needs it is done.
+/// Returns whether there is such a file already. If not, the caller writes it, and nobody may
+/// delete files between this and the moment when it has its name.
+pub fn ReadState.claim(mut s: ReadState, id: ContentId) -> bool {
+    let is_written = s.is_kept(id)
+    // Also if it is held, since that can end before the work does.
+    s.claimed.insert(id)
+    is_written
 }
 
 /// Makes `set` the visible one. `added` has the tables in it that were not held before.
@@ -469,8 +487,18 @@ pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
 /// Whether `ReadHandle.clear` has let go of everything.
 pub fn ReadState.is_cleared(s: ReadState) -> bool { !s.sets.contains(s.now.set) }
 
-/// Whether the table is held, so that its file must stay.
-pub fn ReadState.holds(s: ReadState, id: ContentId) -> bool { s.tables.contains(id) }
+/// Whether the file of table `id` must stay.
+pub fn ReadState.is_kept(s: ReadState, id: ContentId) -> bool {
+    s.tables.contains(id) || s.claimed.contains(id)
+}
+
+/// The names of all tables whose files must stay.
+pub fn ReadState.kept_ids(s: ReadState) -> Set<ContentId> {
+    let out: Set<ContentId> = Set.new()
+    s.claimed.for_each { id => { let _ = out.insert(id) } }
+    for id in s.tables.keys_view().to_vec() { out.insert(id) }
+    out
+}
 
 /// The names of all tables held.
 pub fn ReadState.table_ids(s: ReadState) -> Vec<ContentId> { s.tables.keys_view().to_vec() }

@@ -1,0 +1,56 @@
+/// Lends a store's work to a thread, like the Rust crate's `start_helper`.
+namespace xf.trial
+
+/// Small, so that a kill lands between slices too.
+priv const SLICE_BYTES: u64 = 16_384
+
+/// What the thread does with each loan, until `lent` is closed.
+pub fn serve(lent: std.sync.Channel<xf.disk.Loan>, back: std.sync.Channel<xf.disk.Loan>)
+    needs { std.sys.Fs, xf.Operators }
+{
+    loop {
+        let loan = lent.recv() catch { std.sync.ChannelClosed {} => return }
+        while !loan.advance(SLICE_BYTES) {}
+        back.give(move loan)
+    }
+}
+
+/// Moves work there and back before `batch`, and waits for it if `batch` cannot be applied without.
+pub fn turn(
+    mut s: xf.disk.Store,
+    lent: std.sync.Channel<xf.disk.Loan>,
+    back: std.sync.Channel<xf.disk.Loan>,
+    batch: xf.Batch,
+) fails { xf.disk.Stopped } {
+    lend_next(mut s, lent)
+    match back.try_recv() {
+        .Ok(loan) => {
+            s.take_back(move loan)?
+            lend_next(mut s, lent)
+        }
+        .Err(_) => {}
+    }
+    while s.is_waiting(batch) {
+        // Nobody closes it while records are applied.
+        let loan = back.recv() catch { std.sync.ChannelClosed {} => return }
+        s.take_back(move loan)?
+        lend_next(mut s, lent)
+    }
+}
+
+priv fn lend_next(mut s: xf.disk.Store, lent: std.sync.Channel<xf.disk.Loan>) {
+    let next = s.lend()
+    if move next is .Some(loan) { lent.give(move loan) }
+}
+
+/// Neither channel is ever full or closed when a loan comes, since there is one loan at most.
+priv fn std.sync.Channel.give(to: std.sync.Channel<xf.disk.Loan>, move loan: xf.disk.Loan) {
+    let own = loan
+    loop {
+        match to.send(move own) {
+            .Ok(_) => return
+            .Err(std.sync.SendError.Full { item }) => { own = item }
+            .Err(std.sync.SendError.Closed { item }) => { own = item }
+        }
+    }
+}

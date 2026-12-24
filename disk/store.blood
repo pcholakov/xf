@@ -34,7 +34,8 @@ pub enum StopCause {
     Damaged { how: xf.Corrupt },
 }
 
-priv fn StopCause.of(error: std.sys.IoError) -> StopCause {
+/// Tells a full disk from other failures.
+pub fn StopCause.of(error: std.sys.IoError) -> StopCause {
     if error.kind is .Other { code } && code == std.os.ENOSPC { return .DiskFull }
     .Failed { error: error.clone() }
 }
@@ -71,6 +72,8 @@ pub enum StoreRefused {
 pub linear struct Store {
     priv engine: xf.Store,
     priv directory: Directory,
+    /// Taken for each change to a file, since a loan makes them too.
+    priv turn: DiskTurn,
     /// Set once a record or a root has met a failure.
     priv stopped: Option<StopCause>,
     /// Files that nothing needed when the last root was published. Deleting one takes a moment, so
@@ -111,7 +114,7 @@ pub fn Store.create(
     directory.write_manifest(engine.manifest_defined())?
     // An import may have left the directory.
     directory.unmark()?
-    Store { engine, directory, stopped: .None, leftovers: [] }
+    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -162,7 +165,7 @@ pub fn Store.open(
     directory.delete_unfinished()?
     for id in directory.leftovers(engine.held())? { directory.delete_table(id)? }
     directory.reserve_again(manifest)?
-    Store { engine, directory, stopped: .None, leftovers: [] }
+    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
@@ -174,10 +177,11 @@ pub fn Store.lock_raw(s: Store) -> i32 { s.directory.lock_raw() }
 pub fn Store.stop_cause(s: Store) -> Option<StopCause> { s.stopped.clone() }
 
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time. Snapshots
-/// that are still held expire.
+/// that are still held expire. A `Loan` must be back first.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { engine, directory, .. } = move s
+    let Store { engine, directory, turn, .. } = move s
     xf.Store.close(move engine)
+    DiskTurn.release(move turn)
     Directory.close(move directory)
 }
 
@@ -185,6 +189,8 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 /// publishes that root first.
 ///
 /// Compaction reads and writes tables here, so a failing disk can stop the store.
+///
+/// If work is lent out, ask `is_waiting` first.
 pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
     needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
@@ -202,7 +208,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, batch: xf.Batch) -> bool
     needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
-        provide { DirectoryTables(s.directory.path) } { s.engine.apply(lsn, batch)? }
+        provide { SharedTables(s.directory.path, s.turn.failure) } { s.engine.apply(lsn, batch)? }
         true
     } catch {
         xf.ApplyError.RootWaiting => false
@@ -217,7 +223,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, batch: xf.Batch) -> bool
 
 /// Takes no more records or roots. What reached the disk is unknown, and trying again could hide
 /// that (rule 2).
-priv fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
+pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
     s.stopped = .Some(cause.clone())
     Stopped { cause }
 }
@@ -230,8 +236,10 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
     let .Some(manifest) = s.engine.unpublished() else { return }
     try {
         // The files have their contents already. Their names come before the manifest (rule 1).
-        s.directory.sync_tables()?
-        s.directory.write_manifest(manifest)?
+        take_turn(s.turn.failure) { => try {
+            s.directory.sync_tables()?
+            s.directory.write_manifest(manifest)?
+        } }?
     } catch {
         error => fail s.stop(StopCause.of(error))
     }
@@ -245,15 +253,16 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
 /// only space, so it does not stop the store, and is tried again later.
 priv fn Store.delete_leftover(mut s: Store) -> bool needs { std.sys.Fs } {
     let id = s.leftovers.pop() catch { std.NotFound => return false }
-    // The engine may have written the same table again.
-    if s.engine.is_held(id) { return true }
-    s.directory.delete_table(id) catch {
-        std.sys.IoError { .. } => {
-            s.leftovers.push(id)
-            return false
+    let is_gone = true
+    take_turn(s.turn.failure) { => {
+        // The same table may have been written again. Nobody can begin to do so before this ends.
+        if !s.engine.is_held(id) {
+            s.directory.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
         }
-    }
-    true
+        .Ok(())
+    } } catch { std.sys.IoError { .. } => { is_gone = false } }
+    if !is_gone { s.leftovers.push(id) }
+    is_gone
 }
 
 /// Every record up to this one survives a crash. The caller may trim them from its log.

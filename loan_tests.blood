@@ -1,0 +1,87 @@
+namespace xf
+
+/// Stands in for the thread that work is lent to, and for whoever moves it there and back.
+pub linear struct Helper {
+    /// One at most.
+    priv loan: Vec<Loan>,
+    pub loans: u64,
+}
+
+pub fn Helper.new() -> Helper { Helper { loan: Vec.new_linear<Loan>(), loans: 0 } }
+
+/// Does some of what is lent out, and gives it back once it is done.
+pub fn Helper.advance(mut h: Helper, mut s: Store, bytes: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let loan = h.loan.pop_linear() catch { std.NotFound => return }
+    loan.advance(bytes) catch {
+        e => {
+            s.give_up(move loan)
+            fail e
+        }
+    }
+    if loan.is_done() { s.take_back(move loan) } else { h.loan.push_linear(move loan) }
+}
+
+/// Asks for work, unless there is some.
+priv fn Helper.borrow(mut h: Helper, mut s: Store) {
+    if h.loan.len_linear() > 0 { return }
+    let lent = s.lend()
+    if move lent is .Some(loan) {
+        h.loan.push_linear(move loan)
+        h.loans += 1
+    }
+}
+
+/// Does some of the work before `batch`, and all of it if `batch` has to wait for that.
+pub fn Helper.work(mut h: Helper, mut s: Store, batch: Batch, bytes: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    h.borrow(mut s)
+    h.advance(mut s, bytes)?
+    h.borrow(mut s)
+    // A cycle that ends early can need all three: the memtable, then both halves.
+    while s.is_waiting(batch) {
+        h.advance(mut s, std.u64.MAX)?
+        h.borrow(mut s)
+    }
+}
+
+pub fn Helper.close(move h: Helper, mut s: Store) {
+    let Helper { loan, .. } = move h
+    Vec.drain_with(move loan) { move own => s.give_up(move own) }
+}
+
+test "lending the work out never changes a root or what is read" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        for keys in KEYS_ALL {
+            let log = log_of(seed, keys, 1500)
+            let s = Store.create(tiny(), local())?
+            defer Store.close(move s)
+            let lending = Store.create(tiny(), local())?
+            defer Store.close(move lending)
+            let h = Helper.new()
+            defer Helper.close(move h, mut lending)
+            let r = Random { state: seed }
+            let by_records: u64 = 0
+            for (lsn, batch) in log {
+                // Between nothing and more than there is.
+                h.work(mut lending, batch, r.below(6000) * r.below(2))?
+                if r.below(8) == 0 { publish(mut lending) }
+                apply(mut s, lsn, batch)?
+                apply(mut lending, lsn, batch)?
+                assert lending.root_defined() == s.root_defined()
+                assert lending.tables_visible().ids() == s.tables_visible().ids()
+                by_records += lending.work().record
+                let key = key_of(r.below(60))
+                assert lending.get(key)? == s.get(key)?
+                for id in lending.tables_visible().ids() { assert lending.is_held(id) }
+            }
+            h.advance(mut lending, std.u64.MAX)?
+            assert h.loans > 60
+            // The store has left most of the work to the helper.
+            assert lending.work().total >= s.work().total
+            assert by_records * 4 < lending.work().total
+        }
+    }
+}

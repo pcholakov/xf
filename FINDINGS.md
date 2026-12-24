@@ -147,6 +147,9 @@ no longer fills up with deletions. Runs of 6,000,000 records with 2 a transactio
   2,591 before.
 - **It costs 8 to 11% of the speed of a young store,** and 2% more bytes written. The 99% of `apply`
   rose from 0.25 to 0.30 ms on NVMe, and from 1.02 to 1.15 ms on EBS.
+- **Spreading out the work of a cycle made it faster too.** `8e5b59c` did 12,840 records a second on
+  NVMe and 3,800 on EBS over the same 6,000,000, one run each, with 32 records a transaction. The
+  slowest transaction took 19 ms on NVMe, and 55 on EBS.
 - **All runs ended with the same contents.** NVMe has the mean of two runs each way, and EBS one.
   The two disks were measured at the same time, and RocksDB did not run again.
 
@@ -243,10 +246,11 @@ In the order that these measurements suggest. The gains are *estimates*.
    which `d4ce4f4` fixed after these runs.
 3. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
    than these.
-4. **Compact and build tables on other threads.** What a job writes depends only on its inputs, so
-   replicas stay equal whichever thread runs it. At best this takes 8 of the 12 seconds of commits
-   on NVMe off the partition's thread. First add timers that show what those seconds are, and see
-   what is left of the gain when other partitions use the CPUs.
+4. **Compact and build tables on another thread.** A caller now can:
+   [DESIGN.md](DESIGN.md#lending-the-work-out) says how. In memory, on the development machine,
+   300,000 records went from 45,000 to 60,000 a second in the engine, and the mean commit from 0.45
+   to 0.27 ms, with the same contents and the same CPU time. It still has to be measured on real
+   disks, and with other partitions that use the CPUs.
 5. **Have several syncs under way at once.** On EBS this would hide most of what a sync costs. It
    changes how a failed write is noticed: see question 7 in [DESIGN.md](DESIGN.md#open-questions).
 

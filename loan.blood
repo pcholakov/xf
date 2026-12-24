@@ -1,0 +1,130 @@
+/// Lets another thread do the store's work while the store goes on applying records.
+///
+/// A half of compaction, or a memtable on its way into tables, depends only on what it began with.
+/// Its results become visible at a fixed record, wherever and whenever they were made. So the store
+/// can lend the work out, and must have it back by that record.
+namespace xf
+
+/// Work that a store has lent out. It can move to another thread, but the store must get it back
+/// before it is closed: with `Store.take_back` once it is done, or with `Store.give_up`.
+pub linear struct Loan {
+    priv config: Config,
+    priv state: ReadHandle,
+    priv task: Task,
+    /// The task's `work_done` when it was lent.
+    priv work_before: u64,
+}
+
+priv enum Task {
+    Flush(Flush),
+    Compaction(Job),
+    /// It met a failure.
+    Lost,
+}
+
+/// What a store has lent, and so cannot do itself.
+@derive(Copy, Eq)
+priv enum Lent { Nothing, Flush, Compaction }
+
+/// Whether there is nothing left to do. Only then can the store take the loan back.
+pub fn Loan.is_done(l: Loan) -> bool {
+    match l.task {
+        .Flush(flush) => flush.is_done()
+        .Compaction(job) => job.is_done()
+        .Lost => false
+    }
+}
+
+/// Does about `bytes` of the work, or all of it for `u64.MAX`. After a failure the loan is of no
+/// more use, and nor is the store. The operators must be the ones that the store was opened with.
+pub fn Loan.advance(mut l: Loan, bytes: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    match std.mem.replace(mut l.task, Task.Lost) {
+        .Flush(flush) => {
+            flush.advance(l.config, l.state, flush.work_done.saturating_add(bytes))?
+            l.task = .Flush(flush)
+        }
+        .Compaction(job) => {
+            job.advance(l.config, l.state, job.work_done.saturating_add(bytes))?
+            l.task = .Compaction(job)
+        }
+        .Lost => assert false
+    }
+}
+
+/// Lends out the work that comes next. `None` if there is none now, or if some is lent already.
+///
+/// Until it is back, `is_waiting` says which records cannot be applied. All else goes on.
+pub fn Store.lend(mut s: Store) -> Option<Loan> {
+    assert !s.is_compacting
+    if s.lent != Lent.Nothing { return .None }
+    if s.flush is .Some(flush) {
+        // The root is defined at a fixed record, and compaction can start only then.
+        if flush.is_done() { return .None }
+        s.lent = .Flush
+        let work_before = flush.work_done
+        let .Some(own) = std.mem.take(mut s.flush) else { return .None }
+        return .Some(s.loan(.Flush(own), work_before))
+    }
+    if s.job.half is .First && s.job.is_done() { s.start_second() }
+    if s.job.is_done() { return .None }
+    s.lent = .Compaction
+    let half = s.job.half
+    let job = std.mem.replace(mut s.job, Job.new(s.config, half, []))
+    let work_before = job.work_done
+    .Some(s.loan(.Compaction(job), work_before))
+}
+
+priv fn Store.loan(mut s: Store, move task: Task, work_before: u64) -> Loan {
+    s.is_lending = true
+    Loan { config: s.config, state: s.state.share(), task, work_before }
+}
+
+/// Takes finished work back. It must be this store's.
+pub fn Store.take_back(mut s: Store, move l: Loan) {
+    let is_done = l.is_done()
+    let Loan { state, task, work_before, .. } = move l
+    ReadHandle.release(move state)
+    assert is_done
+    match move task {
+        .Flush(flush) => {
+            assert s.lent == Lent.Flush
+            s.flush = .Some(flush)
+        }
+        .Compaction(job) => {
+            assert s.lent == Lent.Compaction
+            assert s.job.half == job.half
+            let done = job.work_done - work_before
+            s.work.cycle += done
+            s.work.total += done
+            s.job = job
+        }
+        .Lost => assert false
+    }
+    s.lent = .Nothing
+}
+
+/// Drops work that met a failure, or that is not worth finishing. After this, the store can only be
+/// read and closed.
+pub fn Store.give_up(mut s: Store, move l: Loan) {
+    let Loan { state, .. } = move l
+    ReadHandle.release(move state)
+    s.lent = .Nothing
+    s.is_compacting = true
+}
+
+/// Whether `batch` cannot be applied before the loan is back.
+pub fn Store.is_waiting(s: Store, batch: Batch) -> bool {
+    let progress = s.progress_after(batch.bytes())
+    s.needs_loan(progress, batch.is_checkpoint || progress == PROGRESS_FULL)
+}
+
+/// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
+pub fn Store.needs_loan(s: Store, progress: u64, is_ending: bool) -> bool {
+    match s.lent {
+        .Nothing => false
+        .Flush => is_ending || progress >= PROGRESS_FLUSH
+        .Compaction => is_ending || progress >= PROGRESS_HALF && s.job.half is .First
+    }
+}

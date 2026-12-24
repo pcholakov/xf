@@ -1,7 +1,8 @@
 /// Two stores, their readers and their exports on one faulty disk, in an order that a seed decides.
 ///
 /// Both stores get the same log, but have different local options, publish at different records,
-/// work ahead by different amounts and are opened again at different times. Whatever happens:
+/// work ahead by different amounts, lend work out or not, and are opened again at different times.
+/// Whatever happens:
 ///
 /// - Both define the roots that an undisturbed store defines.
 /// - A read sees exactly the records up to some LSN. That LSN was applied when the snapshot was
@@ -366,6 +367,10 @@ priv fn run_store(
             blame(board, "a record was refused")
             .Closed
         }
+        std.NotFound => {
+            blame(board, "a loan was lost")
+            .Closed
+        }
     }
     if has_stopped { expect(board, !takes_more(mut s), "a store that had stopped went on") }
     end
@@ -414,7 +419,7 @@ priv fn check_root(s: Store, t: Truth, board: std.sync.Shared<std.sync.Mutex<Boa
     expect(board, t.roots.get_cloned(root.lsn) == .Some(root), "a root differs")
 }
 
-/// Applies the rest of the log, and does all else that a store does at moments of its own.
+/// Applies the rest of the log, and lends out work as it goes or not.
 priv fn apply_log(
     mut s: Store,
     who: u64,
@@ -425,9 +430,33 @@ priv fn apply_log(
     mut r: xf.Random,
 ) -> Session
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
-    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
+{
+    let lent: Vec<Loan> = Vec.new_linear<Loan>()
+    // The store cannot be closed without it.
+    defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+    apply_lending(mut s, mut lent, who, t, board, readers, exports, mut r)?
+}
+
+/// Applies the rest of the log, and does all else that a store does at moments of its own.
+///
+/// A loan is worked on between records, by this thread: while the loan uses the disk, only the
+/// other threads have turns.
+priv fn apply_lending(
+    mut s: Store,
+    mut lent: Vec<Loan>,
+    who: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    readers: std.sync.Channel<Reader>,
+    exports: std.sync.Channel<Export>,
+    mut r: xf.Random,
+) -> Session
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
 {
     let publish_odds = 1 + r.below(20)
+    let is_lending = r.below(2) == 0
     for record in t.log {
         if record.0 <= s.applied() { continue }
         if !goes_on(board) || r.below(100) == 0 { return .Closed }
@@ -437,6 +466,10 @@ priv fn apply_log(
             b.begun[who] = record.0
             // Durable in the log before it is applied.
             b.logs[who].highest = std.num.max(b.logs[who].highest, record.0)
+        }
+        if is_lending {
+            work_lent(mut s, mut lent, r.below(3) * 500)?
+            while s.is_waiting(record.1) { work_lent(mut s, mut lent, std.u64.MAX)? }
         }
         s.apply(record.0, record.1)?
         std.sync.Shared.with_mutex(board) { mut b => b.applied[who] = record.0 }
@@ -455,6 +488,7 @@ priv fn apply_log(
         }
         if r.below(4) == 0 { serve(s, readers, exports, mut r) }
     }
+    while lent.len_linear() > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
     s.publish()?
     std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
     expect(board, s.root_defined() == t.last, "the last root differs")

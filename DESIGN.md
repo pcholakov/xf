@@ -248,6 +248,26 @@ Here a level must shed in each cycle what it received in the last one, and the b
 enough for that whatever the keys are. Tests check both halves of the claim: no cycle exceeds its
 budget, and no level ends a cycle over its limit by more than one cycle's worth of data.
 
+### Lending the work out
+
+A caller can have the tables made on another thread. `Store.lend` hands out what comes next: a
+memtable on its way into tables, or one half of a cycle's compaction. `Loan.advance` does some of it,
+on any thread, and `Store.take_back` returns it.
+
+- **It cannot change a root.** What a loan writes depends only on what it began with, and becomes
+  visible at a fixed record. If it is not back by then, `is_waiting` says that this record has to
+  wait. Records, reads and publishing go on meanwhile, and a replica without a second thread gets
+  the same bytes.
+- **There is one loan at a time,** because each piece of work starts from the results of the last.
+- **A store that has lent work no longer works ahead by itself.** It does what is due if the caller
+  stops lending. The helper is as far ahead as it can be, so a checkpoint finds less left to do.
+- **The two threads take turns at the disk,** which keeps [FAULTS.md](FAULTS.md#rules) rule 2 true
+  as it stands. So a `publish` can wait for one sync of the helper.
+- **A table that a loan makes is claimed before it has its name,** because an older table with the
+  same contents may be about to be deleted.
+
+The engine starts no thread itself. In Rust, `Store::start_helper` does.
+
 ### Reads
 
 A read looks in the active memtable, then the last cycle's writes until they are in level 1 (the
@@ -472,6 +492,11 @@ pub fn Store.open(move manifest: Manifest, options: LocalOptions) -> Store
 
 pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch) fails { ApplyError }
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
+pub fn Store.lend(mut s: Store) -> Option<Loan>
+pub fn Store.is_waiting(s: Store, batch: Batch) -> bool
+pub fn Loan.advance(mut l: Loan, bytes: u64)
+pub fn Store.take_back(mut s: Store, move l: Loan)
+pub fn Store.give_up(mut s: Store, move l: Loan)
 pub fn Store.root_defined(s: Store) -> Root
 pub fn Store.root_published(s: Store) -> Root
 pub fn Store.unpublished(s: Store) -> Option<Manifest>
@@ -876,9 +901,8 @@ If the checkpoint misses its target, try these in order. The first two leave the
 - Files that nothing needs are deleted one per record, not all by `publish`.
 
 What is left is the sync of a piece, and the compaction that is due. Moving the syncs to `publish`
-would only move the pause there. Doing them on another thread, while `apply` goes on, is an
-[open question](#open-questions): how a failed write is noticed would change, and rule 2 of
-[FAULTS.md](FAULTS.md) relies on that.
+would only move the pause there. A [loan](#lending-the-work-out) takes all of it off the thread that
+applies records.
 
 ## Assurance
 
@@ -1091,8 +1115,7 @@ What it costs, or does not do:
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
 6. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.
-7. **Compute and sync on another thread?** What a job writes depends only on its inputs, and becomes
-   visible at a fixed record, which would wait if the thread is late. So roots stay the same. But a
-   failed write or sync would be noticed later, on another thread, while records go on. Which
-   records may still be applied then, and how `publish` learns of it, needs new rules in
-   [FAULTS.md](FAULTS.md).
+7. **Several syncs under way at once?** With a [loan](#lending-the-work-out), the store and its
+   helper take turns at the disk. EBS could sync several files in the time of one. But then a sync
+   could succeed while another has just failed, and rule 2 of [FAULTS.md](FAULTS.md) would need to
+   say which data that puts in doubt.

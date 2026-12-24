@@ -42,11 +42,14 @@ pub struct Caller {
     priv lives: u64,
     /// The last record handed to the store.
     priv reached: xf.Lsn,
+    /// Whether it lends the store's work out, and does a part of it before each record.
+    priv is_lending: bool,
 }
 
 pub fn Caller.new() -> Caller {
     let zero = xf.Lsn { raw: 0 }
-    Caller { log: LogRange { trimmed: zero, highest: zero }, lives: 0, reached: zero }
+    let log = LogRange { trimmed: zero, highest: zero }
+    Caller { log, lives: 0, reached: zero, is_lending: false }
 }
 
 @derive(Copy, Eq, Show)
@@ -73,10 +76,37 @@ priv fn wake(c: Caller) -> Store
     }
 }
 
+/// Does about `bytes` of the work that is lent out, and gives it back once it is done. Then lends
+/// out what comes next.
+priv fn work_lent(mut s: Store, mut lent: Vec<Loan>, bytes: u64)
+    needs { std.sys.Fs, xf.Operators } fails { Stopped, std.NotFound }
+{
+    if lent.len_linear() > 0 {
+        let loan = lent.pop_linear()?
+        if !loan.advance(bytes) {
+            lent.push_linear(move loan)
+            return
+        }
+        s.take_back(move loan)?
+    }
+    let next = s.lend()
+    if move next is .Some(loan) { lent.push_linear(move loan) }
+}
+
 /// Replays what the store lacks. Trims everything that it calls durable.
 priv fn replay(mut s: Store, mut c: Caller, r: Reference)
     needs { std.sys.Fs, std.test.Asserts, xf.Operators }
-    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
+{
+    let lent: Vec<Loan> = Vec.new_linear<Loan>()
+    // The store cannot be closed without it.
+    defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+    replay_lending(mut s, mut lent, mut c, r)?
+}
+
+priv fn replay_lending(mut s: Store, mut lent: Vec<Loan>, mut c: Caller, r: Reference)
+    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
 {
     // The caller may only trim what is durable, so a store never comes back without it.
     assert s.lsn_durable() >= c.log.trimmed
@@ -87,6 +117,11 @@ priv fn replay(mut s: Store, mut c: Caller, r: Reference)
         // Durable in the log before it is applied.
         c.log.highest = std.num.max(c.log.highest, record.0)
         c.reached = record.0
+        if c.is_lending {
+            // Now and then the other thread gets nowhere.
+            work_lent(mut s, mut lent, record.0.raw * 7919 % 3 * 500)?
+            while s.is_waiting(record.1) { work_lent(mut s, mut lent, std.u64.MAX)? }
+        }
         s.apply(record.0, record.1)?
         if r.roots.get_cloned(s.root_defined().lsn) is .Some(root) {
             assert s.root_defined() == root
@@ -97,6 +132,7 @@ priv fn replay(mut s: Store, mut c: Caller, r: Reference)
     }
     s.publish()?
     c.log.trimmed = s.lsn_durable()
+    while lent.len_linear() > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
     assert_no_waste(s)?
     assert s.root_defined() == r.last
     assert s.lsn_durable() == r.last.lsn
@@ -139,6 +175,7 @@ priv fn live(mut c: Caller, r: Reference) -> LifeEnd
         std.sys.IoError { .. } => .Died
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => .Damaged
         RecordRefused.OutOfOrder | RecordRefused.TooLarge => { assert false; .Died }
+        std.NotFound => { assert false; .Died }
     }
 }
 
@@ -161,29 +198,39 @@ priv const HONEST: [Fault; 6] = [
     .SyncFails, .WriteFails, .WriteShort, .RemoveFails, .ReadFails, .Halts,
 ]
 
+/// How often `fault` struck a store when it was injected at one step after another.
+priv fn strikes(fault: Fault, seed: u64, r: Reference, is_lending: bool) -> u64
+    needs { std.test.Asserts }
+{
+    // Reads happen on open only, so there has to be a death first.
+    let needs_death = fault.point() == .Read
+    let struck: u64 = 0
+    for nth in 1..2000u64 {
+        let is_over = false
+        provide { Nemesis.Fresh(seed * 7919 + nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let c = Caller.new()
+            c.is_lending = is_lending
+            if needs_death { Nemesis.inject(.Halts, 60) }
+            Nemesis.inject(fault, nth)
+            assert live_on(mut c, r) == .Finished
+            is_over = !Nemesis.fired().contains(fault)
+            // What was called durable is still there after the last power loss.
+            Nemesis.power_loss()
+            assert live_on(mut c, r) == .Finished
+        }
+        if is_over { break }
+        struck += 1
+    }
+    struck
+}
+
 test "one honest fault anywhere ends in the same roots" (seed: u64) {
     let r = Reference.new(seed, 160)?
     for fault in HONEST {
-        // Reads happen on open only, so there has to be a death first.
-        let needs_death = fault.point() == .Read
-        let struck: u64 = 0
-        for nth in 1..2000u64 {
-            let is_over = false
-            provide { Nemesis.Fresh(seed * 7919 + nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-                let c = Caller.new()
-                if needs_death { Nemesis.inject(.Halts, 60) }
-                Nemesis.inject(fault, nth)
-                assert live_on(mut c, r) == .Finished
-                is_over = !Nemesis.fired().contains(fault)
-                // What was called durable is still there after the last power loss.
-                Nemesis.power_loss()
-                assert live_on(mut c, r) == .Finished
-            }
-            if is_over { break }
-            struck += 1
-        }
         // Few tables are deleted.
-        assert struck >= if needs_death { 2 } else if fault == .RemoveFails { 5 } else { 10 }
+        let least: u64 =
+            if fault.point() == .Read { 2 } else if fault == .RemoveFails { 5 } else { 10 }
+        for is_lending in [false, true] { assert strikes(fault, seed, r, is_lending) >= least }
     }
 }
 
@@ -193,6 +240,7 @@ test "many honest faults end in the same roots" (seed: u64) {
     for _ in 0..40 {
         provide { Nemesis.Fresh(random.next()), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let c = Caller.new()
+            c.is_lending = random.below(2) == 0
             for _ in 0..6 { Nemesis.inject(HONEST[random.below(6)], 1 + random.below(150)) }
             assert live_on(mut c, r) == .Finished
             Nemesis.power_loss()
@@ -222,6 +270,7 @@ test "a disk that lies or corrupts never makes the store wrong" (seed: u64) {
         for _ in 0..30 {
             provide { Nemesis.Fresh(random.next()), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                 let c = Caller.new()
+                c.is_lending = random.below(2) == 0
                 Nemesis.inject(fault, 1 + random.below(if fault.point() == .Read { 8 } else { 60 }))
                 Nemesis.inject(.Halts, 40 + random.below(200))
                 let end = live_on(mut c, r)
@@ -245,6 +294,7 @@ test "a full disk loses nothing, and never keeps the store from opening" (seed: 
         let end: LifeEnd = .Died
         provide { Nemesis.Fresh(seed * 7919 + step), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let c = Caller.new()
+            c.is_lending = step % 4 >= 2
             let created = wake(c)?
             Store.close(move created)
             Nemesis.limit(.Some(step * 37))
@@ -267,7 +317,8 @@ test "a full disk loses nothing, and never keeps the store from opening" (seed: 
                 assert end == .Full
                 // The replay fits where it did before, less a sixteenth of a cycle, of 3 records
                 // with LSNs up to 3 apart. That is how much sooner compaction starts after opening.
-                assert c.reached.raw + 9 >= reached.raw
+                // With work lent out, it depends on how far that had got.
+                assert c.is_lending || c.reached.raw + 9 >= reached.raw
                 full += 1
             }
             Nemesis.limit(.None)

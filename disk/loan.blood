@@ -1,0 +1,59 @@
+/// Lets another thread do a store's work on tables while the store goes on applying records.
+///
+/// It keeps the rules in FAULTS.md, because `DiskTurn` lets one thread at a time change files, and
+/// none after a failure. A failure of a loan stops the store when it publishes, or when the loan
+/// comes back, whichever is first. Until then the store only applies records, in memory.
+namespace xf.disk
+
+/// An `xf.Loan` with the place of its files. The store must get it back before it is closed.
+pub linear struct Loan {
+    priv inner: xf.Loan,
+    priv dir: str,
+    priv turn: DiskTurn,
+    priv failure: Option<StopCause>,
+}
+
+/// Lends out the work that comes next. `None` if there is none now, if some is lent already, or if
+/// the store has stopped. Call it before each record, so that the store has little to do itself.
+pub fn Store.lend(mut s: Store) -> Option<Loan> {
+    if s.stopped is .Some(_) { return .None }
+    let .Some(inner) = s.engine.lend() else { return .None }
+    let dir = s.directory.path.clone()
+    .Some(Loan { inner, dir, turn: s.turn.share(), failure: .None })
+}
+
+/// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether that was the last
+/// of it, or it has met a failure. Either way, give it back.
+pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { std.sys.Fs, xf.Operators } {
+    if l.failure is .Some(_) { return true }
+    try {
+        provide { SharedTables(l.dir, l.turn.failure) } { l.inner.advance(bytes)? }
+    } catch {
+        xf.Corrupt.Missing => { l.failure = .Some(.Damaged { how: .Missing }) }
+        xf.Corrupt.BadHash => { l.failure = .Some(.Damaged { how: .BadHash }) }
+        xf.Corrupt.BadFormat => { l.failure = .Some(.Damaged { how: .BadFormat }) }
+        error => { l.failure = .Some(StopCause.of(error)) }
+    }
+    l.failure is .Some(_) || l.inner.is_done()
+}
+
+/// Takes a loan back that `advance` is done with. If it met a failure, the store stops.
+pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
+    let Loan { inner, turn, failure, .. } = move l
+    DiskTurn.release(move turn)
+    if move failure is .Some(cause) {
+        s.engine.give_up(move inner)
+        fail s.stop(cause)
+    }
+    s.engine.take_back(move inner)
+}
+
+/// Takes a loan back whatever it has done, to close the store.
+pub fn Store.give_up(mut s: Store, move l: Loan) {
+    let Loan { inner, turn, .. } = move l
+    DiskTurn.release(move turn)
+    s.engine.give_up(move inner)
+}
+
+/// Whether `batch` cannot be applied before the loan is back.
+pub fn Store.is_waiting(s: Store, batch: xf.Batch) -> bool { s.engine.is_waiting(batch) }

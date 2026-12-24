@@ -77,6 +77,9 @@ pub const WOULD_BLOCK: i32 = -17
 /// The store of a reader is closed.
 @export("XF_STORE_CLOSED")
 pub const STORE_CLOSED: i32 = -18
+/// The record needs work that is lent out: see `xf_lend`. Nothing was applied.
+@export("XF_WAITING")
+pub const WAITING: i32 = -19
 
 /// A snapshot, and the last key read from it with its value, if the host had no room for that yet.
 priv linear struct HostSnapshot {
@@ -237,7 +240,8 @@ priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrup
     xf.Batch { writes, is_checkpoint }
 }
 
-/// Applies the record at `lsn`, whose writes are laid out as `batch_of` reads them.
+/// Applies the record at `lsn`, whose writes are laid out as `batch_of` reads them. Returns
+/// `WAITING` if it needs a loan back first.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
     let batch = batch_of(writes, is_checkpoint != 0) catch {
@@ -248,12 +252,79 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    if held.is_waiting(batch) {
+        std.hot.box_put<xf.disk.Store>(store, move held)
+        return WAITING
+    }
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try { held.apply(xf.Lsn { raw: lsn }, batch)?; OK } catch {
             xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
             xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
             xf.disk.Stopped { .. } => STOPPED
         }
+    }
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    status
+}
+
+/// Lends out the store's next work on tables, for another thread to do. `NONE` if there is none
+/// now, or if some is lent already. The store must get the loan back before it is closed.
+@export("xf_lend")
+pub fn c_lend(store: u64, mut loan: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let next = held.lend()
+    let status = NONE
+    if move next is .Some(own) {
+        match std.hot.try_box_new_shared<xf.disk.Loan>(move own) {
+            .Ok(raw) => {
+                loan = raw
+                status = OK
+            }
+            .Err(extra) => {
+                held.give_up(move extra)
+                status = TOO_MANY
+            }
+        }
+    }
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    status
+}
+
+/// Does about `bytes` of the work that was lent. `NONE` once `xf_take_back` can have it, which also
+/// says whether it failed.
+@export("xf_loan_advance")
+pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Loan>(loan) {
+        .Claimed(l) => move l
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let is_over = provide { std.sys.SystemFs, Host, HostOperators(context) } { held.advance(bytes) }
+    std.hot.box_put<xf.disk.Loan>(loan, move held)
+    if is_over { NONE } else { OK }
+}
+
+/// Gives a loan back to its store. If `is_over` is zero, the work is dropped, whatever is left of
+/// it, and the store can only be closed.
+@export("xf_take_back")
+pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = match std.hot.try_box_into_inner<xf.disk.Loan>(loan) {
+        .Some(own) => if is_over == 0 {
+            held.give_up(move own)
+            OK
+        } else {
+            try { held.take_back(move own)?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
+        }
+        .None => INVALID
     }
     std.hot.box_put<xf.disk.Store>(store, move held)
     status

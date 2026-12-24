@@ -17,6 +17,7 @@ const NONE: i32 = 2;
 const TOO_SMALL: i32 = 3;
 const STOPPED: i32 = -14;
 const WOULD_BLOCK: i32 = -17;
+const WAITING: i32 = -19;
 const STOP_DISK_FULL: u32 = 0;
 const STOP_FAILED: u32 = 1;
 const STOP_DAMAGED: u32 = 2;
@@ -59,6 +60,9 @@ unsafe extern "C" {
         writes_len: usize,
         is_checkpoint: u32,
     ) -> i32;
+    fn xf_lend(store: u64, loan: *mut u64) -> i32;
+    fn xf_loan_advance(loan: u64, context: u64, bytes: u64) -> i32;
+    fn xf_take_back(store: u64, loan: u64, is_over: u32) -> i32;
     fn xf_publish(store: u64) -> i32;
     fn xf_stop_cause(
         store: u64,
@@ -295,6 +299,38 @@ pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
 pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
     call(shared, || unsafe { xf_publish(store) }).map_err(|e| explained(shared, store, e))?;
+    Ok(())
+}
+
+/// Whether `error` says that a record needs work that is lent out.
+pub fn is_waiting(error: &Error) -> bool {
+    *error == Error::Refused(WAITING)
+}
+
+/// Lends out the store's next work, if there is any and none is lent already.
+pub fn lend(shared: &Shared, store: u64) -> Result<Option<u64>, Error> {
+    let mut loan = 0;
+    // SAFETY: the pointer goes to `loan`.
+    let status = call(shared, || unsafe { xf_lend(store, &mut loan) })?;
+    Ok((status == OK).then_some(loan))
+}
+
+/// Does about `bytes` of the work. Returns whether some is left.
+pub fn loan_advance(shared: &Shared, loan: u64, bytes: u64) -> Result<bool, Error> {
+    // SAFETY: takes no pointers, except `context`, whose `shared` outlives the call.
+    let status = call(shared, || unsafe {
+        xf_loan_advance(loan, context_of(shared), bytes)
+    })?;
+    Ok(status == OK)
+}
+
+/// Gives a loan back. If it is not over, the store can only be closed after this.
+pub fn take_back(shared: &Shared, store: u64, loan: u64, is_over: bool) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    call(shared, || unsafe {
+        xf_take_back(store, loan, is_over.into())
+    })
+    .map_err(|e| explained(shared, store, e))?;
     Ok(())
 }
 

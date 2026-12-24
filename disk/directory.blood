@@ -229,6 +229,71 @@ priv fn table_len(dir: str, id: xf.ContentId) -> Option<u64>
 
 priv fn table_path(dir: str, id: xf.ContentId) -> str { std.path.join(dir, table_name(id)) }
 
+/// Lets one thread at a time change the files of a store, and none after a failure.
+///
+/// So the disk sees the same steps, one after another, as if there were one thread. And whoever
+/// goes on after a failure learns of it before touching the disk again (rule 2).
+pub linear struct DiskTurn {
+    /// The first failure. The lock is the turn.
+    pub failure: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+}
+
+/// For a new store. Nothing has failed yet.
+pub fn DiskTurn.new() -> DiskTurn {
+    DiskTurn { failure: std.sync.Shared.new_mutex<Option<std.sys.IoError>>(.None) }
+}
+
+/// The same turn, for another thread.
+pub fn DiskTurn.share(t: DiskTurn) -> DiskTurn { DiskTurn { failure: t.failure.share() } }
+
+/// Gives up one share of the turn.
+pub fn DiskTurn.release(move t: DiskTurn) {
+    let DiskTurn { failure } = move t
+    std.sync.Shared.release_mutex(move failure)
+}
+
+/// Runs `f` while no other thread changes files. If `f` fails, so does every later call.
+pub fn take_turn(
+    turn: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    f: || -> std.Result<(), std.sys.IoError>,
+)
+    fails { std.sys.IoError }
+{
+    let failed: Option<std.sys.IoError> = .None
+    std.sync.Shared.with_mutex(turn) { mut failure =>
+        if failure is .None && f() is .Err(e) { failure = .Some(e) }
+        failed = failure.clone()
+    }
+    if failed is .Some(e) { fail e }
+}
+
+/// The same as `DirectoryTables`, for a store whose work can be on several threads.
+pub layer SharedTables(
+    dir: str,
+    turn: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+): xf.TableFiles needs { std.sys.Fs } {
+    fn start() -> u64 fails { std.sys.IoError } {
+        let file: u64 = 0
+        provide { DirectoryTables(dir) } {
+            take_turn(turn) { => try { file = xf.TableFiles.start()? } }?
+        }
+        file
+    }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } {
+            take_turn(turn) { => try xf.TableFiles.add(file, at, bytes) }?
+        }
+    }
+    fn finish(file: u64, id: xf.ContentId) fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } {
+            take_turn(turn) { => try xf.TableFiles.finish(file, id) }?
+        }
+    }
+    fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } { xf.TableFiles.read(id, start, end)? }
+    }
+}
+
 /// The table files of the directory `dir`, which must stay locked while this is in use.
 ///
 /// `add` makes the bytes durable, but nothing makes the file's name durable: see

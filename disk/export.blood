@@ -277,5 +277,5 @@ pub fn Store.import(
     directory.sync_tables()?
     directory.write_manifest(manifest)?
     directory.unmark()?
-    Store { engine, directory, stopped: .None, leftovers: [] }
+    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
 }

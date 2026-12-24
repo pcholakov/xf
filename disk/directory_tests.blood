@@ -369,3 +369,23 @@ test "an unfinished copy is emptied, except for its lock and its mark" {
         assert is_locked_out(STORE_DIR)?
     }
 }
+
+test "after a failure, no thread changes files" {
+    let turn = DiskTurn.new()
+    defer DiskTurn.release(move turn)
+    let other = turn.share()
+    defer DiskTurn.release(move other)
+    let full = std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "a" }
+    let calls: u64 = 0
+    take_turn(turn.failure) { => { calls += 1; .Ok(()) } }?
+    for _ in 0..3 {
+        let failed = try {
+            take_turn(other.failure) { => { calls += 1; .Err(full.clone()) } }?
+            false
+        } catch {
+            e => e == full
+        }
+        assert failed
+        assert calls == 2
+    }
+}

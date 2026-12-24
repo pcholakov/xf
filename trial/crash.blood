@@ -162,35 +162,71 @@ priv fn export_now(s: xf.disk.Store, to: str, trace: std.os.Fd)
     write_line(trace, "exported ${root.lsn.raw} ${hex(root.id)}")?
 }
 
-/// Applies everything up to `records`. Exports go to `exports`, if there is one.
-priv fn replay(mut s: xf.disk.Store, trace: std.os.Fd, records: u64, exports: Option<str>)
-    needs { std.sys.Fs, xf.Operators }
+/// Applies everything up to `records`. Exports go to `exports`, if there is one. If `has_helper`,
+/// another thread makes the tables.
+priv fn replay(
+    mut s: xf.disk.Store,
+    trace: std.os.Fd,
+    records: u64,
+    exports: Option<str>,
+    has_helper: bool,
+)
+    needs { std.sys.Fs, std.tasks.Tasks, xf.Operators }
     fails {
         std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped,
         xf.disk.ExportRefused, xf.disk.ExportUnderway,
     }
 {
-    let root = s.root_defined()
-    write_root(trace, root)?
-    let durable = s.lsn_durable()
-    for lsn in s.applied().raw + 1..=records {
-        write_line(trace, "applying $lsn")?
-        s.apply(xf.Lsn { raw: lsn }, record_at(lsn))?
-        // The same `apply` may have defined another root after this one.
-        if s.root_published() != root { write_root(trace, s.root_published())? }
-        // Not always, so that `apply` publishes some roots by itself.
-        if lsn % 3 == 0 || lsn == records { s.publish()? }
-        if s.root_defined() != root {
-            root = s.root_defined()
-            write_root(trace, root)?
+    let lent: std.sync.Channel<xf.disk.Loan> = std.sync.Channel.new(1)
+    // What is still lent when `replay` ends goes back, and then the store can only be closed.
+    defer std.sync.Channel.close_drain(move lent) { move loan => s.give_up(move loan) }
+    let back: std.sync.Channel<xf.disk.Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move back) { move loan => s.give_up(move loan) }
+    scope {
+        // Idle without `has_helper`.
+        let serving = fork { serve(lent, back) }
+        errdefer std.tasks.Task.cancel(move serving)
+        errdefer lent.close()
+        let root = s.root_defined()
+        write_root(trace, root)?
+        let durable = s.lsn_durable()
+        for lsn in s.applied().raw + 1..=records {
+            write_line(trace, "applying $lsn")?
+            let record = record_at(lsn)
+            if has_helper { turn(mut s, lent, back, record)? }
+            s.apply(xf.Lsn { raw: lsn }, record)?
+            after_record(mut s, trace, lsn, lsn == records, mut root, mut durable)?
+            if lsn % RECORDS_PER_EXPORT == 0 && exports is .Some(to) { export_now(s, to, trace)? }
         }
-        if durable < s.lsn_durable() {
-            durable = s.lsn_durable()
-            write_line(trace, "durable ${durable.raw}")?
-        }
-        if lsn % RECORDS_PER_EXPORT == 0 && exports is .Some(to) { export_now(s, to, trace)? }
+        write_line(trace, "contents ${hex(contents(s)?)}")?
+        lent.close()
+        std.tasks.Task.join_ok(move serving)
     }
-    write_line(trace, "contents ${hex(contents(s)?)}")?
+}
+
+/// Publishes now and then, and writes what became of the store's roots to the trace.
+priv fn after_record(
+    mut s: xf.disk.Store,
+    trace: std.os.Fd,
+    lsn: u64,
+    is_last: bool,
+    mut root: xf.Root,
+    mut durable: xf.Lsn,
+)
+    needs { std.sys.Fs } fails { std.sys.IoError, xf.disk.Stopped }
+{
+    // The same `apply` may have defined another root after this one.
+    if s.root_published() != root { write_root(trace, s.root_published())? }
+    // Not always, so that `apply` publishes some roots by itself.
+    if lsn % 3 == 0 || is_last { s.publish()? }
+    if s.root_defined() != root {
+        root = s.root_defined()
+        write_root(trace, root)?
+    }
+    if durable < s.lsn_durable() {
+        durable = s.lsn_durable()
+        write_line(trace, "durable ${durable.raw}")?
+    }
 }
 
 /// Where a store comes from.
@@ -201,9 +237,10 @@ pub enum Origin {
     Exports { from: str, trace: str },
 }
 
-/// Opens or makes the store in `dir`, then applies everything up to `records`.
-pub fn live(dir: str, origin: Origin, trace_path: str, records: u64)
-    needs { std.sys.Fs, xf.Operators } fails { Failure }
+/// Opens or makes the store in `dir`, then applies everything up to `records`. If `has_helper`,
+/// another thread makes the tables.
+pub fn live(dir: str, origin: Origin, trace_path: str, records: u64, has_helper: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
 {
     try {
         let trace: std.os.Fd = std.sys.Fs.open(trace_path, .Append)?
@@ -223,9 +260,12 @@ pub fn live(dir: str, origin: Origin, trace_path: str, records: u64)
             }
         }
         defer xf.disk.Store.close(move s)
-        replay(mut s, trace, records, if origin is .Empty { .Some("$dir-exports") } else { .None })?
+        let exports: Option<str> = if origin is .Empty { .Some("$dir-exports") } else { .None }
+        replay(mut s, trace, records, exports, has_helper)?
     } catch {
-        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.sys.IoError { kind, path } => {
+            fail Failure { what: "I/O error at '$path': ${std.text.show(kind)}" }
+        }
         std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
         xf.disk.Stopped { .. } => fail Failure { what: "the store stopped" }
         xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
@@ -264,7 +304,9 @@ pub fn import_each(from: str, trace: str, dir: str) -> u64
         }
         exports.len()
     } catch {
-        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.sys.IoError { kind, path } => {
+            fail Failure { what: "I/O error at '$path': ${std.text.show(kind)}" }
+        }
         std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
         Failure { what } => fail Failure { what }
         why => fail Failure { what: "an export was not imported: ${std.text.show(why)}" }

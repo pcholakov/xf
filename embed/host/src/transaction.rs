@@ -237,13 +237,7 @@ impl Transaction {
         let mut start = 0;
         for record in &buffer.ended {
             let writes = &buffer.encoded[start..record.encoded_end];
-            ffi::apply(
-                &store.shared,
-                store.raw,
-                record.lsn,
-                writes,
-                record.is_checkpoint,
-            )?;
+            store.apply_encoded(record.lsn, writes, record.is_checkpoint)?;
             applied(store)?;
             start = record.encoded_end;
         }

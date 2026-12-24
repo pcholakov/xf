@@ -9,6 +9,7 @@
 //! go on. Once it is dropped, this process can open its directory again.
 
 mod ffi;
+mod helper;
 mod transaction;
 
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -17,6 +18,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ffi::Wait;
+use helper::Helper;
 pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
 
 /// The merge operators and the compaction filter. The laws are in `entry.blood`.
@@ -147,6 +149,7 @@ pub struct Store {
     record_bytes_max: u64,
     /// For the next transaction.
     spare: transaction::Buffer,
+    helper: Option<Helper>,
 }
 
 /// The state after one record. Reads the same however far the store has gone on.
@@ -212,6 +215,7 @@ impl Store {
             shared,
             record_bytes_max: 0,
             spare: transaction::Buffer::default(),
+            helper: None,
         };
         store.record_bytes_max = ffi::record_bytes_max(&store.shared, raw)?;
         Ok(store)
@@ -223,7 +227,29 @@ impl Store {
         for write in writes {
             ffi::encode(write, &mut encoded);
         }
-        ffi::apply(&self.shared, self.raw, lsn, &encoded, is_checkpoint)
+        self.apply_encoded(lsn, &encoded, is_checkpoint)
+    }
+
+    fn apply_encoded(&mut self, lsn: u64, writes: &[u8], is_checkpoint: bool) -> Result<(), Error> {
+        let mut must_wait = false;
+        loop {
+            if let Some(helper) = &mut self.helper {
+                helper.turn(&self.shared, self.raw, must_wait)?;
+            }
+            match ffi::apply(&self.shared, self.raw, lsn, writes, is_checkpoint) {
+                Err(e) if ffi::is_waiting(&e) => must_wait = true,
+                result => return result,
+            }
+        }
+    }
+
+    /// Starts a thread that does the store's compaction and makes its tables from now on. `apply`
+    /// then only waits for it if it falls behind. This never changes a root.
+    pub fn start_helper(&mut self) -> std::io::Result<()> {
+        if self.helper.is_none() {
+            self.helper = Some(Helper::start(&self.shared)?);
+        }
+        Ok(())
     }
 
     /// Begins a transaction after the last applied record. It holds a snapshot, so it may expire.
@@ -337,6 +363,10 @@ impl Scan {
 
 impl Drop for Store {
     fn drop(&mut self) {
+        // First, because it writes files.
+        if let Some(helper) = self.helper.take() {
+            helper.stop(&self.shared, self.raw);
+        }
         if !ffi::close(&self.shared, self.raw) {
             // The store can now be opened again. Its files are as after a crash, and nobody else
             // writes them: that takes `&mut Store`.

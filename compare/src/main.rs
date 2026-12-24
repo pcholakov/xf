@@ -51,6 +51,7 @@ DIR must not exist, and belongs on the disk to measure.
   scaled=1             0 gives each store all limits of the preset, not a share of them (group)
   indexes=1            0 leaves out secondary indexes, and with them all merges
   compression=1        0 turns it off (rocksdb)
+  helper=0             1 gives each store a thread that writes its tables (xf)
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
   timeline=            a file for what happened in each second
   statistics=          a file for what RocksDB counted (rocksdb)";
@@ -68,6 +69,7 @@ struct Options {
     table_kib: u64,
     has_indexes: bool,
     is_compressed: bool,
+    has_helper: bool,
     memory_mib: usize,
     timeline: Option<PathBuf>,
     statistics: Option<PathBuf>,
@@ -96,6 +98,7 @@ fn options(args: &[String]) -> Option<Options> {
         table_kib: 256,
         has_indexes: true,
         is_compressed: true,
+        has_helper: false,
         memory_mib: 0,
         timeline: None,
         statistics: None,
@@ -118,6 +121,7 @@ fn options(args: &[String]) -> Option<Options> {
             "scaled" => o.is_scaled = number()? != 0,
             "indexes" => o.has_indexes = number()? != 0,
             "compression" => o.is_compressed = number()? != 0,
+            "helper" => o.has_helper = number()? != 0,
             "memory" => o.memory_mib = number()? as usize,
             "timeline" => o.timeline = Some(value.into()),
             "statistics" => o.statistics = Some(value.into()),
@@ -596,7 +600,10 @@ fn compare(o: &Options) -> Result<(), Failure> {
         } else {
             o.memory_mib.saturating_sub(64).max(1)
         };
-        let store = |i| xf::Xf::create(&o.dir.join(format!("{i}")), (cache * MIB) as u64);
+        let store = |i| {
+            let dir = o.dir.join(format!("{i}"));
+            xf::Xf::create(&dir, (cache * MIB) as u64, o.has_helper)
+        };
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
         run(o, engines?, &live)?
     } else if o.engine == "group" {

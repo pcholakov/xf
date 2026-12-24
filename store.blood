@@ -86,6 +86,10 @@ pub linear struct Store {
     priv halfway: Option<TableSet>,
     /// The half being compacted. It may be the second before the first is visible.
     priv job: Job,
+    /// The work that is out: `flush`, which is then `None`, or `job`, which is then empty.
+    priv lent: Lent,
+    /// Set once work was lent. The store then leaves what is not due to the next loan.
+    priv is_lending: bool,
     priv defined: DefinedRoot,
     priv published: DefinedRoot,
     priv work: Work,
@@ -130,6 +134,8 @@ priv fn Store.start(
         flush: .None,
         halfway: .None,
         job,
+        lent: .Nothing,
+        is_lending: false,
         defined: root.clone(),
         published: root,
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
@@ -173,9 +179,10 @@ pub fn Store.open(
 
 /// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
 pub fn Store.close(move s: Store) {
-    let Store { state, .. } = move s
+    let Store { state, lent, .. } = move s
     state.clear()
     ReadHandle.release(move state)
+    assert lent == Lent.Nothing // It would find that everything is gone.
 }
 
 priv fn Write.entry(w: Write) -> Entry {
@@ -188,9 +195,22 @@ priv fn Write.entry(w: Write) -> Entry {
     }
 }
 
+/// What the record counts for in a cycle and against `record_bytes_max`.
+pub fn Batch.bytes(b: Batch) -> u64 {
+    let bytes: u64 = 0
+    for w in b.writes {
+        bytes += ENTRY_HEADER_BYTES + match w {
+            .Put { key, value } => key.len() + value.len()
+            .Delete { key } => key.len()
+            .Merge { key, operand } => key.len() + operand.len()
+        }
+    }
+    bytes
+}
+
 /// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
 /// Depends only on the cycle's records.
-priv fn Store.progress_after(s: Store, bytes: u64) -> u64 {
+pub fn Store.progress_after(s: Store, bytes: u64) -> u64 {
     // Both divisions round down.
     let by_bytes = (s.cycle_bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
     let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
@@ -203,6 +223,8 @@ priv fn Store.progress_after(s: Store, bytes: u64) -> u64 {
 /// which then waits to be published. After a checkpoint the root is defined at once. Otherwise that
 /// takes a fixed number of further records, because the memtable has to be written first.
 ///
+/// If work is lent out, ask `is_waiting` first.
+///
 /// After an `ApplyError` the store has the same contents as before the call. The operators must be
 /// the ones that the store was opened with.
 pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
@@ -212,15 +234,12 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
     assert Operators.id() == s.defined.manifest.operators_id
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
     let entries: Vec<Entry> = []
-    let bytes: u64 = 0
-    for w in batch.writes {
-        let entry = w.entry()
-        bytes += entry.bytes_len()
-        entries.push(entry)
-    }
+    for w in batch.writes { entries.push(w.entry()) }
+    let bytes = batch.bytes()
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
     let progress = s.progress_after(bytes)
     let is_ending = batch.is_checkpoint || progress == PROGRESS_FULL
+    assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.
     s.is_compacting = true
     s.work.record = 0
     s.work.record_flush = 0
@@ -250,6 +269,7 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
 priv fn Store.work_for(mut s: Store, progress: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
+    if s.lent == Lent.Flush { return }
     if progress < PROGRESS_FLUSH && s.flush is .Some(flush) {
         // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
         let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
@@ -262,7 +282,9 @@ priv fn Store.work_for(mut s: Store, progress: u64)
     }
     let total_max = s.work.total + s.config.record_ahead_max()
     if s.is_first_hidden() && progress >= PROGRESS_HALF { s.show_first()? }
-    let lead = std.num.min(s.lead_from + (progress - s.lead_from) * LEAD, PROGRESS_FULL)
+    if s.lent == Lent.Compaction { return }
+    let ahead = if s.is_lending { 1 } else { LEAD }
+    let lead = std.num.min(s.lead_from + (progress - s.lead_from) * ahead, PROGRESS_FULL)
     s.compact(progress, lead, total_max)?
 }
 
@@ -272,12 +294,14 @@ priv fn Store.is_first_hidden(s: Store) -> bool {
 }
 
 /// Does up to about `bytes` of the cycle's work early, for example while the store is idle. It
-/// never changes a root. The operators must be the ones that the store was opened with.
+/// never changes a root. Does nothing while work is lent out. The operators must be the ones that
+/// the store was opened with.
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert !s.is_compacting
     assert Operators.id() == s.defined.manifest.operators_id
+    if s.lent != Lent.Nothing { return }
     s.is_compacting = true
     if s.flush is .Some(flush) {
         // Its root is defined at a fixed record, and compaction can start only then.
@@ -327,7 +351,7 @@ priv fn Store.advance(mut s: Store, work_wanted: u64)
 }
 
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
-priv fn Store.start_second(mut s: Store)
+pub fn Store.start_second(mut s: Store)
 {
     assert s.job.half is .First
     assert s.halfway is .None
@@ -457,26 +481,17 @@ pub fn Store.mark_published(mut s: Store, root: Root) {
 }
 
 /// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all
-/// others may be deleted.
+/// others may be deleted, but see `is_held`.
 pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
-    let ids = s.state.with { mut state => state.table_ids() }
-    for id in ids { out.insert(id) }
-    // An output that was held already is not written again, so such a file must stay too.
-    for info in s.job.outputs() { out.insert(info.id) }
-    if s.flush is .Some(flush) { for info in flush.outputs() { out.insert(info.id) } }
+    s.state.with { mut state => { out = state.kept_ids() } }
     out
 }
 
-/// Whether `held` has table `id`.
+/// Whether `held` has table `id` now. A loan on another thread can add it at any time, just before
+/// it writes the file: see `ReadState.claim`.
 pub fn Store.is_held(s: Store, id: ContentId) -> bool {
-    let is_shown = s.state.with { mut state => state.holds(id) }
-    if is_shown { return true }
-    for info in s.job.outputs() { if info.id == id { return true } }
-    if s.flush is .Some(flush) {
-        for info in flush.outputs() { if info.id == id { return true } }
-    }
-    false
+    s.state.with { mut state => state.is_kept(id) }
 }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.

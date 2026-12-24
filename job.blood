@@ -58,7 +58,7 @@ priv fn Cutter.file_started(mut cutter: Cutter) -> u64
     file
 }
 
-/// Ends the table, if it has any entry. Leaves its file unfinished if the store holds the same
+/// Ends the table, if it has any entry. Leaves its file unfinished if there is one for the same
 /// table already.
 priv fn Cutter.finish(mut cutter: Cutter, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
@@ -67,7 +67,7 @@ priv fn Cutter.finish(mut cutter: Cutter, state: ReadHandle)
     let next = TableBuilder.new(cutter.block_bytes_target)
     let (table, rest) = TableBuilder.finish(std.mem.replace(mut cutter.builder, next))
     let id = table.info.id
-    let is_held = state.with { mut s => s.holds(id) }
+    let is_held = state.with { mut s => s.claim(id) }
     if !is_held {
         let file = cutter.file_started()?
         TableFiles.add(file, cutter.file_bytes, rest)?

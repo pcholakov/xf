@@ -281,6 +281,8 @@ fn readers_agree_with_a_model_while_records_are_applied() {
     let mut model = Model::new();
     let mut store =
         Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, operators.clone()).unwrap();
+    // The replica below has none.
+    store.start_helper().unwrap();
     let reads = run(&mut store, &mut model, 1..=LSN_MAX);
     let before = store.progress().unwrap();
     assert_eq!(before.applied, LSN_MAX);
@@ -496,14 +498,18 @@ fn check_reopened(path: &Path, operand: &[u8]) {
     assert_eq!(reopened, sound);
 }
 
-/// `apply` meets the operator while it compacts.
+/// `apply` meets the operator while it compacts, or the helper does.
 #[test]
 fn a_failure_while_writing_stops_the_store() {
-    for operand in [PANIC, OVERGROW] {
+    let cases = [PANIC, OVERGROW].map(|operand| [(operand, false), (operand, true)]);
+    for (operand, has_helper) in cases.into_iter().flatten() {
         let dir = Dir::new(&format!("writer-{}", operand[0]));
         let path = dir.store();
         in_time(move || {
             let (mut store, last) = store_with(&dir, &Tail::default(), operand);
+            if has_helper {
+                store.start_helper().unwrap();
+            }
             let mut old = store.snapshot().unwrap();
             let failed = (last + 1..last + 2000)
                 .find_map(|lsn| write(&mut store, lsn, &record_with(lsn, operand)).err())
