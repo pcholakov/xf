@@ -1,6 +1,6 @@
 # Planted bugs that no test notices, and why that is fine: path, function, line before, line after, reason.
 disk/directory.blood	table_named	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
-disk/store.blood	Store.apply	assert is_applied // No root waits after `publish`.		An assertion that fires only if the engine has a bug, and no test can plant one.
+disk/store.blood	Store.apply_record	assert is_applied // No root waits after `publish`.		An assertion that fires only if the engine has a bug, and no test can plant one.
 disk/export.blood	root_of_name	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
 disk/export.blood	exports_in	names.sort()		The only file system there is lists names in order, but its service does not promise that.
 plan.blood	FlushShares.read	if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }	if entries.bytes_between(0, entries.len()) <= c.block_bytes_target { continue }	Only decides how many entries are handed on at once. The shares are the same.
@@ -12,7 +12,7 @@ plan.blood	is_ratio_less	if left.hi == right.hi { left.lo < right.lo } else { le
 plan.blood	push_level_part	if targets[0].key_first < first { first = targets[0].key_first.clone() }	if targets[0].key_first <= first { first = targets[0].key_first.clone() }	Equal keys, so the assignment changes nothing.
 plan.blood	push_level_part	if last < target_last { last = target_last }	if last <= target_last { last = target_last }	Equal keys, so the assignment changes nothing.
 manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
-snapshot.blood	Scan.next	while out.len() == 0 || bytes < bytes_max {	while out.len() == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
+snapshot.blood	Scan.visit	while pairs == 0 || bytes < bytes_max {	while pairs == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
 plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.
 plan.blood	groups_of	g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }	g = Group { low: i + 1, high: i, entry_bytes: 0, overlap_bytes: 0 }	The next pass sets `high` before anything reads it.
 loan.blood	Store.lend	assert !s.is_compacting		An assertion about the caller, or about the engine. No test can see a trap.
@@ -21,7 +21,7 @@ loan.blood	Store.take_back	assert is_done		An assertion about the caller, or abo
 loan.blood	Store.take_back	assert s.lent == Lent.Flush		An assertion about the caller, or about the engine. No test can see a trap.
 loan.blood	Store.take_back	assert s.lent == Lent.Compaction		An assertion about the caller, or about the engine. No test can see a trap.
 loan.blood	Store.take_back	assert s.job.half == job.half		An assertion about the caller, or about the engine. No test can see a trap.
-loan.blood	Store.is_waiting	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
+loan.blood	Store.is_waiting_for	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
 table.blood	TableBuilder.finish	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
 table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }	if tail.len() != info.tail_bytes || tail.len() <= FOOTER_BYTES { fail Corrupt.BadFormat }	With nothing before the footer, the index cannot be shorter than what is there, which the next check wants.
 table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.

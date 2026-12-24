@@ -1,5 +1,8 @@
 /// Adopting a compaction result that other replicas computed, instead of doing the work again.
 ///
+/// No code does this yet: DESIGN.md puts it off. The model stays because it is what the rule there
+/// rests on.
+///
 /// Three replicas reach the same job. Each needs its result before its next root. A replica that
 /// does the work uploads the tables and then posts a *receipt*: the job's key, its own name, and
 /// the names of the tables. The rule under test: adopt a result once two other replicas posted the

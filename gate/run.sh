@@ -49,6 +49,9 @@ quick() {
     # shellcheck disable=SC2046 # The names are words.
     blood show --callers --json $(cat "$scratch/names") > "$scratch/calls"
     "$scratch/gate" calls "$scratch/calls" || fail recursion
+    # With no verdicts, this only finds survivors whose line is gone.
+    "$scratch/gate" verdicts /dev/null > "$scratch/survivors" ||
+        { cat "$scratch/survivors"; fail survivors; }
 }
 
 # Whether a file whose path matches the pattern differs from `origin/main`, committed or not.
