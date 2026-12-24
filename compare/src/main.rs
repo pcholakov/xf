@@ -411,21 +411,25 @@ fn phase<E: Engine + Send>(
     })
 }
 
-/// Writes a line of comma-separated values every second, until `live` is done.
+/// Writes a line of comma-separated values every second, until `live` is done. A second that is not
+/// wholly in one phase is `mixed`.
 fn timeline(path: &Path, dir: &Path, live: &Live) -> Result<(), Failure> {
     let mut text =
         "second,phase,records,received,worst_us,asked,written,read,cpu_ms,files\n".to_owned();
     let started = Instant::now();
     let (mut last, mut records, mut received) = (Usage::now()?, 0, 0);
+    let mut was_measuring = false;
     for second in 1.. {
         let next = Duration::from_secs(second);
         thread::sleep(next.saturating_sub(started.elapsed()));
         let is_done = live.is_done.load(Ordering::Relaxed);
-        let phase = if live.is_measuring.load(Ordering::Relaxed) {
-            "steady"
-        } else {
-            "fill"
+        let is_measuring = live.is_measuring.load(Ordering::Relaxed);
+        let phase = match (was_measuring, is_measuring && !is_done) {
+            (false, false) => "fill",
+            (true, true) => "steady",
+            _ => "mixed",
         };
+        was_measuring = is_measuring;
         let now = Usage::now()?;
         let used = now.since(&last);
         let (all, bytes) = (&live.records, &live.received);
@@ -521,6 +525,10 @@ fn print(o: &Options, outcome: &Outcome) -> Result<(), Failure> {
         settling.as_secs_f64()
     );
     let written = steady.usage.written + settled.written;
+    println!(
+        "| CPU seconds to settle | {:.1} |",
+        settled.cpu.as_secs_f64()
+    );
     println!(
         "| written for each byte received, settled | {:.2} |",
         share(written)

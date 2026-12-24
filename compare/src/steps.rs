@@ -2,7 +2,7 @@
 //! `trial/workload.blood` for the format. Reads find nothing, and are left out.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 use crate::engine::{Digest, Engine, Failure};
@@ -14,6 +14,9 @@ pub struct Steps {
     file: BufWriter<File>,
     /// The step of the record that is being written.
     step: Vec<u8>,
+    /// The first error in writing the file. The writer would lose what it could not write, and a
+    /// later flush could still succeed.
+    error: Option<io::Error>,
 }
 
 impl Steps {
@@ -22,6 +25,7 @@ impl Steps {
         Ok(Steps {
             file,
             step: vec![RECORD, 0],
+            error: None,
         })
     }
 }
@@ -55,9 +59,10 @@ impl Engine for Steps {
 
     fn end_record(&mut self) {
         let length = u32::try_from(self.step.len()).expect("a record is far below 4 GiB");
-        // An error stays with the writer until `settle` reports it.
-        let _ = self.file.write_all(&length.to_le_bytes());
-        let _ = self.file.write_all(&self.step);
+        if self.error.is_none() {
+            let written = self.file.write_all(&length.to_le_bytes());
+            self.error = written.and_then(|()| self.file.write_all(&self.step)).err();
+        }
         self.step.truncate(2);
     }
 
@@ -66,6 +71,9 @@ impl Engine for Steps {
     }
 
     fn settle(&mut self) -> Result<(), Failure> {
-        Ok(self.file.flush()?)
+        match self.error.take() {
+            Some(error) => Err(error.into()),
+            None => Ok(self.file.flush()?),
+        }
     }
 }

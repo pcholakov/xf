@@ -40,3 +40,8 @@ for work in "typical batch=2" "busy batch=8" "follower batch=128" "paced batch=3
         run "$name-rocksdb-128mib" rocksdb records=400000 memory=128 $settings
     }
 done
+
+# Long enough to replace every request that the store keeps, about 5,000,000 records, and then some.
+# The runs above end long before a store of either engine has settled down.
+run long-xf xf records=8000000 batch=2
+run long-rocksdb rocksdb records=8000000 batch=2
