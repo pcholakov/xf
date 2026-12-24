@@ -295,7 +295,12 @@ fn get_anything(w: &World, r: &mut Random, number: u64) -> Answer {
         let (at, len) = (key.as_ptr(), key.len());
         xf_snapshot_get(number, context, at, len, in_memory, lent.address())
     });
-    assert!(result == Ok(OK) || lent.len() == 0, "lent without a value");
+    // The operator may have failed on another thread during the call.
+    let is_stopped = matches!(result, Err(Error::Stopped(_)));
+    assert!(
+        result == Ok(OK) || is_stopped || lent.len() == 0,
+        "lent without a value"
+    );
     (result, &[Error::SnapshotTooOld])
 }
 
@@ -335,7 +340,11 @@ fn next_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
         xf_scan_next(number, context, bytes_max, in_memory, lent.address())
     });
     // As above, nothing may read them.
-    assert_eq!(result == Ok(OK), lent.len() > 0, "{result:?}");
+    let is_stopped = matches!(result, Err(Error::Stopped(_)));
+    assert!(
+        is_stopped || (result == Ok(OK)) == (lent.len() > 0),
+        "{result:?}"
+    );
     (result, &[Error::SnapshotTooOld])
 }
 
