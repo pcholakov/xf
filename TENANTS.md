@@ -1,6 +1,10 @@
 # Tenants and large values: proposal
 
-Status: proposal. Only [a common cycle](#ending-a-cycle-together) is built, as a prototype.
+**Set aside on 2026-12-24.** The plan on `main` is one store for each partition, and one partition
+for each tenant that has to move. This branch keeps the group of stores, its prototype and its
+measurements, and is not maintained. One statement below is wrong: 1,000 tenants in a cluster of 24
+partitions are not 40 in each. Unless it has a scope, a tenant's data is spread over all partitions.
+
 [DESIGN.md](DESIGN.md) is the design note, and its milestones say when each part comes. What it says
 about other systems was read in their code and documents on 2026-12-24. Two reviewers read earlier
 versions, and this one answers them.
@@ -193,12 +197,21 @@ with the same contents. The output is in [`compare/results/334912d`](compare/res
 | 200 tenants, one cycle | 9.8 ms | 428 MiB |
 | 1,000 tenants, one cycle | 44 ms | 2,167 MiB |
 
+| EBS, 1,000 records a second | longest wait | written |
+|---|---|---|
+| one store | 25 ms | 355 MiB |
+| 60 tenants, each store with its own pace | 1,791 ms | 268 MiB |
+| **60 tenants, one cycle** | 20 ms | 177 MiB |
+| one store, and one tenant gets 80% of the requests | 32 ms | 353 MiB |
+| **60 tenants, one cycle, and one gets 80%** | 19 ms | 181 MiB |
+
 - **On NVMe, 60 tenants cost almost nothing.** They run at 97% of the speed of one store, and a
   record waits about as long. A tenant that gets busy does no harm.
 - **On EBS, the waits are as short, but the load runs at 77% of the speed of one store,** or 88%
   with the busy tenant. Smaller tables need four times the syncs, and one store with tables of 2 MiB
   needs as many as 60 tenants. So it is probably the size of the tables and not their number of
-  owners. That run is still to come on EBS, and so is the steady load.
+  owners: on EBS, one store in a group with such tables takes 5,831 records a second, less than 60
+  tenants do.
 - **1,000 tenants in one partition are too many.** Each flush of a few KiB rewrites a table of 2
   MiB, so the group writes six times as much as one store. 1,000 tenants in a cluster of 24
   partitions are about 40 in each.
