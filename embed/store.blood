@@ -57,6 +57,12 @@ pub const SNAPSHOT_TOO_OLD: i32 = -15
 @export("XF_TOO_MANY")
 pub const TOO_MANY: i32 = -16
 
+/// A snapshot, and the last key read from it with its value, if the host had no room for that yet.
+priv linear struct HostSnapshot {
+    priv snapshot: xf.disk.Snapshot,
+    priv waiting: Option<(Vec<u8>, Vec<u8>)>,
+}
+
 /// A scan, and a batch that the host has had no room for yet.
 priv linear struct HostScan { priv scan: xf.disk.Scan, priv waiting: Vec<u8> }
 
@@ -269,13 +275,15 @@ pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     let taken = held.snapshot()
     std.hot.box_put<xf.disk.Store>(store, move held)
     lsn = taken.lsn().raw
-    match std.hot.try_box_new_shared<xf.disk.Snapshot>(move taken) {
+    let boxed = HostSnapshot { snapshot: move taken, waiting: .None }
+    match std.hot.try_box_new_shared<HostSnapshot>(move boxed) {
         .Ok(raw) => {
             snapshot = raw
             OK
         }
         .Err(extra) => {
-            xf.disk.Snapshot.release(move extra)
+            let HostSnapshot { snapshot: unused, .. } = move extra
+            xf.disk.Snapshot.release(move unused)
             TOO_MANY
         }
     }
@@ -283,12 +291,21 @@ pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
 
 @export("xf_snapshot_release")
 pub fn c_snapshot_release(snapshot: u64) -> i32 {
-    let held = match std.hot.try_box_into_inner<xf.disk.Snapshot>(snapshot) {
+    let held = match std.hot.try_box_into_inner<HostSnapshot>(snapshot) {
         .Some(s) => move s
         .None => return INVALID
     }
-    xf.disk.Snapshot.release(move held)
+    let HostSnapshot { snapshot: inner, .. } = move held
+    xf.disk.Snapshot.release(move inner)
     OK
+}
+
+/// The value of `key`. The second call for a value that did not fit does not look it up again.
+priv fn HostSnapshot.find(mut s: HostSnapshot, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    if std.mem.take(mut s.waiting) is .Some(pair) && pair.0 == key { return .Some(pair.1) }
+    s.snapshot.get(key)?
 }
 
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
@@ -307,15 +324,17 @@ pub fn c_snapshot_get(
     mut out: [u8],
     mut len: u64,
 ) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Snapshot>(snapshot) {
+    let held = match std.hot.try_box_claim<HostSnapshot>(snapshot) {
         .Claimed(s) => move s
         .Busy => return BUSY
         .Invalid => return INVALID
     }
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try {
-            if held.get(key.to_vec())? is .Some(found) {
-                give(found, mut out, mut len)
+            if held.find(key.to_vec())? is .Some(found) {
+                let given = give(found, mut out, mut len)
+                if given == TOO_SMALL { held.waiting = .Some((key.to_vec(), found)) }
+                given
             } else {
                 NONE
             }
@@ -325,20 +344,20 @@ pub fn c_snapshot_get(
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
         }
     }
-    std.hot.box_put<xf.disk.Snapshot>(snapshot, move held)
+    std.hot.box_put<HostSnapshot>(snapshot, move held)
     status
 }
 
 /// Starts a scan of the keys in `from..to`. It keeps its own hold on the snapshot's state.
 @export("xf_scan")
 pub fn c_scan(snapshot: u64, from: [u8], to: [u8], mut scan: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Snapshot>(snapshot) {
+    let held = match std.hot.try_box_claim<HostSnapshot>(snapshot) {
         .Claimed(s) => move s
         .Busy => return BUSY
         .Invalid => return INVALID
     }
-    let started = try held.scan(from.to_vec(), to.to_vec())
-    std.hot.box_put<xf.disk.Snapshot>(snapshot, move held)
+    let started = try held.snapshot.scan(from.to_vec(), to.to_vec())
+    std.hot.box_put<HostSnapshot>(snapshot, move held)
     let inner = match move started {
         .Ok(s) => move s
         .Err(_) => return SNAPSHOT_TOO_OLD

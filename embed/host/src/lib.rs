@@ -118,6 +118,7 @@ pub struct Snapshot {
     raw: u64,
     lsn: u64,
     shared: Arc<Shared>,
+    buffer: Vec<u8>,
 }
 
 /// A key and its value.
@@ -193,6 +194,7 @@ impl Store {
             raw,
             lsn,
             shared: self.shared.clone(),
+            buffer: Vec::new(),
         })
     }
 }
@@ -203,7 +205,7 @@ impl Snapshot {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        ffi::snapshot_get(&self.shared, self.raw, key)
+        ffi::snapshot_get(&self.shared, self.raw, key, &mut self.buffer)
     }
 
     pub fn scan(&mut self, from: &[u8], to: &[u8]) -> Result<Scan, Error> {

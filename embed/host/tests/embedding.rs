@@ -300,6 +300,51 @@ fn readers_agree_with_a_model_while_records_are_applied() {
     );
 }
 
+/// Appends operands, and counts how often it does.
+#[derive(Clone, Default)]
+struct Append(Arc<AtomicU64>);
+
+impl Operators for Append {
+    fn id(&self) -> u64 {
+        2
+    }
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        [value.unwrap_or_default(), operand].concat()
+    }
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
+        [older, newer].concat()
+    }
+    fn keep(&self, _key: &[u8], _value: &[u8]) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_value_of_any_size_is_looked_up_once() {
+    let dir = Dir::new("sizes");
+    let applied = Append::default();
+    let config = Config {
+        record_bytes_max: 16_384,
+        ..CONFIG
+    };
+    let mut store = Store::create(&dir.store(), NO_LOG, config, OPTIONS, applied.clone()).unwrap();
+    let sizes = [0, 1, 255, 256, 257, 4095, 4096, 4097, 10_000];
+    for (n, size) in (0..).zip(sizes) {
+        let merge = Change::Merge(key_of(n), vec![n as u8; size]);
+        write(&mut store, n + 1, &[merge]).unwrap();
+    }
+    for order in [[0, 1, 2, 3, 4, 5, 6, 7, 8], [8, 7, 6, 5, 4, 3, 2, 1, 0]] {
+        let mut snapshot = store.snapshot().unwrap();
+        for n in order {
+            let before = applied.0.load(Ordering::Relaxed);
+            let value = snapshot.get(&key_of(n)).unwrap().unwrap();
+            assert_eq!(value, vec![n as u8; sizes[n as usize]]);
+            assert_eq!(applied.0.load(Ordering::Relaxed), before + 1);
+        }
+    }
+}
+
 /// A store with `operand` merged into one key, on top of enough records to have tables.
 fn store_with(dir: &Dir, operators: &Tail, operand: &[u8]) -> (Store, u64) {
     let mut store =

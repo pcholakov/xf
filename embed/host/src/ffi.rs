@@ -218,10 +218,15 @@ pub fn snapshot(shared: &Shared, store: u64) -> Result<(u64, u64), Error> {
     Ok((raw, lsn))
 }
 
-pub fn snapshot_get(shared: &Shared, snapshot: u64, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-    let mut out = vec![0; 256];
+pub fn snapshot_get(
+    shared: &Shared,
+    snapshot: u64,
+    key: &[u8],
+    buffer: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, Error> {
+    buffer.resize(buffer.capacity().max(4096), 0);
     // SAFETY: `out` is writable for the length passed, and nothing else refers to it.
-    let status = fill(shared, &mut out, |out, len| unsafe {
+    let status = fill(shared, buffer, |out, len| unsafe {
         let (at, room) = (out.as_mut_ptr(), out.len());
         xf_snapshot_get(
             snapshot,
@@ -233,10 +238,11 @@ pub fn snapshot_get(shared: &Shared, snapshot: u64, key: &[u8]) -> Result<Option
             len,
         )
     })?;
-    Ok((status != NONE).then_some(out))
+    Ok((status != NONE).then(|| buffer.clone()))
 }
 
-/// Makes a call that writes to a buffer, a second time if the buffer was too small.
+/// Makes a call that writes to a buffer, a second time if the buffer was too small. The engine keeps
+/// the answer in between, so the second call only copies it.
 fn fill(
     shared: &Shared,
     out: &mut Vec<u8>,
