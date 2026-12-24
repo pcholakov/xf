@@ -28,24 +28,12 @@ pub struct Part {
 
 /// The parts of one half, in the order they run. For the first half, `shares` divides the flush.
 pub fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
-    plan_towards(c, c.level_1_bytes_max, half, set, shares)
-}
-
-/// The same for a store in a group, which aims for `level_1_goal` bytes in level 1. The limits stay
-/// those of `c`.
-pub fn plan_towards(
-    c: Config,
-    level_1_goal: u64,
-    half: Half,
-    set: TableSet,
-    shares: Vec<FlushShare>,
-) -> Vec<Part> {
     let parts: Vec<Part> = []
     if half is .First { plan_flush(mut parts, c, set, shares) }
     let grown = set.grown(c)
     let level: u8 = if half is .First { 2 } else { 1 }
     while level < c.levels {
-        plan_level(mut parts, grown, level_1_goal, set, level)
+        plan_level(mut parts, grown, set, level)
         level += 2
     }
     parts
@@ -206,20 +194,13 @@ priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && 
 /// A level far above its share gets there over several cycles, each moving at most what a level may
 /// receive in one. That happens when a level below it holds its first table.
 pub fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
-    level_goal_towards(c, c.level_1_bytes_max, set, level)
-}
-
-/// The same, with every level in proportion to `level_1_goal`.
-priv fn level_goal_towards(c: Config, level_1_goal: u64, set: TableSet, level: u8) -> u64 {
-    assert level_1_goal <= c.level_1_bytes_max
-    let limit = level_1_goal
-    for _ in 1..level { limit *= c.level_growth }
+    let limit = c.level_bytes_max(level)
     let deepest = c.levels
     while deepest > level && set.level(deepest).len() == 0 { deepest -= 1 }
     if deepest == level { return limit }
     let share = tables_bytes(set.level(deepest))
     for _ in level..deepest { share /= c.level_growth }
-    let goal = std.num.max(share, level_1_goal)
+    let goal = std.num.max(share, c.level_1_bytes_max)
     let bytes = tables_bytes(set.level(level))
     if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }
     std.num.min(limit, goal)
@@ -318,18 +299,11 @@ priv fn choose(
 }
 
 /// Moves tables from `level` into the next one. Chosen tables that share a target form one part.
-priv fn plan_level(
-    mut parts: Vec<Part>,
-    c: Config,
-    level_1_goal: u64,
-    set: TableSet,
-    level: u8,
-) {
+priv fn plan_level(mut parts: Vec<Part>, c: Config, set: TableSet, level: u8) {
     let sources = set.level(level)
     let targets = set.level(level + 1)
     let overlaps = overlaps_of(sources, targets)
-    let goal = level_goal_towards(c, level_1_goal, set, level)
-    let chosen = choose(c, level, goal, sources, targets, overlaps)
+    let chosen = choose(c, level, level_bytes_goal(c, set, level), sources, targets, overlaps)
     let at: u64 = 0
     while at < sources.len() {
         if !chosen[at] {

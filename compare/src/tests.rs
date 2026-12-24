@@ -6,7 +6,7 @@ use std::{env, fs, process};
 use crate::engine::{Digest, Engine};
 use crate::script::{Kind, session};
 use crate::workload::{Random, Record, Shape, Workload};
-use crate::{gauge, group, rocks, together, xf};
+use crate::{gauge, group, rocks, xf};
 
 /// A directory that goes away with the test.
 struct Scratch(PathBuf);
@@ -82,7 +82,7 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
         seen.push(digests(&mut xf, batch));
         seen.push(digests(&mut rocks, batch));
         for (tenants, skew) in [(1, 0), (7, 0), (7, 80)] {
-            let settings = || group::Settings {
+            let settings = group::Settings {
                 tenants,
                 skew,
                 is_scaled: true,
@@ -90,11 +90,8 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
                 cache_bytes_max: 1 << 20,
             };
             let dir = scratch.0.join(format!("group-{tenants}-{skew}"));
-            let mut group = group::Group::create(&dir, settings()).expect("opens");
+            let mut group = group::Group::create(&dir, settings).expect("opens");
             seen.push(digests(&mut group, batch));
-            let dir = scratch.0.join(format!("together-{tenants}-{skew}"));
-            let mut together = together::Together::create(&dir, settings()).expect("opens");
-            seen.push(digests(&mut together, batch));
         }
     }
     assert!(seen[0].0.found > 0 && seen[0].0.missing > 0 && seen[0].1.found > 0);

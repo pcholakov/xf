@@ -84,12 +84,6 @@ pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle {
     ReadHandle { shared: h.shared.share(), cache: h.cache.share() }
 }
 
-/// Uses the cache of `other` from now on. Blocks go by their hash, so stores can share one.
-pub fn ReadHandle.join_cache(mut h: ReadHandle, other: ReadHandle) {
-    let old = std.mem.replace(mut h.cache, move other.cache.share())
-    std.sync.Shared.release_mutex(move old)
-}
-
 /// Gives the handle back. The last one frees the state.
 pub fn ReadHandle.release(move h: ReadHandle) {
     let ReadHandle { shared, cache } = move h

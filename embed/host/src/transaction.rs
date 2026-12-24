@@ -248,16 +248,6 @@ impl Transaction {
         Ok(())
     }
 
-    /// Its records, as LSNs and encoded writes, for a [`crate::Group`].
-    pub(crate) fn records(&self) -> impl Iterator<Item = (u64, &[u8])> {
-        let mut start = 0;
-        self.buffer.ended.iter().map(move |record| {
-            let writes = &self.buffer.encoded[start..record.encoded_end];
-            start = record.encoded_end;
-            (record.lsn, writes)
-        })
-    }
-
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
         // A panic cannot leave a snapshot half changed: the store has the state.
         self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)

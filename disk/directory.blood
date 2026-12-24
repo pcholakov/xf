@@ -9,8 +9,7 @@
 /// Do not call again: close the directory, open it afresh and replay.
 namespace xf.disk
 
-/// The file that names the published root.
-pub const MANIFEST_NAME: str = "manifest"
+priv const MANIFEST_NAME: str = "manifest"
 priv const MANIFEST_NAME_NEW: str = "manifest.new"
 priv const LOCK_NAME: str = "lock"
 priv const RESERVE_NAME: str = "reserve"
@@ -403,20 +402,7 @@ pub fn Directory.write_manifest(d: Directory, manifest: xf.Manifest)
 priv fn write_manifest_in(dir: str, manifest: xf.Manifest)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
-    write_manifest_bytes_in(dir, manifest.encode())?
-}
-
-/// `Directory.write_manifest` for the bytes of a group's manifest.
-pub fn Directory.write_manifest_bytes(d: Directory, bytes: Vec<u8>)
-    needs { std.sys.Fs } fails { std.sys.IoError }
-{
-    write_manifest_bytes_in(d.path, bytes)?
-}
-
-priv fn write_manifest_bytes_in(dir: str, bytes: Vec<u8>)
-    needs { std.sys.Fs } fails { std.sys.IoError }
-{
-    let file = hashed(bytes)
+    let file = manifest_file(manifest)
     write_manifest_new(dir, file)?
     fill_reserve(dir, file.len())?
     name_manifest_new(dir)?
@@ -458,9 +444,8 @@ pub fn Directory.reserve_again(d: Directory, manifest: xf.Manifest)
 }
 
 /// The file starts with the hash of the rest, because its name says nothing about its content.
-priv fn manifest_file(manifest: xf.Manifest) -> Vec<u8> { hashed(manifest.encode()) }
-
-priv fn hashed(bytes: Vec<u8>) -> Vec<u8> {
+priv fn manifest_file(manifest: xf.Manifest) -> Vec<u8> {
+    let bytes = manifest.encode()
     let file = xf.ContentId.of(bytes).raw.to_vec()
     file.push_bytes(bytes)
     file

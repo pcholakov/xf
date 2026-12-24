@@ -95,7 +95,7 @@ priv fn log_range(trimmed: u64, highest: u64) -> xf.disk.LogRange {
 }
 
 /// Reads what the host sends as an `xf.Config`: its fields in order.
-pub fn config_of(fields: [u64]) -> xf.Config {
+priv fn config_of(fields: [u64]) -> xf.Config {
     assert fields.len == 8
     assert fields[7] < 256
     xf.Config {
@@ -220,7 +220,7 @@ pub fn c_close(store: u64) -> i32 {
 }
 
 /// Reads the writes of a record as `host/src/xf.rs` lays them out.
-pub fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrupt } {
+priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrupt } {
     let reader = xf.ByteReader.new(bytes)
     let writes: Vec<xf.Write> = []
     while !reader.is_done() {
@@ -454,8 +454,7 @@ pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     box_snapshot(move taken, mut snapshot)
 }
 
-/// Gives the host a number for a snapshot.
-pub fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
+priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
     let boxed = HostSnapshot { snapshot: move taken, waiting: .None }
     match std.hot.try_box_new_shared<HostSnapshot>(move boxed) {
         .Ok(raw) => {
