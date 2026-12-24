@@ -42,6 +42,9 @@ cargo test --release
 `compare/` runs what a Restate partition does against `xf` and RocksDB. Its
 [README](compare/README.md) says how, and [FINDINGS.md](FINDINGS.md) what we learned.
 
+On a machine that others measure on too, run every benchmark, and any large build, through
+`trial/bench-lock`, so that one runs at a time. The file says how.
+
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.

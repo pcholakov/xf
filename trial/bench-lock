@@ -1,0 +1,72 @@
+#!/bin/bash
+# Lets one benchmark at a time use a machine that several people or agents share.
+#
+#   bench-lock run WHO WHAT COMMAND...    waits for its turn, then runs COMMAND
+#   bench-lock try WHO WHAT COMMAND...    exits with 75 if the machine is taken
+#   bench-lock status                     who has it, for what and since when; exits with 1 if free
+#
+# One lock covers the whole machine, because runs on different disks still share the CPUs. The kernel
+# drops it when the command and everything that it started have ended, however they ended. So a server
+# left running keeps the lock: stop it, or start it outside of the lock. COMMAND may use bench-lock
+# itself. It binds only those who use it.
+#
+# To install: sudo install trial/bench-lock /usr/local/bin/ &&
+#     sudo install -d -o "$USER" /var/lib/bench-lock
+set -euo pipefail
+
+dir=${BENCH_LOCK_DIR:-/var/lib/bench-lock}
+lock=$dir/lock holder=$dir/holder
+
+usage() {
+    sed -n '4,6s/^# *//p' "$0" >&2
+    exit 2
+}
+
+is_taken() {
+    # The kernel lists a held lock by inode. Waiting ones have "->" in the second column.
+    [ -e "$lock" ] && awk -v inode=":$(stat -c %i "$lock")\$" \
+        '$2 == "FLOCK" && $6 ~ inode { found = 1 } END { exit !found }' /proc/locks
+}
+
+describe() {
+    sed 1d "$holder" 2> /dev/null || true
+    local pids
+    # `find` fails on the processes of others.
+    pids=$({ find /proc/[0-9]*/fd -lname "$lock" 2> /dev/null || true; } |
+        cut -d/ -f3 | sort -un | paste -sd,)
+    # Those that wait have it open too.
+    [ -z "$pids" ] || ps -o pid=,etime=,args= -p "$pids" | grep -v 'bench-lock \(run\|try\)' |
+        cut -c1-120 | sed 's/^/    /' || true
+}
+
+mode=${1:-status}
+case $mode in
+    status)
+        is_taken || { echo "free"; exit 1; }
+        echo "taken"
+        describe
+        exit 0
+        ;;
+    run | try) [ $# -ge 4 ] || usage ;;
+    *) usage ;;
+esac
+who=$2 what=$3
+shift 3
+
+# Part of a run that already has the lock.
+if [ -n "${BENCH_LOCK_TOKEN:-}" ] && is_taken &&
+    [ "$(head -n 1 "$holder")" = "$BENCH_LOCK_TOKEN" ]; then
+    exec "$@"
+fi
+
+exec 9>> "$lock"
+if ! flock -n 9; then
+    { echo "bench-lock: taken"; describe; } >&2
+    [ "$mode" = run ] || exit 75
+    echo "bench-lock: waiting" >&2
+    flock 9
+fi
+export BENCH_LOCK_TOKEN="$$-$(date +%s%N)"
+printf '%s\n' "$BENCH_LOCK_TOKEN" "  who:   $who" "  what:  $what" \
+    "  since: $(date -u '+%F %T UTC')" > "$holder"
+"$@"
