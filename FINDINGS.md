@@ -92,9 +92,9 @@ records, for a profile:
 | about 2,000,000 | 9,800 | 8.8 kB | 2,010 MiB |
 | the last 250,000 | 9,600 | 10.0 kB | 2,260 MiB |
 
-The store holds 8.2 million pairs at the start and at the end, so the growth is old versions and
-deletions that compaction has not reached yet. That is probably also why it slows down: more to read
-and less of it in memory. It was levelling off, but whether it stops is *not measured*. RocksDB did
+The store holds 8.2 million pairs after 400,000 records and after 3,000,000, so the growth is not
+data. *Estimate:* it is old versions and deletions that compaction has not reached yet, and they are
+also why it slows down, with more to read and less of it in memory. It was levelling off, but whether it stops is *not measured*. RocksDB did
 2,000,000 records at 22,200 a second and ended with 819 MiB, about as after 400,000. A profiler ran
 during a part of both.
 
