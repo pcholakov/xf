@@ -26,7 +26,7 @@ impl Scratch {
             is_compressed: true,
         };
         let shared = rocks::Shared::create(&self.0.join("rocksdb"), &settings).expect("opens");
-        let xf = xf::Xf::create(&self.0.join("xf"), 1 << 20, true).expect("opens");
+        let xf = xf::Xf::create(&self.0.join("xf"), 1 << 20, true, 0).expect("opens");
         (xf, rocks::Rocks::new(shared, 0))
     }
 }

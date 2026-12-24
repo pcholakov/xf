@@ -46,6 +46,8 @@ pub struct Xf {
     store: Store,
     /// Whether another thread makes its tables and publishes its roots.
     has_helper: bool,
+    /// Records from one that asks for a checkpoint to the next, or 0.
+    checkpoint: u64,
     transaction: Option<Transaction>,
     lsn: u64,
     root_lsn: u64,
@@ -62,7 +64,12 @@ pub fn failure(error: Error) -> Failure {
 }
 
 impl Xf {
-    pub fn create(dir: &Path, cache_bytes_max: u64, has_helper: bool) -> Result<Xf, Failure> {
+    pub fn create(
+        dir: &Path,
+        cache_bytes_max: u64,
+        has_helper: bool,
+        checkpoint: u64,
+    ) -> Result<Xf, Failure> {
         let options = LocalOptions {
             snapshot_disk_bytes_max: 32 << 30,
             snapshot_memory_bytes_max: 256 << 20,
@@ -76,6 +83,7 @@ impl Xf {
         Ok(Xf {
             store,
             has_helper,
+            checkpoint,
             transaction: None,
             lsn: 0,
             root_lsn: 0,
@@ -142,8 +150,9 @@ impl Engine for Xf {
     fn end_record(&mut self) {
         self.lsn += 1;
         let lsn = self.lsn;
+        let is_checkpoint = self.checkpoint > 0 && lsn.is_multiple_of(self.checkpoint);
         self.transaction()
-            .end_record(lsn, false)
+            .end_record(lsn, is_checkpoint)
             .expect("records are small and in order");
     }
 
