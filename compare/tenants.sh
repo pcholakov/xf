@@ -52,7 +52,9 @@ for work in "typical batch=2 records=400000" "paced batch=32 rate=1000 records=1
         done
         # One tenant with most of the data, tables that are larger, and no share of the limits.
         run "$name-60-skewed" group tenants=60 skew=80 $settings
-        run "$name-60-2mib" group tenants=60 table_kib=2048 $settings
+        for tenants in 20 60 200; do
+            run "$name-$tenants-2mib" group "tenants=$tenants" table_kib=2048 $settings
+        done
         run "$name-60-preset" group tenants=60 scaled=0 $settings
         # One tenant is suddenly four fifths of the load: in one store, in a store whose limits
         # still follow from its old share, and with the whole preset for every store.

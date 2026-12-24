@@ -37,10 +37,10 @@ root.
 | drop a tenant | A record removes its store from the group's manifest. |
 | stop serving a tenant | Its store is no longer read, written or compacted. No other store notices. |
 
-**What it costs is the open question.** A cycle writes and syncs at least one file for each store
-that changed. That should be fine for the 40 to 60 in a partition that we aim for, and is unlikely
-to be for thousands. The stores share the memory of one memtable, so each flush is divided among
-them.
+**What it costs** is measured on NVMe, and not on EBS yet: see [below](#what-a-group-costs). For the
+40 to 60 tenants in a partition that we aim for, the load runs at 90% of the speed of one store. What
+does not work yet is the end of a cycle. The stores share the memory of one memtable, so each flush
+is divided among them.
 
 *Considered instead:*
 
@@ -56,6 +56,57 @@ them.
 - **Independent stores, each with its own root.** They would come back from a crash at different
   records, as described above.
 - **A tree for each table and index,** as in Egres. Its unit is smaller than ours needs to be.
+
+### What a group costs
+
+Measured on 2026-12-24 with `8e5b59c` on local NVMe, with
+[`compare/tenants.sh`](compare/tenants.sh). One recorded load is spread over more and more stores,
+with one more for the partition's own rows. All of them read the same and end with the same
+contents as one store. Each figure is from one run. The output is in
+[`compare/results/8e5b59c/tenants-nvme`](compare/results/8e5b59c/tenants-nvme).
+
+No group exists yet, so the driver ends all cycles with a checkpoint at the same record, and each
+store publishes for itself. There is no manifest for the group, which would add little. There is
+no common pace for the work either, and that matters a lot.
+
+The store holds 1.7 GiB and the process has 1 GiB of memory. The figures are for the 400,000
+records after it was filled. Except for the first two rows, limits for a tenant's store are those
+of the preset times its share of the data.
+
+| | records a second | syncs in a cycle | files | written | process memory | end of a cycle |
+|---|---|---|---|---|---|---|
+| one store that ends its own cycles | 13,994 | 140 | 261 | 2.5 GiB | 258 MiB | 4 ms |
+| one store, ended by checkpoints | 14,212 | 140 | 261 | 2.4 GiB | 254 MiB | 44 ms |
+| 20 tenants | 8,062 | 2,740 | 5,961 | 2.3 GiB | 261 MiB | 520 ms |
+| 60 tenants | 6,615 | 4,110 | 8,178 | 2.3 GiB | 298 MiB | 928 ms |
+| 200 tenants | 6,311 | 5,550 | 8,269 | 2.8 GiB | 394 MiB | 2,562 ms |
+| **60 tenants, tables of about 2 MiB** | 12,620 | 800 | 1,356 | 2.1 GiB | 299 MiB | 317 ms |
+| 60 tenants, the first with 80% of the data, and limits to match | 10,591 | 1,520 | 2,048 | 2.5 GiB | 283 MiB | 743 ms |
+| 60 tenants, the whole preset for each | 4,858 | 1,110 | 485 | 15.8 GiB | 250 MiB | 5,091 ms |
+
+The end of a cycle is `apply` and `publish` in all stores, on average. Nothing else can run then.
+
+- **Sixty stores need tables of a sensible size.** A sixtieth of the preset's 8 MiB makes
+  thousands of tables of 256 KiB, each with a sync. With 2 MiB, there are a fifth of the syncs,
+  and the load runs at 90% of the speed of one store. The time that cycles take to end accounts
+  for the rest.
+- **Compaction does not grow with the number of stores,** as long as their limits fit their data.
+  If each has the whole preset, everything stays in its first level, and is rewritten in every
+  cycle.
+- **Memory is no problem.** 60 stores need about 45 MiB more than one, and 200 need 140 MiB more.
+- **The end of a cycle is the problem.** At a steady 1,000 records a second, a record waits for 9
+  ms at most in one store, and for 392 ms with 60 tenants and tables of 2 MiB. With 200 tenants
+  and small tables it is 3 s. The record that ends the cycle writes 59 MiB with 60 tenants. One
+  store writes 13 MiB for its flush, so about three quarters is compaction that was left over.
+- **Limits that follow from shares break when shares change.** If one tenant of 60 suddenly gets
+  80% of the requests, its small memtable ends the cycle of the whole group: 124 times in the run,
+  not 11. The group writes 4 times as much, at 2,600 records a second. One store does 13,800 on
+  that load.
+
+So 60 tenants in a partition look affordable without the single tree, on the condition that the
+group sets the pace for all of its stores. That condition is a design, and *not measured*. We also
+have not measured 200 tenants with larger tables, and a group on EBS, where a sync costs much
+more.
 
 ### What the engine lacks
 
@@ -82,9 +133,9 @@ needs a rule for the group:
 
 ### Ending a cycle together
 
-This is a design question, and has to be settled before a group is built. In a short trial on a
-noisy machine, the record that ends a cycle took 34 ms with one store and 116 ms with 61. Better
-measurements, on NVMe and EBS, are still to come.
+This is a design question, and has to be settled before a group is built. If stores only end their
+cycles side by side, that takes 317 ms with 60 tenants, and 4 ms in one store: see
+[What a group costs](#what-a-group-costs).
 
 It is not enough to give `apply` a second flag that ends the cycle without a checkpoint. A store
 also paces its work by its own progress: the bytes and records of its cycle, against its own limits.
@@ -105,7 +156,8 @@ when they reach the group's limits, and tells each store how far the cycle is. T
 
 *Considered instead:* limits for each store that match its share of the writes, so that all fill at
 about the same time. But shares change. A tenant that is suddenly busy would fill its store and end
-that store's cycle alone, and the others would still have most of their work left.
+that store's cycle alone, and the others would still have most of their work left. Measured, that
+is five times as slow as one store.
 
 ### Splitting the shared store
 
@@ -199,6 +251,6 @@ The group should count bytes for each store, so that the caller knows whom to li
 
 | question | how | what the answer decides |
 |---|---|---|
-| What does a store for each tenant cost? | Replay the recorded session into 1, 20, 60 and 200 stores that end their cycles together. Then again with one tenant that has most of the data. Count files, syncs, bytes on disk with indexes and manifests, compaction work, memory and pauses. | Up to how many tenants a group works, and whether we need the single tree. |
+| What does a store for each tenant cost on EBS, and with 200 tenants and larger tables? | `compare/tenants.sh` again. The rest is [answered](#what-a-group-costs). | Up to how many tenants a group works, and whether we need the single tree. |
 | How does a group end its cycles? | Build the proposal in [Ending a cycle together](#ending-a-cycle-together) for stores side by side, and compare the longest `apply` with that of one store. | Whether the pause stays the same as stores are added. |
 | Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot and a move between two groups, before any code. | The rules above. |
