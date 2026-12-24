@@ -185,6 +185,12 @@ above.
 
 - **One run for each figure.** RocksDB's own results differed by up to 32% between two runs on EBS,
   and 7% on NVMe. Differences smaller than that mean nothing here.
+- **The machine was shared for part of the earlier runs on EBS.** Someone else ran short benchmarks
+  between 21:46 and 22:40 UTC. They overlap two of the runs that the tables use or that we compared
+  with them: RocksDB without compression, 2 records a transaction, and the first run of compressed
+  RocksDB, 40 seconds against 30 when repeated. The run with 8 records a transaction and without
+  compression had the machine to itself, and says the same: 7,316 records a second. All of "after"
+  ran later, and so did both long runs. To be repeated.
 - **Short runs,** with the effect that [Longer runs](#longer-runs) shows.
 - **One recorded request.** The mix of requests, the payloads of 512 bytes to 1 KiB, and that half
   of each value compresses away are *estimates*. How much compression gains depends on them.
