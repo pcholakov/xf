@@ -26,10 +26,11 @@ root.
 - **All cycles end at the same record.** This is not optional. Restate reads its state while it
   applies a record. If a crash left one store ahead of another, replay would read rows from the
   future and decide differently.
-- **A store that got no writes keeps its root,** so it costs nothing in that cycle. For that, the
-  LSN and the cycle have to move from a store's manifest to the group's. Today they are in the
-  store's, so its root changes in every cycle.
-- **Records create, adopt and drop stores.** So every replica does it at the same place.
+- **A store at rest keeps its root,** so it costs nothing. For that, the LSN and the cycle have to
+  move from a store's manifest to the group's. Today they are in the store's, so its root changes in
+  every cycle.
+- **Records create, adopt and drop stores.** So every replica does it at the same place. It takes
+  effect when the cycle ends: see [Ending a cycle together](#ending-a-cycle-together).
 
 | to do this | what happens |
 |---|---|
@@ -38,9 +39,9 @@ root.
 | stop serving a tenant | Its store is no longer read, written or compacted. No other store notices. |
 
 **What it costs** is measured on NVMe, and not on EBS yet: see [below](#what-a-group-costs). For the
-40 to 60 tenants in a partition that we aim for, the load runs at 90% of the speed of one store. What
-does not work yet is the end of a cycle. The stores share the memory of one memtable, so each flush
-is divided among them.
+40 to 60 tenants in a partition that we aim for, the load runs at 90% of the speed of one store.
+What does not work yet is the end of a cycle. The stores share the memory of one memtable, so each
+flush is divided among them.
 
 *Considered instead:*
 
@@ -114,8 +115,9 @@ A group is more than several stores side by side. Each of these holds for one st
 needs a rule for the group:
 
 - **Bounded work.** Each store has a budget of its own, so 200 stores could do 200 times the work in
-  one cycle. The group needs one budget, and an order in which stores use it. The same goes for
-  the memory of running jobs, indexes and caches.
+  one cycle. The group needs one budget, and an order in which stores use it: see
+  [Ending a cycle together](#ending-a-cycle-together). The same goes for the memory of running jobs,
+  indexes and caches.
 - **An end of the cycle that is not a checkpoint.** A store that fills its own cycle writes its
   memtable over the first sixteenth of the next one. A checkpoint record writes it at once, and
   today that is the only way to end the cycles of several stores at the same record. So every store
@@ -133,31 +135,153 @@ needs a rule for the group:
 
 ### Ending a cycle together
 
-This is a design question, and has to be settled before a group is built. If stores only end their
-cycles side by side, that takes 317 ms with 60 tenants, and 4 ms in one store: see
-[What a group costs](#what-a-group-costs).
+Status: a design to decide on. Nothing of it is built. If stores only end their cycles side by side,
+that takes 317 ms with 60 tenants, and 4 ms in one store: see
+[What a group costs](#what-a-group-costs). There are three causes: compaction that was left over, a
+flush for each store at once, and a manifest for each store at once.
 
-It is not enough to give `apply` a second flag that ends the cycle without a checkpoint. A store
-also paces its work by its own progress: the bytes and records of its cycle, against its own limits.
-A tenant's store gets a small part of the group's writes, so when the group's cycle ends, it has
-hardly begun. What is left of its flush and its compaction then falls to that one record, together
-with that of all other stores.
+**Proposal: the group has the cycle, and a store only has tables.** One count decides when the cycle
+ends and how far it is. All work of all stores stands in one queue, which each record moves on.
 
-**Proposal:** the group decides both. It adds up the bytes and records of all stores, ends the cycle
-when they reach the group's limits, and tells each store how far the cycle is. Then:
+1. **Count.** The group adds up the bytes of each record's writes, over all stores, and counts each
+   record once. Its limits are those of one store today: 32 MiB, or 65,536 records.
+2. **Pace.** The progress of the cycle is the larger of the two counts against its limit, as in
+   [DESIGN.md](DESIGN.md#pacing). A store no longer has a progress of its own. The stores' jobs
+   stand one behind the other, and a record does the part of the whole queue that is due. It makes
+   no difference which stores that record wrote to.
+3. **End.** The cycle ends for all stores at the first record that reaches a limit of the group, or
+   at a checkpoint record. No store can end it alone.
+4. **Publish.** One file has the manifests of all stores, and one sync makes it durable. Each store
+   still has a root, the hash of its own part, so it can be compared and adopted alone.
 
-- Roots still depend on the log alone, since the group counts only what is in it.
-- Work has to reach stores that a record does not write to. The group's order decides which store
-  works next, and that order must not change a root.
-- The group's root is defined when the last store's flush is written, at a fixed point of the
-  next cycle. Until then no store's new root can be published.
-- A checkpoint record still does everything at once, for all stores. Restate would need it only when
-  a log goes quiet.
+| progress of the group's cycle | what the queue has | what happens at its end, for all stores at one record |
+|---|---|---|
+| the first sixteenth | the memtable of each store that got writes, on its way into tables | the roots of the stores are defined, and with them that of the group |
+| up to a half | the first half of each store's compaction | its results become visible |
+| up to the end | the second half of each store's compaction | its results become visible, and the memtables are frozen |
 
-*Considered instead:* limits for each store that match its share of the writes, so that all fill at
-about the same time. But shares change. A tenant that is suddenly busy would fill its store and end
-that store's cycle alone, and the others would still have most of their work left. Measured, that
-is five times as slow as one store.
+A record that ends the cycle then has nothing left to compact and nothing to flush. A checkpoint
+record still does everything at once, for all stores, so Restate should need it only when a log goes
+quiet. **A store is at rest** if it got no writes in the last cycle and has no flush table. It then
+has no jobs, and keeps its root.
+
+#### Why it is the same on every replica
+
+- **The counts come from the log alone,** and the limits are in the group's manifest. So all
+  replicas end the cycle, define roots and show results at the same records.
+- **What a job writes depends only on the tables and the memtable that it starts from,** as today.
+  Those are the same at the same record.
+- **The order of the queue does not matter.** Neither does how much is done early, or on which
+  thread. Results stay invisible until their record, and a record that reaches it waits for them.
+- **A replica that restarts** opens a root of the group, which is always the end of a cycle for all
+  stores. It counts from zero again, and replays the same records.
+
+One thing changes: a store's root now depends on when its neighbours filled the cycle. The same
+tenant in two different groups has equal contents, but not equal roots. That is no loss, since only
+replicas of one partition compare them, and a tenant that moves takes its tables along.
+
+#### How large a store's levels and tables should be
+
+A store in a group can get a whole cycle's bytes, or almost none. The limits have to allow the
+first, and the preset's do. But if each store also *aims* for the preset, a small one keeps all of
+its data in level 1 and rewrites it in every cycle. That is the 15.8 GiB in the table above. Limits
+that follow from a store's size do not work either: see the tenant that gets busy.
+
+**So the limits stay those of the preset, and only the goal follows the load.** A store's goal for
+level 1 is the preset's 128 MiB times its share of the last cycle's bytes, but at least one table.
+The goals of deeper levels follow from it. The group's manifest says how many bytes each store got,
+so the plan stays a pure function of the manifest. A store that is alone has the whole share, so its
+goal is what it is now.
+
+**Tables of 2 MiB for each tenant's store.** With tables of 256 KiB, the load ran at half the speed.
+With 8 MiB, a small store rewrites too much for each flush. The size is part of a store's
+configuration, so a log record can raise it for a tenant that grows very large.
+
+What this writes is *estimated and not measured*, with
+[`compare/group_model.py`](compare/group_model.py). For the four cases that were measured, the model
+gives 1.2 to 1.9 times what was really written, and puts them in the same order:
+
+| | written for each byte: model | measured | read in a cycle, mean and most, in the model |
+|---|---|---|---|
+| one store | 13.7 | 7.2 | 407 / 482 MiB |
+| 60 tenants, limits by size, tables of 2 MiB | 12.1 | 6.3 | 354 / 983 MiB |
+| the same with small tables, and one gets busy | 45 | 29 | 119 / 550 MiB, in 12 times as many cycles |
+| 60 tenants, the whole preset for each | 56 | 46 | 1,760 / 1,760 MiB |
+| **as proposed,** 60 tenants | 11.4 | | 333 / 1,990 MiB |
+| the same, one has 80% of the load | 14.0 | | 416 / 889 MiB |
+| the same, one gets 80% of the load suddenly | 10.4 | | 302 / 2,041 MiB |
+| the same, with tables of 8 MiB | 14.3 | | 427 / 2,617 MiB |
+| 200 tenants | 13.0 | | 383 / 2,481 MiB |
+| 200 tenants, one has 80% of the load | 21.3 | | 651 / 697 MiB |
+
+So a group should write about as much as one store. The exception is 200 tenants of which most are
+nearly idle: each flush of a few KiB rewrites a table of 2 MiB.
+
+#### Keeping the work of a cycle bounded
+
+Stores of equal size tend to fill their levels in the same cycle. That is the 2 GiB above. It is
+spread over the cycle, but needs a bound, which is that of one store: about 3.9 GiB with the preset.
+
+- The flush of each store is always merged.
+- Then levels above their *limit* shed. Each has the budget that it has today, so none can grow
+  without bound.
+- Then levels that are only above their *goal* shed, while the group's budget lasts. Those furthest
+  above it come first, and ties go to the older store. What is left waits for the next cycle, and
+  only costs space.
+
+The first two can together pass the group's budget, but only if many stores are at the preset's
+limits at once. With 60 stores, that is a level 1 of 128 MiB in each. The proof in `proof/` is about
+limits and not goals, so it should carry over. It has to be extended before this is built.
+
+#### Stores that come and go
+
+A record that creates, adopts, splits or drops a store takes effect when the cycle ends. Halfway
+through, a new store would have work whose time has already passed, and that one record would have
+to do all of it. A caller that cannot wait sends a checkpoint record. All stores in a group have the
+same limits, so a store from a group with other limits needs a record that changes its configuration
+first.
+
+#### What this does not solve
+
+- **Tenants share the pace.** A record from a quiet tenant also works for a busy one. Limits for
+  each tenant belong before the log, and the group's count of bytes for each store says whom to
+  limit.
+- **The flush is still one file and one sync for each store.** They now have a sixteenth of a cycle,
+  about 2,300 records of the measured load. Publishing 61 manifests one by one took 83 ms on this
+  NVMe disk, and as many small flush tables may take about as long. On EBS or with 200 stores, they
+  may need a larger part of the cycle, or a second thread. The fraction is a constant that every
+  replica has to share.
+- **A checkpoint record** is as slow as today's end of a cycle, unless the work was done early.
+
+#### What the engine would need
+
+- `apply` splits in two: write to a store, and move the group's queue on to a given progress. Today
+  one call does both.
+- The LSN, the cycle, the limits and the root that waits move from the store to the group.
+- `plan` takes the goal for level 1 as an argument. Its budget for goals comes from the group.
+- One directory, block cache and loan for the whole group. A store that is alone is a group of one,
+  and there is no second code path.
+
+The manifest changes, so this needs a new format version. `plan` for one store does not change what
+it writes.
+
+*Considered instead:*
+
+- **A flag for `apply` that ends the cycle without a checkpoint.** This spreads the flushes, but a
+  small tenant's store has hardly begun its compaction when the cycle ends. About three quarters of
+  what the end writes is that.
+- **Limits for each store that match its share of the writes,** so that all fill at about the same
+  time. But shares change. Measured, one tenant that gets busy makes it five times as slow as one
+  store.
+- **Each store works when a record writes to it.** No queue is needed, but a store with few writes
+  would do all of its work in a few records.
+- **One flush table for all stores.** It needs one sync in place of 60. But that file has the data
+  of all tenants, so none could move or be dropped until the next cycle has merged it. Reconsider
+  it if the syncs are too slow on EBS.
+- **Stores that keep a small memtable for several cycles.** It saves rewriting for idle tenants. But
+  a root would no longer cover every record before it, and the log could not be trimmed.
+- **A goal that follows the load more slowly,** to avoid work when shares go up and down. In the
+  model it wrote more: a store that was busy once kept a level 1 that was too large for it.
 
 ### Splitting the shared store
 
@@ -200,8 +324,8 @@ What keeps this easy later:
 
 - **`xf` treats values as bytes.** Operators and filters should need only a small header, and never
   the payload.
-- **Sealed bytes do not compress,** so Restate has to compress a payload before it seals it. `xf` can
-  still compress keys and metadata, a block at a time.
+- **Sealed bytes do not compress,** so Restate has to compress a payload before it seals it. `xf`
+  can still compress keys and metadata, a block at a time.
 - **Names are hashes of the bytes in the file.** Should `xf` ever seal its own files, for names and
   other metadata, a replica or object storage could still check them without a key. Sealing would
   have to give equal bytes on every replica, so the usual random salt for each file, as in
@@ -252,5 +376,5 @@ The group should count bytes for each store, so that the caller knows whom to li
 | question | how | what the answer decides |
 |---|---|---|
 | What does a store for each tenant cost on EBS, and with 200 tenants and larger tables? | `compare/tenants.sh` again. The rest is [answered](#what-a-group-costs). | Up to how many tenants a group works, and whether we need the single tree. |
-| How does a group end its cycles? | Build the proposal in [Ending a cycle together](#ending-a-cycle-together) for stores side by side, and compare the longest `apply` with that of one store. | Whether the pause stays the same as stores are added. |
+| Does one pace for all stores remove the pause? | Build [Ending a cycle together](#ending-a-cycle-together) without splitting or moving, and run `compare/tenants.sh`, on NVMe and EBS. It is done when, with 60 tenants, a record waits at most twice as long as in one store at a steady 1,000 records a second, also when one tenant gets busy, and the load runs at 90% of the speed of one store. | Whether the design holds, and how long the flush needs. |
 | Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot and a move between two groups, before any code. | The rules above. |
