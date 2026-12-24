@@ -1,0 +1,178 @@
+/// The rules for one file, and how densely it asserts.
+namespace xf.gate
+
+/// The most columns of a line.
+pub const COLUMNS_MAX: u64 = 100
+/// The most lines of a function that run. Blank lines, comments and assertions do not count.
+pub const FUNCTION_LINES_MAX: u64 = 70
+/// A function with fewer lines that run is trivial, and says nothing about how densely we assert.
+priv const TRIVIAL_LINES_MAX: u64 = 4
+
+/// A rule that a place in the source breaks.
+pub struct Finding {
+    /// The name that `exceptions.tsv` uses.
+    pub rule: str,
+    pub path: str,
+    /// Counted from 1.
+    pub line: u64,
+    /// The item that the line belongs to, or nothing between items.
+    pub item: str,
+    pub what: str,
+}
+
+/// A file with its items.
+pub struct Source {
+    pub path: str,
+    pub lines: Vec<Line>,
+    pub items: Vec<Item>,
+}
+
+/// Reads a file's text.
+pub fn Source.of(path: str, text: str) -> Source {
+    let lines = lines_of(text)
+    let items = items_of(lines)
+    Source { path: path.clone(), lines, items }
+}
+
+/// Whether it holds tests and what they need, by its name.
+pub fn Source.is_test(s: Source) -> bool { s.path.ends_with("_tests.blood") }
+
+/// The innermost item around a line.
+priv fn Source.item_at(s: Source, at: u64) -> str {
+    let name = ""
+    for item in s.items { if item.start <= at && at <= item.end { name = item.name.clone() } }
+    name
+}
+
+priv fn Source.finding(s: Source, rule: str, at: u64, what: str) -> Finding {
+    let item = s.item_at(at)
+    Finding { rule: rule.clone(), path: s.path.clone(), line: at + 1, item, what: what.clone() }
+}
+
+/// Whether the file is laid out so that the other rules can read it, in any language: no tabs, no
+/// spaces at the end of a line, and no line that is too long.
+pub fn check_layout(s: Source, mut out: Vec<Finding>) {
+    for at in 0..s.lines.len() {
+        let text = s.lines[at].text
+        let columns: u64 = 0
+        for _ in text.chars() { columns += 1 }
+        if columns > COLUMNS_MAX { out.push(s.finding("line-length", at, "$columns columns")) }
+        if text.contains("\t") { out.push(s.finding("layout", at, "a tab")) }
+        if text.ends_with(" ") { out.push(s.finding("layout", at, "a space at the end")) }
+    }
+}
+
+/// Every rule for Blood, except `check_layout`.
+pub fn check_blood(s: Source, mut out: Vec<Finding>) {
+    for at in 0..s.lines.len() {
+        check_indent(s, at, mut out)
+        check_narrowing(s, at, mut out)
+        check_compound(s, at, mut out)
+    }
+    for item in s.items {
+        check_visibility(s, item, mut out)
+        check_docs(s, item, mut out)
+        if item.kind != .Function && item.kind != .Test { continue }
+        let count = executable_lines(s, item)
+        if count > FUNCTION_LINES_MAX {
+            out.push(s.finding("function-length", item.start, "$count lines that run"))
+        }
+    }
+}
+
+priv fn check_indent(s: Source, at: u64, mut out: Vec<Finding>) {
+    let line = s.lines[at]
+    if line.text.is_empty() || line.indent % 4 == 0 { return }
+    out.push(s.finding("layout", at, "indented by ${line.indent}"))
+}
+
+priv const NARROWINGS: [str; 6] =
+    [".to_u8()", ".to_u16()", ".to_u32()", ".to_i8()", ".to_i16()", ".to_i32()"]
+
+/// Narrowing drops high bits without a word, so the line says why the value fits, or the one before
+/// it asserts that.
+priv fn check_narrowing(s: Source, at: u64, mut out: Vec<Finding>) {
+    let line = s.lines[at]
+    for call in NARROWINGS {
+        if !line.code.contains(call) || line.comment.contains("Fits: ") { continue }
+        if at > 0 {
+            let above = s.lines[at - 1]
+            let is_only_comment = above.code.is_empty() && above.comment.contains("Fits: ")
+            if is_only_comment || is_assertion(above.code) { continue }
+        }
+        out.push(s.finding("narrowing", at, "$call without `// Fits: ` or an assertion above"))
+    }
+}
+
+/// Whether the line starts an assertion.
+pub fn is_assertion(code: str) -> bool {
+    code.starts_with("assert ") || code.starts_with("requires ") || code.starts_with("ensures ")
+}
+
+/// `assert a && b` does not say which of the two failed.
+priv fn check_compound(s: Source, at: u64, mut out: Vec<Finding>) {
+    let code = s.lines[at].code
+    if !code.starts_with("assert ") { return }
+    let depth: u64 = 0
+    let has_and = false
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b == '(' || b == '{' || b == '[' {
+            depth += 1
+        } else if b == ')' || b == '}' || b == ']' {
+            depth = depth.saturating_sub(1)
+        } else if depth == 0 && std.text.matches_at(code, i, "||") {
+            return
+        } else if depth == 0 && std.text.matches_at(code, i, "&&") {
+            has_and = true
+        }
+    }
+    if has_and { out.push(s.finding("compound-assert", at, "two assertions in one")) }
+}
+
+/// Blood takes an item that says nothing for a public one.
+priv fn check_visibility(s: Source, item: Item, mut out: Vec<Finding>) {
+    if s.lines[item.start].indent > 0 || item.kind == .Test { return }
+    if !item.is_marked {
+        out.push(s.finding("visibility", item.start, "neither `pub` nor `priv`"))
+    }
+    if item.kind != .Data || !s.lines[item.start].code.contains("struct ") { return }
+    for at in item.open + 1..item.end {
+        let line = s.lines[at]
+        if line.indent != 4 || line.code.is_empty() || line.code.starts_with("}") { continue }
+        if line.code.starts_with("pub ") || line.code.starts_with("priv ") { continue }
+        out.push(s.finding("visibility", at, "a field with neither `pub` nor `priv`"))
+    }
+}
+
+priv fn check_docs(s: Source, item: Item, mut out: Vec<Finding>) {
+    if !item.is_public || s.is_test() { return }
+    let at = item.start
+    while at > 0 && s.lines[at - 1].code.starts_with("@") { at -= 1 }
+    if at > 0 && s.lines[at - 1].comment.starts_with("///") { return }
+    out.push(s.finding("docs", item.start, "public, without `///`"))
+}
+
+/// Lines between the braces that do something.
+priv fn executable_lines(s: Source, item: Item) -> u64 {
+    let count: u64 = 0
+    for at in item.open + 1..item.end {
+        let code = s.lines[at].code
+        if !code.is_empty() && !is_assertion(code) { count += 1 }
+    }
+    count
+}
+
+/// How many functions a package has that are not trivial, and how many assertions are in them.
+pub struct Density { pub package: str, pub functions: u64, pub assertions: u64 }
+
+/// Counts a file's functions and assertions. Tests do not count: they consist of assertions.
+pub fn Density.add(mut d: Density, s: Source) {
+    for item in s.items {
+        if item.kind != .Function || executable_lines(s, item) <= TRIVIAL_LINES_MAX { continue }
+        d.functions += 1
+        for at in item.start..item.end + 1 {
+            if is_assertion(s.lines[at].code) { d.assertions += 1 }
+        }
+    }
+}

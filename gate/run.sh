@@ -1,0 +1,96 @@
+#!/bin/bash
+# Checks the rules that `STYLE.md` and `AGENTS.md` set. Exits with 1 if one is broken.
+#
+#   gate/run.sh            everything: what `quick` does, the tests, Rust, and the commits that
+#                          `origin/main` does not have
+#   gate/run.sh quick      the source files, `blood check` and `blood lint`; a few seconds
+#   gate/run.sh commits [RANGE]    the messages and changes of these commits, by default those that
+#                          `origin/main` does not have
+#   gate/run.sh message FILE       the commit about to be made, with its message in FILE
+#   gate/run.sh install    makes Git run `quick` and `message` before each commit, and everything
+#                          before each push, in every worktree of this repository
+#
+# This only runs tools. What breaks a rule is decided in `gate/*.blood`.
+set -euo pipefail
+
+cd "$(dirname "$(realpath "$0")")/.."
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+status=0
+
+fail() {
+    echo "gate: $1 failed" >&2
+    status=1
+}
+
+build() {
+    blood build xf.gate.main -o "$scratch/gate" > "$scratch/build" ||
+        { cat "$scratch/build"; fail build; exit 1; }
+}
+
+quick() {
+    blood check || { fail "blood check"; exit 1; }
+    git ls-files --cached --others --exclude-standard | sort -u | while read -r path; do
+        [ -e "$path" ] || continue
+        case $path in *.blood | *.rs | *.sh | trial/bench-lock | gate/hooks/*) echo "$path" ;; esac
+    done > "$scratch/files"
+    "$scratch/gate" files "$scratch/files" || fail files
+    blood lint --json > "$scratch/lints" || true # The report says what it found.
+    "$scratch/gate" lints "$scratch/lints" || fail lints
+    blood map 'xf.*' --names --kind fn --all > "$scratch/names"
+    # shellcheck disable=SC2046 # The names are words.
+    blood show --callers --json $(cat "$scratch/names") > "$scratch/calls"
+    "$scratch/gate" calls "$scratch/calls" || fail recursion
+}
+
+commits() {
+    local commit
+    for commit in $(git rev-list --no-merges --reverse "$1"); do
+        git log -1 --format=%B "$commit" > "$scratch/message"
+        git show -M --unified=0 --format= "$commit" > "$scratch/diff"
+        "$scratch/gate" commit "$(git log -1 --format=%h "$commit")" \
+            "$(git log -1 --format='%an <%ae>' "$commit")" "$scratch/message" "$scratch/diff" ||
+            fail "commit $commit"
+    done
+}
+
+message() {
+    # Git adds the time after the address.
+    local author
+    author=$(git var GIT_AUTHOR_IDENT | sed 's/>.*/>/')
+    # Everything below this line is the diff that `git commit --verbose` shows.
+    sed '/^# -* >8 -*$/,$d' "$1" > "$scratch/message"
+    git diff --cached -M --unified=0 > "$scratch/diff"
+    "$scratch/gate" commit "new commit" "$author" "$scratch/message" "$scratch/diff" ||
+        fail message
+}
+
+rust() {
+    # `compare` needs RocksDB, which takes minutes to build, so its lints are left to its builds.
+    (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
+    (
+        # In a list, because `set -e` does not count before `||`.
+        cd embed/host &&
+            cargo fmt --check &&
+            cargo clippy --quiet --all-targets -- -D warnings &&
+            cargo test --quiet --release
+    ) || fail "embed/host"
+}
+
+case ${1:-all} in
+    all)
+        build
+        quick
+        commits origin/main..HEAD
+        blood test . > "$scratch/tests" || { cat "$scratch/tests"; fail "blood test"; }
+        tail -n 1 "$scratch/tests"
+        rust
+        ;;
+    quick) build; quick ;;
+    commits) build; commits "${2:-origin/main..HEAD}" ;;
+    message) file=$(realpath "$2"); build; message "$file" ;;
+    install) git config core.hooksPath gate/hooks ;;
+    *) sed -n '4,13p' "$0" >&2; exit 2 ;;
+esac
+[ $status = 0 ] && echo "gate: passed"
+exit $status

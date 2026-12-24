@@ -1,0 +1,6 @@
+/// Checks the rules of `STYLE.md` that the compiler does not. `run.sh` drives it.
+Package {
+    name: "xf.gate"
+    entry: "xf.gate.main"
+    caps: [.Env, .Fs, .Stdio]
+}

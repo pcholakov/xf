@@ -1,0 +1,235 @@
+/// The rules for one commit: how its message reads, and that it does not weaken a check in silence.
+namespace xf.gate
+
+/// The most columns of a commit's subject.
+pub const SUBJECT_COLUMNS_MAX: u64 = 72
+/// A line of the message that starts with this says why a check changed.
+pub const CHECKS_MARK: str = "Checks: "
+/// Who commits. `AGENTS.md` says so.
+priv const AUTHOR: str = "Pavel Tcholakov <pavel@tcholakov.net>"
+
+/// A commit, or one that is about to be made.
+pub struct Commit {
+    /// Its hash, or a word that stands in for it.
+    pub name: str,
+    /// The message without the comments that Git adds.
+    pub message: Vec<str>,
+    /// `NAME <EMAIL>`.
+    pub author: str,
+    /// Every line that it removes or adds.
+    pub removed: Vec<Change>,
+    pub added: Vec<Change>,
+}
+
+/// One line of a file that a commit removes or adds.
+pub struct Change {
+    pub path: str,
+    /// Without spaces at either end, so that a line which only moved is the same.
+    pub text: str,
+}
+
+/// What Git says about a commit.
+pub struct CommitText {
+    pub name: str,
+    pub message: str,
+    pub author: str,
+    /// What `git diff --unified=0` prints for it.
+    pub diff: str,
+}
+
+/// Reads a commit.
+pub fn Commit.of(move text: CommitText) -> Commit {
+    let CommitText { name, message, author, diff } = move text
+    let lines: Vec<str> = []
+    for line in message.lines() { if !line.starts_with("#") { lines.push(line.clone()) } }
+    let c = Commit { name, message: lines, author, removed: [], added: [] }
+    let path = ""
+    let is_header = false
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            is_header = true
+        } else if line.starts_with("@@ ") {
+            is_header = false
+        } else if is_header {
+            // A deleted file has only the first of these, and a new one only the second.
+            if line.starts_with("--- a/") || line.starts_with("+++ b/") {
+                path = line[6..line.len()].clone()
+            }
+        } else if line.starts_with("-") {
+            c.removed.push(Change { path: path.clone(), text: line[1..line.len()].trim() })
+        } else if line.starts_with("+") {
+            c.added.push(Change { path: path.clone(), text: line[1..line.len()].trim() })
+        }
+    }
+    c
+}
+
+priv fn Commit.finding(c: Commit, rule: str, item: str, what: str) -> Finding {
+    Finding {
+        rule: rule.clone(),
+        path: c.name.clone(),
+        line: 1,
+        item: item.clone(),
+        what: what.clone(),
+    }
+}
+
+priv fn columns_of(text: str) -> u64 {
+    let columns: u64 = 0
+    for _ in text.chars() { columns += 1 }
+    columns
+}
+
+/// Words that end like another form of a verb and are not.
+priv const PLAIN_VERBS: [str; 9] =
+    ["Bring", "Embed", "Feed", "Need", "Seed", "Shed", "Speed", "Focus", "String"]
+
+/// Whether a subject's first word looks like a command. "Added", "Adding" and "Adds" do not.
+priv fn is_imperative(word: str) -> bool {
+    for verb in PLAIN_VERBS { if word == verb { return true } }
+    let is_plural = word.ends_with("s") && !word.ends_with("ss")
+    !word.ends_with("ed") && !word.ends_with("ing") && !is_plural
+}
+
+/// How the message is written.
+pub fn check_message(c: Commit, mut out: Vec<Finding>) {
+    if c.author != AUTHOR { out.push(c.finding("author", c.author, "commit as $AUTHOR")) }
+    if c.message.is_empty() || c.message[0].is_empty() {
+        out.push(c.finding("message", "", "empty"))
+        return
+    }
+    let subject = c.message[0]
+    let columns = columns_of(subject)
+    if columns > SUBJECT_COLUMNS_MAX {
+        out.push(c.finding("message", subject, "a subject of $columns columns"))
+    }
+    let first = subject.byte(0)
+    if first < 'A' || first > 'Z' {
+        out.push(c.finding("message", subject, "the subject starts with a capital letter"))
+    }
+    if subject.ends_with(".") {
+        out.push(c.finding("message", subject, "the subject ends without a full stop"))
+    }
+    let word = before(subject, " ")
+    if word.ends_with(":") {
+        out.push(c.finding("message", subject, "no prefix before what the subject says"))
+    } else if !is_imperative(word) {
+        out.push(c.finding("message", subject, "the subject starts with a command, not `$word`"))
+    }
+    check_body(c, mut out)
+}
+
+priv fn check_body(c: Commit, mut out: Vec<Finding>) {
+    let subject = c.message[0]
+    let has_body = false
+    for at in 1..c.message.len() {
+        let line = c.message[at]
+        if at == 1 && !line.is_empty() {
+            out.push(c.finding("message", subject, "an empty line follows the subject"))
+        }
+        let is_trailer = line.starts_with("Co-Authored-By:") || line.contains("Generated with")
+        if is_trailer { out.push(c.finding("message", subject, "no trailer of a bot")) }
+        if columns_of(line) > COLUMNS_MAX && !line.contains("://") {
+            out.push(c.finding("message", subject, "line ${at + 1} is too long"))
+        }
+        if !line.is_empty() && !line.starts_with(CHECKS_MARK) { has_body = true }
+    }
+    if !has_body { out.push(c.finding("message", subject, "the body says why")) }
+}
+
+/// Fails a commit that removes or changes an assertion or a test, lowers a number in a test, or
+/// adds an exception to a rule, unless its message says why after `Checks: `.
+///
+/// It compares lines, not meaning. So a new name in an assertion counts as a change, and a check
+/// that is weakened in some other way does not.
+pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
+    for line in c.message {
+        if line.starts_with(CHECKS_MARK) && line.len() > CHECKS_MARK.len() { return }
+    }
+    // Each added line stands for one removed line at most.
+    let is_used: Vec<bool> = Vec.filled(c.added.len(), false)
+    for r in c.removed {
+        let is_moved = for i in 0..c.added.len() {
+            if is_used[i] || c.added[i].text != r.text { continue }
+            is_used[i] = true
+            break true
+        } else { false }
+        if is_moved { continue }
+        if is_check(r) {
+            out.push(c.finding("weakened", r.path, "gone or changed: ${r.text}"))
+        } else if is_test_path(r.path) && is_lowered(c, r) {
+            out.push(c.finding("weakened", r.path, "a number is lower: ${r.text}"))
+        }
+    }
+    for i in 0..c.added.len() {
+        let a = c.added[i]
+        let is_new = !is_used[i] && !a.text.is_empty() && !a.text.starts_with("#")
+        if is_new && is_list_of_exceptions(a.path) {
+            out.push(c.finding("weakened", a.path, "a new exception: ${a.text}"))
+        }
+    }
+}
+
+/// Lists of what the gate or the mutation runner lets through.
+priv fn is_list_of_exceptions(path: str) -> bool {
+    path.starts_with("gate/") && path.ends_with(".tsv")
+}
+
+priv fn is_test_path(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.contains("/tests/") || path.ends_with("/tests.rs")
+}
+
+/// Whether a line is an assertion or declares a test, in Blood or in Rust.
+priv fn is_check(c: Change) -> bool {
+    if !c.path.ends_with(".blood") && !c.path.ends_with(".rs") { return false }
+    let code = lines_of(c.text)
+    if code.is_empty() { return false }
+    let start = code[0].code
+    if start.starts_with("debug_assert") || start.starts_with("#[test]") { return true }
+    is_assertion(start) || start.starts_with("test ") || start.starts_with("assert")
+}
+
+/// Whether an added line of the same file says the same with a smaller number.
+priv fn is_lowered(c: Commit, r: Change) -> bool {
+    let old = Numbers.of(r.text)
+    if old.values.is_empty() { return false }
+    for a in c.added {
+        if a.path != r.path { continue }
+        let new = Numbers.of(a.text)
+        if new.rest != old.rest { continue }
+        for i in 0..old.values.len() { if new.values[i] < old.values[i] { return true } }
+    }
+    false
+}
+
+/// The numbers in a line, and the line with a mark for each.
+priv struct Numbers { priv values: Vec<u64>, priv rest: str }
+
+priv fn Numbers.of(text: str) -> Numbers {
+    let values: Vec<u64> = []
+    let rest = std.bytes.Bytes.new()
+    let is_number = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '_' && is_number { continue }
+        if b < '0' || b > '9' {
+            is_number = false
+            rest.push_byte(b)
+            continue
+        }
+        if !is_number {
+            // A digit in a name, such as `u64`, is not a number. It stays as it is.
+            if i > 0 && is_name_byte(text.byte(i - 1)) {
+                rest.push_byte(b)
+                continue
+            }
+            is_number = true
+            values.push(0)
+            rest.push_byte('#')
+        }
+        let last = values.len() - 1
+        // Longer numbers than fit are all the largest one.
+        values[last] = values[last].saturating_mul(10).saturating_add((b - '0').to_u64())
+    }
+    Numbers { values, rest: std.text.from_utf8_lossy(rest.view_of()) }
+}

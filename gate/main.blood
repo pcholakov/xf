@@ -1,0 +1,96 @@
+/// Checks what `run.sh` hands it, prints each broken rule, and fails if there is one.
+///
+/// - `files LIST` checks the files named in LIST, one on each line. Paths start at the root of the
+///   repository, which must be the current directory.
+/// - `lints REPORT` reads what `blood lint --json` printed.
+/// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
+/// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
+namespace xf.gate
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
+    }
+}
+
+priv fn package_of(path: str) -> str {
+    let at = path.rfind("/") ?? 0
+    if at == 0 { "xf" } else { path[0..at].clone() }
+}
+
+priv fn add_density(mut all: Vec<Density>, s: Source) {
+    if s.is_test() { return }
+    let package = package_of(s.path)
+    let at = all.find_index { d => d.package == package } ?? all.len()
+    if at == all.len() { all.push(Density { package, functions: 0, assertions: 0 }) }
+    all[at].add(s)
+}
+
+priv fn check_files(list: str) -> Vec<Finding>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
+{
+    let found: Vec<Finding> = []
+    let densities: Vec<Density> = []
+    for path in std.sys.Fs.read_text(list)?.lines() {
+        let s = Source.of(path, std.sys.Fs.read_text(path)?)
+        check_layout(s, mut found)
+        if !path.ends_with(".blood") { continue }
+        check_blood(s, mut found)
+        add_density(mut densities, s)
+    }
+    say("assertions in functions that are not trivial:")
+    for d in densities {
+        let tenths = d.assertions * 10 / std.num.max(d.functions, 1) // Rounds down.
+        let each = "${tenths / 10}.${tenths % 10}"
+        say("    ${d.package}: ${d.assertions} in ${d.functions}, $each each")
+    }
+    let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
+    without_exceptions(found, exceptions)
+}
+
+priv fn run(args: Vec<str>) -> Vec<Finding>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let command = if args.is_empty() { "" } else { args[0].clone() }
+    if command == "files" && args.len() == 2 { return check_files(args[1])? }
+    let found: Vec<Finding> = []
+    if command == "lints" && args.len() == 2 {
+        check_lints(std.sys.Fs.read_text(args[1])?, mut found)?
+    } else if command == "calls" && args.len() == 2 {
+        check_recursion(std.sys.Fs.read_text(args[1])?, mut found)?
+    } else if command == "commit" && args.len() == 5 {
+        let message = std.sys.Fs.read_text(args[3])?
+        // A diff may hold any bytes.
+        let diff = std.text.from_utf8_lossy(std.sys.Fs.read(args[4])?)
+        let text = CommitText { name: args[1].clone(), author: args[2].clone(), message, diff }
+        let c = Commit.of(text)
+        check_message(c, mut found)
+        check_weakening(c, mut found)
+    } else {
+        let what = "files LIST | lints REPORT | calls REPORT | commit NAME AUTHOR MESSAGE DIFF"
+        found.push(Finding { rule: "usage", path: "gate", line: 0, item: "", what })
+    }
+    found
+}
+
+/// Exits with 1 if a rule is broken, or if a file cannot be read.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let found = run(std.os.args()) catch {
+            std.sys.IoError { path, .. } => {
+                say("cannot read $path")
+                return 1
+            }
+            std.Malformed { .. } => {
+                say("a file is not UTF-8")
+                return 1
+            }
+            std.json.Bad { .. } => {
+                say("a report is not what `blood --json` prints")
+                return 1
+            }
+        }
+        for f in found { say("${f.path}:${f.line}: ${f.rule}: ${f.what} (${f.item})") }
+        if found.is_empty() { 0 } else { 1 }
+    }
+}

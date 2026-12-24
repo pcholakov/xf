@@ -10,3 +10,16 @@ description = "Runs an xf store inside a Rust program, with operators written in
 panic = "unwind"
 
 [workspace]
+
+# The rules of STYLE.md for Rust. An `expect` that names what must hold is an assertion.
+# The gate turns warnings into errors.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = "warn"
+cast_possible_truncation = "warn"
+too_many_lines = "warn"
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"

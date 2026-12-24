@@ -1,0 +1,73 @@
+/// Rules that need the compiler's view of the program, read from what `blood --json` prints.
+namespace xf.gate
+
+/// Definitions of ours start with this. Those of packages that we use do not.
+priv const OURS: str = "xf."
+
+/// Reads what `blood lint --json` prints. Any lint of ours breaks the rule, also a mere advice.
+pub fn check_lints(report: str, mut out: Vec<Finding>) fails { std.json.Bad } {
+    let findings = std.json.Cursor.new(report).field("findings")?
+    while findings.next_elem()? is .Some(f) {
+        let name = f.str_or("def_name", "")?
+        if !name.starts_with(OURS) { continue }
+        let path = ""
+        let line: u64 = 0
+        if f.opt_field("span")? is .Some(span) {
+            path = span.str_or("file", "")?
+            line = span.u64_or("line", 0)?
+        }
+        let what = "${f.field("rule")?.as_str()?}: ${f.field("message")?.as_str()?}"
+        out.push(Finding { rule: "lint", path, line, item: name, what })
+    }
+}
+
+/// Which function calls which, by number.
+priv struct Calls {
+    priv names: Vec<str>,
+    priv numbers: Map<str, u64>,
+    /// The functions that each one calls.
+    priv callees: Vec<Vec<u64>>,
+}
+
+priv fn Calls.number_of(mut c: Calls, name: str) -> u64 {
+    if c.numbers.get_cloned(name) is .Some(n) { return n }
+    let n = c.names.len()
+    c.names.push(name.clone())
+    c.callees.push([])
+    c.numbers.insert(name.clone(), n)
+    n
+}
+
+/// Reads what `blood show --callers --json NAMES...` prints, and reports every function that can
+/// come back to itself, however long the way. Functions that only lead to such a cycle are not
+/// reported. Calls through a service are not seen.
+pub fn check_recursion(report: str, mut out: Vec<Finding>) fails { std.json.Bad } {
+    let c = Calls { names: [], numbers: Map.new(), callees: [] }
+    let items = std.json.Cursor.new(report).field("items")?
+    while items.next_elem()? is .Some(item) {
+        let callee = c.number_of(item.field("binding")?.as_str()?)
+        let callers = item.field("callers")?
+        while callers.next_elem()? is .Some(caller) {
+            let n = c.number_of(caller.field("binding")?.as_str()?)
+            c.callees[n].push(callee)
+        }
+    }
+    for start in 0..c.names.len() {
+        if !c.returns_to(start) { continue }
+        let item = c.names[start].clone()
+        out.push(Finding { rule: "recursion", path: "", line: 0, item, what: "leads to itself" })
+    }
+}
+
+/// Whether calls that begin at `start` can reach it again.
+priv fn Calls.returns_to(c: Calls, start: u64) -> bool {
+    let is_seen: Vec<bool> = Vec.filled(c.names.len(), false)
+    let waiting = c.callees[start].clone()
+    while waiting.try_pop() is .Some(n) {
+        if n == start { return true }
+        if is_seen[n] { continue }
+        is_seen[n] = true
+        for callee in c.callees[n] { waiting.push(callee) }
+    }
+    false
+}

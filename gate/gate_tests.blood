@@ -1,0 +1,198 @@
+/// Each rule against source that keeps it and source that breaks it.
+namespace xf.gate
+
+/// The rules that `text` breaks, in order, each with the line.
+priv fn broken_in(path: str, text: str) -> Vec<str> {
+    let found: Vec<Finding> = []
+    let s = Source.of(path, text)
+    check_layout(s, mut found)
+    check_blood(s, mut found)
+    [ "${f.rule}:${f.line}" for f in found ]
+}
+
+priv fn repeated(line: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(line) }
+    out
+}
+
+test "source that keeps the rules is accepted" {
+    let text = """
+/// Adds.
+@inline
+pub fn add(a: u64, b: u64) -> u64 { a + b }
+
+/// Two numbers.
+pub struct Pair { pub a: u64, priv b: u64 }
+
+/// More of them.
+pub struct Row {
+    /// The first.
+    pub a: u64,
+    priv b: u64,
+}
+
+priv fn cut(
+    x: u64,
+) -> u8
+    fails {
+        Odd,
+    }
+{
+    assert x < 256
+    x.to_u8()
+}
+
+test "both" {
+    assert add(1, 2) == 3 || false && true
+    let b = 300.to_u8() // Fits: no.
+}
+"""
+    assert broken_in("a.blood", text) == []
+}
+
+test "each rule for source files catches what breaks it" {
+    let long = repeated("x", 101)
+    assert broken_in("a.blood", "// $long") == ["line-length:1"]
+    // Columns, not bytes.
+    assert broken_in("a.blood", "// ${repeated("é", 97)}") == []
+    assert broken_in("a.blood", "\tx") == ["layout:1"]
+    assert broken_in("a.blood", "x ") == ["layout:1"]
+    assert broken_in("a.blood", "  x") == ["layout:1"]
+    assert broken_in("a.blood", "\nfn f() {}") == ["visibility:2"]
+    assert broken_in("a.blood", "\npriv struct S {\n    a: u64,\n}") == ["visibility:3"]
+    assert broken_in("a.blood", "\npub fn f() {}") == ["docs:2"]
+    assert broken_in("a.blood", "// Not a doc.\npub fn f() {}") == ["docs:2"]
+    // What tests share needs no docs.
+    assert broken_in("a_tests.blood", "\npub fn f() {}") == []
+    assert broken_in("a.blood", "let a = b.to_u32()") == ["narrowing:1"]
+    assert broken_in("a.blood", "let a = \"$${b.to_u32()}\"") == []
+    assert broken_in("a.blood", "assert a && b") == ["compound-assert:1"]
+    assert broken_in("a.blood", "assert f(a && b)") == []
+}
+
+test "a function may have 70 lines that run, and any number of others" {
+    let others = "${repeated("    // Why.\n", 9)}${repeated("\n", 9)}${repeated("    assert a\n", 9)}"
+    let most = "priv fn f() {\n$others${repeated("    g()\n", 70)}}\n"
+    assert broken_in("a.blood", most) == []
+    let more = "priv fn f() {\n$others${repeated("    g()\n", 71)}}\n"
+    assert broken_in("a.blood", more) == ["function-length:1"]
+    // Also with a body that opens on a line of its own, and in a test.
+    let own = "priv fn f(\n    a: u64,\n)\n    needs { X }\n{\n${repeated("    g()\n", 71)}}\n"
+    assert broken_in("a.blood", own) == ["function-length:1"]
+    let braces = repeated("    g(\"{\", '\"', '{')\n", 71)
+    assert broken_in("a.blood", "test \"}\" {\n$braces}\n") == ["function-length:1"]
+}
+
+test "an exception covers one item, and an unused one is an error" {
+    let found: Vec<Finding> = []
+    check_blood(Source.of("a.blood", "\npub fn f() {}\npub fn g() {}"), mut found)
+    let bad: Vec<Finding> = []
+    let list = "# Comment.\ndocs\ta.blood\tf\tBecause.\ndocs\ta.blood\th\tOld.\ndocs\ta.blood\tg\t \n"
+    let exceptions = exceptions_of(list, mut bad)
+    assert bad.len() == 1
+    assert exceptions.len() == 2
+    let left = without_exceptions(found, exceptions)
+    assert [ "${f.rule} ${f.item}" for f in left ] == ["docs g", "exceptions h"]
+}
+
+test "density counts assertions in functions that do something" {
+    let d = Density { package: "a", functions: 0, assertions: 0 }
+    let body = "    assert a\n${repeated("    g()\n", 5)}"
+    d.add(Source.of("a.blood", "priv fn f() {\n$body}\n\npriv fn g() {\n    assert a\n}\n"))
+    assert d.functions == 1
+    assert d.assertions == 1
+}
+
+/// The rules that a commit breaks, in order.
+priv fn broken_by(message: str, diff: str) -> Vec<str> {
+    let text = CommitText {
+        name: "new", message: message.clone(), author: AUTHOR.clone(), diff: diff.clone(),
+    }
+    let c = Commit.of(text)
+    let found: Vec<Finding> = []
+    check_message(c, mut found)
+    check_weakening(c, mut found)
+    [ f.rule.clone() for f in found ]
+}
+
+test "messages are checked" {
+    assert broken_by("Keep files open\n\nOpening them took time.\n# Comment\n", "") == []
+    let subjects = [
+        "keep files open", "feat: keep files open", "Keep: files", "Added files", "Adding files",
+        "Adds files", "Keep files open.", "Keep ${repeated("x", 70)}",
+    ]
+    for subject in subjects { assert broken_by("$subject\n\nWhy.", "").contains("message") }
+    assert broken_by("Keep files open", "") == ["message"]
+    assert broken_by("Keep files open\nWhy.", "") == ["message"]
+    assert broken_by("Keep files open\n\nChecks: none.", "") == ["message"]
+    assert broken_by("Keep files open\n\nWhy.\n\nCo-Authored-By: X", "") == ["message"]
+    assert broken_by("", "") == ["message"]
+}
+
+priv fn diff_of(path: str, lines: str) -> str {
+    let names = "--- a/$path\n+++ b/$path"
+    "diff --git a/$path b/$path\nindex 1..2 100644\n$names\n@@ -1 +1 @@ fn f() {\n$lines\n"
+}
+
+priv const WHY: str = "Keep files open\n\nOpening them took time."
+
+test "a check that goes away or gets weaker needs a reason" {
+    let weakened = [
+        diff_of("a.blood", "-    assert a <= 5"),
+        diff_of("a.blood", "-    assert a <= 5\n+    assert a <= 6"),
+        diff_of("a_tests.blood", "-test \"a\" {"),
+        diff_of("a.rs", "-        assert_eq!(a, b);"),
+        diff_of("a.rs", "-    #[test]"),
+        diff_of("a_tests.blood", "-const FAULTS_MAX: u8 = 3\n+const FAULTS_MAX: u8 = 2"),
+        diff_of("a_tests.blood", "-    for i in 0..1_000 {\n+    for i in 0..100 {"),
+        diff_of("gate/exceptions.tsv", "+docs\ta.blood\tf\tBecause."),
+        // Two that are the same, of which one stays.
+        diff_of("a.blood", "-assert a\n-assert a\n+assert a"),
+    ]
+    for diff in weakened {
+        assert broken_by(WHY, diff) == ["weakened"]
+        assert broken_by("$WHY\n\nChecks: it was wrong.", diff) == []
+        assert broken_by("$WHY\n\nChecks: ", diff) == ["weakened"]
+    }
+    let kept = [
+        diff_of("a.blood", "+    assert a"),
+        // Moved to another file, and deeper.
+        "${diff_of("a.blood", "-assert a")}${diff_of("b.blood", "+    assert a")}",
+        diff_of("a_tests.blood", "-const FAULTS_MAX: u8 = 3\n+const FAULTS_MAX: u8 = 4"),
+        // A number in code that is no test, and in a name.
+        diff_of("a.blood", "-let a = 3\n+let a = 2"),
+        diff_of("a_tests.blood", "-let a: u64 = b\n+let a: u32 = b"),
+        diff_of("a.md", "-assert a"),
+        diff_of("gate/exceptions.tsv", "-docs\ta.blood\tf\tBecause."),
+    ]
+    for diff in kept { assert broken_by(WHY, diff) == [] }
+}
+
+test "a cycle of calls is found however long, and only its members" {
+    // `a` calls `b`, `b` calls `c`, and `c` calls `b`. Nothing comes back to `a`.
+    let report = """
+{"items":[
+{"binding":"b","callers":[{"binding":"a"},{"binding":"c"}]},
+{"binding":"c","callers":[{"binding":"b"}]},
+{"binding":"d","callers":[{"binding":"d"}]}]}
+"""
+    let found: Vec<Finding> = []
+    check_recursion(report, mut found)?
+    let items = [ f.item.clone() for f in found ]
+    items.sort()
+    assert items == ["b", "c", "d"]
+}
+
+test "lints of ours count, and those of other packages do not" {
+    let report = """
+{"findings":[
+{"rule":"r","def_name":"xf.f","span":{"file":"a.blood","line":7},"message":"m"},
+{"rule":"r","def_name":"xf.g","span":null,"message":"m"},
+{"rule":"r","def_name":"verify.h","message":"m"}]}
+"""
+    let found: Vec<Finding> = []
+    check_lints(report, mut found)?
+    assert found.len() == 2
+    assert found[0].line == 7
+}

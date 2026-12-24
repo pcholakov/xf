@@ -1,0 +1,72 @@
+/// Places that may break a rule. Each has a reason, and one that nothing needs is an error, so the
+/// list only shrinks by itself.
+namespace xf.gate
+
+/// A line of `exceptions.tsv`: a rule, a path, an item and a reason, with tabs between them.
+pub struct Exception {
+    pub rule: str,
+    pub path: str,
+    pub item: str,
+    pub reason: str,
+    /// Counted from 1.
+    pub line: u64,
+}
+
+/// The list's file, from the root of the repository.
+pub const EXCEPTIONS_PATH: str = "gate/exceptions.tsv"
+
+priv fn exception_finding(line: u64, item: str, what: str) -> Finding {
+    Finding {
+        rule: "exceptions",
+        path: EXCEPTIONS_PATH,
+        line,
+        item: item.clone(),
+        what: what.clone(),
+    }
+}
+
+/// Reads the list. Lines that start with `#` are comments.
+pub fn exceptions_of(text: str, mut out: Vec<Finding>) -> Vec<Exception> {
+    let read: Vec<Exception> = []
+    let line: u64 = 0
+    for row in text.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        if parts.len() != 4 || parts[3].trim().is_empty() {
+            out.push(exception_finding(line, "", "not a rule, a path, an item and a reason"))
+            continue
+        }
+        read.push(Exception {
+            rule: parts[0].clone(),
+            path: parts[1].clone(),
+            item: parts[2].clone(),
+            reason: parts[3].clone(),
+            line,
+        })
+    }
+    read
+}
+
+/// The findings that no exception covers, and the exceptions that cover none.
+pub fn without_exceptions(findings: Vec<Finding>, exceptions: Vec<Exception>) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let is_used: Vec<bool> = Vec.filled(exceptions.len(), false)
+    for f in findings {
+        let is_covered = false
+        for i in 0..exceptions.len() {
+            let e = exceptions[i]
+            if e.rule == f.rule && e.path == f.path && e.item == f.item {
+                is_covered = true
+                is_used[i] = true
+            }
+        }
+        if !is_covered { out.push(f.clone()) }
+    }
+    for i in 0..exceptions.len() {
+        if is_used[i] { continue }
+        let e = exceptions[i]
+        out.push(exception_finding(e.line, e.item, "nothing breaks `${e.rule}` there any more"))
+    }
+    out
+}

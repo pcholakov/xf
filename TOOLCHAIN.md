@@ -73,12 +73,42 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 |---|---|
 | Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
 | Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
-| Review only, for now | formatting (Blood has no formatter), function and line length, public docs, recursion, narrowing comments |
+| [`gate/run.sh`](gate/run.sh), before each commit and push | the rules below, `blood check`, `blood lint` without a single finding of ours, and all tests |
+| Review only | everything else in STYLE.md |
+
+The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`:
+
+| rule | in Blood | in Rust |
+|---|---|---|
+| 100 columns; no tabs, no spaces at the end of a line | the gate | the gate |
+| Indentation | by multiples of 4 | `cargo fmt` |
+| 70 lines that run in a function | the gate; a test is one too | Clippy |
+| `///` on what is public | the gate, except in tests | `missing_docs` |
+| `pub` or `priv` on every item and field | the gate | |
+| `// Fits: ` or an assertion above a narrowing `to_*` | the gate | Clippy |
+| No recursion, however long the cycle | the call graph of `blood show --callers`. It does not see calls through a service. | |
+| One condition in each assertion | the gate | |
+| `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `embed/host` |
+| Commit messages, and who commits | the gate | the gate |
+| A check that is removed, changed or lowered is explained | the gate | the gate |
+
+An `expect` in Rust is an assertion if its message names what must hold, so it stays allowed.
+
+The gate also prints how many assertions each package has for each function that is not trivial. That
+number has no limit. It is there so that a decline shows.
+
+**Exceptions** go in [`gate/exceptions.tsv`](gate/exceptions.tsv), each with a reason. One that is no
+longer needed fails the gate.
+
+**A commit that touches a check says why.** The gate looks for assertions and tests that are gone or
+changed, for lower numbers in tests, and for new exceptions. It wants a line in the message that
+starts with `Checks: `. It compares lines, so a new name in an assertion counts too, and a test that
+was weakened in some other way does not.
 
 ### Enforced now, or deferred
 
-Every rule in STYLE.md applies now, except these. Breaking any other rule needs a fix, not an entry
-here.
+Every rule in STYLE.md applies now, except these and the places that `gate/exceptions.tsv` names.
+Breaking any other rule needs a fix, not an entry here.
 
 | deferred rule | today | applies from |
 |---|---|---|
