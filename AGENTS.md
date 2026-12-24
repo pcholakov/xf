@@ -10,7 +10,7 @@ gate/run.sh install
 ```
 
 Git then runs the gate before each commit and push. A clone without this can push anything, and one
-did. GitHub runs the gate on `main` only three times a day, after the fact. Prefer a worktree of a
+did. GitHub runs the gate on `main` only once a week, after the fact. Prefer a worktree of a
 clone that has it.
 
 ## Read first

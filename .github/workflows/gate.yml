@@ -1,14 +1,12 @@
 # Runs the gate on `main`, for what a clone without the hooks pushes.
 #
-# Every push through `gate/run.sh push` has already passed all of this. A run takes about 12
-# minutes, and `main` gets 60 pushes on a busy day, which is far more than the minutes that GitHub
-# includes for a private repository. So this runs three times a day, about 1,200 minutes a month at
-# most, and checks every commit since the run before.
+# Every push through `gate/run.sh push` has already passed all of this, so once a week is enough. It
+# checks every commit since the run before. To run it now: `gh workflow run gate.yml`.
 name: gate
 
 on:
   schedule:
-    - cron: "17 5,13,21 * * *"
+    - cron: "17 5 * * 1"
   workflow_dispatch:
 
 permissions:

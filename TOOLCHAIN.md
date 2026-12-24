@@ -74,7 +74,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 |---|---|
 | Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
 | Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
-| [`gate/run.sh`](gate/run.sh), before each commit and push, and on GitHub three times a day | the rules below, `blood check`, `blood lint` without a single finding of ours, and all tests |
+| [`gate/run.sh`](gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, `blood check`, `blood lint` without a single finding of ours, and all tests |
 | Review only | everything else in STYLE.md |
 
 The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`:
