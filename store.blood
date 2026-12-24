@@ -122,7 +122,7 @@ pub linear struct Store {
     priv traffic: Traffic,
     /// The cycle's progress when its compaction could start, from where it works ahead. Starting
     /// from zero after a late start would mean a burst of work.
-    priv lead_from: u64,
+    priv lead_from: Progress,
 }
 
 /// Which work comes next, and who has it. Each cycle goes through the first three in this order.
@@ -238,11 +238,11 @@ pub fn Batch.bytes(b: Batch) -> u64 {
 
 /// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
 /// Depends only on the cycle's records.
-pub fn Store.progress_after(s: Store, bytes: u64) -> u64 {
+pub fn Store.progress_after(s: Store, bytes: u64) -> Progress {
     // Both divisions round down.
     let by_bytes = (s.cycle_bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
     let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
-    std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
+    Progress(std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL))
 }
 
 /// Applies the record at `lsn`, then does its share of the work.
@@ -298,7 +298,7 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
 /// not end it.
-priv fn Store.work_for(mut s: Store, progress: u64)
+priv fn Store.work_for(mut s: Store, progress: Progress)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     if s.phase is .FlushLent { .. } { return }
@@ -316,7 +316,8 @@ priv fn Store.work_for(mut s: Store, progress: u64)
     if progress >= PROGRESS_HALF { s.show_first()? }
     if s.is_lent() { return }
     let ahead = if s.is_lending { 1 } else { LEAD }
-    let lead = std.num.min(s.lead_from + (progress - s.lead_from) * ahead, PROGRESS_FULL)
+    let far = s.lead_from + (progress - s.lead_from) * ahead
+    let lead = Progress(std.num.min(far, PROGRESS_FULL))
     s.compact(progress, lead, total_max)?
 }
 
@@ -343,7 +344,7 @@ pub fn Store.compact_ahead(mut s: Store, bytes: u64)
 }
 
 /// How much of `job` must be done when the cycle is at `progress`.
-priv fn work_due(job: Job, half: Half, progress: u64) -> u64 {
+priv fn work_due(job: Job, half: Half, progress: Progress) -> u64 {
     let (start, end): (u64, u64) = match half {
         .First => (PROGRESS_FLUSH, PROGRESS_HALF)
         .Second => (PROGRESS_HALF, PROGRESS_FULL)
@@ -356,7 +357,7 @@ priv fn work_due(job: Job, half: Half, progress: u64) -> u64 {
 
 /// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as
 /// `work.total` stays at or below `total_max`. Goes from the first half into the second.
-priv fn Store.compact(mut s: Store, progress: u64, lead: u64, total_max: u64)
+priv fn Store.compact(mut s: Store, progress: Progress, lead: Progress, total_max: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     if s.phase is .First(_) {
@@ -378,8 +379,8 @@ priv fn Store.advance_due(
     mut s: Store,
     mut job: Job,
     half: Half,
-    progress: u64,
-    lead: u64,
+    progress: Progress,
+    lead: Progress,
     total_max: u64,
 )
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
@@ -469,7 +470,7 @@ priv fn Store.end_cycle(mut s: Store)
     s.cycle += 1
     s.cycle_bytes = 0
     s.cycle_records = 0
-    s.lead_from = 0
+    s.lead_from = Progress(0)
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
     s.drop_unused()

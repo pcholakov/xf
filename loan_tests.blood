@@ -140,13 +140,13 @@ test "a loan is wanted back exactly where its results become visible" (seed: u64
         for (lsn, batch) in log_of(seed, .Uniform, 1500) {
             assert !s.is_lent()
             h.borrow(mut s)
-            let edge: Option<u64> = match s.phase {
+            let edge: Option<Progress> = match s.phase {
                 .FlushLent { .. } => { flushes += 1; .Some(PROGRESS_FLUSH) }
                 .FirstLent { .. } => { firsts += 1; .Some(PROGRESS_HALF) }
                 _ => .None
             }
             if edge is .Some(at) {
-                assert !s.needs_loan(at - 1, false)
+                assert !s.needs_loan(Progress(at - 1), false)
                 assert s.needs_loan(at, false)
             }
             if s.is_lent() { assert s.needs_loan(0, true) }

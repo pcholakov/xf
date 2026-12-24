@@ -267,10 +267,8 @@ priv fn Block.enter(b: Block, mut p: BlockPosition, start: u64) {
     }
     let entries = b.bytes[0..b.entries_end]
     let e = entry_layout(entries, start) catch {
-        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => {
-            assert false // `check` has read this entry.
-            return
-        }
+        // `check` has read this entry.
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => assert false
     }
     p.key.truncate(e.shared)
     p.key.push_bytes(entries[e.key_start..e.body_start])
@@ -295,7 +293,7 @@ pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
 
 /// Moves to the next entry. The position must not be at the end.
 pub fn Block.advance(b: Block, mut p: BlockPosition) {
-    let .Some(e) = p.at else { assert false; return }
+    let .Some(e) = p.at else { assert false }
     b.enter(mut p, e.end)
 }
 
@@ -310,7 +308,7 @@ pub fn Block.seek_before(b: Block, key: [u8]) -> BlockPosition {
 /// Moves to the entry before, or to the end if there is none. The position must not be at the end.
 /// Costs more than `advance`: it goes through the entries since the last restart.
 pub fn Block.retreat(b: Block, mut p: BlockPosition) {
-    let .Some(e) = p.at else { assert false; return }
+    let .Some(e) = p.at else { assert false }
     b.enter_before(mut p, e.start)
 }
 
@@ -346,19 +344,19 @@ pub fn BlockPosition.key(p: BlockPosition) -> [u8] {
 
 /// The kind of the position's entry, which must not be at the end.
 pub fn BlockPosition.kind(p: BlockPosition) -> EntryKind {
-    let .Some(e) = p.at else { assert false; return .Delete }
+    let .Some(e) = p.at else { assert false }
     e.kind
 }
 
 /// `Entry.bytes_len` of the position's entry.
 pub fn BlockPosition.bytes_len(p: BlockPosition) -> u64 {
-    let .Some(e) = p.at else { assert false; return 0 }
+    let .Some(e) = p.at else { assert false }
     ENTRY_HEADER_BYTES + p.key.len() + e.end - e.body_start
 }
 
 /// The body of the position's entry, which must not be at the end.
 pub fn Block.body(b: Block, p: BlockPosition) -> [u8] {
-    let .Some(e) = p.at else { assert false; return b.bytes[0..0] }
+    let .Some(e) = p.at else { assert false }
     b.bytes[e.body_start..e.end]
 }
 

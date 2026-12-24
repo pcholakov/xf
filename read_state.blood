@@ -272,10 +272,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
         if s.memtables.get_view(cycle) is .Some(m) { out.memory_bytes += m.bytes() }
     }
     if needed.sets.contains(point.set) { return out }
-    let .Some(set) = s.sets.get_view(point.set) else {
-        assert false
-        return out
-    }
+    let .Some(set) = s.sets.get_view(point.set) else { assert false }
     for info in set.files() {
         out.memory_bytes += SET_TABLE_BYTES
         if needed.tables.contains(info.id) { continue }
@@ -398,29 +395,20 @@ pub struct Lookup {
 pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
     let l = Lookup { versions: [], blocks: [] }
     for age in 0..point.cycle - point.cycle_oldest + 1 {
-        let .Some(m) = s.memtables.get_view(point.cycle - age) else {
-            assert false
-            continue
-        }
+        let .Some(m) = s.memtables.get_view(point.cycle - age) else { assert false }
         let versions = m.find(key, point.lsn)
         if versions.len() == 0 { continue }
         let is_settled = !(versions[0].kind is .Operand)
         l.versions.push(versions)
         if is_settled { return l }
     }
-    let .Some(set) = s.sets.get_view(point.set) else {
-        assert false
-        return l
-    }
+    let .Some(set) = s.sets.get_view(point.set) else { assert false }
     let hash = filter_hash(key)
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
         let at = run_seek(run, key)
         if at == run.len() || is_key_before(key, run[at].key_first) { continue }
-        let .Some(table) = s.tables.get_view(run[at].id) else {
-            assert false
-            continue
-        }
+        let .Some(table) = s.tables.get_view(run[at].id) else { assert false }
         if !filter_may_have(table.filter, hash) { continue }
         l.blocks.push(table.place(table.block_for(key)))
     }
@@ -437,10 +425,7 @@ pub fn ReadState.runs_between(
 ) -> Vec<Vec<TableInfo>> {
     let out: Vec<Vec<TableInfo>> = []
     if to <= from { return out }
-    let .Some(set) = s.sets.get_view(point.set) else {
-        assert false
-        return out
-    }
+    let .Some(set) = s.sets.get_view(point.set) else { assert false }
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
         let some: Vec<TableInfo> = []
@@ -463,10 +448,7 @@ pub fn ReadState.chunk_back(
     bytes_max: u64,
     mut out: EntryList,
 ) -> Option<Vec<u8>> {
-    let .Some(m) = s.memtables.get_view(cycle) else {
-        assert false
-        return .None
-    }
+    let .Some(m) = s.memtables.get_view(cycle) else { assert false }
     m.chunk_back(lsn, from, to, bytes_max, mut out)
 }
 
@@ -481,10 +463,7 @@ pub fn ReadState.chunk(
     bytes_max: u64,
     mut out: EntryList,
 ) -> ChunkEnd {
-    let .Some(m) = s.memtables.get_view(cycle) else {
-        assert false
-        return ChunkEnd { rest: .None, bytes: 0 }
-    }
+    let .Some(m) = s.memtables.get_view(cycle) else { assert false }
     m.chunk(lsn, from, to, bytes_max, mut out)
 }
 

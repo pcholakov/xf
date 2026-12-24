@@ -168,7 +168,7 @@ priv fn Store.is_waiting_for(s: Store, bytes: u64, is_checkpoint: bool) -> bool 
 
 /// How much of what is lent should be done when the cycle is at `progress`. It starts late, so that
 /// a short delay holds up nobody, and catches up until the loan has to be back.
-priv fn Store.lent_due(s: Store, progress: u64) -> u64 {
+priv fn Store.lent_due(s: Store, progress: Progress) -> u64 {
     let (work, start, end): (u64, u64, u64) = match s.phase {
         .FlushLent { work } => (work, 0, PROGRESS_FLUSH)
         .FirstLent { work } => (work, PROGRESS_FLUSH, PROGRESS_HALF)
@@ -182,7 +182,7 @@ priv fn Store.lent_due(s: Store, progress: u64) -> u64 {
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
-pub fn Store.needs_loan(s: Store, progress: u64, is_ending: bool) -> bool {
+pub fn Store.needs_loan(s: Store, progress: Progress, is_ending: bool) -> bool {
     match s.phase {
         .FlushLent { .. } => is_ending || progress >= PROGRESS_FLUSH
         .FirstLent { .. } => is_ending || progress >= PROGRESS_HALF

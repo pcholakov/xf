@@ -56,11 +56,12 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Checked narrowing | `to_*` silently drops high bits when narrowing, so assert the bound first. |
 | Explicit wrapping | `wrapping_*` or `@overflow(wrap)`. Plain arithmetic traps, in release builds too. |
 | Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
-| Compile-time checks | A `const` whose initializer asserts. Only `blood build` evaluates it, and only if it is used. |
+| Integers with limits | `type Progress = u64 where self <= PROGRESS_FULL`. A value that the compiler cannot prove to be one is refused, unless `Progress(x)` checks it at runtime. Two such types with the same limits are still interchangeable, so different quantities need structs. |
+| Compile-time checks | A `const` whose initializer asserts. `blood check` does not evaluate it. `blood test` and `blood build` do, if what they reach uses it, so put the assertion into a constant that is in use. |
 | No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`, in `allocation_tests.blood`. It traps when the budget is exceeded. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
-| Unreachable code | We found no expression in Blood 0.0.19 that never returns. Write `assert false`, then the simplest exit that type-checks, such as `return .None`. Never recurse to satisfy the checker. In tests, let the failure out with `?`. |
+| Unreachable code | `assert false`, which never returns since Blood 0.0.22: `let .Some(x) = y else { assert false }`. No exit after it, because nothing could test that. In tests, let the failure out with `?`. |
 | Narrow visibility | Items are public unless marked, so write `pub` or `priv` on every one. |
 | Hidden copies | `m.get(k)` clones on a hit; `m.get_view(k)` borrows. |
 | Unsafe and foreign code | `std.Unsafe` and `extern service`, in packages that declare `ffi`. |

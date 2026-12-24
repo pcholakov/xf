@@ -94,8 +94,8 @@ pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move block: Block) {
 
 /// Takes the oldest new block. It becomes a proven one if it was used again, or leaves.
 priv fn BlockCache.shrink_new(mut c: BlockCache) {
-    let .Some(id) = c.new.pop_front() else { assert false; return }
-    let .Some(held) = c.blocks.remove(id) else { assert false; return }
+    let .Some(id) = c.new.pop_front() else { assert false }
+    let .Some(held) = c.blocks.remove(id) else { assert false }
     let size = held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
     c.new_bytes -= size
     if held.uses == 0 {
@@ -110,8 +110,8 @@ priv fn BlockCache.shrink_new(mut c: BlockCache) {
 
 /// Takes the oldest proven block. It goes to the back of the queue if it was used, or leaves.
 priv fn BlockCache.shrink_proven(mut c: BlockCache) {
-    let .Some(id) = c.proven.pop_front() else { assert false; return }
-    let .Some(held) = c.blocks.remove(id) else { assert false; return }
+    let .Some(id) = c.proven.pop_front() else { assert false }
+    let .Some(held) = c.blocks.remove(id) else { assert false }
     if held.uses == 0 {
         c.proven_bytes -= held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
         return

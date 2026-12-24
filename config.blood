@@ -7,9 +7,12 @@ pub struct Lsn { pub raw: u64 }
 /// The progress of a cycle is counted in this many steps.
 pub const PROGRESS_FULL: u64 = 65_536
 /// Where the first half of a cycle ends and the second begins.
-pub const PROGRESS_HALF: u64 = 32_768
+pub const PROGRESS_HALF: u64 = { assert 32_768 < PROGRESS_FULL; 32_768 }
 /// By then, the memtable of the cycle before must be in tables.
-pub const PROGRESS_FLUSH: u64 = 4096
+pub const PROGRESS_FLUSH: u64 = { assert 4096 < PROGRESS_HALF; 4096 }
+
+/// How far a cycle is.
+pub type Progress = u64 where self <= PROGRESS_FULL
 
 /// Bytes counted for each entry beyond its key and body. Tables store most entries in fewer.
 pub const ENTRY_HEADER_BYTES: u64 = 9
