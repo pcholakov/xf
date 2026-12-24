@@ -5,10 +5,10 @@
 #   bench-lock try WHO WHAT COMMAND...    exits with 75 if the machine is taken
 #   bench-lock status                     who has it, for what and since when; exits with 1 if free
 #
-# One lock covers the whole machine, because runs on different disks still share the CPUs. The kernel
-# drops it when the command and everything that it started have ended, however they ended. So a server
-# left running keeps the lock: stop it, or start it outside of the lock. COMMAND may use bench-lock
-# itself. It binds only those who use it.
+# One lock covers the whole machine, because runs on different disks still share the CPUs. The
+# kernel drops it when the command and everything that it started have ended, however they ended. So
+# a server left running keeps the lock: stop it, or start it outside of the lock. COMMAND may use
+# bench-lock itself. It binds only those who use it.
 #
 # To install: sudo install trial/bench-lock /usr/local/bin/ &&
 #     sudo install -d -o "$USER" /var/lib/bench-lock

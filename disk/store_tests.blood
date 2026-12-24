@@ -4,10 +4,10 @@
 /// the rest. However the store dies, it must end with the roots that an undisturbed one defines.
 namespace xf.disk
 
-const STORE_PATH: str = "/store"
+priv const STORE_PATH: str = "/store"
 
 /// More lives than any run here needs. A run that uses them all is stuck.
-const LIVES_MAX: u64 = 12
+priv const LIVES_MAX: u64 = 12
 
 /// A log, and the roots that an undisturbed store defines for it.
 pub struct Reference {
@@ -157,7 +157,7 @@ priv fn live_on(mut c: Caller, r: Reference) -> LifeEnd
 }
 
 /// The faults that an honest disk can have.
-const HONEST: [Fault; 6] = [
+priv const HONEST: [Fault; 6] = [
     .SyncFails, .WriteFails, .WriteShort, .RemoveFails, .ReadFails, .Halts,
 ]
 
@@ -501,7 +501,7 @@ test "a table that is written again before its old file is deleted stays" {
         for i in 0..40u64 {
             let leftovers = s.leftovers.clone()
             // Equal writes make equal tables.
-            overwrite(mut s, [(i % 3).to_u8()])?
+            overwrite(mut s, [(i % 3).to_u8()])? // Fits: below 3.
             for id in leftovers { if s.engine.is_held(id) { rescued += 1 } }
             assert_no_waste(s)?
         }

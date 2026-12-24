@@ -1,8 +1,8 @@
 //! Runs what a Restate partition does against `xf` or against RocksDB, and prints what it took.
 //!
 //! First it fills the store until as many finished requests are retained as asked for. Then it
-//! measures a number of records in that steady state, where each finished request removes an old one.
-//! Both engines get the same stream, and the last lines tell whether they read the same.
+//! measures a number of records in that steady state, where each finished request removes an old
+//! one. Both engines get the same stream, and the last lines tell whether they read the same.
 
 mod engine;
 mod gauge;
@@ -31,7 +31,8 @@ use workload::{Record, Shape, Workload};
 const USAGE: &str = "\
 usage: xf-compare xf|group|rocksdb|steps DIR [NAME=VALUE]...
 
-`group` is `xf` with a store for each tenant. With `steps`, DIR gets a file of records for each partition, which trial/ can apply.
+`group` is `xf` with a store for each tenant. With `steps`, DIR gets a file of records for each
+partition, which trial/ can apply.
 
 DIR must not exist, and belongs on the disk to measure.
 
@@ -42,10 +43,10 @@ DIR must not exist, and belongs on the disk to measure.
   retained=20000       finished requests to keep, in each partition; each takes about 10 KiB
   active=64            requests in progress at once
   objects=100000       virtual objects, with 1 KiB of state each
-  tenants=1            stores that objects are spread over; the partition's own rows get one more (group)
+  tenants=1            stores to spread objects over, and one more for the partition's rows (group)
   skew=0               percentage of objects that the first tenant has; 0 is an even share (group)
-  burst=0              percentage of requests that are for the first tenant once the store is full; its
-                       store's limits do not know (needs an even share)
+  burst=0              percentage of requests that are for the first tenant once the store is full;
+                       its store's limits do not know (needs an even share)
   table_kib=256        smallest target for a table in a store with a small share (group)
   scaled=1             0 gives each store all limits of the preset, not a share of them (group)
   indexes=1            0 leaves out secondary indexes, and with them all merges

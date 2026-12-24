@@ -24,6 +24,7 @@ pub struct Batch {
     pub is_checkpoint: bool,
 }
 
+/// Why `Store.apply` refused a record. The store is as it was before the call.
 @derive(Copy)
 pub enum ApplyError {
     /// The LSN is at or below the applied one. Replay starts after the published root's LSN.
@@ -328,7 +329,8 @@ priv fn Store.advance(mut s: Store, work_wanted: u64)
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
 priv fn Store.start_second(mut s: Store)
 {
-    assert s.job.half is .First && s.halfway is .None
+    assert s.job.half is .First
+    assert s.halfway is .None
     let job = std.mem.replace(mut s.job, Job.new(s.config, .Second, []))
     s.traffic.written += tables_bytes(job.outputs())
     let set = s.visible.clone()
@@ -360,7 +362,8 @@ priv fn Store.show_first(mut s: Store)
 priv fn Store.show_second(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    assert s.job.half is .Second && s.halfway is .None
+    assert s.job.half is .Second
+    assert s.halfway is .None
     s.advance(s.job.work)?
     let job = std.mem.replace(mut s.job, Job.new(s.config, .First, []))
     s.traffic.written += tables_bytes(job.outputs())
@@ -373,7 +376,8 @@ priv fn Store.show_second(mut s: Store)
 priv fn Store.end_cycle(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    assert s.published.root == s.defined.root && s.flush is .None
+    assert s.published.root == s.defined.root
+    assert s.flush is .None
     if s.is_first_hidden() { s.show_first()? }
     s.show_second()?
     assert s.visible.flush.len() == 0
@@ -497,10 +501,13 @@ pub fn Store.hold_published(s: Store) -> Option<RootHold> {
 /// What the store was created with.
 pub fn Store.config(s: Store) -> Config { s.config }
 
+/// The last record applied.
 pub fn Store.applied(s: Store) -> Lsn { s.applied }
 
+/// What compaction has read.
 pub fn Store.work(s: Store) -> Work { s.work }
 
+/// The bytes received and written since the store was opened.
 pub fn Store.traffic(s: Store) -> Traffic { s.traffic }
 
 /// The tables reads use now.

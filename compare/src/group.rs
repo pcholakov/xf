@@ -1,10 +1,10 @@
-//! One partition spread over many `xf` stores: one for each tenant, and one for the rows that belong
-//! to the partition itself.
+//! One partition spread over many `xf` stores: one for each tenant, and one for the rows that
+//! belong to the partition itself.
 //!
-//! It is what TENANTS.md calls a group, as far as it can be built outside the engine. All cycles end
-//! at the same record, and stores that got no writes since the last end do nothing. What is missing
-//! is the manifest that names all roots, which would add one small file to each cycle, and one budget
-//! for the work of all stores.
+//! It is what TENANTS.md calls a group, as far as it can be built outside the engine. All cycles
+//! end at the same record, and stores that got no writes since the last end do nothing. What is
+//! missing is the manifest that names all roots, which would add one small file to each cycle, and
+//! one budget for the work of all stores.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -29,7 +29,8 @@ pub struct Settings {
     /// The percentage of objects that the first tenant has. The others share the rest. 0 gives all
     /// of them as many.
     pub skew: u64,
-    /// Whether each store's limits follow from its share of the data. Otherwise each has the preset.
+    /// Whether each store's limits follow from its share of the data. Otherwise each has the
+    /// preset.
     pub is_scaled: bool,
     /// Tables are no smaller than this, or than a memtable, however small the share.
     pub table_bytes_min: u64,
@@ -312,8 +313,8 @@ impl Engine for Group {
             member.store.publish().map_err(failure)?;
         }
         eprintln!(
-            "{} cycles; {} stores, of which {:.1} had writes in each; the `apply` that ends one wrote \
-             {:.1} MiB for {:.1} MiB received in the cycle",
+            "{} cycles; {} stores, of which {:.1} had writes in each; the `apply` that ends one \
+             wrote {:.1} MiB for {:.1} MiB received in the cycle",
             self.cycles,
             self.members.len(),
             self.ended_stores as f64 / self.cycles.max(1) as f64,

@@ -1,4 +1,9 @@
 //! Milestone 2.5, item 1: whether a multithreaded Rust program can run `xf`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    reason = "a test fails by panicking"
+)]
 
 use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
@@ -453,8 +458,8 @@ fn in_time<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
     result
 }
 
-/// The log of a store that merges `operand` with every record after 1000. No other record writes the
-/// key, so nothing drops its operands.
+/// The log of a store that merges `operand` with every record after 1000. No other record writes
+/// the key, so nothing drops its operands.
 fn record_with(lsn: u64, operand: &[u8]) -> Vec<Change> {
     match lsn {
         ..=1000 => record(lsn),
@@ -467,8 +472,8 @@ fn record_with(lsn: u64, operand: &[u8]) -> Vec<Change> {
     }
 }
 
-/// Opens a store that has stopped, with sound operators, and checks that replay takes it to the same
-/// root as one that never failed.
+/// Opens a store that has stopped, with sound operators, and checks that replay takes it to the
+/// same root as one that never failed.
 fn check_reopened(path: &Path, operand: &[u8]) {
     const END: u64 = 5000;
     let log = LogRange {

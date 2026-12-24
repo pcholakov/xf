@@ -13,7 +13,7 @@
 /// Bound: one publication with one table. The results are exhaustive within that bound only.
 namespace xf
 
-const FAULTS_MAX: u8 = 3
+priv const FAULTS_MAX: u8 = 3
 
 /// Where a file's bytes, or a directory's name, have got to.
 @derive(Eq, Hash, Show, Copy)

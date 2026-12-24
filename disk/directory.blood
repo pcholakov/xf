@@ -194,7 +194,7 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move lock)
 }
 
-/// The descriptor that holds the lock, for a host that has to close it itself: see `Store.lock_raw`.
+/// The descriptor that holds the lock, for a host that has to close it: see `Store.lock_raw`.
 pub fn Directory.lock_raw(d: Directory) -> i32 { d.lock.borrow().raw_fd() }
 
 priv fn table_name(id: xf.ContentId) -> str { "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX" }
@@ -404,8 +404,8 @@ pub fn Directory.delete_unfinished(d: Directory) needs { std.sys.Fs } fails { st
     }
 }
 
-/// The tables that have a file but are not in `held`. The directory may also have files that are not
-/// the store's.
+/// The tables that have a file but are not in `held`. The directory may also have files that are
+/// not the store's.
 pub fn Directory.leftovers(d: Directory, held: Set<xf.ContentId>) -> Vec<xf.ContentId>
     needs { std.sys.Fs } fails { std.sys.IoError }
 {

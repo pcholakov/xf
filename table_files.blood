@@ -77,6 +77,7 @@ pub fn BlockPlace.read(p: BlockPlace) -> Block
     Block.check(move bytes)?
 }
 
+/// Where block number `block` is.
 pub fn Table.place(t: Table, block: u64) -> BlockPlace {
     BlockPlace { table: t.info.id, block: t.blocks[block].clone() }
 }
@@ -142,8 +143,8 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     }
 }
 
-/// A reader for a scan of the keys `from..to`, which goes through the cache. No table of the run may
-/// be wholly outside that range.
+/// A reader for a scan of the keys `from..to`, which goes through the cache. No table of the run
+/// may be wholly outside that range.
 pub fn RunReader.between(
     run: [TableInfo],
     from: Vec<u8>,
@@ -228,8 +229,10 @@ pub fn RunReader.is_end(r: RunReader) -> bool { r.position.is_end() }
 /// The key of the entry at the reader's position.
 pub fn RunReader.key(r: RunReader) -> [u8] { r.position.key() }
 
+/// The kind of the entry at the reader's position.
 pub fn RunReader.kind(r: RunReader) -> EntryKind { r.position.kind() }
 
+/// The body of the entry at the reader's position.
 pub fn RunReader.body(r: RunReader) -> [u8] {
     r.block.body(r.position)
 }

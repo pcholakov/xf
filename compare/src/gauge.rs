@@ -1,7 +1,7 @@
 //! Restate's statistics: how many entries of a queue are in each stage and status.
 //!
-//! A value and an operand look alike: sorted buckets of two bytes, each with a signed count of eight
-//! bytes. A count of zero is left out, and a value without buckets reads as absent.
+//! A value and an operand look alike: sorted buckets of two bytes, each with a signed count of
+//! eight bytes. A count of zero is left out, and a value without buckets reads as absent.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

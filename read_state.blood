@@ -20,6 +20,8 @@ pub struct ReadPoint {
 @derive(Copy)
 priv struct Pin { priv point: ReadPoint, priv holders: u64 }
 
+/// What reads need from the store: memtables, sets of tables and their indexes, and who uses which.
+/// `ReadHandle` puts it behind a lock.
 pub struct ReadState {
     /// The point after the last applied record.
     priv now: ReadPoint,
@@ -70,10 +72,12 @@ pub fn ReadHandle.new(
     }
 }
 
+/// Another handle on the same state, for another thread. Each one must be released.
 pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle {
     ReadHandle { shared: h.shared.share(), cache: h.cache.share() }
 }
 
+/// Gives the handle back. The last one frees the state.
 pub fn ReadHandle.release(move h: ReadHandle) {
     let ReadHandle { shared, cache } = move h
     std.sync.Shared.release_mutex(move shared)
@@ -353,6 +357,7 @@ pub fn ReadState.hold_root(mut s: ReadState, move tables: Vec<ContentId>) -> boo
 /// What only the hold needed goes with the next `drop_unused`. Does nothing if there is none.
 pub fn ReadState.release_root(mut s: ReadState) { s.root_held = .None }
 
+/// Whether a `RootHold` keeps the tables of a root.
 pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
 /// Where to look for one key.
@@ -363,6 +368,7 @@ pub struct Lookup {
     pub blocks: Vec<BlockPlace>,
 }
 
+/// Looks `key` up as of `point`, without reading a file. `point` must still be held.
 pub fn ReadState.find(
     s: ReadState,
     point: ReadPoint,
@@ -457,11 +463,13 @@ pub fn ReadState.chunk(
     m.chunk(lsn, from, to, bytes_max, mut out)
 }
 
+/// The point after the last applied record.
 pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
 
 /// Whether `ReadHandle.clear` has let go of everything.
 pub fn ReadState.is_cleared(s: ReadState) -> bool { !s.sets.contains(s.now.set) }
 
+/// Whether the table is held, so that its file must stay.
 pub fn ReadState.holds(s: ReadState, id: ContentId) -> bool { s.tables.contains(id) }
 
 /// The names of all tables held.

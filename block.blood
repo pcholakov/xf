@@ -28,6 +28,7 @@ pub struct BlockBuilder {
     priv key_last: Vec<u8>,
 }
 
+/// A builder of one empty block.
 pub fn BlockBuilder.new() -> BlockBuilder {
     BlockBuilder { bytes: [], start: 0, restarts: [], entries: 0, is_new: true, key_last: [] }
 }
@@ -190,6 +191,7 @@ pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
 /// A block without entries, to stand in where none was read yet. Only `check` makes real ones.
 pub fn Block.empty() -> Block { Block { bytes: [], entries_end: 0 } }
 
+/// The size of the block as stored, with its restarts.
 pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
 
 priv fn Block.restarts(b: Block) -> u64 { (b.bytes.len() - b.entries_end) / 4 - 1 } // Exact.
@@ -275,6 +277,7 @@ priv fn Block.enter_before(b: Block, mut p: BlockPosition, end: u64) {
 /// A position at the end of any block.
 pub fn BlockPosition.end() -> BlockPosition { BlockPosition { at: .None, key: [] } }
 
+/// Whether the position is past the last entry, or before the first one when going backwards.
 pub fn BlockPosition.is_end(p: BlockPosition) -> bool { p.at is .None }
 
 /// The key of the position's entry, which must not be at the end.

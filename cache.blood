@@ -20,6 +20,8 @@ priv const CACHE_USES_MAX: u8 = 3
 
 priv struct CachedBlock { priv block: Block, priv uses: u8 }
 
+/// Blocks that were read before, up to a budget of bytes. A block that is used again stays longer
+/// than one that a scan passed once.
 pub struct BlockCache {
     priv bytes_max: u64,
     priv blocks: Map<ContentId, CachedBlock>,

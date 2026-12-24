@@ -16,10 +16,10 @@ namespace xf.disk
 
 /// The unit in which file contents reach the disk. Far smaller than a real page, so that even small
 /// files tear.
-const BLOCK_BYTES: u64 = 16
+priv const BLOCK_BYTES: u64 = 16
 
 /// Keeps simulated descriptors away from any real one.
-const HANDLE_BASE: u64 = 1_000_000
+priv const HANDLE_BASE: u64 = 1_000_000
 
 @derive(Eq, Copy, Show)
 pub enum Fault {

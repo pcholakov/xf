@@ -6,6 +6,7 @@ pub struct Lsn { pub raw: u64 }
 
 /// The progress of a cycle is counted in this many steps.
 pub const PROGRESS_FULL: u64 = 65_536
+/// Where the first half of a cycle ends and the second begins.
 pub const PROGRESS_HALF: u64 = 32_768
 /// By then, the memtable of the cycle before must be in tables.
 pub const PROGRESS_FLUSH: u64 = 4096
@@ -40,7 +41,7 @@ pub struct Config {
 /// they are not in the manifest.
 @derive(Copy)
 pub struct LocalOptions {
-    /// The most that all snapshots together may keep on disk and in memory which nothing else needs.
+    /// The most that all snapshots together may keep on disk and in memory, and nothing else needs.
     /// The oldest ones expire when a cycle ends with more, and when a root is published. So either
     /// can go over by about what one cycle replaces.
     ///
@@ -52,6 +53,8 @@ pub struct LocalOptions {
     pub cache_bytes_max: u64,
 }
 
+/// What goes with `Config.small_partition`: 32 GiB on disk and 256 MiB of memory for all snapshots,
+/// and 64 MiB of cache.
 pub fn LocalOptions.small_partition() -> LocalOptions {
     LocalOptions {
         snapshot_disk_bytes_max: 34_359_738_368,
@@ -60,6 +63,7 @@ pub fn LocalOptions.small_partition() -> LocalOptions {
     }
 }
 
+/// Why `Config.validate` rejects a configuration. The same one is always rejected.
 @derive(Copy)
 pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }
 

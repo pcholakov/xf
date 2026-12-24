@@ -150,7 +150,8 @@ test "reads see the last cycle's writes while they are turned into tables" {
                 old.push_linear(s.snapshot())
             }
             // The last records of a cycle and the first of the next write the same keys.
-            let write: Write = .Merge { key: key_of(i % 4), operand: [(i % 200).to_u8()] }
+            let operand: Vec<u8> = [(i % 200).to_u8()] // Fits: below 200.
+            let write: Write = .Merge { key: key_of(i % 4), operand }
             let batch = Batch { writes: [write], is_checkpoint: false }
             apply(mut s, Lsn { raw: i + 1 }, batch)?
             m.apply(batch)
@@ -402,8 +403,8 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
     }
 }
 
-/// How many of `held` have expired. They are in the order they were taken, and none may be older than
-/// one that is still served.
+/// How many of `held` have expired. They are in the order they were taken, and none may be older
+/// than one that is still served.
 priv fn expired_first(held: Vec<Snapshot>) -> u64
     needs { TableFiles, Operators, std.test.Asserts } fails { std.sys.IoError, Corrupt }
 {
@@ -501,7 +502,8 @@ test "memtables that snapshots kept are freed a part at a time" {
             let before = s.state.with { mut state => state.retired.len() }
             apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint })?
             let after = s.state.with { mut state => state.retired.len() }
-            assert after > 0 && after + 2 > before
+            assert after > 0
+            assert after + 2 > before
         }
         for _ in 0..20 {
             lsn += 1
@@ -542,7 +544,9 @@ priv fn large_value(size: u64) -> Vec<u8> {
 }
 
 /// Counts the bytes that are read from tables.
-layer CountedTables(count: std.sync.Shared<std.sync.Mutex<u64>>): TableFiles needs { TableFiles } {
+priv layer CountedTables(
+    count: std.sync.Shared<std.sync.Mutex<u64>>,
+): TableFiles needs { TableFiles } {
     fn start() -> u64 fails { std.sys.IoError } { TableFiles.start()? }
     fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
         TableFiles.add(file, at, bytes)?
@@ -590,7 +594,7 @@ test "compaction reads each input once, even a block that many parts need" {
 }
 
 /// The files are gone by the time a read asks for them, because every snapshot has just expired.
-layer ExpiringTables(
+priv layer ExpiringTables(
     state: std.sync.Shared<std.sync.Mutex<ReadState>>,
 ): TableFiles {
     fn start() -> u64 fails { std.sys.IoError } { 0 }

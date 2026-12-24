@@ -27,7 +27,10 @@ pub struct Memtable {
 
 priv const FENCE_INTERVAL: u64 = 64
 
-pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), fences: [], bytes: 0 } }
+/// A memtable without entries.
+pub fn Memtable.new() -> Memtable {
+    Memtable { versions: std.BTreeMap.new(), fences: [], bytes: 0 }
+}
 
 /// The size of everything ever written to it.
 pub fn Memtable.bytes(m: Memtable) -> u64 { m.bytes }
@@ -49,6 +52,7 @@ priv fn Memtable.add_fence(mut m: Memtable, key: [u8]) {
     m.fences.insert(at, bytes_copy(key)) catch { std.NotFound => assert false }
 }
 
+/// Adds an entry of the record at `lsn`, which must not be older than any added before.
 pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
     m.bytes += entry.bytes_len()
     let Entry { key, kind, body } = move entry

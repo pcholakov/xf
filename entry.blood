@@ -9,6 +9,7 @@ pub enum EntryKind {
     Operand,
 }
 
+/// One change to a key, as tables and memtables hold it.
 pub struct Entry {
     pub key: Vec<u8>,
     pub kind: EntryKind,

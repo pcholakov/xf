@@ -6,7 +6,7 @@ namespace xf.embed
 /// `apply` and `combine` write their result to `out`, which has room for the longest one that
 /// `xf.Operators` allows, and its length to `len`. All but `id` return `HOST_FAILED` if they could
 /// not finish. The host must not unwind out of any of them.
-shareable extern service Host {
+priv shareable extern service Host {
     fn id(context: u64) -> u64 = "xf_host_id"
     fn apply(
         context: u64,

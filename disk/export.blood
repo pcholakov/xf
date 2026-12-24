@@ -63,6 +63,7 @@ pub fn Export.root(e: Export) -> xf.Root {
     xf.Root { id: xf.ContentId.of(manifest.encode()), lsn: manifest.lsn }
 }
 
+/// Lets the store delete the tables of the root again, and allows the next export.
 pub fn Export.release(move e: Export) {
     let Export { hold, .. } = move e
     xf.RootHold.release(move hold)

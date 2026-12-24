@@ -5,8 +5,8 @@ use crate::script::Kind;
 
 pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 
-/// One partition's storage. A transaction runs from `begin` to `commit` and spans one or more records
-/// of the log. Its reads see the writes that it made before.
+/// One partition's storage. A transaction runs from `begin` to `commit` and spans one or more
+/// records of the log. Its reads see the writes that it made before.
 pub trait Engine {
     fn begin(&mut self) -> Result<(), Failure>;
     /// Says whose rows the next calls read and write: those of a virtual object, or, without one,

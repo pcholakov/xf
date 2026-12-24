@@ -18,10 +18,13 @@ pub struct EntryList {
     priv first: u64,
 }
 
+/// An empty queue.
 pub fn EntryList.new() -> EntryList { EntryList { bytes: [], slots: [], first: 0 } }
 
+/// How many entries are in the queue. The calls below count them from the front, starting at 0.
 pub fn EntryList.len(l: EntryList) -> u64 { l.slots.len() - l.first }
 
+/// Adds an entry at the end.
 pub fn EntryList.push(mut l: EntryList, key: [u8], kind: EntryKind, body: [u8]) {
     let start = l.bytes.len()
     l.bytes.push_bytes(key)
@@ -30,13 +33,16 @@ pub fn EntryList.push(mut l: EntryList, key: [u8], kind: EntryKind, body: [u8]) 
     l.slots.push(EntrySlot { start, body_start, end: l.bytes.len(), kind })
 }
 
+/// The key of entry `i`.
 pub fn EntryList.key(l: EntryList, i: u64) -> [u8] {
     let slot = l.slots[l.first + i]
     l.bytes[slot.start..slot.body_start]
 }
 
+/// The kind of entry `i`.
 pub fn EntryList.kind(l: EntryList, i: u64) -> EntryKind { l.slots[l.first + i].kind }
 
+/// The body of entry `i`.
 pub fn EntryList.body(l: EntryList, i: u64) -> [u8] {
     let slot = l.slots[l.first + i]
     l.bytes[slot.body_start..slot.end]

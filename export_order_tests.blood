@@ -17,7 +17,7 @@
 /// Not modelled: making the directory, its mark, and imports. `disk/export_tests.blood` tests them.
 namespace xf
 
-const EXPORT_FAULTS_MAX: u8 = 3
+priv const EXPORT_FAULTS_MAX: u8 = 3
 
 /// A file that is written under a temporary name and then renamed.
 @derive(Eq, Hash, Show, Copy)

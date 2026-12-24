@@ -216,7 +216,7 @@ priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
     for line in lines {
         tail.push_bytes(ContentId.of([]).raw)
         tail.push_u64_le(line.end)
-        tail.push_u32_le(line.lower.len().to_u32())
+        tail.push_u32_le(line.lower.len().to_u32()) // Fits: a short key.
         tail.push_bytes(line.lower)
     }
     let index_bytes = tail.len()

@@ -4,9 +4,9 @@
 /// sound writer must survive everything an honest disk can do. Each broken one must be caught.
 namespace xf.disk
 
-const WRITER_DIR: str = "/writer"
-const WRITER_ROOT: str = "/writer/root"
-const WRITER_TEMPORARY: str = "/writer/root.new"
+priv const WRITER_DIR: str = "/writer"
+priv const WRITER_ROOT: str = "/writer/root"
+priv const WRITER_TEMPORARY: str = "/writer/root.new"
 
 @derive(Eq, Copy, Show)
 pub enum WriterRule {

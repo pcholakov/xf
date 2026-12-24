@@ -1,7 +1,7 @@
 //! RocksDB as Restate's partition stores set it up, at c9ec13e60.
 //!
-//! One database holds a column family for each partition, and nothing goes to a write-ahead log. Left
-//! out: the listener and the table property that track which record is durable, and logging.
+//! One database holds a column family for each partition, and nothing goes to a write-ahead log.
+//! Left out: the listener and the table property that track which record is durable, and logging.
 
 use std::path::Path;
 use std::sync::Arc;

@@ -1,7 +1,7 @@
 /// The store's files, on our faulty disk, on Blood's simulated one and on a real file system.
 namespace xf.disk
 
-const STORE_DIR: str = "/store"
+priv const STORE_DIR: str = "/store"
 
 /// A root, with the files of the tables that the one before it lacks.
 priv struct RootFiles {

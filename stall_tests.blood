@@ -72,8 +72,8 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         let is_checkpoint = checkpoint_one_in > 0 && r.below(checkpoint_one_in) == 0
         let batch = Batch { writes, is_checkpoint }
         apply(mut s, Lsn { raw: i + 1 }, batch) catch { _ => assert false }
-        // Most of these stores outgrow their levels. What one is planned with changes slowly, and the
-        // set from which the cycle began can have been the larger one.
+        // Most of these stores outgrow their levels. What one is planned with changes slowly, and
+        // the set from which the cycle began can have been the larger one.
         let set = s.tables_visible()
         let now = set.grown(c)
         let growth = now.level_growth

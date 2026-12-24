@@ -4,11 +4,11 @@
 /// with the roots of an undisturbed one.
 namespace xf.disk
 
-const EXPORT_PATH: str = "/exports"
-const COPY_PATH: str = "/copy"
+priv const EXPORT_PATH: str = "/exports"
+priv const COPY_PATH: str = "/copy"
 
 /// More than any run here needs. A run that uses them all is stuck.
-const ATTEMPTS_MAX: u64 = 8
+priv const ATTEMPTS_MAX: u64 = 8
 
 priv fn whole_log(r: Reference) -> LogRange {
     LogRange { trimmed: xf.Lsn { raw: 0 }, highest: r.log[r.log.len() - 1].0 }
@@ -470,7 +470,8 @@ test "damage is never exported or imported as good data" (seed: u64) {
                 for root in exports_in(EXPORT_PATH)? {
                     try { assert_importable(root, r)? } catch {
                         StoreRefused.Corrupt => {
-                            assert fault == .BitFlips && is_found
+                            assert fault == .BitFlips
+                            assert is_found
                             std.sys.Fs.remove_tree(COPY_PATH)?
                         }
                         e => fail e
@@ -679,7 +680,8 @@ test "an export of another store at the same LSN is not imported by mistake" {
             overwrite(mut s, [value])?
             roots.push(export_to(s, EXPORT_PATH)?.0)
         }
-        assert roots[0].lsn == roots[1].lsn && roots[0] != roots[1]
+        assert roots[0].lsn == roots[1].lsn
+        assert roots[0] != roots[1]
         let other = std.sys.Fs.read("$EXPORT_PATH/${root_name(roots[1])}")?
         std.sys.Fs.remove("$EXPORT_PATH/${root_name(roots[0])}")?
         write_new("$EXPORT_PATH/${root_name(roots[0])}", other)?

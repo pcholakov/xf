@@ -6,7 +6,7 @@
 //!
 //! A trap in the store, or a panic in an operator, stops the store and everything that came from
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
-//! go on. The files stay locked until the process ends, so this process cannot open them again.
+//! go on. Once it is dropped, this process can open its directory again.
 
 mod ffi;
 mod transaction;
@@ -30,6 +30,7 @@ pub trait Operators: Send + Sync + 'static {
     fn apply(&self, key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8>;
     /// No longer than `older` and `newer` together. The store stops if it is.
     fn combine(&self, key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8>;
+    /// Whether the value stays. One that does not reads as absent.
     fn keep(&self, key: &[u8], value: &[u8]) -> bool;
 }
 
@@ -50,6 +51,7 @@ pub enum Stop {
     Damaged(String),
 }
 
+/// Why a call failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The store takes no more records. After a panic or a trap, it does not answer reads either.
@@ -69,8 +71,8 @@ pub const OUT_OF_ORDER: i32 = -12;
 /// refuses it. Apply one without writes at its LSN instead.
 pub const RECORD_TOO_LARGE: i32 = -13;
 
-/// The `Error::Refused` for a read of a snapshot that kept more than `LocalOptions` allows, or whose
-/// store is closed.
+/// The `Error::Refused` for a read of a snapshot that kept more than `LocalOptions` allows, or
+/// whose store is closed.
 pub const SNAPSHOT_TOO_OLD: i32 = -15;
 /// The `Error::Refused` for a [`Reader`] whose store is closed.
 pub const STORE_CLOSED: i32 = -18;
@@ -78,11 +80,14 @@ pub const STORE_CLOSED: i32 = -18;
 /// Positions in the caller's log: see `LogRange` in `disk/store.blood`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LogRange {
+    /// The highest LSN that the log has trimmed, or 0.
     pub trimmed: u64,
+    /// The highest LSN that the log has ever held, or 0.
     pub highest: u64,
 }
 
 /// `xf.Config`. The fields are explained there.
+#[allow(missing_docs, reason = "documented in `config.blood`")]
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub memtable_bytes_max: u64,
@@ -96,6 +101,7 @@ pub struct Config {
 }
 
 /// `xf.LocalOptions`. The fields are explained there.
+#[allow(missing_docs, reason = "documented in `config.blood`")]
 #[derive(Clone, Copy, Debug)]
 pub struct LocalOptions {
     pub snapshot_disk_bytes_max: u64,
@@ -103,18 +109,24 @@ pub struct LocalOptions {
     pub cache_bytes_max: u64,
 }
 
+/// One change to a key: see `xf.Write`.
+#[allow(missing_docs, reason = "the names say it all")]
 pub enum Write<'a> {
     Put { key: &'a [u8], value: &'a [u8] },
     Delete { key: &'a [u8] },
     Merge { key: &'a [u8], operand: &'a [u8] },
 }
 
+/// How far a store is, in LSNs of the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Progress {
+    /// The last record applied.
     pub applied: u64,
+    /// The last record that survives a crash. The log may be trimmed up to it.
     pub durable: u64,
-    /// The newest defined root. Equal at the same LSN on every replica.
+    /// The last record that the newest defined root covers. It may not be published yet.
     pub root_lsn: u64,
+    /// The newest defined root. Equal at the same LSN on every replica.
     pub root: [u8; 32],
 }
 
@@ -126,6 +138,7 @@ struct Shared {
     stop: OnceLock<Stop>,
 }
 
+/// A store in a directory that it has locked. Dropping it closes it.
 pub struct Store {
     raw: u64,
     /// What locks the directory. The store closes it, unless it has stopped for good.
@@ -144,8 +157,8 @@ pub struct Snapshot {
     buffer: Vec<u8>,
 }
 
-/// Takes snapshots of a store from any thread, while another one applies records. It can outlive the
-/// store, but only to find that it is closed.
+/// Takes snapshots of a store from any thread, while another one applies records. It can outlive
+/// the store, but only to find that it is closed.
 #[derive(Clone)]
 pub struct Reader(Arc<HostReader>);
 
@@ -159,6 +172,7 @@ struct HostReader {
 /// A key and its value.
 pub type Pair = (Vec<u8>, Vec<u8>);
 
+/// Goes through a range of keys in batches. It holds its own share of the snapshot.
 pub struct Scan {
     raw: u64,
     shared: Arc<Shared>,
@@ -166,6 +180,7 @@ pub struct Scan {
 }
 
 impl Store {
+    /// Makes a new store in `path`, whose parent must exist and be durable.
     pub fn create(
         path: &Path,
         log: LogRange,
@@ -178,6 +193,7 @@ impl Store {
         Store::new(raw, lock, shared)
     }
 
+    /// Opens a store at its published root. Replay the records after [`Progress::durable`].
     pub fn open(
         path: &Path,
         log: LogRange,
@@ -201,6 +217,7 @@ impl Store {
         Ok(store)
     }
 
+    /// Applies the record at `lsn`, and does a share of compaction. The record is not durable yet.
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
         let mut encoded = Vec::new();
         for write in writes {
@@ -216,14 +233,17 @@ impl Store {
         Ok(Transaction::new(snapshot, self.record_bytes_max, buffer))
     }
 
+    /// Makes the newest defined root durable, if it is not yet.
     pub fn publish(&mut self) -> Result<(), Error> {
         ffi::publish(&self.shared, self.raw)
     }
 
+    /// What was applied, and what is durable.
     pub fn progress(&mut self) -> Result<Progress, Error> {
         ffi::progress(&self.shared, self.raw)
     }
 
+    /// The state after the last applied record.
     pub fn snapshot(&mut self) -> Result<Snapshot, Error> {
         let taken = ffi::snapshot(&self.shared, self.raw)?;
         Ok(Snapshot::new(taken, &self.shared))
@@ -259,10 +279,12 @@ impl Snapshot {
         }
     }
 
+    /// The last record that the snapshot sees.
     pub fn lsn(&self) -> u64 {
         self.lsn
     }
 
+    /// The value of `key`, if there is one. It may read files.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
         ffi::snapshot_get(&self.shared, self.raw, key, Wait::ForDisk, &mut self.buffer)
     }

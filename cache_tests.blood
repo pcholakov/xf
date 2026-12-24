@@ -4,7 +4,7 @@ namespace xf
 priv fn block_of(n: u64) -> Vec<u8> {
     let r = Random { state: n }
     let bytes: Vec<u8> = []
-    for _ in 0..r.below(300) { bytes.push(r.below(256).to_u8()) }
+    for _ in 0..r.below(300) { bytes.push(r.below(256).to_u8()) } // Fits: below 256.
     bytes
 }
 

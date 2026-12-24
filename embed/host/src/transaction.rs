@@ -106,10 +106,12 @@ impl Transaction {
         }
     }
 
+    /// Sets the value of `key`.
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
         self.buffer.push(Write::Put { key, value });
     }
 
+    /// Removes `key`, if it is there.
     pub fn delete(&mut self, key: &[u8]) {
         self.buffer.push(Write::Delete { key });
     }
@@ -179,6 +181,7 @@ impl Transaction {
         self.buffer.truncate(point.writes);
     }
 
+    /// The value of `key` with the writes of this transaction.
     pub fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error> {
         let stored = || self.snapshot().get(key);
         match self.buffer.newest.get(key) {
@@ -204,9 +207,9 @@ impl Transaction {
 
     /// Applies the records to the store that the transaction came from, one at a time.
     ///
-    /// `Error::Outdated` means that the store has applied other records since the transaction began.
-    /// Nothing was applied then, and the caller has to begin again. After any other error the store
-    /// may have applied some of the records, and it takes no more.
+    /// `Error::Outdated` means that the store has applied other records since the transaction
+    /// began. Nothing was applied then, and the caller has to begin again. After any other
+    /// error the store may have applied some of the records, and it takes no more.
     ///
     /// Panics if there are writes after the last record.
     pub fn commit(self, store: &mut Store) -> Result<(), Error> {
@@ -355,13 +358,13 @@ impl Buffer {
     }
 
     fn push(&mut self, write: Write) {
-        let (kind, key, body): (Kind, &[u8], &[u8]) = match write {
-            Write::Put { key, value } => (Kind::Put, key, value),
-            Write::Delete { key } => (Kind::Delete, key, &[]),
-            Write::Merge { key, operand } => (Kind::Merge, key, operand),
+        let (kind, key) = match write {
+            Write::Put { key, .. } => (Kind::Put, key),
+            Write::Delete { key } => (Kind::Delete, key),
+            Write::Merge { key, .. } => (Kind::Merge, key),
         };
         let position = u32::try_from(self.writes.len()).expect("fewer than 2^32 writes");
-        ffi::encode(&write, &mut self.encoded);
+        let [key_len, body_len] = ffi::encode(&write, &mut self.encoded);
         let previous = match self.newest.get_mut(key) {
             Some(newest) => Some(std::mem::replace(newest, position)),
             None => {
@@ -371,8 +374,8 @@ impl Buffer {
         };
         self.writes.push(Written {
             kind,
-            key_len: key.len() as u32, // Fits: `ffi::encode` checks both.
-            body_len: body.len() as u32,
+            key_len,
+            body_len,
             previous,
             end: self.encoded.len(),
         });

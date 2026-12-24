@@ -8,7 +8,7 @@
 /// Bound: logs of up to `RECORDS_MAX` records. The result is exhaustive within that bound only.
 namespace xf
 
-const RECORDS_MAX: u8 = 6
+priv const RECORDS_MAX: u8 = 6
 
 /// Positions in the log. Each one counts the records it covers, so zero means none.
 @derive(Eq, Hash, Show, Copy)

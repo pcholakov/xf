@@ -18,6 +18,7 @@ namespace xf
 @derive(Eq, Hash, Copy)
 pub struct ContentId { pub raw: [u8; 32] }
 
+/// The name of an object with these bytes.
 pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3(bytes) } }
 
 /// A stored object does not match its name, or cannot be parsed.

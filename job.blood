@@ -96,6 +96,7 @@ pub struct Job {
     priv outputs: Vec<Vec<Table>>,
 }
 
+/// A job that has read nothing yet.
 pub fn Job.new(c: Config, half: Half, move parts: Vec<Part>) -> Job {
     let work = parts_work(parts)
     Job {
@@ -113,6 +114,7 @@ pub fn Job.new(c: Config, half: Half, move parts: Vec<Part>) -> Job {
     }
 }
 
+/// Whether every part is finished, so that there is no work left.
 pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
 
 /// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
@@ -277,6 +279,7 @@ pub struct Flush {
     priv divided: FlushShares,
 }
 
+/// A flush of the cycle that ended at `lsn`, before any of its `work` is done.
 pub fn Flush.new(c: Config, level_1: [TableInfo], lsn: Lsn, cycle: u64, work: u64) -> Flush {
     Flush {
         lsn,
@@ -290,6 +293,7 @@ pub fn Flush.new(c: Config, level_1: [TableInfo], lsn: Lsn, cycle: u64, work: u6
     }
 }
 
+/// Whether every entry is in a finished table.
 pub fn Flush.is_done(f: Flush) -> bool { f.rest is .None }
 
 /// Goes on until `work_done` reaches `work_wanted` or the flush is done. It may overshoot by the

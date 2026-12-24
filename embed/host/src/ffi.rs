@@ -19,24 +19,92 @@ const STOP_DAMAGED: u32 = 2;
 const HOST_OK: i32 = 0;
 const HOST_FAILED: i32 = -1;
 
-#[rustfmt::skip]
 unsafe extern "C" {
-    fn xf_create(path: *const u8, path_len: usize, trimmed: u64, highest: u64, config: *const u64, config_len: usize, snapshot_disk_bytes_max: u64, snapshot_memory_bytes_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
-    fn xf_open(path: *const u8, path_len: usize, trimmed: u64, highest: u64, snapshot_disk_bytes_max: u64, snapshot_memory_bytes_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
+    fn xf_create(
+        path: *const u8,
+        path_len: usize,
+        trimmed: u64,
+        highest: u64,
+        config: *const u64,
+        config_len: usize,
+        snapshot_disk_bytes_max: u64,
+        snapshot_memory_bytes_max: u64,
+        cache_bytes_max: u64,
+        context: u64,
+        store: *mut u64,
+        lock: *mut i32,
+    ) -> i32;
+    fn xf_open(
+        path: *const u8,
+        path_len: usize,
+        trimmed: u64,
+        highest: u64,
+        snapshot_disk_bytes_max: u64,
+        snapshot_memory_bytes_max: u64,
+        cache_bytes_max: u64,
+        context: u64,
+        store: *mut u64,
+        lock: *mut i32,
+    ) -> i32;
     fn xf_close(store: u64) -> i32;
-    fn xf_apply(store: u64, context: u64, lsn: u64, writes: *const u8, writes_len: usize, is_checkpoint: u32) -> i32;
+    fn xf_apply(
+        store: u64,
+        context: u64,
+        lsn: u64,
+        writes: *const u8,
+        writes_len: usize,
+        is_checkpoint: u32,
+    ) -> i32;
     fn xf_publish(store: u64) -> i32;
-    fn xf_stop_cause(store: u64, kind: *mut u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
-    fn xf_progress(store: u64, applied: *mut u64, durable: *mut u64, root_lsn: *mut u64, root: *mut u8, root_len: usize) -> i32;
+    fn xf_stop_cause(
+        store: u64,
+        kind: *mut u32,
+        out: *mut u8,
+        out_len: usize,
+        len: *mut u64,
+    ) -> i32;
+    fn xf_progress(
+        store: u64,
+        applied: *mut u64,
+        durable: *mut u64,
+        root_lsn: *mut u64,
+        root: *mut u8,
+        root_len: usize,
+    ) -> i32;
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_reader(store: u64, reader: *mut u64) -> i32;
     fn xf_reader_release(reader: u64) -> i32;
     fn xf_reader_snapshot(reader: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
-    fn xf_snapshot_get(snapshot: u64, context: u64, key: *const u8, key_len: usize, in_memory: u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
-    fn xf_scan(snapshot: u64, from: *const u8, from_len: usize, to: *const u8, to_len: usize, is_backward: u32, scan: *mut u64) -> i32;
-    fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, in_memory: u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
+    fn xf_snapshot_get(
+        snapshot: u64,
+        context: u64,
+        key: *const u8,
+        key_len: usize,
+        in_memory: u32,
+        out: *mut u8,
+        out_len: usize,
+        len: *mut u64,
+    ) -> i32;
+    fn xf_scan(
+        snapshot: u64,
+        from: *const u8,
+        from_len: usize,
+        to: *const u8,
+        to_len: usize,
+        is_backward: u32,
+        scan: *mut u64,
+    ) -> i32;
+    fn xf_scan_next(
+        scan: u64,
+        context: u64,
+        bytes_max: u64,
+        in_memory: u32,
+        out: *mut u8,
+        out_len: usize,
+        len: *mut u64,
+    ) -> i32;
     fn xf_scan_close(scan: u64) -> i32;
     fn blood_last_trap_msg() -> *const c_char;
 }
@@ -202,19 +270,22 @@ pub fn apply(
 }
 
 /// Adds one write: its kind, the lengths of its key and body as little-endian `u32`, then both.
-pub fn encode(write: &Write, out: &mut Vec<u8>) {
+/// Returns the two lengths.
+pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
     let (kind, key, body): (u8, &[u8], &[u8]) = match *write {
         Write::Put { key, value } => (0, key, value),
         Write::Delete { key } => (1, key, &[]),
         Write::Merge { key, operand } => (2, key, operand),
     };
     out.push(kind);
-    for part in [key, body] {
-        let len = u32::try_from(part.len()).expect("keys and values are below 4 GiB");
+    let lengths =
+        [key, body].map(|part| u32::try_from(part.len()).expect("keys and values are below 4 GiB"));
+    for len in lengths {
         out.extend_from_slice(&len.to_le_bytes());
     }
     out.extend_from_slice(key);
     out.extend_from_slice(body);
+    lengths
 }
 
 pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
@@ -325,8 +396,8 @@ pub fn snapshot_get(
     Ok((status != NONE).then(|| buffer.clone()))
 }
 
-/// Makes a call that writes to a buffer, a second time if the buffer was too small. The engine keeps
-/// the answer in between, so the second call only copies it.
+/// Makes a call that writes to a buffer, a second time if the buffer was too small. The engine
+/// keeps the answer in between, so the second call only copies it.
 fn fill(
     shared: &Shared,
     out: &mut Vec<u8>,
@@ -425,10 +496,10 @@ unsafe fn operate<R>(context: u64, failed: R, f: impl FnOnce(&Shared) -> R) -> R
 ///
 /// `at` is readable for `len` bytes, or `len` is zero.
 unsafe fn bytes<'a>(at: *const u8, len: usize) -> &'a [u8] {
-    // SAFETY: an empty slice may come with any pointer, so it is not used then.
     if len == 0 {
         &[]
     } else {
+        // SAFETY: `at` is readable. An empty slice may come with any pointer, so not then.
         unsafe { slice::from_raw_parts(at, len) }
     }
 }

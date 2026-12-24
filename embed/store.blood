@@ -11,8 +11,10 @@
 /// number stays `BUSY`, and its memory, files and lock stay taken until the process ends.
 namespace xf.embed
 
+/// The call trapped. See the top of this file.
 @export("XF_TRAPPED")
 pub const TRAPPED: i32 = 0
+/// The call did what was asked.
 @export("XF_OK")
 pub const OK: i32 = 1
 /// There is no value for the key, or the scan is over.
@@ -21,36 +23,49 @@ pub const NONE: i32 = 2
 /// The buffer is too small. The length says how much room is needed. Nothing was consumed.
 @export("XF_TOO_SMALL")
 pub const TOO_SMALL: i32 = 3
+/// Another call is using the same store, snapshot or scan, or one trapped while it did.
 @export("XF_BUSY")
 pub const BUSY: i32 = -1
 /// Not a number that this library gave out, or already closed.
 @export("XF_INVALID")
 pub const INVALID: i32 = -2
+/// The disk did not answer. The same read can be tried again.
 @export("XF_IO")
 pub const IO: i32 = -3
+/// A file holds the wrong bytes, or is missing.
 @export("XF_CORRUPT")
 pub const CORRUPT: i32 = -4
+/// `xf.Config.validate` rejects the configuration.
 @export("XF_CONFIG")
 pub const CONFIG: i32 = -5
+/// As `StoreRefused.Locked`. The next five are the refusals with the same names.
 @export("XF_LOCKED")
 pub const LOCKED: i32 = -6
+/// As `StoreRefused.NoManifest`.
 @export("XF_NO_MANIFEST")
 pub const NO_MANIFEST: i32 = -7
+/// As `StoreRefused.Exists`.
 @export("XF_EXISTS")
 pub const EXISTS: i32 = -8
+/// As `StoreRefused.LogTrimmed`.
 @export("XF_LOG_TRIMMED")
 pub const LOG_TRIMMED: i32 = -9
+/// As `StoreRefused.LogBehind`.
 @export("XF_LOG_BEHIND")
 pub const LOG_BEHIND: i32 = -10
+/// As `StoreRefused.WrongOperators`.
 @export("XF_WRONG_OPERATORS")
 pub const WRONG_OPERATORS: i32 = -11
+/// The LSN is at or below the applied one. The store is as before.
 @export("XF_OUT_OF_ORDER")
 pub const OUT_OF_ORDER: i32 = -12
+/// Every replica rejects this record. Apply an empty one at its LSN.
 @export("XF_RECORD_TOO_LARGE")
 pub const RECORD_TOO_LARGE: i32 = -13
 /// The store has met a failure and takes no more records.
 @export("XF_STOPPED")
 pub const STOPPED: i32 = -14
+/// The snapshot has expired, or its store is closed.
 @export("XF_SNAPSHOT_TOO_OLD")
 pub const SNAPSHOT_TOO_OLD: i32 = -15
 /// The library can hold no more stores, snapshots and scans.
@@ -92,8 +107,8 @@ priv fn config_of(fields: [u64]) -> xf.Config {
     }
 }
 
-/// Creates a store if there is a `config`, and opens one if not. After a call that trapped, the host
-/// has to close `lock` in place of `xf_close`: see `xf.disk.Store.lock_raw`.
+/// Creates a store if there is a `config`, and opens one if not. After a call that trapped, the
+/// host has to close `lock` in place of `xf_close`: see `xf.disk.Store.lock_raw`.
 priv fn start(
     path: [u8],
     log: xf.disk.LogRange,
@@ -137,6 +152,8 @@ priv fn start(
     }
 }
 
+/// Creates a store. `config` has the fields of `xf.Config` in order. On `OK`, `store` is its
+/// number, and `lock` the descriptor that `start` describes.
 @export("xf_create")
 pub fn c_create(
     path: [u8],
@@ -161,6 +178,7 @@ pub fn c_create(
     }
 }
 
+/// Opens a store at its published root. The outputs are those of `xf_create`.
 @export("xf_open")
 pub fn c_open(
     path: [u8],
@@ -184,6 +202,7 @@ pub fn c_open(
     }
 }
 
+/// Closes a store. Its snapshots and scans expire, but still have to be released.
 @export("xf_close")
 pub fn c_close(store: u64) -> i32 {
     let held = match std.hot.try_box_into_inner<xf.disk.Store>(store) {
@@ -214,6 +233,7 @@ priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrup
     xf.Batch { writes, is_checkpoint }
 }
 
+/// Applies the record at `lsn`, whose writes are laid out as `batch_of` reads them.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
     let batch = batch_of(writes, is_checkpoint != 0) catch {
@@ -235,6 +255,7 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
     status
 }
 
+/// Makes the last root that was defined durable, if it is not yet.
 @export("xf_publish")
 pub fn c_publish(store: u64) -> i32 {
     let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
@@ -282,8 +303,11 @@ pub fn c_stop_cause(store: u64, mut kind: u32, mut out: [u8], mut len: u64) -> i
     give(std.bytes.of_str(text), mut out, mut len)
 }
 
+/// `xf_stop_cause`: the disk is full.
 pub const STOP_DISK_FULL: u32 = 0
+/// `xf_stop_cause`: the disk or the system failed.
 pub const STOP_FAILED: u32 = 1
+/// `xf_stop_cause`: a table is damaged or missing.
 pub const STOP_DAMAGED: u32 = 2
 
 priv fn io_reason(kind: std.sys.IoKind) -> str {
@@ -340,6 +364,7 @@ pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
     OK
 }
 
+/// Takes a snapshot after the last applied record, whose LSN goes to `lsn`.
 @export("xf_snapshot")
 pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
@@ -391,6 +416,7 @@ pub fn c_reader(store: u64, mut reader: u64) -> i32 {
     }
 }
 
+/// Gives a reader back.
 @export("xf_reader_release")
 pub fn c_reader_release(reader: u64) -> i32 {
     let held = match std.hot.try_box_into_inner<xf.disk.Reader>(reader) {
@@ -401,6 +427,7 @@ pub fn c_reader_release(reader: u64) -> i32 {
     OK
 }
 
+/// The same as `xf_snapshot`, on any thread.
 @export("xf_reader_snapshot")
 pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     let held = match std.hot.try_box_claim<xf.disk.Reader>(reader) {
@@ -418,6 +445,7 @@ pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     box_snapshot(move taken, mut snapshot)
 }
 
+/// Gives a snapshot back. Its scans go on.
 @export("xf_snapshot_release")
 pub fn c_snapshot_release(snapshot: u64) -> i32 {
     let held = match std.hot.try_box_into_inner<HostSnapshot>(snapshot) {
@@ -569,6 +597,7 @@ pub fn c_scan_next(
     status
 }
 
+/// Gives a scan back, before or after its end.
 @export("xf_scan_close")
 pub fn c_scan_close(scan: u64) -> i32 {
     let held = match std.hot.try_box_into_inner<HostScan>(scan) {

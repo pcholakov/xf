@@ -4,6 +4,7 @@ namespace xf
 /// The order of two keys. `Vec<u8>` has the same order, but compares one byte at a time.
 pub fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }
 
+/// Whether `a` sorts before `b`. Equal keys do not.
 pub fn is_key_before(a: [u8], b: [u8]) -> bool { key_cmp(a, b) is .Less }
 
 /// A copy of `bytes`. `to_vec` gives the same, but copies one byte at a time.
@@ -29,10 +30,14 @@ pub fn push_varint(mut out: Vec<u8>, value: u64) requires value < 34_359_738_368
 /// Reads integers and byte strings from untrusted bytes.
 pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
 
+/// A reader at the start of a copy of `bytes`.
 pub fn ByteReader.new(bytes: [u8]) -> ByteReader { ByteReader { source: bytes_copy(bytes), at: 0 } }
 
+/// Whether every byte was read.
 pub fn ByteReader.is_done(r: ByteReader) -> bool { r.at == r.source.len() }
 
+/// The next `count` bytes. Too few are left in a damaged file only, so that is `Corrupt`, here and
+/// in the calls below.
 pub fn ByteReader.bytes(mut r: ByteReader, count: u64) -> Vec<u8> fails { Corrupt } {
     if count > r.source.len() - r.at { fail Corrupt.BadFormat }
     let out = bytes_copy(r.source.view_range(r.at, r.at + count))
@@ -48,14 +53,17 @@ priv fn ByteReader.integer(mut r: ByteReader, width: u64) -> u64 fails { Corrupt
     value
 }
 
+/// The next byte.
 pub fn ByteReader.u8(mut r: ByteReader) -> u8 fails { Corrupt } {
     r.integer(1)?.to_u8() // Fits: one byte was read.
 }
 
+/// The next four bytes, little-endian.
 pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { Corrupt } {
     r.integer(4)?.to_u32() // Fits: four bytes were read.
 }
 
+/// The next eight bytes, little-endian.
 pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { Corrupt } { r.integer(8)? }
 
 /// Reads what `push_varint` wrote. It also accepts longer encodings of the same value, so a caller
@@ -70,6 +78,7 @@ pub fn ByteReader.varint(mut r: ByteReader) -> u64 fails { Corrupt } {
     fail Corrupt.BadFormat
 }
 
+/// The next 32 bytes, as a name.
 pub fn ByteReader.content_id(mut r: ByteReader) -> ContentId fails { Corrupt } {
     let bytes = r.bytes(32)?
     let raw: [u8; 32] = [0; 32]

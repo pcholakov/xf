@@ -10,6 +10,7 @@
 /// - 2, a read: the key, to the end of the step.
 namespace xf.trial
 
+/// One step of the stream.
 pub enum Step { Record { batch: xf.Batch }, Read { key: Vec<u8> } }
 
 priv const STEP_RECORD: u8 = 1
@@ -99,6 +100,7 @@ pub fn write_workload(bytes: u64) needs { std.sys.Stdio } fails { std.sys.IoErro
 /// Reads steps from standard input.
 pub struct StepReader { priv held: std.bytes.Bytes, priv at: u64 }
 
+/// A reader at the start of standard input.
 pub fn StepReader.new() -> StepReader { StepReader { held: std.bytes.Bytes.new(), at: 0 } }
 
 /// The next `count` bytes, or `None` if the stream ends before them.

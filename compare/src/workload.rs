@@ -305,8 +305,8 @@ fn add(record: &mut Record, step: &Step, fields: &Fields, filler: &mut Random) {
     });
 }
 
-/// The first half is random and the second is always the same. Zlib at its fastest halves the values
-/// in the recording too, but their payloads were made up as well.
+/// The first half is random and the second is always the same. Zlib at its fastest halves the
+/// values in the recording too, but their payloads were made up as well.
 fn fill(bytes: &mut Vec<u8>, length: usize, filler: &mut Random) {
     const TEXT: &[u8] = &[b'x'; 2048];
     let random = if length <= 16 { length } else { length / 2 };

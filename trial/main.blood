@@ -13,6 +13,7 @@ namespace xf.trial
 /// Stands in for whatever went wrong. The program only prints it.
 pub struct Failure { pub what: str }
 
+/// Prints a line, on the other stream if standard output is closed.
 pub fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("$line\n") catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
@@ -56,6 +57,7 @@ priv fn run(args: Vec<str>)
     }
 }
 
+/// Runs one command. Exits with 1 if it fails.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, KeepLast } {
         try { run(std.os.args())?; 0u8 } catch {
@@ -93,8 +95,10 @@ priv fn last_of(bytes: Vec<u8>) -> Vec<u8> {
 @derive(Copy)
 pub struct Random { priv state: u64 }
 
+/// A stream of numbers that depends only on `seed`.
 pub fn Random.of(seed: u64) -> Random { Random { state: seed } }
 
+/// The next number, of 64 bits.
 @overflow(wrap)
 pub fn Random.next(mut r: Random) -> u64 {
     r.state = r.state + 0x9e37_79b9_7f4a_7c15
@@ -104,8 +108,10 @@ pub fn Random.next(mut r: Random) -> u64 {
     z ^ (z >> 31)
 }
 
+/// A number below `limit`. Small numbers are slightly more likely.
 pub fn Random.below(mut r: Random, limit: u64) -> u64 { r.next() % limit }
 
+/// The next `count` bytes.
 pub fn Random.bytes(mut r: Random, count: u64) -> Vec<u8> {
     let out: Vec<u8> = []
     while out.len() < count { out.push_u64_le(r.next()) }

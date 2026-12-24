@@ -2,8 +2,8 @@
 ///
 /// Three replicas reach the same job. Each needs its result before its next root. A replica that
 /// does the work uploads the tables and then posts a *receipt*: the job's key, its own name, and
-/// the names of the tables. The rule under test: adopt a result once two other replicas posted the same
-/// one for the same key. Until then, any replica may do the work itself at any time.
+/// the names of the tables. The rule under test: adopt a result once two other replicas posted the
+/// same one for the same key. Until then, any replica may do the work itself at any time.
 ///
 /// Fault model: at most `faulty_max` replicas are faulty, and may compute the same wrong result
 /// whenever they do the work. One replica may die for good, and there may be one restart, which
@@ -16,7 +16,7 @@
 /// find it either. Nor is deleting tables from shared storage.
 namespace xf
 
-const ADOPTERS: u64 = 3
+priv const ADOPTERS: u64 = 3
 
 @derive(Eq, Hash, Show, Copy)
 pub enum JobResult { Right, Wrong, OtherSetting }

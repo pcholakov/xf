@@ -54,8 +54,8 @@ for work in "typical batch=2 records=400000" "paced batch=32 rate=1000 records=1
         run "$name-60-skewed" group tenants=60 skew=80 $settings
         run "$name-60-2mib" group tenants=60 table_kib=2048 $settings
         run "$name-60-preset" group tenants=60 scaled=0 $settings
-        # One tenant is suddenly four fifths of the load: in one store, in a store whose limits still
-        # follow from its old share, and with the whole preset for every store.
+        # One tenant is suddenly four fifths of the load: in one store, in a store whose limits
+        # still follow from its old share, and with the whole preset for every store.
         run "$name-xf-burst" xf tenants=60 burst=80 $settings
         run "$name-60-burst" group tenants=60 burst=80 $settings
         run "$name-60-preset-burst" group tenants=60 burst=80 scaled=0 $settings

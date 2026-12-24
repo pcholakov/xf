@@ -69,6 +69,7 @@ pub struct FlushShares {
     pub shares: Vec<FlushShare>,
 }
 
+/// Shares of a flush that has no entries yet, among these tables in key order.
 pub fn FlushShares.new(level_1: [TableInfo]) -> FlushShares {
     let edges: Vec<Vec<u8>> = []
     for i in 1..level_1.len() { edges.push(level_1[i - 1].key_last.clone()) }
@@ -156,6 +157,7 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
     assert parts_work(parts) - work_before <= c.flush_work_max()
 }
 
+/// The input bytes that the parts read together.
 pub fn parts_work(parts: Vec<Part>) -> u64 {
     let total: u64 = 0
     for p in parts { total += p.work }

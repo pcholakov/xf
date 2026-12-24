@@ -1,4 +1,9 @@
 //! Transactions against a sorted map, and against a store that gets the records without them.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    reason = "a test fails by panicking"
+)]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -30,8 +35,8 @@ const CONFIG: Config = Config {
     levels: 4,
 };
 
-/// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values, which merges
-/// with an empty operand make. Once armed, it panics.
+/// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values, which
+/// merges with an empty operand make. Once armed, it panics.
 #[derive(Clone, Default)]
 struct Tail(Arc<AtomicBool>);
 
