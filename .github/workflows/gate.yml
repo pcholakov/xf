@@ -57,3 +57,25 @@ jobs:
       - name: Run the whole gate
         if: steps.new.outputs.count != '0' && !cancelled()
         run: gate/run.sh
+
+  # A root must not depend on the processor. Everyone who works on this has x86-64, so this is the
+  # only place where the kept stores meet another one.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          echo "1ea6e84a721766502bac2cdcb22c96eb5157e161f321ef13d95f656d68ffc6cd" \
+              "$RUNNER_TEMP/install.sh" | sha256sum --check
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Compare the kept stores
+        run: |
+          blood pkg fetch
+          blood test disk/golden_tests.blood
