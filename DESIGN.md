@@ -52,6 +52,7 @@ One store holds one partition: one ordered key space, one writer, any number of 
 **Out of scope for v1:** transactions in the engine (the Rust binding has [its
 own](#transactions)), several key spaces in one store, range deletes, values stored
 apart from keys, compression, custom key order, and any write that is not in the log.
+[TENANTS.md](TENANTS.md) proposes how tenants, encryption and large values could come later.
 
 ## Guarantees
 
@@ -375,7 +376,8 @@ work does not know the name. It needs two more things:
 
 - **A job key:** a hash of everything that decides the output. That is the names of the input tables
   in order, the key range, whether the output is the bottom, the table and block size targets, the
-  operators' identifier and the format version.
+  operators' identifier and the format version. Compression settings and the number of an encryption
+  key would have to be added.
 - **A receipt,** stored under the job key, that lists the resulting tables.
 
 A replica that finds no receipt in time does the work itself, so receipts change only how long a
@@ -825,16 +827,35 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M0** | This note and the first two protocol models | The design is reviewed. | written, review pending |
 | **M1** | In-memory engine with sliced compaction, snapshots, merge operators and filters | The same log gives the same root hashes, whatever else happens to a store. Compaction work and backlog stay within fixed bounds. | done |
 | **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [Pauses](#pauses) and [FAULTS.md](FAULTS.md). | done; checkpoints miss their target |
-| **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | |
-| **M3** | Overflow to shared storage: a directory first, then object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
-| **M4** | Rust binding, run beside RocksDB in Restate's partition store | Reads agree on a real workload. The configuration and the operator version change through a log record. Every write Restate makes to the store is in the log. | |
+| **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | done: Restate can use it, with the changes listed there |
+| **M3** | A run beside RocksDB in Restate's partition store: every write goes to both, and reads are compared | On a real workload, the reads of the state machine agree. They still agree after a restart and a replay. The log shows which reads were not compared. | next |
+| **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
+| **M5** | A group of stores, so that tenants can be split off, moved and dropped. See [TENANTS.md](TENANTS.md) | The protocol is modelled first. A store of 100 GiB splits, and one moves to another partition, without rewriting a table. It survives a crash at every step. | proposal |
+| **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
+| **M7** | A key for each tenant | It is decided what Restate encrypts itself. Replicas still reach equal roots. A tenant that withdraws its key stops nobody else. | proposal |
+
+**Why this order.** M3 needs nothing from the later ones, and tells us whether `xf` is right for
+Restate at all. M4 comes next because sharing tables and adopting results only work if replicas
+write the same bytes. Today Restate's need not: each node chooses some storage features for itself.
+M5 comes before M6 because it decides whose data a file holds, and so what object storage can share,
+move and delete.
+
+**Beside these:**
+
+- *Now:* the model of adopting results that M6 needs. It needs no engine code and does not depend on
+  M3. It is the largest unknown left in the design.
+- *After M3:* Bloom filters and compression, measured on the real workload. Compression must come
+  before M7. A compression library's version must be pinned, because its output is stored bytes.
+- *If M3 shows values that need it:* large values in files of their own. See
+  [TENANTS.md](TENANTS.md#large-values).
+- *Not placed yet:* deleting shared tables.
 
 A throughput target comes later. For pauses, see [Pauses](#pauses).
 
 ### M2.5: can Restate use it?
 
 Restate is the first user, not the specification. `xf` does not copy RocksDB's behaviour to suit it.
-But an answer of "no" here would change the design or stop the project, so it comes before M3.
+But an answer of "no" here would change the design or stop the project, so it comes first.
 
 Done when:
 
@@ -843,7 +864,7 @@ Done when:
 2. Every merge operator, filter and range delete in the partition store has a written answer: it
    fits, Restate changes, or `xf` changes.
 3. The real sizes of keys, values and batches are known. Restate already measures its write batches,
-   in `restate.partition.write_batch_size.bytes`. Replaying a full trace waits for M4.
+   in `restate.partition.write_batch_size.bytes`. Replaying a full trace waits for M3.
 
 For item 3, a leader's batch is about 1 KiB on average in a typical deployment, and 4 to 8 KiB in busy
 ones. Followers' batches average 60 to 140 KiB. Recording one partition gave keys of 16 to 66 bytes,
@@ -861,7 +882,7 @@ What reading Restate's code has shown so far:
 | The virtual-queue operator has no partial merge, and fails when no value exists. A random choice on each replica can replace a merge with a full write | Restate changes: it always writes the full value, as it does by default, and drops the operator and the setting |
 | The blob operator turns an update to a missing blob into a header longer than the update | Restate changes: missing and dead blobs become an empty value, which `keep` rejects |
 | The gauge operators fail on overflow and on negative totals | Restate changes: wrapping arithmetic. Their sizes fit |
-| A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
+| Range deletes in six places: moving old journals, state, promises and locks to new tables, dropping an index, and rewriting the list of migration jobs | Restate changes: it scans and deletes in logged slices. None is part of handling a request. A migration commits its delete together with a marker today, so the marker has to follow the last slice |
 | One transaction spans up to 32 log records by default, whichever have arrived, and its reads see its own writes | fits: see [Transactions](#transactions) |
 | A partition's position in the log is written once for each transaction, with the size of that transaction | Restate changes: it writes the position with each record, and keeps the size elsewhere |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
@@ -888,10 +909,6 @@ What it costs, or does not do:
 - **The build needs `blood` and `clang`.**
 - **Not measured:** what a call to an operator across the two languages costs.
 
-**After M4:** deleting shared tables, bloom filters, compression, and values of several megabytes
-stored apart from their keys and named by content. A compression library's version must be pinned,
-because its output is stored bytes.
-
 ## Open questions
 
 1. **Size limits.** A record may write at most 4 MiB, and Restate splits larger values. At 32 MiB,
@@ -904,7 +921,8 @@ because its output is stored bytes.
    larger memtable, several memtables merged into one flush, or merging two flushes at once.
 3. **Should tables with many deletes move down first?** RocksDB compacts them early. Here a level's
    share bounds how much its deletes can hide, but not how long.
-4. **Range deletes.** Restate uses a few. Can the caller scan and delete instead?
+4. **Range deletes.** The answer in [M2.5](#m25-can-restate-use-it) is that the caller scans and
+   deletes. Reconsider if a migration then takes too long.
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
 6. **A store that outgrows its levels.** It stops for good, since replay reaches the same record.
