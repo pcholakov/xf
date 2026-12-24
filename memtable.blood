@@ -47,16 +47,30 @@ pub fn Memtable.shrink(mut m: Memtable, count: u64) -> u64 {
 /// Whether nothing was written, or `shrink` has freed it all.
 pub fn Memtable.is_empty(m: Memtable) -> bool { m.versions.is_empty() }
 
-/// Combines a key's versions at or below `lsn`, oldest first.
+/// The versions, `first..end`, that decide what a key holds at `lsn`: the newest value or delete,
+/// and the operands after it. Nothing if they are all newer.
+priv fn deciding(versions: Vec<Version>, lsn: Lsn) -> (u64, u64) {
+    let end = versions.len()
+    while end > 0 && versions[end - 1].lsn > lsn { end -= 1 }
+    let first = end.saturating_sub(1)
+    while first > 0 && versions[first].kind is .Operand { first -= 1 }
+    (first, end)
+}
+
+/// Combines a key's versions at or below `lsn`.
 priv fn collapse(
     key: Vec<u8>,
     versions: Vec<Version>,
     lsn: Lsn,
 ) -> Option<Entry> needs { Operators } {
+    let (first, end) = deciding(versions, lsn)
     let result: Option<Entry> = .None
-    for v in versions {
-        if v.lsn > lsn { break }
-        let next = Entry { key: key.clone(), kind: v.kind, body: v.body.clone() }
+    for i in first..end {
+        let next = Entry {
+            key: key.clone(),
+            kind: versions[i].kind,
+            body: versions[i].body.clone(),
+        }
         result = match move result {
             .Some(older) => .Some(entry_combine(older, move next))
             .None => .Some(next)
@@ -76,14 +90,10 @@ pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs
 priv fn push_collapsed(mut out: EntryList, key: Vec<u8>, versions: Vec<Version>, lsn: Lsn)
     needs { Operators }
 {
-    // Only newer versions than the snapshot are passed over.
-    let count = versions.len()
-    while count > 0 && versions[count - 1].lsn > lsn { count -= 1 }
-    if count == 0 { return }
-    let newest = versions[count - 1]
-    // Nothing older counts, so there is no need for a copy to combine with.
-    if !(newest.kind is .Operand) || count == 1 {
-        out.push(key, newest.kind, newest.body)
+    let (first, end) = deciding(versions, lsn)
+    if first + 1 == end {
+        // One version decides, so there is no need for a copy to combine with.
+        out.push(key, versions[first].kind, versions[first].body)
     } else if collapse(key, versions, lsn) is .Some(entry) {
         out.push(key, entry.kind, entry.body)
     }
