@@ -375,7 +375,7 @@ compaction design:
   fetched before the record at which the job's output becomes visible, or that record waits. `plan`
   names every input at the start of a half, so they can be requested then.
 - **Repeated work.** Every replica would download and merge the same tables. Because results are
-  identical, one replica can upload an output and the others can adopt it.
+  identical, replicas can share the outputs, and perhaps the work.
 
 **Adopting a result.** A table's name is a hash that covers its content, so a replica that skipped the
 work does not know the name. It needs two more things:
@@ -391,15 +391,46 @@ cycle takes.
 
 A receipt is a new thing to trust. The tables it names can be verified against their names, but not
 that they are the right result. If every replica adopts the same wrong receipt, their root hashes
-still agree, and the comparison that should reveal the fault shows nothing. So replicas must
-recompute a share of the jobs on their own and compare. How large a share, and what happens on a
-mismatch, is settled by a model before any of this is built.
+still agree, and the comparison that should reveal the fault shows nothing.
+
+**The rule: adopt a result only when two other replicas posted the same one.** With one faulty
+replica, nobody then adopts a wrong result, no sound replica stops, and nobody waits for one that
+died. `adoption_tests.blood` checks this for one job and three replicas, and shows what the rule
+needs:
+
+- A receipt names the replica that posted it. Otherwise a faulty one could confirm itself after a
+  restart.
+- The job key has every setting that changes stored bytes.
+- The tables are uploaded before the receipt is posted.
+- A replica that is running late does the work, even if another one has started it.
+- A replica whose own result differs stops only when two others agree against it.
+
+Two replicas that make the same mistake defeat the rule. So does a bug that all of them have, but
+doing all the work would not find that either.
+
+**Sharing tables needs no receipts.** A replica that did the work knows the names, and need not
+upload a table that is there already. So with three replicas:
+
+| for each job | does the work, and downloads the inputs | uploads the result | a single wrong result |
+|---|---|---|---|
+| nothing is shared | 3 | 3 | shows in that replica's root |
+| tables are shared by name | 3 | about 1 | shows in that replica's root |
+| two must agree | 2 | about 1 | shows in that replica's root |
+| take the first receipt, and check a share *p* of the jobs | 1 + 2*p* | about 1 | gets into every root unnoticed, unless its job is one of the checked |
+
+- Checking half of the jobs costs as much as the rule, and misses half of the mistakes. Checking
+  fewer misses more.
+- With three replicas, receipts save only a third of the work and downloads, and with two, nothing.
+- **So overflow starts without receipts,** and shares tables by name. We add receipts if a
+  measurement shows that downloads cost too much.
+- A table that is there already may be damaged. How the uploader checks it without a download is
+  open.
 
 *Measured* at 1/64 of the preset's sizes, with even keys and the deepest level counted as remote:
 each byte received costs about 1.1 bytes downloaded and 1.1 uploaded, for each replica. The remote
 level was only about twice the size of the one above. At the full growth factor of 8, expect several
-times more. Without adopting each other's results, replicas would multiply that traffic, so sharing
-results is part of making overflow affordable, not a later optimization.
+times more. Sharing tables by name keeps replicas from multiplying the uploads. Only receipts would
+reduce the downloads, and those of tables that are in the local cache cost nothing.
 
 ### Configuration and versions
 
@@ -830,6 +861,7 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 | A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 109 states |
 | A reported export survives later exports, failed syncs, restarts and power loss | exhaustive check of a model; random tests with faults | same, plus steps 5 and 6 of `FAULTS.md` | one export on top of two, 3 faults, 4,854 states; every fault at every step of an export and of an import; kills on LazyFS |
 | A store made from an export gets the same roots | random tests | same, on large stores of a real workload | logs of 1,400 records; two workloads of 4 and 5 GiB |
+| With one faulty replica, no replica adopts a wrong result | exhaustive check of a model; the protocol is not built | same, plus conformance | one job, three replicas, one death, one restart, 11,111 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans in both directions, two operators, logs of 1,500 records |
@@ -881,7 +913,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M3** | A run beside RocksDB in Restate's partition store: every write goes to both, and reads are compared | On a real workload, the reads of the state machine agree. They still agree after a restart and a replay. The log shows which reads were not compared. | next |
 | **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
 | **M5** | A group of stores, so that tenants can be split off, moved and dropped. See [TENANTS.md](TENANTS.md) | The protocol is modelled first. A store of 100 GiB splits, and one moves to another partition, without rewriting a table. It survives a crash at every step. | proposal |
-| **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
+| **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas store each table once. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
 
 **Why this order.** M3 needs nothing from the later ones, and tells us whether `xf` is right for
 Restate at all. M4 comes next because sharing tables and adopting results only work if replicas
@@ -891,8 +923,8 @@ move and delete.
 
 **Beside these:**
 
-- *Now:* the model of adopting results that M6 needs. It needs no engine code and does not depend on
-  M3. It is the largest unknown left in the design.
+- *Done:* the model of adopting results. M6 can start without it: see [Object storage and
+  sharing](#object-storage-and-sharing).
 - *After M3:* Bloom filters and compression, measured on the real workload. A compression library's
   version must be pinned, because its output is stored bytes.
 - *If M3 shows values that need it:* large values in files of their own. See

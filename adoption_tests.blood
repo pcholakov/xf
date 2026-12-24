@@ -1,0 +1,346 @@
+/// Adopting a compaction result that other replicas computed, instead of doing the work again.
+///
+/// Three replicas reach the same job. Each needs its result before its next root. A replica that
+/// does the work uploads the tables and then posts a *receipt*: the job's key, its own name, and
+/// the names of the tables. The rule under test: adopt a result once two other replicas posted the same
+/// one for the same key. Until then, any replica may do the work itself at any time.
+///
+/// Fault model: at most `faulty_max` replicas are faulty, and may compute the same wrong result
+/// whenever they do the work. One replica may die for good, and there may be one restart, which
+/// forgets everything that is not in shared storage. The third replica may run with another setting
+/// that changes stored bytes, so that its right result is another one.
+/// Assumed: shared storage shows a receipt or a table to everybody once it is written, and never
+/// loses it. Tables are checked against their names when they are read.
+/// Bound: one job, three replicas. The results are exhaustive within that bound only.
+/// Not modelled: a fault that every replica has, such as a bug in an operator. Recomputing does not
+/// find it either. Nor is deleting tables from shared storage.
+namespace xf
+
+const ADOPTERS: u64 = 3
+
+@derive(Eq, Hash, Show, Copy)
+pub enum JobResult { Right, Wrong, OtherSetting }
+
+/// The receipts of one replica for one job.
+@derive(Eq, Hash, Show, Copy)
+pub enum Vote {
+    None,
+    For { result: JobResult },
+    /// It posted two different results, so neither counts.
+    Spoiled,
+}
+
+/// What one replica did about the job.
+@derive(Eq, Hash, Show, Copy)
+pub enum Adopter {
+    Idle,
+    Computed { result: JobResult },
+    /// Its next root contains the result.
+    Holds { result: JobResult, is_adopted: bool },
+    /// It found that its own result is the odd one out.
+    Stopped,
+    Dead,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct AdoptState {
+    pub replicas: [Adopter; 3],
+    pub votes: [Vote; 3],
+    /// Whether the tables of each result are in shared storage.
+    pub has_right: bool,
+    pub has_wrong: bool,
+    pub has_other: bool,
+    /// Receipts posted for the wrong result, whoever posted them. Only a planted bug looks at it.
+    pub wrong_posts: u8,
+    /// Replicas below this number are faulty.
+    pub faulty: u64,
+    pub is_mixed: bool,
+    pub has_restarted: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum AdoptAction {
+    Compute { replica: u64, is_wrong: bool },
+    Upload { replica: u64 },
+    Post { replica: u64 },
+    Keep { replica: u64 },
+    Adopt { replica: u64, result: JobResult },
+    Compare { replica: u64 },
+    Die { replica: u64 },
+    Restart { replica: u64 },
+}
+
+/// The sound rule, and one planted bug for each part of it.
+@derive(Eq, Copy)
+pub enum AdoptRule {
+    Sound,
+    /// Adopts the first receipt. Checking a sample of the jobs is this rule for all the others.
+    TakeFirst,
+    /// Counts receipts, and not the replicas that posted them.
+    CountReceipts,
+    /// Leaves a setting that changes stored bytes out of the job's key.
+    OmitSetting,
+    /// Posts the receipt before the tables are uploaded.
+    PostFirst,
+    /// Leaves the work to a replica that started it.
+    WaitForWorker,
+    /// Stops when any receipt differs from its own result.
+    StopOnAnyDifference,
+}
+
+@derive(Copy)
+pub struct Adopting { pub rule: AdoptRule, pub faulty_max: u64 }
+
+priv fn AdoptState.has_other_setting(s: AdoptState, replica: u64) -> bool {
+    s.is_mixed && replica == 2
+}
+
+/// What the replica gets if it does the work without a fault.
+priv fn AdoptState.expected(s: AdoptState, replica: u64) -> JobResult {
+    if s.has_other_setting(replica) { .OtherSetting } else { .Right }
+}
+
+priv fn AdoptState.has_tables(s: AdoptState, result: JobResult) -> bool {
+    match result {
+        .Right => s.has_right
+        .Wrong => s.has_wrong
+        .OtherSetting => s.has_other
+    }
+}
+
+priv fn AdoptState.with_replica(s: AdoptState, replica: u64, to: Adopter) -> AdoptState {
+    let replicas = s.replicas
+    replicas[replica] = to
+    AdoptState { replicas, ..s }
+}
+
+/// How many other replicas posted `result`, and nothing else, under the key that `replica` uses.
+priv fn votes_for(m: Adopting, s: AdoptState, replica: u64, result: JobResult) -> u64 {
+    let count: u64 = 0
+    for other in 0..ADOPTERS {
+        if other == replica { continue }
+        let is_same_key = s.has_other_setting(other) == s.has_other_setting(replica)
+        if !is_same_key && m.rule != .OmitSetting { continue }
+        if s.votes[other] == (.For { result }) { count += 1 }
+    }
+    count
+}
+
+priv fn can_adopt(m: Adopting, s: AdoptState, replica: u64, result: JobResult) -> bool {
+    let votes = votes_for(m, s, replica, result)
+    match m.rule {
+        .TakeFirst => votes >= 1
+        .CountReceipts => votes >= 2 || (votes >= 1 && result == .Wrong && s.wrong_posts >= 2)
+        _ => votes >= 2
+    }
+}
+
+priv fn can_compute(m: Adopting, s: AdoptState, replica: u64) -> bool {
+    if m.rule != .WaitForWorker { return true }
+    // A dead worker cannot be told from a slow one.
+    for other in 0..replica {
+        if !(s.replicas[other] is .Idle) && s.votes[other] is .None { return false }
+    }
+    true
+}
+
+/// Whether other replicas agree on a result that differs from `own`.
+priv fn is_outvoted(m: Adopting, s: AdoptState, replica: u64, own: JobResult) -> bool {
+    let needed: u64 = if m.rule == .StopOnAnyDifference { 1 } else { 2 }
+    for result in [JobResult.Right, .Wrong, .OtherSetting] {
+        if result != own && votes_for(m, s, replica, result) >= needed { return true }
+    }
+    false
+}
+
+priv fn adopt_post(s: AdoptState, replica: u64, result: JobResult) -> Option<AdoptState> {
+    let votes = s.votes
+    let posted: Vote = .For { result }
+    votes[replica] = match s.votes[replica] {
+        .None => posted
+        .For { result: before } => if before == result { posted } else { .Spoiled }
+        .Spoiled => .Spoiled
+    }
+    let is_wrong_again = result == .Wrong && s.wrong_posts < 2
+    let wrong_posts = if is_wrong_again { s.wrong_posts + 1 } else { s.wrong_posts }
+    .Some(AdoptState { votes, wrong_posts, ..s })
+}
+
+impl verify.Model<AdoptState, AdoptAction> for Adopting {
+    fn init(m: Self, mut out: Vec<AdoptState>) {
+        for faulty in 0..m.faulty_max + 1 {
+            for is_mixed in [false, true] {
+                out.push(AdoptState {
+                    replicas: [.Idle, .Idle, .Idle],
+                    votes: [.None, .None, .None],
+                    has_right: false,
+                    has_wrong: false,
+                    has_other: false,
+                    wrong_posts: 0,
+                    faulty,
+                    is_mixed,
+                    has_restarted: false,
+                })
+            }
+        }
+    }
+
+    fn actions(_m: Self, _s: AdoptState, mut out: Vec<AdoptAction>) {
+        for replica in 0..ADOPTERS {
+            out.push(.Compute { replica, is_wrong: false })
+            out.push(.Compute { replica, is_wrong: true })
+            out.push(.Upload { replica })
+            out.push(.Post { replica })
+            out.push(.Keep { replica })
+            for result in [JobResult.Right, .Wrong, .OtherSetting] {
+                out.push(.Adopt { replica, result })
+            }
+            out.push(.Compare { replica })
+            out.push(.Die { replica })
+            out.push(.Restart { replica })
+        }
+    }
+
+    fn step(m: Self, s: AdoptState, a: AdoptAction) -> Option<AdoptState> {
+        match a {
+            .Compute { replica, is_wrong } => {
+                if !(s.replicas[replica] is .Idle) || !can_compute(m, s, replica) { return .None }
+                if is_wrong && replica >= s.faulty { return .None }
+                let result: JobResult = if is_wrong { .Wrong } else { s.expected(replica) }
+                .Some(s.with_replica(replica, .Computed { result }))
+            }
+            .Upload { replica } => {
+                let Adopter.Computed { result } = s.replicas[replica] else { return .None }
+                if s.has_tables(result) { return .None }
+                match result {
+                    .Right => .Some(AdoptState { has_right: true, ..s })
+                    .Wrong => .Some(AdoptState { has_wrong: true, ..s })
+                    .OtherSetting => .Some(AdoptState { has_other: true, ..s })
+                }
+            }
+            .Post { replica } => {
+                let Adopter.Computed { result } = s.replicas[replica] else { return .None }
+                if !s.has_tables(result) && m.rule != .PostFirst { return .None }
+                adopt_post(s, replica, result)
+            }
+            // A replica may go on with its own result before anybody confirms it.
+            .Keep { replica } => {
+                let Adopter.Computed { result } = s.replicas[replica] else { return .None }
+                .Some(s.with_replica(replica, .Holds { result, is_adopted: false }))
+            }
+            .Adopt { replica, result } => {
+                if !(s.replicas[replica] is .Idle) { return .None }
+                if !can_adopt(m, s, replica, result) { return .None }
+                .Some(s.with_replica(replica, .Holds { result, is_adopted: true }))
+            }
+            .Compare { replica } => {
+                let own = match s.replicas[replica] {
+                    .Computed { result } => result
+                    .Holds { result, is_adopted: false } => result
+                    _ => return .None
+                }
+                if !is_outvoted(m, s, replica, own) { return .None }
+                .Some(s.with_replica(replica, .Stopped))
+            }
+            .Die { replica } => {
+                for r in s.replicas { if r is .Dead { return .None } }
+                .Some(s.with_replica(replica, .Dead))
+            }
+            .Restart { replica } => {
+                if s.has_restarted || s.replicas[replica] is .Dead { return .None }
+                .Some(AdoptState { has_restarted: true, ..s.with_replica(replica, .Idle) })
+            }
+        }
+    }
+
+    fn check(m: Self, s: AdoptState, mut broken: Vec<verify.FailureId>) {
+        for replica in 0..ADOPTERS {
+            match s.replicas[replica] {
+                .Holds { result, is_adopted: true } => {
+                    if result != s.expected(replica) {
+                        broken.push(verify.FailureId.invariant("safe", .Custom("adopted_wrong")))
+                    }
+                    if !s.has_tables(result) {
+                        broken.push(verify.FailureId.invariant("safe", .Custom("tables_missing")))
+                    }
+                }
+                .Stopped => if replica >= s.faulty {
+                    broken.push(verify.FailureId.invariant("live", .Custom("sound_stopped")))
+                }
+                .Idle => {
+                    let can_go_on = can_compute(m, s, replica)
+                        || can_adopt(m, s, replica, s.expected(replica))
+                    if !can_go_on {
+                        broken.push(verify.FailureId.invariant("live", .Custom("stuck")))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl verify.Named<AdoptAction> for Adopting {
+    fn action_name(_m: Self, a: AdoptAction) -> str { "$a" }
+}
+
+priv fn adopt_proof(rule: AdoptRule, faulty_max: u64) -> verify.Proof<AdoptAction> {
+    verify.spec<Adopting, AdoptState, AdoptAction>(Adopting { rule, faulty_max })
+        .try_explore(.{ name: "adoption" })
+        .verdict
+}
+
+test "with one faulty replica, nobody adopts a wrong result and nobody waits" {
+    adopt_proof(.Sound, 1).assert_proved()
+}
+
+priv fn adopt_caught(name: str, rule: AdoptRule, why: str) -> verify.BreakVerdict {
+    verify.breaks(name, adopt_proof(rule, 1), op: .None, kind: .Some(.Custom(why.clone())))
+}
+
+test "each planted adoption bug is caught" {
+    verify.assert_all_break([
+        adopt_caught("take_first", .TakeFirst, "adopted_wrong"),
+        adopt_caught("count_receipts", .CountReceipts, "adopted_wrong"),
+        adopt_caught("omit_setting", .OmitSetting, "adopted_wrong"),
+        adopt_caught("post_first", .PostFirst, "tables_missing"),
+        adopt_caught("wait_for_worker", .WaitForWorker, "stuck"),
+        adopt_caught("stop_on_any_difference", .StopOnAnyDifference, "sound_stopped"),
+    ])
+}
+
+test "two replicas with the same wrong result defeat the rule" {
+    let why: verify.FailureKind = .Custom("adopted_wrong")
+    let verdict = verify.breaks("two_faulty", adopt_proof(.Sound, 2), op: .None, kind: .Some(why))
+    verify.assert_all_break([verdict])
+}
+
+test "the adoption model reaches the states that matter" {
+    let space = verify.spec<Adopting, AdoptState, AdoptAction>(
+        Adopting { rule: .Sound, faulty_max: 1 },
+    )
+        .try_explore(.{ name: "adoption" })
+        .space
+    let one_adopts = false
+    let faulty_stops = false
+    let wrong_is_held = false
+    for i in 0..space.states_len() {
+        if space.get_cloned(i) is .Some(s) {
+            let adopted: u64 = 0
+            for replica in 0..ADOPTERS {
+                match s.replicas[replica] {
+                    .Holds { result: _, is_adopted: true } => { adopted += 1 }
+                    .Holds { result: .Wrong, is_adopted: false } => { wrong_is_held = true }
+                    .Stopped => { faulty_stops = true }
+                    _ => {}
+                }
+            }
+            if adopted == 1 { one_adopts = true }
+            // Of three replicas, at least two do the work, unless one restarted after it did.
+            assert adopted <= 1 || s.has_restarted
+        }
+    }
+    assert one_adopts
+    assert faulty_stops
+    assert wrong_is_held
+}

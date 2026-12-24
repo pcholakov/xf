@@ -156,7 +156,7 @@ The run beside RocksDB will show what sizes occur, so this waits for it.
 | memtables | one database, one set | shared by all trees | shared by the group |
 | splitting | | a tree splits in place, and both sides name the same files | the same, for a store |
 | object storage | no | tables in S3, the log on local disk | planned |
-| compaction by replicas | not replicated | one compacts and the others adopt; a cluster is planned for the next release | each one, then adoption |
+| compaction by replicas | not replicated | one compacts and the others adopt; a cluster is planned for the next release | each one, and tables are shared by name |
 
 Egres's page describes caps on each tenant's CPU, memory and I/O. Its documents say that enforcing
 them, and counting memory for each tenant, are still to come. In `xf`, all tenants share a cycle's
