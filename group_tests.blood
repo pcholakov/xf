@@ -1,10 +1,11 @@
 /// A group must read like one store, and define the same roots on every replica.
 namespace xf
 
-priv const STORES: u64 = 7
+/// How many stores the tests spread keys over.
+pub const STORES: u64 = 7
 
 /// Which store has `key`. The first has most of the later keys, so that one can become busy.
-priv fn store_of(key: Vec<u8>) -> u64 {
+pub fn store_of(key: Vec<u8>) -> u64 {
     let n: u64 = 0
     for byte in key { n = n * 256 + byte.to_u64() }
     if n >= KEY_SPACE / 2 && n % 5 > 0 { 0 } else { n % STORES }
@@ -19,7 +20,8 @@ priv fn copy_of(w: Write) -> Write {
     }
 }
 
-priv fn split(batch: Batch) -> Vec<(u64, Batch)> {
+/// The writes of a record for each store that gets some.
+pub fn split(batch: Batch) -> Vec<(u64, Batch)> {
     let out: Vec<(u64, Batch)> = []
     for i in 0..STORES {
         let writes: Vec<Write> = []
@@ -29,7 +31,8 @@ priv fn split(batch: Batch) -> Vec<(u64, Batch)> {
     out
 }
 
-priv fn options() -> Vec<LocalOptions> { [local() for _ in 0..STORES] }
+/// Limits for each of the stores.
+pub fn options() -> Vec<LocalOptions> { [local() for _ in 0..STORES] }
 
 priv fn apply_group(mut g: StoreGroup, lsn: Lsn, batch: Batch)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
@@ -45,7 +48,7 @@ priv fn apply_group(mut g: StoreGroup, lsn: Lsn, batch: Batch)
 
 /// The first half of the log goes to low keys, and the second to high ones, so most stores rest at
 /// times, and one becomes busy.
-priv fn shifting_log(seed: u64, count: u64) -> Vec<(Lsn, Batch)> {
+pub fn shifting_log(seed: u64, count: u64) -> Vec<(Lsn, Batch)> {
     let log = log_of(seed, .Uniform, count)
     let out: Vec<(Lsn, Batch)> = []
     for i in 0..log.len() {
