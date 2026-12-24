@@ -864,7 +864,9 @@ Preset `Config.small_partition()`:
 - **Memory.** At most two memtables (64 MiB): the active one, and the last one, which is freed a
   part at a time while the active one fills. Those that snapshots kept wait their turn to be freed
   in the same way. The block cache adds 64 MiB in the preset. Table
-  indexes and snapshots add to this.
+  indexes, filters and snapshots add to this. *Calculated* from the code, for 100 GiB of entries in
+  16 KiB blocks: 0.8 GiB of indexes, and filters of 1.3 bytes for each key. Opening reads all of
+  that. Thousands of large stores in one process would need indexes that are loaded when used.
 - **Size.** The deepest level has no limit. A store past its planned size writes more for each byte
   it receives, and more slowly than it grows: at ten times the preset's size, the growth factor is
   15 instead of 8, and a cycle's budget is 1.5 times as large.
@@ -964,7 +966,25 @@ The checkpoints are from `trial measure`, with 1.5 GiB of records and no disk:
 | record, 99% / 99.9% / worst | 6.7 / 15 / 21 | 3.1 / 11 / 21 | 2.7 / 9.4 / 21 |
 | checkpoint, half within / worst | 20 / 374 | 28 / 364 | 84 / 369 |
 
-If the checkpoint misses its target, try these in order. The first two leave the protocol alone:
+**Checkpoints that come faster than a cycle fills are what is expensive.** Such a record ends the
+cycle early, and the cycle still rewrites every level 1 table that it has keys for. *Measured* on a
+shared machine with the comparison's workload, 300,000 records of about 900 bytes and a helper. A
+cycle that nothing ends early has about 33,000 of them:
+
+| one checkpoint in | written for each byte received | `apply` of a checkpoint, half within |
+|---|---|---|
+| none | 3.3 | |
+| 30,000 records | 3.6 | 73 ms |
+| 10,000 records | 8.4 | 369 ms |
+| 3,000 records | 25 | 528 ms |
+| 1,000 records | 74 | 604 ms |
+
+So ask for one when the log goes quiet or a snapshot is due, and not on a short timer. Restate takes
+a snapshot after an hour and 100,000 records at the earliest, unless it is told otherwise, which
+adds next to nothing.
+
+If a caller needs them more often, the third of these steps helps most with the bytes. For pauses,
+try them in order. The first two leave the protocol alone:
 
 1. **A smaller preset.** The bound falls with the sizes, but not far enough alone. With a 4 MiB
    memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 4 seconds by the same
@@ -972,8 +992,10 @@ If the checkpoint misses its target, try these in order. The first two leave the
    write a manifest more often and may need another level.
 2. **A tighter budget.** `level_work_max` adds 6 to the growth factor. The proof also goes through
    with 5, which would lower the preset's budget by 7%, but not with 4.
-3. **A checkpoint that ends a cycle without finishing its compaction.** This changes the protocol,
-   so it comes last.
+3. **A checkpoint that ends a cycle without finishing its compaction.** It could write the memtable
+   into one more flush table, and leave the cycle's budget and compaction as they were. Reads would
+   then look at several flush tables. This changes the protocol, so it waits for a caller that needs
+   it, but it is cheapest to do before there are stores to keep.
 
 **What ordinary records wait for.** No record builds a whole table, or a cycle's memtable, any more:
 
