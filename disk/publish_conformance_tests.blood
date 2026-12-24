@@ -1,0 +1,236 @@
+/// The real `Store` against the model in `publish_order_tests.blood`.
+///
+/// Every step that the model can take, from every state it can reach, is taken by the store on a
+/// scripted disk, and what the disk then holds is compared with the model's next state. So neither
+/// can change without the other. `replay_tests.blood` does the comparing.
+namespace xf.disk
+
+priv const FIRST: xf.Lsn = xf.Lsn { raw: 1 }
+priv const SECOND: xf.Lsn = xf.Lsn { raw: 2 }
+priv const THIRD: xf.Lsn = xf.Lsn { raw: 3 }
+
+/// A store with one durable root, and the files of the next one.
+pub struct Publishing {
+    priv disk: FaultyDisk,
+    priv files: Vec<Followed>,
+    /// The table that only the first root has.
+    priv old: str,
+}
+
+/// A merge without a value, which compaction turns into a value. So each root has one table, and
+/// not the same one.
+priv fn first_batch() -> xf.Batch {
+    xf.Batch { writes: [.Merge { key: [1], operand: [7, 7, 7] }], is_checkpoint: true }
+}
+
+priv fn empty_batch(is_checkpoint: bool) -> xf.Batch { xf.Batch { writes: [], is_checkpoint } }
+
+priv fn range_to(highest: xf.Lsn) -> LogRange {
+    LogRange { trimmed: xf.Lsn { raw: 0 }, highest }
+}
+
+/// The path and the contents of the one table of the newest root, and of its manifest.
+priv fn root_files(s: Store) -> Vec<(str, Vec<u8>)>
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
+{
+    let ids = s.engine.tables_visible().ids()
+    assert ids.len() == 1
+    let table = table_path(STORE_PATH, ids[0])
+    let manifest = std.path.join(STORE_PATH, MANIFEST_NAME)
+    [(path.clone(), std.sys.Fs.read(path)?) for path in [table, manifest]]
+}
+
+priv fn Publishing.new() -> Publishing
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let honest = Direction.new(FaultyDisk.new(1), [], .None, [])
+    provide { Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
+        let s = Store.create(STORE_PATH, range_to(FIRST), xf.tiny(), xf.local())?
+        defer Store.close(move s)
+        s.apply(FIRST, first_batch())?
+        s.publish()?
+        let disk = Director.state().disk
+        let before = root_files(s)?
+        s.apply(SECOND, empty_batch(true))?
+        s.publish()?
+        let after = root_files(s)?
+        assert after[0].0 != before[0].0
+        // As if the process had died there.
+        disk.restart()
+        Publishing {
+            disk,
+            files: [
+                Followed { path: after[0].0.clone(), contents: after[0].1.clone(), before: .None },
+                Followed {
+                    path: after[1].0.clone(),
+                    contents: after[1].1.clone(),
+                    before: .Some(before[1].1.clone()),
+                },
+            ],
+            old: before[0].0.clone(),
+        }
+    }
+}
+
+/// What the caller knows, and what the store told it.
+@derive(Copy)
+priv struct Told {
+    priv is_opening: bool,
+    priv reported: u8,
+    priv serving: u8,
+    priv log_end: u8,
+}
+
+/// One life of the process: opens the store, and publishes the second root if it is not there.
+priv fn publish_once(mut t: Told) needs { std.sys.Fs, Director, xf.Operators } {
+    let before = t
+    let log = LogRange {
+        trimmed: if t.reported == 2 { SECOND } else { xf.Lsn { raw: 0 } },
+        highest: if t.log_end == 2 { SECOND } else { FIRST },
+    }
+    t.is_opening = Director.state().look(1).is_seen
+    t.serving = if t.is_opening { 2 } else { 1 }
+    let s = Store.open(STORE_PATH, log, xf.local()) catch {
+        std.sys.IoError { .. } => {
+            let _ = Director.reach(.Stopped)
+            return
+        }
+        StoreRefused.Locked | StoreRefused.Exists | StoreRefused.WrongOperators => {
+            let _ = Director.reach(.Astray)
+            return
+        }
+        StoreRefused.NoManifest | StoreRefused.Corrupt => {
+            t = Told { serving: 0, ..before }
+            let _ = Director.reach(.Refused)
+            return
+        }
+        StoreRefused.LogTrimmed | StoreRefused.LogBehind => {
+            t = Told { serving: 0, ..before }
+            let _ = Director.reach(.Refused)
+            return
+        }
+    }
+    defer Store.close(move s)
+    try {
+        if !t.is_opening {
+            s.apply(SECOND, empty_batch(true))?
+            s.publish()?
+        }
+        if s.lsn_durable() != SECOND || !Director.reach(.Report) { return }
+        t.reported = 2
+        t.serving = 2
+        // Each record deletes one file that is no longer needed.
+        s.apply(THIRD, empty_batch(false))?
+        let _ = Director.reach(.Done)
+    } catch {
+        Stopped { .. } => { let _ = Director.reach(.Stopped) }
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge => { let _ = Director.reach(.Astray) }
+    }
+}
+
+priv fn step_at(stage: Stage) -> Option<xf.PublishStep> {
+    match stage {
+        .Write { file } => .Some(if file == 0 { .WriteTable } else { .WriteManifest })
+        .Sync { file } => .Some(if file == 0 { .SyncTable } else { .SyncManifest })
+        .Rename { file } => .Some(if file == 0 { .RenameTable } else { .RenameManifest })
+        .SyncNames { after } => match after {
+            .Some(file) => .Some(if file == 0 { .SyncTableName } else { .SyncManifestName })
+            .None => .None
+        }
+        .Remove => .Some(.DeleteOld)
+        .Begin => .None
+        .Report => .Some(.Report)
+        .Done => .Some(.Done)
+        .Stopped => .Some(.Stopped)
+        .Refused => .Some(.Refused)
+        .Astray => .None
+    }
+}
+
+priv fn play_of(a: xf.PublishAction) -> Play {
+    match a {
+        .Continue => .Go
+        .SyncFails => .SyncFails
+        .SyncLies => .SyncLies
+        .Restart | .LogLosesEnd => .Halt { has_power: true, contents: true, names: [] }
+        .PowerLoss { contents_landed, table_landed, manifest_landed } => .Halt {
+            has_power: false,
+            contents: contents_landed,
+            names: [table_landed, manifest_landed],
+        }
+    }
+}
+
+/// Where the store and its disk are after `script`. `None` if some of that cannot happen.
+pub fn published_by(
+    p: Publishing,
+    m: xf.Publish,
+    script: Vec<xf.PublishAction>,
+) -> Option<xf.PublishState> {
+    let faults: u8 = 0
+    for a in script {
+        if a is .Continue { continue }
+        if faults == m.faults_max || (a is .SyncLies && m.disk == .Honest) { return .None }
+        faults += 1
+    }
+    let d = Direction.new(p.disk, p.files, .Some(p.old.clone()), [play_of(a) for a in script])
+    provide { Director.Following(d), Director.Disk, std.sys.SimFs, xf.Tail } {
+        let t = Told { is_opening: false, reported: 1, serving: 1, log_end: 2 }
+        // Each fault ends one life at most.
+        for _ in 0..faults + 1 {
+            publish_once(mut t)
+            let now = Director.state()
+            // The record was handed to the store only once the log had it.
+            if now.last is .Some(stage) && !(stage is .Write { .. }) && !(stage is .Refused) {
+                t.log_end = 2
+            }
+            if now.is_refused { return .None }
+            if now.end is .Some(stage) {
+                let .Some(step) = step_at(stage) else { return .None }
+                return .Some(xf.PublishState {
+                    table: now.view[0],
+                    manifest: now.view[1],
+                    old_kept: now.old is .Some(_),
+                    step,
+                    is_opening: t.is_opening,
+                    reported: t.reported,
+                    serving: t.serving,
+                    log_end: t.log_end,
+                    faults,
+                })
+            }
+            if now.halt is .None { return .None }
+            if script[now.at - 1] is .LogLosesEnd {
+                if t.reported == 2 || t.log_end == 1 { return .None }
+                t.log_end = 1
+            }
+            Director.revive()
+        }
+        .None
+    }
+}
+
+/// See `dispute`.
+priv fn publish_dispute(rule: xf.PublishRule, disk: xf.Disk, faults_max: u8) -> str
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    dispute(.Publish(xf.Publish { rule, disk, faults_max }), .Publish(Publishing.new()?))
+}
+
+test "the store publishes as its model does, on an honest disk" {
+    assert publish_dispute(.Sound, .Honest, 3)? == ""
+}
+
+test "the store publishes as its model does, on a disk that lies" {
+    assert publish_dispute(.Sound, .Lying, 2)? == ""
+}
+
+test "a store that published by any other rule would not pass for its model" {
+    for rule in xf.PUBLISH_BUGS {
+        // One of the rules is about a disk that lies.
+        let disk: xf.Disk = if rule == .IgnoreLogStart { .Lying } else { .Honest }
+        assert publish_dispute(rule, disk, 2)? != ""
+    }
+}

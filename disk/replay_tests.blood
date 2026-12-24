@@ -1,0 +1,156 @@
+/// Compares the real code with a model at every step that the model can take.
+///
+/// The code runs again from the start for each step, along the way that led there. That needs no
+/// way to save a store in the middle of a call.
+namespace xf.disk
+
+/// A protocol whose model the code is held to.
+@derive(Copy)
+pub enum Protocol { Publish(xf.Publish), Export(xf.Exporting) }
+
+/// An action of one of the models.
+@derive(Copy, Eq, Show)
+pub enum Act { Publish(xf.PublishAction), Export(xf.ExportAction) }
+
+/// A state of one of the models.
+@derive(Copy, Eq, Hash, Show)
+pub enum Scene {
+    Publish(xf.PublishState),
+    Export(xf.ExportState),
+    /// Whatever the code does that the model has no state for.
+    Unknown,
+}
+
+/// What the code starts from.
+pub enum Grounds { Publish(Publishing), Export(Exports) }
+
+/// Where the code is after `script`. `Unknown` if the last action cannot happen there.
+priv fn replayed(p: Protocol, g: Grounds, script: Vec<Act>) -> Scene {
+    match p {
+        .Publish(m) => {
+            let .Publish(base) = g else { return .Unknown }
+            let actions: Vec<xf.PublishAction> = []
+            for a in script { if a is .Publish(action) { actions.push(action) } }
+            if published_by(base, m, actions) is .Some(s) { .Publish(s) } else { .Unknown }
+        }
+        .Export(m) => {
+            let .Export(base) = g else { return .Unknown }
+            let actions: Vec<xf.ExportAction> = []
+            for a in script { if a is .Export(action) { actions.push(action) } }
+            if exported_by(base, m, actions) is .Some(s) { .Export(s) } else { .Unknown }
+        }
+    }
+}
+
+/// The model without its promises, so that one with a planted bug can be followed too.
+impl verify.Model<Scene, Act> for Protocol {
+    fn init(p: Self, mut out: Vec<Scene>) {
+        match p {
+            .Publish(m) => {
+                let starts: Vec<xf.PublishState> = []
+                verify.Model.init(m, mut starts)
+                for s in starts { out.push(.Publish(s)) }
+            }
+            .Export(m) => {
+                let starts: Vec<xf.ExportState> = []
+                verify.Model.init(m, mut starts)
+                for s in starts { out.push(.Export(s)) }
+            }
+        }
+    }
+    fn actions(p: Self, scene: Scene, mut out: Vec<Act>) {
+        if p is .Publish(m) && scene is .Publish(s) {
+            let actions: Vec<xf.PublishAction> = []
+            verify.Model.actions(m, s, mut actions)
+            for a in actions { out.push(.Publish(a)) }
+        }
+        if p is .Export(m) && scene is .Export(s) {
+            let actions: Vec<xf.ExportAction> = []
+            verify.Model.actions(m, s, mut actions)
+            for a in actions { out.push(.Export(a)) }
+        }
+    }
+    fn step(p: Self, scene: Scene, act: Act) -> Option<Scene> {
+        if p is .Publish(m) && scene is .Publish(s) && act is .Publish(a) {
+            if verify.Model.step(m, s, a) is .Some(next) { return .Some(.Publish(next)) }
+        }
+        if p is .Export(m) && scene is .Export(s) && act is .Export(a) {
+            if verify.Model.step(m, s, a) is .Some(next) { return .Some(.Export(next)) }
+        }
+        .None
+    }
+    fn check(_p: Self, _s: Scene, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<Act> for Protocol {
+    fn action_name(_p: Self, a: Act) -> str { "$a" }
+}
+
+/// The code at the end of a script, as `pkg/verify` drives it.
+priv struct Walk {
+    priv protocol: Protocol,
+    priv grounds: Grounds,
+    priv script: Vec<Act>,
+    priv now: Scene,
+}
+
+impl verify.Sut<Scene, Act> for Walk {
+    fn reset(mut w: Self) {
+        w.script = []
+        w.now = replayed(w.protocol, w.grounds, [])
+    }
+    fn apply(mut w: Self, act: Act) fails { verify.Refused } {
+        let script = w.script.clone()
+        script.push(act)
+        let next = replayed(w.protocol, w.grounds, script)
+        if next is .Unknown { fail verify.Refused {} }
+        w.script = script
+        w.now = next
+    }
+    fn observe(w: Self) -> Scene { w.now }
+}
+
+/// A way to a state. Any two are as good, since what comes next depends on the state alone.
+priv struct Way { priv script: Vec<Act>, priv now: Scene }
+
+impl std.Eq for Way {
+    fn eq(_a: Self, _b: Self) -> bool { true }
+}
+
+impl verify.Snapshot<Way> for Walk {
+    fn save(w: Self) -> Way { Way { script: w.script.clone(), now: w.now } }
+    fn restore(mut w: Self, move way: Way) {
+        w.script = way.script
+        w.now = way.now
+    }
+}
+
+/// Leads the code along every step of the model, from every state that it can reach. Returns the
+/// first script after which they differ, with both states, or nothing. A step that the model does
+/// not have must be impossible for the code too.
+pub fn dispute(protocol: Protocol, grounds: Grounds) -> str {
+    let spec = verify.spec<Protocol, Scene, Act>(protocol)
+    let explored = spec.try_explore(.{ name: "conformance" })
+    let sut = Walk { protocol, grounds: grounds.clone(), script: [], now: .Unknown }
+    let proof = spec.try_refine(
+        explored.space,
+        mut sut,
+        .{ name: "conformance" },
+        |now: Scene| -> Scene { now },
+    )
+    match proof {
+        .Proved { .. } => ""
+        .Unknown { detail, .. } => "not settled: $detail"
+        // These mean that some of the steps were not compared.
+        .Bounded { .. } | .Sampled { .. } => "not every step was compared"
+        .Violated { witness, detail, .. } => {
+            let .Edge { steps: script, .. } = witness else { return "at the start: $detail" }
+            let starts: Vec<Scene> = []
+            verify.Model.init(protocol, mut starts)
+            let expected = starts[0]
+            for a in script { expected = verify.Model.step(protocol, expected, a) ?? .Unknown }
+            let got = replayed(protocol, grounds, script)
+            "after $script\n  the model has $expected\n  the code has $got"
+        }
+    }
+}

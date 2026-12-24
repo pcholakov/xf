@@ -19,21 +19,6 @@ namespace xf
 
 priv const EXPORT_FAULTS_MAX: u8 = 3
 
-/// A file that is written under a temporary name and then renamed.
-@derive(Eq, Hash, Show, Copy)
-pub struct ExportFile {
-    /// The contents under the temporary name.
-    pub temporary: Place,
-    /// The contents that the last rename gave the final name to.
-    pub named: Place,
-    /// That rename itself.
-    pub name: Place,
-    /// Whether programs see the final name.
-    pub is_seen: bool,
-    /// Whether the final name on the disk leads to whole contents, those or the ones before.
-    pub is_safe: bool,
-}
-
 @derive(Eq, Hash, Show, Copy)
 pub enum ExportStep {
     Start,
@@ -54,13 +39,10 @@ pub enum ExportStep {
 
 @derive(Eq, Hash, Show, Copy)
 pub struct ExportState {
-    pub fresh: ExportFile,
-    pub older: ExportFile,
-    pub manifest: ExportFile,
+    pub fresh: NamedFile,
+    pub older: NamedFile,
+    pub manifest: NamedFile,
     pub step: ExportStep,
-    /// Whether this export's LSN is above those of the two that are there. If not, its manifest
-    /// never vouches for its tables.
-    pub is_newest: bool,
     pub is_reported: bool,
     pub faults: u8,
 }
@@ -80,7 +62,7 @@ pub enum ExportAction {
 }
 
 /// The sound rules, and one planted bug for each rule that must hold.
-@derive(Eq, Copy)
+@derive(Eq, Copy, Show)
 pub enum ExportRule {
     Sound,
     /// Calls sync again after it failed, instead of starting again.
@@ -99,69 +81,24 @@ pub enum ExportRule {
     ReportExportEarly,
 }
 
+/// All rules but the sound ones.
+pub const EXPORT_BUGS: [ExportRule; 7] = [
+    .RetrySync,
+    .TrustLeftovers,
+    .WriteInPlace,
+    .SkipTableNames,
+    .RenameManifestEarly,
+    .TrustVisibleManifest,
+    .ReportExportEarly,
+]
+
 @derive(Copy)
-pub struct Exporting { pub rule: ExportRule }
-
-priv fn ExportFile.new(is_there: bool) -> ExportFile {
-    ExportFile {
-        temporary: .None,
-        named: .None,
-        name: .None,
-        is_seen: is_there,
-        is_safe: is_there,
-    }
-}
-
-priv fn ExportFile.written(f: ExportFile) -> ExportFile { ExportFile { temporary: .Dirty, ..f } }
-
-/// Syncs the file that was written last, which has its final name already if that came early.
-priv fn ExportFile.synced(f: ExportFile) -> ExportFile {
-    if is_seen(f.temporary) {
-        ExportFile { temporary: after_sync(f.temporary), ..f }
-    } else {
-        ExportFile { named: after_sync(f.named), ..f }
-    }
-}
-
-/// The same, when the sync fails.
-priv fn ExportFile.forgotten(f: ExportFile) -> ExportFile {
-    if is_seen(f.temporary) {
-        ExportFile { temporary: after_failure(f.temporary), ..f }
-    } else {
-        ExportFile { named: after_failure(f.named), ..f }
-    }
-}
-
-priv fn ExportFile.renamed(f: ExportFile) -> ExportFile {
-    ExportFile { temporary: .None, named: f.temporary, name: .Dirty, is_seen: true, ..f }
-}
-
-priv fn ExportFile.name_synced(f: ExportFile) -> ExportFile {
-    if f.name is .Dirty {
-        ExportFile { name: .OnDisk, is_safe: f.named is .OnDisk, ..f }
-    } else {
-        f
-    }
-}
-
-priv fn ExportFile.name_forgotten(f: ExportFile) -> ExportFile {
-    ExportFile { name: after_failure(f.name), ..f }
-}
-
-priv fn ExportFile.after_loss(
-    f: ExportFile,
-    contents_landed: bool,
-    name_landed: bool,
-) -> ExportFile {
-    let has_name = after_loss(f.name, name_landed) is .OnDisk
-    let is_whole = after_loss(f.named, contents_landed) is .OnDisk
-    ExportFile {
-        temporary: .None,
-        named: .None,
-        name: .None,
-        is_seen: has_name || f.is_safe,
-        is_safe: if has_name { is_whole } else { f.is_safe },
-    }
+pub struct Exporting {
+    pub rule: ExportRule,
+    /// Whether this export's LSN is above those of the two that are there. If not, its manifest
+    /// never vouches for its tables.
+    pub is_newest: bool,
+    pub faults_max: u8,
 }
 
 priv fn is_export_sync(step: ExportStep) -> bool {
@@ -173,9 +110,9 @@ priv fn is_export_sync(step: ExportStep) -> bool {
 
 /// Where the exporter begins, given what it sees.
 priv fn export_start(m: Exporting, s: ExportState) -> ExportStep {
-    if s.manifest.is_seen && s.is_newest {
+    if s.manifest.is_seen && m.is_newest {
         // This export is now the newest, and vouches for its own tables.
-        return if m.rule == .TrustVisibleManifest { .Report } else { .WriteManifest }
+        return if m.rule == .TrustVisibleManifest { .Report } else { .SyncTableNames }
     }
     if m.rule == .TrustLeftovers && s.fresh.is_seen { return .SyncTableNames }
     .WriteFresh
@@ -185,7 +122,7 @@ priv fn export_advance(m: Exporting, s: ExportState) -> Option<ExportState> {
     let is_in_place = m.rule == .WriteInPlace
     let is_early = m.rule == .RenameManifestEarly
     match s.step {
-        .Start => .Some(ExportState { step: export_start(m, s), ..s })
+        .Start => .Some(export_step_to(s, export_start(m, s)))
         .WriteFresh => {
             let step: ExportStep = if is_in_place { .RenameFresh } else { .SyncFresh }
             .Some(ExportState { fresh: s.fresh.written(), step, ..s })
@@ -216,7 +153,7 @@ priv fn export_advance(m: Exporting, s: ExportState) -> Option<ExportState> {
             }
             .Some(ExportState { older: s.older.renamed(), step, ..s })
         }
-        .SyncTableNames => .Some(names_synced(ExportState { step: .WriteManifest, ..s }))
+        .SyncTableNames => .Some(export_step_to(names_synced(s), .WriteManifest))
         .WriteManifest => {
             let step: ExportStep = if is_early { .RenameManifest } else { .SyncManifest }
             .Some(ExportState { manifest: s.manifest.written(), step, ..s })
@@ -236,6 +173,18 @@ priv fn export_advance(m: Exporting, s: ExportState) -> Option<ExportState> {
         .SyncManifestName => .Some(names_synced(ExportState { step: .Report, ..s }))
         .Report => .Some(ExportState { is_reported: true, step: .Done, ..s })
         .Done => .None
+    }
+}
+
+/// Whatever has the temporary name is deleted before a file is written.
+priv fn export_step_to(s: ExportState, step: ExportStep) -> ExportState {
+    if !(step is .WriteFresh || step is .WriteManifest) { return ExportState { step, ..s } }
+    ExportState {
+        fresh: s.fresh.cleared(),
+        older: s.older.cleared(),
+        manifest: s.manifest.cleared(),
+        step,
+        ..s
     }
 }
 
@@ -266,17 +215,14 @@ priv fn export_forget(s: ExportState) -> ExportState {
 
 impl verify.Model<ExportState, ExportAction> for Exporting {
     fn init(_m: Self, mut out: Vec<ExportState>) {
-        for is_newest in [true, false] {
-            out.push(ExportState {
-                fresh: ExportFile.new(false),
-                older: ExportFile.new(true),
-                manifest: ExportFile.new(false),
-                step: .Start,
-                is_newest,
-                is_reported: false,
-                faults: 0,
-            })
-        }
+        out.push(ExportState {
+            fresh: NamedFile.new(false),
+            older: NamedFile.new(true),
+            manifest: NamedFile.new(false),
+            step: .Start,
+            is_reported: false,
+            faults: 0,
+        })
     }
 
     fn actions(_m: Self, _s: ExportState, mut out: Vec<ExportAction>) {
@@ -295,7 +241,7 @@ impl verify.Model<ExportState, ExportAction> for Exporting {
 
     fn step(m: Self, s: ExportState, a: ExportAction) -> Option<ExportState> {
         if a is .Continue { return export_advance(m, s) }
-        if s.faults == EXPORT_FAULTS_MAX { return .None }
+        if s.faults == m.faults_max { return .None }
         let faulted = ExportState { faults: s.faults + 1, ..s }
         match a {
             .Continue => .None
@@ -307,11 +253,16 @@ impl verify.Model<ExportState, ExportAction> for Exporting {
             }
             .Restart => .Some(ExportState { step: .Start, ..faulted })
             // At most one file has unsynced contents at a time.
-            .PowerLoss { contents_landed, fresh_landed, older_landed, manifest_landed } => {
+            .PowerLoss {
+                contents_landed: contents,
+                fresh_landed,
+                older_landed,
+                manifest_landed,
+            } => {
                 .Some(ExportState {
-                    fresh: s.fresh.after_loss(contents_landed, fresh_landed),
-                    older: s.older.after_loss(contents_landed, older_landed),
-                    manifest: s.manifest.after_loss(contents_landed, manifest_landed),
+                    fresh: s.fresh.after_loss(Landed { contents, name: fresh_landed }),
+                    older: s.older.after_loss(Landed { contents, name: older_landed }),
+                    manifest: s.manifest.after_loss(Landed { contents, name: manifest_landed }),
                     step: .Start,
                     ..faulted
                 })
@@ -339,18 +290,26 @@ impl verify.Named<ExportAction> for Exporting {
     fn action_name(_m: Self, a: ExportAction) -> str { "$a" }
 }
 
-priv fn export_proof(rule: ExportRule) -> verify.Proof<ExportAction> {
-    verify.spec<Exporting, ExportState, ExportAction>(Exporting { rule })
+/// Whether the LSN of this export is above those that are there matters, so there are two proofs.
+priv fn export_proof(rule: ExportRule, is_newest: bool) -> verify.Proof<ExportAction> {
+    verify.spec<Exporting, ExportState, ExportAction>(Exporting {
+        rule,
+        is_newest,
+        faults_max: EXPORT_FAULTS_MAX,
+    })
         .try_explore(.{ name: "export_order" })
         .verdict
 }
 
 test "a reported export survives, and so do the ones before it" {
-    export_proof(.Sound).assert_proved()
+    export_proof(.Sound, true).assert_proved()
+    export_proof(.Sound, false).assert_proved()
 }
 
+/// Caught in one of the two cases at least.
 priv fn export_caught(name: str, rule: ExportRule) -> verify.BreakVerdict {
-    verify.breaks(name, export_proof(rule), op: .None, kind: .None)
+    let is_newest = export_proof(rule, true) is .Violated { .. }
+    verify.breaks(name, export_proof(rule, is_newest), op: .None, kind: .None)
 }
 
 test "each planted exporting bug is caught" {
@@ -366,18 +325,23 @@ test "each planted exporting bug is caught" {
 }
 
 test "the exporting model reaches the states that matter" {
-    let space = verify.spec<Exporting, ExportState, ExportAction>(Exporting { rule: .Sound })
-        .try_explore(.{ name: "export_order" })
-        .space
     let reported_after_all_faults = false
     let visible_but_lost = false
     // Starts again with its manifest in sight, though that is not the newest.
     let older_again = false
-    for i in 0..space.states_len() {
-        if space.get_cloned(i) is .Some(s) {
+    for is_newest in [true, false] {
+        let space = verify.spec<Exporting, ExportState, ExportAction>(Exporting {
+            rule: .Sound,
+            is_newest,
+            faults_max: EXPORT_FAULTS_MAX,
+        })
+            .try_explore(.{ name: "export_order" })
+            .space
+        for i in 0..space.states_len() {
+            let .Some(s) = space.get_cloned(i) else { continue }
             if s.is_reported && s.faults == EXPORT_FAULTS_MAX { reported_after_all_faults = true }
             if s.manifest.name is .Forgotten { visible_but_lost = true }
-            if !s.is_newest && s.manifest.is_seen && s.step is .WriteFresh { older_again = true }
+            if !is_newest && s.manifest.is_seen && s.step is .WriteFresh { older_again = true }
         }
     }
     assert reported_after_all_faults

@@ -258,7 +258,8 @@ priv fn FaultyDisk.find(d: FaultyDisk, path: str) -> u64 fails { std.sys.IoError
     file
 }
 
-priv fn FaultyDisk.is_dir(d: FaultyDisk, path: str) -> bool {
+/// Whether programs see a directory at `path`.
+pub fn FaultyDisk.is_dir(d: FaultyDisk, path: str) -> bool {
     if path == "/" { return true }
     if d.names.get_cloned(path) is .Some(file) { d.files[file].is_dir } else { false }
 }
@@ -409,7 +410,8 @@ priv fn NameChange.dir(c: NameChange) -> str {
     }
 }
 
-priv fn NameChange.land(c: NameChange, mut names: std.BTreeMap<str, u64>) {
+/// Makes the change to `names`.
+pub fn NameChange.land(c: NameChange, mut names: std.BTreeMap<str, u64>) {
     match c {
         .Bind { path, file } => names.insert(path.clone(), file)
         .Unbind { path } => { let _ = names.remove(path) }

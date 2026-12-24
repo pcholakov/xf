@@ -1,0 +1,230 @@
+/// The real `Export.copy_to` against the model in `export_order_tests.blood`, as
+/// `publish_conformance_tests.blood` does it for publishing.
+///
+/// Three small stores stand for three states of one: the oldest export has the table *older*, the
+/// newest has *shared*, and the third, which is copied here, has both and *fresh*.
+namespace xf.disk
+
+/// The directory with two exports, and the third one on its way.
+pub struct Exports {
+    /// By the LSN of the third: above those of the two, or below.
+    priv newest: Exported,
+    priv oldest: Exported,
+}
+
+/// A disk with a store, and with the exports that were there before.
+priv struct Exported { priv disk: FaultyDisk, priv files: Vec<Followed>, priv lsn: xf.Lsn }
+
+/// So large that each of these gets a table of its own.
+priv fn large(key: u8) -> xf.Write {
+    .Put { key: [key], value: [key for _ in 0..140u64] }
+}
+
+/// The key of each table, in the order of the model.
+priv const FRESH: u8 = 1
+priv const OLDER: u8 = 2
+priv const SHARED: u8 = 3
+
+/// The LSNs of the two exports that are there.
+priv const OLDEST_LSN: xf.Lsn = xf.Lsn { raw: 10 }
+priv const NEWEST_LSN: xf.Lsn = xf.Lsn { raw: 20 }
+
+/// Makes a store of `keys` whose one root has the LSN `lsn`.
+priv fn store_of(path: str, keys: Vec<u8>, lsn: xf.Lsn) -> Store
+    needs { std.sys.Fs, xf.Operators, std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let config = xf.Config { table_bytes_target: 128, ..xf.tiny() }
+    let s = Store.create(path, range_to(lsn), config, xf.local())?
+    errdefer Store.close(move s)
+    for i in 0..keys.len() {
+        let at = xf.Lsn { raw: lsn.raw - (keys.len() - 1 - i) }
+        s.apply(at, xf.Batch { writes: [large(keys[i])], is_checkpoint: at == lsn })?
+    }
+    s.publish()?
+    assert s.engine.manifest_published().tables.ids().len() == keys.len()
+    s
+}
+
+priv fn Exported.new(lsn: xf.Lsn) -> Exported
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError,
+        StoreRefused,
+        xf.ConfigError,
+        RecordRefused,
+        Stopped,
+        ExportUnderway,
+        ExportRefused,
+        xf.Corrupt,
+    }
+{
+    let honest = Direction.new(FaultyDisk.new(1), [], .None, [])
+    provide { Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
+        for (path, key, at) in [("/first", OLDER, OLDEST_LSN), ("/second", SHARED, NEWEST_LSN)] {
+            let s = store_of(path, [key], at)?
+            defer Store.close(move s)
+            let _ = export_to(s, EXPORT_PATH)?
+        }
+        let s = store_of(STORE_PATH, [FRESH, OLDER, SHARED], lsn)?
+        defer Store.close(move s)
+        let manifest = s.engine.manifest_published()
+        let ids = manifest.tables.ids()
+        let files: Vec<Followed> = []
+        for id in [ids[0], ids[1]] {
+            files.push(Followed {
+                path: table_path(EXPORT_PATH, id),
+                contents: std.sys.Fs.read(table_path(STORE_PATH, id))?,
+                before: .None,
+            })
+        }
+        files.push(Followed {
+            path: std.path.join(EXPORT_PATH, root_name(s.engine.root_published())),
+            contents: manifest_file(manifest),
+            before: .None,
+        })
+        assert !std.sys.Fs.exists(files[0].path)?
+        assert std.sys.Fs.read(files[1].path)? == files[1].contents
+        assert std.sys.Fs.exists(table_path(EXPORT_PATH, ids[2]))?
+        let disk = Director.state().disk
+        disk.restart()
+        Exported { disk, files, lsn }
+    }
+}
+
+pub fn Exports.new() -> Exports
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError,
+        StoreRefused,
+        xf.ConfigError,
+        RecordRefused,
+        Stopped,
+        ExportUnderway,
+        ExportRefused,
+        xf.Corrupt,
+    }
+{
+    Exports {
+        newest: Exported.new(xf.Lsn { raw: 30 })?,
+        oldest: Exported.new(xf.Lsn { raw: 5 })?,
+    }
+}
+
+/// One life of the process, in which it exports until that works or the script ends.
+priv fn export_until_done(lsn: xf.Lsn, mut is_reported: bool)
+    needs { std.sys.Fs, Director, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, ExportUnderway, ExportRefused, xf.Corrupt }
+{
+    let s = Store.open(STORE_PATH, range_to(lsn), xf.local())?
+    defer Store.close(move s)
+    let export = s.export()?
+    defer Export.release(move export)
+    // Each failure takes a fault from the script.
+    while Director.reach(.Begin) {
+        let _ = export.copy_to(EXPORT_PATH) catch {
+            std.sys.IoError { .. } => continue
+            e => fail e
+        }
+        if !Director.reach(.Report) { return }
+        is_reported = true
+        let _ = Director.reach(.Done)
+    }
+}
+
+priv fn export_step_at(stage: Stage) -> Option<xf.ExportStep> {
+    let writes: [xf.ExportStep; 3] = [.WriteFresh, .WriteOlder, .WriteManifest]
+    let syncs: [xf.ExportStep; 3] = [.SyncFresh, .SyncOlder, .SyncManifest]
+    let renames: [xf.ExportStep; 3] = [.RenameFresh, .RenameOlder, .RenameManifest]
+    match stage {
+        .Begin => .Some(.Start)
+        .Write { file } => .Some(writes[file])
+        .Sync { file } => .Some(syncs[file])
+        .Rename { file } => .Some(renames[file])
+        .SyncNames { after } => {
+            .Some(if after == .Some(2) { .SyncManifestName } else { .SyncTableNames })
+        }
+        .Report => .Some(.Report)
+        .Done => .Some(.Done)
+        .Remove | .Stopped | .Refused | .Astray => .None
+    }
+}
+
+priv fn export_play_of(a: xf.ExportAction) -> Play {
+    match a {
+        .Continue => .Go
+        .SyncFails => .SyncFails
+        .Restart => .Halt { has_power: true, contents: true, names: [] }
+        .PowerLoss { contents_landed, fresh_landed, older_landed, manifest_landed } => .Halt {
+            has_power: false,
+            contents: contents_landed,
+            names: [fresh_landed, older_landed, manifest_landed],
+        }
+    }
+}
+
+/// Where the export and the disk are after `script`. `None` if some of that cannot happen.
+pub fn exported_by(
+    e: Exports,
+    m: xf.Exporting,
+    script: Vec<xf.ExportAction>,
+) -> Option<xf.ExportState> {
+    let faults: u8 = 0
+    for a in script { if !(a is .Continue) { faults += 1 } }
+    if faults > m.faults_max { return .None }
+    let from: view Exported = if m.is_newest { e.newest } else { e.oldest }
+    let d = Direction.new(from.disk, from.files, .None, [export_play_of(a) for a in script])
+    provide { Director.Following(d), Director.Disk, std.sys.SimFs, xf.Tail } {
+        let is_reported = false
+        for _ in 0..faults + 1 {
+            // No model has an export that is refused.
+            let is_fine: Option<()> = try export_until_done(from.lsn, mut is_reported)
+            if is_fine is .None { return .None }
+            let now = Director.state()
+            if now.is_refused { return .None }
+            if now.end is .Some(stage) {
+                let .Some(step) = export_step_at(stage) else { return .None }
+                return .Some(xf.ExportState {
+                    fresh: now.view[0],
+                    older: now.view[1],
+                    manifest: now.view[2],
+                    step,
+                    is_reported,
+                    faults,
+                })
+            }
+            if now.halt is .None { return .None }
+            Director.revive()
+        }
+        .None
+    }
+}
+
+/// See `dispute`.
+priv fn export_dispute(rule: xf.ExportRule, is_newest: bool, faults_max: u8) -> str
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError,
+        StoreRefused,
+        xf.ConfigError,
+        RecordRefused,
+        Stopped,
+        ExportUnderway,
+        ExportRefused,
+        xf.Corrupt,
+    }
+{
+    dispute(.Export(xf.Exporting { rule, is_newest, faults_max }), .Export(Exports.new()?))
+}
+
+test "an export goes as its model does, whether or not it is the newest" {
+    assert export_dispute(.Sound, true, 3)? == ""
+    assert export_dispute(.Sound, false, 3)? == ""
+}
+
+test "an export by any other rule would not pass for its model" {
+    for rule in xf.EXPORT_BUGS {
+        let told = [export_dispute(rule, is_newest, 1)? for is_newest in [true, false]]
+        assert told[0] != "" || told[1] != ""
+    }
+}

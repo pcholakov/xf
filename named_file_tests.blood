@@ -1,0 +1,123 @@
+/// A model of one file that is written under a temporary name, synced and renamed, on a file system
+/// that fails and forgets. The models of publishing and of exports are made of these.
+///
+/// Its contents and its name in the directory are synced apart. Each lives in the operating
+/// system's cache and on the disk, and the two can disagree. After a failed sync, Linux marks the
+/// data clean: programs still see it, a second sync reports success, and a power loss destroys it.
+namespace xf
+
+/// Where a file's bytes, or a directory's name, have got to.
+@derive(Eq, Hash, Show, Copy)
+pub enum Place {
+    /// Not written.
+    None,
+    /// In the cache only. The next sync writes it.
+    Dirty,
+    /// In the cache only, and marked clean. No sync will ever write it.
+    Forgotten,
+    OnDisk,
+}
+
+/// Whether programs can read it.
+pub fn is_seen(c: Place) -> bool { !(c is .None) }
+
+pub fn after_sync(c: Place) -> Place { if c is .Dirty { .OnDisk } else { c } }
+
+pub fn after_failure(c: Place) -> Place { if c is .Dirty { .Forgotten } else { c } }
+
+priv fn left_by_loss(c: Place, landed: bool) -> Place {
+    match c {
+        .None | .Forgotten => .None
+        .Dirty => if landed { .OnDisk } else { .None }
+        .OnDisk => .OnDisk
+    }
+}
+
+/// A file that is written under a temporary name and then renamed.
+@derive(Eq, Hash, Show, Copy)
+pub struct NamedFile {
+    /// The contents under the temporary name.
+    pub temporary: Place,
+    /// The contents that the last rename gave the final name to.
+    pub named: Place,
+    /// That rename itself.
+    pub name: Place,
+    /// Whether programs see the final name.
+    pub is_seen: bool,
+    /// Whether the final name on the disk leads to whole contents, those or the ones before.
+    pub is_safe: bool,
+}
+
+pub fn NamedFile.new(is_there: bool) -> NamedFile {
+    let place: Place = if is_there { .OnDisk } else { .None }
+    NamedFile {
+        temporary: .None,
+        named: place,
+        name: place,
+        is_seen: is_there,
+        is_safe: is_there,
+    }
+}
+
+/// Whether programs find whole contents under the final name.
+pub fn NamedFile.is_readable(f: NamedFile) -> bool { f.is_seen && is_seen(f.named) }
+
+pub fn NamedFile.written(f: NamedFile) -> NamedFile { NamedFile { temporary: .Dirty, ..f } }
+
+/// Syncs the file that was written last, which has its final name already if that came early.
+pub fn NamedFile.synced(f: NamedFile) -> NamedFile {
+    if is_seen(f.temporary) {
+        NamedFile { temporary: after_sync(f.temporary), ..f }
+    } else {
+        NamedFile { named: after_sync(f.named), ..f }
+    }
+}
+
+/// The same, when the sync fails.
+pub fn NamedFile.forgotten(f: NamedFile) -> NamedFile {
+    if is_seen(f.temporary) {
+        NamedFile { temporary: after_failure(f.temporary), ..f }
+    } else {
+        NamedFile { named: after_failure(f.named), ..f }
+    }
+}
+
+/// Gives the file its final name, in place of what had that before.
+pub fn NamedFile.renamed(f: NamedFile) -> NamedFile {
+    NamedFile { temporary: .None, named: f.temporary, name: .Dirty, is_seen: true, ..f }
+}
+
+/// Deletes the file under the temporary name, if there is one.
+pub fn NamedFile.cleared(f: NamedFile) -> NamedFile { NamedFile { temporary: .None, ..f } }
+
+/// Syncs the directory.
+pub fn NamedFile.name_synced(f: NamedFile) -> NamedFile {
+    if f.name is .Dirty {
+        NamedFile { name: .OnDisk, is_safe: f.named is .OnDisk, ..f }
+    } else {
+        f
+    }
+}
+
+/// The same, when the sync fails.
+pub fn NamedFile.name_forgotten(f: NamedFile) -> NamedFile {
+    NamedFile { name: after_failure(f.name), ..f }
+}
+
+/// What reached the disk just before a power loss, of all that was not synced.
+@derive(Copy)
+pub struct Landed { pub contents: bool, pub name: bool }
+
+/// What a power loss leaves.
+pub fn NamedFile.after_loss(f: NamedFile, landed: Landed) -> NamedFile {
+    // Otherwise the name on the disk is the one before, if there was one.
+    if !(left_by_loss(f.name, landed.name) is .OnDisk) { return NamedFile.new(f.is_safe) }
+    let named = left_by_loss(f.named, landed.contents)
+    NamedFile {
+        temporary: .None,
+        named,
+        name: .OnDisk,
+        is_seen: true,
+        is_safe: named is .OnDisk,
+    }
+}

@@ -1,0 +1,306 @@
+/// A disk that stops the code under test at every step that a model knows, and follows a script.
+///
+/// The models of publishing and of exports go through files that are written, synced and renamed,
+/// and through syncs of the directory. This disk recognises those steps in the calls of the real
+/// code. At each one it asks the script what happens: the step goes on, its sync fails, or the
+/// machine stops. Once the script is over, the disk holds what the model should hold.
+///
+/// All other calls just work. So whatever the code does besides, it must not disturb these files.
+namespace xf.disk
+
+/// A step of the code that a model has too. Files are numbered as in `Direction.new`.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Write { file: u64 },
+    Sync { file: u64 },
+    Rename { file: u64 },
+    /// Syncs the directory after a rename, or as the first step.
+    SyncNames { after: Option<u64> },
+    /// Deletes a file that is no longer needed.
+    Remove,
+    /// The code does not touch the disk here, but the model has a step.
+    Begin,
+    Report,
+    Done,
+    Stopped,
+    Refused,
+    /// The code did something that no model has.
+    Astray,
+}
+
+/// What a script says about one step.
+@derive(Eq)
+pub enum Play {
+    Go,
+    SyncFails,
+    SyncLies,
+    /// The process dies before the step. If the machine loses power as well, `contents` says
+    /// whether unsynced contents reached the disk, and `names` which files' names did.
+    Halt { has_power: bool, contents: bool, names: Vec<bool> },
+}
+
+/// A file that the model follows.
+pub struct Followed {
+    /// The name it gets in the end.
+    pub path: str,
+    /// Tells it from everything else that is written in the same directory.
+    pub contents: Vec<u8>,
+    /// What has that name before, if anything.
+    pub before: Option<Vec<u8>>,
+}
+
+/// The disk, the script, and how far it is.
+pub struct Direction {
+    pub disk: FaultyDisk,
+    priv files: Vec<Followed>,
+    /// The file whose deletion is a step, until it has been deleted.
+    pub old: Option<str>,
+    priv script: Vec<Play>,
+    /// How much of the script is done.
+    pub at: u64,
+    /// The file that is being written, by its temporary name.
+    priv writing: Option<(str, u64)>,
+    /// The last step that was reached in this life.
+    pub last: Option<Stage>,
+    /// Where the script ended.
+    pub end: Option<Stage>,
+    /// The disk as it was there.
+    pub view: Vec<xf.NamedFile>,
+    /// Whether the script asked for something that cannot happen at that step.
+    pub is_refused: bool,
+    /// How the process died, if it did in this life.
+    pub halt: Option<Play>,
+}
+
+/// Follows `script`, on a copy of `disk`.
+pub fn Direction.new(
+    disk: FaultyDisk,
+    files: Vec<Followed>,
+    old: Option<str>,
+    script: Vec<Play>,
+) -> Direction {
+    Direction {
+        disk: disk.clone(),
+        files: files.clone(),
+        old: old.clone(),
+        script: script.clone(),
+        at: 0,
+        writing: .None,
+        last: .None,
+        end: .None,
+        view: [],
+        is_refused: false,
+        halt: .None,
+    }
+}
+
+/// Where the bytes of file `index` have got to. `None` if they are not those of `f`.
+priv fn FaultyDisk.place_of(d: FaultyDisk, index: u64, f: Followed) -> xf.Place {
+    let file = d.files[index]
+    if file.cached != f.contents { return .None }
+    if file.on_disk == f.contents { return .OnDisk }
+    if file.dirty.len() > 0 { .Dirty } else { .Forgotten }
+}
+
+/// What the disk shows of a followed file, in the words of the models.
+pub fn Direction.look(d: Direction, i: u64) -> xf.NamedFile {
+    let f = d.files[i]
+    let out = xf.NamedFile.new(false)
+    if d.writing is .Some(w) {
+        if w.1 == i && d.disk.names.get_cloned(w.0) is .Some(index) {
+            out.temporary = d.disk.place_of(index, f)
+        }
+    }
+    // A root's manifest replaces another one, so a name alone says nothing.
+    let safe = d.disk.names_on_disk.get_cloned(f.path)
+    if safe is .Some(index) { out.is_safe = d.disk.files[index].on_disk == f.contents }
+    let .Some(index) = d.disk.names.get_cloned(f.path) else { return out }
+    out.named = d.disk.place_of(index, f)
+    if f.before == .Some(d.disk.files[index].cached.clone()) { return out }
+    out.is_seen = true
+    out.name = if safe == .Some(index) {
+        .OnDisk
+    } else if d.disk.is_name_waiting(f.path, index) {
+        .Dirty
+    } else {
+        .Forgotten
+    }
+    out
+}
+
+/// Whether the next sync of the directory writes that `path` is file `index`.
+priv fn FaultyDisk.is_name_waiting(d: FaultyDisk, path: str, index: u64) -> bool {
+    for change in d.changes {
+        match change {
+            .Bind { path: to, file } => if to == path && file == index { return true }
+            .Rename { to, file, .. } => if to == path && file == index { return true }
+            .Unbind { .. } => {}
+        }
+    }
+    false
+}
+
+/// The step that a call is, if a model has it.
+priv fn Direction.stage_of(mut d: Direction, op: std.sim.SimOp) -> Option<Stage> {
+    match op {
+        .WriteFd { fd, bytes } => d.stage_of_write(fd, bytes)
+        .WriteAt { fd, bytes, .. } => d.stage_of_write(fd, bytes)
+        .Sync { fd } => {
+            let path = d.path_of(fd)
+            if d.writing is .Some(w) && w.0 == path { return .Some(.Sync { file: w.1 }) }
+            if !d.disk.is_dir(path) { return .None }
+            // Any other sync of the directory is of names that no model has.
+            match d.last {
+                .Some(.Rename { file }) => .Some(.SyncNames { after: .Some(file) })
+                .Some(.Begin) => .Some(.SyncNames { after: .None })
+                _ => .None
+            }
+        }
+        .Rename { from, .. } => {
+            if d.writing is .Some(w) && w.0 == from { .Some(.Rename { file: w.1 }) } else { .None }
+        }
+        .Remove { path } => if d.old == .Some(path.clone()) { .Some(.Remove) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Direction.path_of(d: Direction, fd: i32) -> str {
+    if d.disk.handles[handle_index(fd)] is .Some(h) { h.path.clone() } else { "" }
+}
+
+priv fn directory_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+priv fn Direction.stage_of_write(mut d: Direction, fd: i32, bytes: Vec<u8>) -> Option<Stage> {
+    let path = d.path_of(fd)
+    for i in 0..d.files.len() {
+        let f = d.files[i]
+        if f.contents == bytes && directory_of(f.path) == directory_of(path) {
+            d.writing = .Some((path.clone(), i))
+            return .Some(.Write { file: i })
+        }
+    }
+    // Something else has the temporary name now.
+    if d.writing is .Some(w) && w.0 == path { d.writing = .None }
+    .None
+}
+
+/// Comes to a step, and does what the script says. Returns whether the code goes on.
+pub fn Direction.reach(mut d: Direction, stage: Stage) -> bool {
+    if d.is_over() || d.halt is .Some(_) { return false }
+    d.last = .Some(stage)
+    let .Some(play) = d.script.get_cloned(d.at) else {
+        d.end = .Some(stage)
+        d.view = [d.look(i) for i in 0..d.files.len()]
+        return false
+    }
+    d.at += 1
+    let is_sync = stage is .Sync { .. } || stage is .SyncNames { .. }
+    match play {
+        .Go => {
+            if stage is .Done || stage is .Stopped || stage is .Refused { d.is_refused = true }
+            if stage is .Remove { d.old = .None }
+        }
+        .SyncFails => if is_sync {
+            d.disk.injections.push(Injection { fault: .SyncFails, remaining: 1 })
+        } else {
+            d.is_refused = true
+        }
+        .SyncLies => if is_sync {
+            d.disk.injections.push(Injection { fault: .SyncLies, remaining: 1 })
+        } else {
+            d.is_refused = true
+        }
+        .Halt { .. } => {
+            d.halt = .Some(play)
+            return false
+        }
+    }
+    !d.is_refused
+}
+
+/// Whether the script ended, or cannot go on.
+pub fn Direction.is_over(d: Direction) -> bool { d.end is .Some(_) || d.is_refused }
+
+/// Starts the machine again after a halt.
+pub fn Direction.revive(mut d: Direction) {
+    if std.mem.take(mut d.halt) is .Some(.Halt { has_power, contents, names }) {
+        if !has_power { d.lose_power(contents, names) }
+    }
+    d.disk.restart()
+    d.last = .None
+}
+
+/// Loses the cache, except for the contents and names that landed in time. Names that no model has
+/// always do.
+priv fn Direction.lose_power(mut d: Direction, contents: bool, names: Vec<bool>) {
+    let changes = std.mem.replace(mut d.disk.changes, [])
+    for change in changes {
+        let is_landed = true
+        if change is .Rename { to, .. } {
+            for i in 0..d.files.len() {
+                if d.files[i].path == to && is_file(d.disk, change, d.files[i]) {
+                    is_landed = names[i]
+                }
+            }
+        }
+        if is_landed { change.land(mut d.disk.names_on_disk) }
+    }
+    d.disk.names = d.disk.names_on_disk.clone()
+    d.writing = .None
+    for i in 0..d.disk.files.len() {
+        if contents && d.disk.files[i].dirty.len() > 0 {
+            d.disk.files[i].on_disk = d.disk.files[i].cached.clone()
+        }
+        d.disk.files[i].dirty.clear()
+        d.disk.files[i].cached = d.disk.files[i].on_disk.clone()
+    }
+}
+
+/// Whether a rename was of this very file, and not of another one with the same name.
+priv fn is_file(d: FaultyDisk, change: NameChange, f: Followed) -> bool {
+    if change is .Rename { file, .. } { d.files[file].cached == f.contents } else { false }
+}
+
+/// The disk of a `Direction`.
+pub shareable service Director {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError }
+    /// See `Direction.reach`.
+    fn reach(stage: Stage) -> bool
+    /// See `Direction.revive`.
+    fn revive()
+    fn state() -> Direction
+}
+
+priv fn Direction.shared(d: Direction) -> std.sync.Shared<std.sync.Mutex<Direction>> {
+    std.sync.Shared.new_mutex<Direction>(d.clone())
+}
+
+pub layer Director.Following(d: Direction): Director {
+    let shared: std.sync.Shared<std.sync.Mutex<Direction>> = Direction.shared(d)
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Ok(std.sim.SimOut.Done)
+        std.sync.Shared.with_mutex<Direction, ()>(shared, |mut d: Direction| {
+            if d.stage_of(op) is .Some(stage) { let _ = d.reach(stage) }
+            d.disk.is_halted = d.is_over() || d.halt is .Some(_)
+            got = try d.disk.run(op)
+        })
+        match got {
+            .Ok(out) => out
+            .Err(e) => fail e
+        }
+    }
+    fn reach(stage: Stage) -> bool {
+        std.sync.Shared.with_mutex(shared) { mut d => d.reach(stage) }
+    }
+    fn revive() { std.sync.Shared.with_mutex(shared) { mut d => d.revive() } }
+    fn state() -> Direction { std.sync.Shared.with_mutex(shared) { mut d => d.clone() } }
+}
+
+pub layer Director.Disk: std.sim.Disk needs { Director } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } { Director.run(op)? }
+    fn crash(_seed: u64) { assert false }
+    fn crash_from(mut _t: std.Tape) { assert false }
+    fn faults(_f: std.sim.SimFsFaults) { assert false }
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) { assert false }
+}
