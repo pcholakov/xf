@@ -16,6 +16,7 @@ const OPTIONS: LocalOptions = LocalOptions {
     snapshot_disk_bytes_max: u64::MAX,
     snapshot_memory_bytes_max: u64::MAX,
     cache_bytes_max: 65_536,
+    open_files_max: 4,
 };
 
 fn create(dir: &Dir, operators: &Tail) -> Store {

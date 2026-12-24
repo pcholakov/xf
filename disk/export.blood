@@ -279,5 +279,5 @@ pub fn Store.import(
     directory.write_manifest(manifest)?
     directory.unmark()?
     assert engine.root_published() == root
-    Store.at_root(move engine, move directory)
+    Store.at_root(move engine, move directory, options)
 }

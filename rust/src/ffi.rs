@@ -35,6 +35,7 @@ unsafe extern "C" {
         snapshot_disk_bytes_max: u64,
         snapshot_memory_bytes_max: u64,
         cache_bytes_max: u64,
+        open_files_max: u64,
         context: u64,
         store: *mut u64,
         lock: *mut i32,
@@ -47,6 +48,7 @@ unsafe extern "C" {
         snapshot_disk_bytes_max: u64,
         snapshot_memory_bytes_max: u64,
         cache_bytes_max: u64,
+        open_files_max: u64,
         context: u64,
         store: *mut u64,
         lock: *mut i32,
@@ -123,6 +125,7 @@ unsafe extern "C" {
         snapshot_disk_bytes_max: u64,
         snapshot_memory_bytes_max: u64,
         cache_bytes_max: u64,
+        open_files_max: u64,
         context: u64,
         store: *mut u64,
         lock: *mut i32,
@@ -271,7 +274,7 @@ fn path_bytes(path: &Path) -> Result<&[u8], Error> {
 
 /// `Config::small_partition` and `LocalOptions::small_partition`.
 pub fn small_partition() -> (Config, LocalOptions) {
-    let (mut c, mut o) = ([0; 8], [0; 3]);
+    let (mut c, mut o) = ([0; 8], [0; 4]);
     // SAFETY: the pointers cover the two arrays.
     let status = unsafe { xf_small_partition(c.as_mut_ptr(), c.len(), o.as_mut_ptr(), o.len()) };
     assert_eq!(status, OK, "it only copies constants");
@@ -289,6 +292,7 @@ pub fn small_partition() -> (Config, LocalOptions) {
         snapshot_disk_bytes_max: o[0],
         snapshot_memory_bytes_max: o[1],
         cache_bytes_max: o[2],
+        open_files_max: o[3],
     };
     (config, options)
 }
@@ -324,6 +328,7 @@ pub fn create(
             options.snapshot_disk_bytes_max,
             options.snapshot_memory_bytes_max,
             options.cache_bytes_max,
+            options.open_files_max,
             context_of(shared),
             &mut store,
             &mut lock,
@@ -350,6 +355,7 @@ pub fn open(
             options.snapshot_disk_bytes_max,
             options.snapshot_memory_bytes_max,
             options.cache_bytes_max,
+            options.open_files_max,
             context_of(shared),
             &mut store,
             &mut lock,
@@ -383,6 +389,7 @@ pub fn import(
             options.snapshot_disk_bytes_max,
             options.snapshot_memory_bytes_max,
             options.cache_bytes_max,
+            options.open_files_max,
             context_of(shared),
             &mut store,
             &mut lock,

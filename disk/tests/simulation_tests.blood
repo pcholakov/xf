@@ -123,7 +123,8 @@ priv const HELPERS: u64 = STORES + 2
 
 /// Every loan is back with its store when a life ends, unless the test has failed.
 pub fn Loan.drop_late(move l: Loan) {
-    let Loan { inner, turn, .. } = move l
+    let Loan { inner, files, turn, .. } = move l
+    OpenFiles.release(move files)
     DiskTurn.release(move turn)
     inner.drop_late()
 }
@@ -290,6 +291,7 @@ priv fn random_options(mut r: xf.Random) -> (xf.LocalOptions, bool) {
     let is_patient = r.below(2) == 0
     let options = if is_patient { xf.local() } else { xf.local_brief() }
     options.cache_bytes_max = if r.below(2) == 0 { 0 } else { 1 + r.below(4000) }
+    options.open_files_max = r.below(4)
     (options, is_patient)
 }
 
@@ -575,7 +577,7 @@ priv fn apply_lending(
         // The caller may trim whatever is durable.
         std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
         if r.below(6) == 0 {
-            provide { SharedTables(s.directory.path, s.turn.failure) } {
+            provide { SharedTables(s.files.dir, s.files.held, s.turn.failure) } {
                 s.engine.compact_ahead(r.below(4000))?
             }
         }
@@ -667,7 +669,7 @@ priv fn keep_helping(
         }
         let turn = loan.turn.share()
         defer DiskTurn.release(move turn)
-        provide { Turns.Owned(turn.failure, loan.dir.clone()), std.sys.SimFs } {
+        provide { Turns.Owned(turn.failure, loan.files.dir.clone()), std.sys.SimFs } {
             work_on(mut loan, store, board, mut r)
         }
         hand_over(back, move loan)
@@ -1048,6 +1050,9 @@ priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
         // Nothing fails in the last one, so it must finish.
         if life + 1 < lives { threaten(board, is_lying, mut r) }
         live_once(t, board, mut r)
+        if !Nemesis.state().is_halted {
+            expect(board, paths_open().len() == 0, "files are open, but no store is")
+        }
         Nemesis.calm()
         Nemesis.limit(.None)
         std.sync.Shared.with_mutex(board) { mut b => b.is_limited = false }

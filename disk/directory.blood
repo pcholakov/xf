@@ -304,30 +304,51 @@ pub fn take_turn(
     if failed is .Some(e) { fail e }
 }
 
-/// The same as `DirectoryTables`, for a store whose work can be on several threads.
+/// The same as `DirectoryTables`, but keeps files open between reads.
+pub layer OpenTables(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+): xf.TableFiles needs { std.sys.Fs } {
+    fn start() -> u64 fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } { xf.TableFiles.start()? }
+    }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } { xf.TableFiles.add(file, at, bytes)? }
+    }
+    fn finish(file: u64, id: xf.ContentId) fails { std.sys.IoError } {
+        provide { DirectoryTables(dir) } { xf.TableFiles.finish(file, id)? }
+        forget_file(held, id)
+    }
+    fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        read_file(dir, held, id, start, end)?
+    }
+}
+
+/// The same as `OpenTables`, for a store whose work can be on several threads.
 pub layer SharedTables(
     dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
     turn: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
 ): xf.TableFiles needs { DiskLock, std.sys.Fs } {
     fn start() -> u64 fails { std.sys.IoError } {
         let file: u64 = 0
-        provide { DirectoryTables(dir) } {
+        provide { OpenTables(dir, held) } {
             take_turn(turn) { => try { file = xf.TableFiles.start()? } }?
         }
         file
     }
     fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
-        provide { DirectoryTables(dir) } {
+        provide { OpenTables(dir, held) } {
             take_turn(turn) { => try xf.TableFiles.add(file, at, bytes) }?
         }
     }
     fn finish(file: u64, id: xf.ContentId) fails { std.sys.IoError } {
-        provide { DirectoryTables(dir) } {
+        provide { OpenTables(dir, held) } {
             take_turn(turn) { => try xf.TableFiles.finish(file, id) }?
         }
     }
     fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        provide { DirectoryTables(dir) } { xf.TableFiles.read(id, start, end)? }
+        read_file(dir, held, id, start, end)?
     }
 }
 

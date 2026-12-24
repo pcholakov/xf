@@ -13,7 +13,7 @@ pub linear struct Loan {
     priv inner: xf.Loan,
     /// What to publish before anything else.
     priv waiting: Option<(xf.Root, xf.Manifest)>,
-    priv dir: str,
+    priv files: OpenFiles,
     priv turn: DiskTurn,
     priv failure: Option<StopCause>,
 }
@@ -31,8 +31,8 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
         waiting = .Some((root, manifest))
     }
     let .Some(inner) = s.engine.lend(waiting is .Some(_)) else { return .None }
-    let dir = s.directory.path.clone()
-    .Some(Loan { inner, waiting, dir, turn: s.turn.share(), failure: .None })
+    let (files, turn) = (s.files.share(), s.turn.share())
+    .Some(Loan { inner, waiting, files, turn, failure: .None })
 }
 
 /// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether that was the last
@@ -42,9 +42,11 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
     if l.failure is .Some(_) { return true }
     try {
         if std.mem.take(mut l.waiting) is .Some(next) {
-            publish_root(l.dir, l.turn, next.0, next.1)?
+            publish_root(l.files.dir, l.turn, next.0, next.1)?
         } else if !l.inner.is_done() {
-            provide { SharedTables(l.dir, l.turn.failure) } { l.inner.advance(bytes)? }
+            provide { SharedTables(l.files.dir, l.files.held, l.turn.failure) } {
+                l.inner.advance(bytes)?
+            }
         }
     } catch {
         xf.Corrupt.Missing => { l.failure = .Some(.Damaged { how: .Missing }) }
@@ -57,7 +59,8 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
 
 /// Takes a loan back that `advance` is done with. If it met a failure, the store stops.
 pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
-    let Loan { inner, waiting, turn, failure, .. } = move l
+    let Loan { inner, waiting, files, turn, failure } = move l
+    OpenFiles.release(move files)
     DiskTurn.release(move turn)
     if move failure is .Some(cause) {
         s.engine.give_up(move inner)
@@ -69,7 +72,8 @@ pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
 
 /// Takes a loan back whatever it has done, to close the store.
 pub fn Store.give_up(mut s: Store, move l: Loan) {
-    let Loan { inner, turn, .. } = move l
+    let Loan { inner, files, turn, .. } = move l
+    OpenFiles.release(move files)
     DiskTurn.release(move turn)
     s.engine.give_up(move inner)
 }

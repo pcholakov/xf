@@ -80,6 +80,8 @@ pub struct LocalOptions {
     pub snapshot_memory_bytes_max: u64,
     /// The memory for blocks that reads may need again. Zero keeps none.
     pub cache_bytes_max: u64,
+    /// The most files of tables that stay open while nobody reads them. Zero keeps none.
+    pub open_files_max: u64,
 }
 
 impl Config {

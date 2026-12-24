@@ -180,12 +180,13 @@ priv fn put_config(config: xf.Config, mut fields: [u64]) {
 @export("xf_small_partition")
 pub fn c_small_partition(mut config: [u64], mut options: [u64]) -> i32 {
     if config.len != 8 { return INVALID }
-    if options.len != 3 { return INVALID }
+    if options.len != 4 { return INVALID }
     put_config(xf.Config.small_partition(), mut config)
     let local = xf.LocalOptions.small_partition()
     options[0] = local.snapshot_disk_bytes_max
     options[1] = local.snapshot_memory_bytes_max
     options[2] = local.cache_bytes_max
+    options[3] = local.open_files_max
     OK
 }
 
@@ -253,6 +254,7 @@ pub fn c_create(
     snapshot_disk_bytes_max: u64,
     snapshot_memory_bytes_max: u64,
     cache_bytes_max: u64,
+    open_files_max: u64,
     context: u64,
     mut store: u64,
     mut lock: i32,
@@ -264,6 +266,7 @@ pub fn c_create(
         snapshot_disk_bytes_max,
         snapshot_memory_bytes_max,
         cache_bytes_max,
+        open_files_max,
     }
     let log = log_range(trimmed, highest)
     provide { xf.disk.RealFiles, Host, HostOperators(context) } {
@@ -280,6 +283,7 @@ pub fn c_open(
     snapshot_disk_bytes_max: u64,
     snapshot_memory_bytes_max: u64,
     cache_bytes_max: u64,
+    open_files_max: u64,
     context: u64,
     mut store: u64,
     mut lock: i32,
@@ -288,6 +292,7 @@ pub fn c_open(
         snapshot_disk_bytes_max,
         snapshot_memory_bytes_max,
         cache_bytes_max,
+        open_files_max,
     }
     let log = log_range(trimmed, highest)
     provide { xf.disk.RealFiles, Host, HostOperators(context) } {
@@ -308,6 +313,7 @@ pub fn c_import(
     snapshot_disk_bytes_max: u64,
     snapshot_memory_bytes_max: u64,
     cache_bytes_max: u64,
+    open_files_max: u64,
     context: u64,
     mut store: u64,
     mut lock: i32,
@@ -321,6 +327,7 @@ pub fn c_import(
         snapshot_disk_bytes_max,
         snapshot_memory_bytes_max,
         cache_bytes_max,
+        open_files_max,
     }
     let log = log_range(trimmed, highest)
     provide { xf.disk.RealFiles, Host, HostOperators(context) } {

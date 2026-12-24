@@ -111,6 +111,7 @@ impl Group {
                 snapshot_disk_bytes_max: 32 << 30,
                 snapshot_memory_bytes_max: 256 << 20,
                 cache_bytes_max: (settings.cache_bytes_max as f64 * share) as u64,
+                open_files_max: 64,
             };
             let path = dir.join(format!("{i}"));
             let store = Store::create(&path, LogRange::default(), config, options, Gauges);

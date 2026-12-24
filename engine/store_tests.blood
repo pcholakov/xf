@@ -425,6 +425,7 @@ test "the oldest snapshots expire once they keep too much, and no others" (seed:
             snapshot_disk_bytes_max: 4000 + r.below(20_000),
             snapshot_memory_bytes_max: 4000 + r.below(20_000),
             cache_bytes_max: 0,
+            open_files_max: 0,
         }
         let unlimited = Store.create(tiny(), local())?
         defer Store.close(move unlimited)

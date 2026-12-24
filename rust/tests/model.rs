@@ -56,6 +56,7 @@ fn options(random: &mut Random) -> LocalOptions {
         snapshot_disk_bytes_max: bytes_max,
         snapshot_memory_bytes_max: bytes_max,
         cache_bytes_max: random.below(2) * 65_536,
+        open_files_max: random.below(4),
     }
 }
 

@@ -63,7 +63,7 @@ priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
     let .Ok(loan) = move got else { return }
     let turn = loan.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Owned(turn.failure, loan.dir.clone()), std.sys.SimFs } {
+    provide { Turns.Owned(turn.failure, loan.files.dir.clone()), std.sys.SimFs } {
         while !loan.advance(std.u64.MAX) {}
     }
     hand_over(back, move loan)

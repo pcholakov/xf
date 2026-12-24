@@ -29,6 +29,7 @@ const OPTIONS: LocalOptions = LocalOptions {
     snapshot_disk_bytes_max: u64::MAX,
     snapshot_memory_bytes_max: u64::MAX,
     cache_bytes_max: 65_536,
+    open_files_max: 4,
 };
 
 /// Small, so that a few thousand records go through many compactions.
@@ -759,6 +760,7 @@ fn stopped_by(name: &str, harm: impl FnOnce(&Path)) -> Stop {
     let dir = Dir::new(name);
     let options = LocalOptions {
         cache_bytes_max: 0,
+        open_files_max: 1,
         ..OPTIONS
     };
     let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, options, Tail::default()).unwrap();

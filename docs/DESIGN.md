@@ -306,6 +306,11 @@ alone.
 *Considered instead:* a cache below `TableFiles`, which the engine would not know about. It would be
 simpler, but it would hold bytes before anyone checked them, so one bad read would keep coming back.
 
+A store also keeps the files of tables open between reads, up to `LocalOptions.open_files_max`
+(`disk/open_files.blood`). The preset keeps 64, which a process with many stores has to multiply by
+their number, and compare with its limit on open files. A file that is deleted takes up space until
+it is closed, so deleting a table also closes its file.
+
 A snapshot is an LSN, that cycle's memtable, the frozen one if it is not in tables yet, and the set
 of tables visible at that LSN, the flush table included. The memtable keeps every version of a key,
 so a snapshot reads the newest version at or below its LSN. Old memtables and tables stay until no
@@ -622,8 +627,8 @@ One thread applies records. Any number of others read, each through its own `Sna
   has replaced since. So on disk it can never keep more than the store's size when it was taken. The
   preset allows 32 GiB on disk and 256 MiB in memory, so a store of up to 32 GiB never expires its
   only snapshot for disk space.
-- **After any failed read, a snapshot checks its age again.** Blocks are read by table name, not
-  through files that are held open, because a snapshot can need thousands of tables. So a read can
+- **After any failed read, a snapshot checks its age again.** Blocks are read by table name. A
+  snapshot does not hold its files open, because it can need thousands of them. So a read can
   find the file gone, or half written if the same table is being built again. If the snapshot has
   expired by then, the error is `SnapshotTooOld`. Only one that is still served can report a damaged
   or missing table.
@@ -1132,8 +1137,8 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 1. **Pauses,** which `8e5b59c` made 10 to 20 times as short on NVMe: see
    [FINDINGS.md](../compare/FINDINGS.md#pauses).
 2. **Changes that leave stored bytes alone:** build, hash and sync tables on another thread, and
-   then perhaps keep files open between reads. None may change a root. Blood's BLAKE3 is vectorized
-   already.
+   [keep files open between reads](../compare/FINDINGS.md#with-files-kept-open). Both are done. None
+   may change a root. Blood's BLAKE3 is vectorized already.
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 

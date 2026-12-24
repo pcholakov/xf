@@ -72,6 +72,7 @@ pub enum StoreRefused {
 pub linear struct Store {
     priv engine: xf.Store,
     priv directory: Directory,
+    priv files: OpenFiles,
     /// Taken for each change to a file, since a loan makes them too.
     priv turn: DiskTurn,
     /// Set once a record or a root has met a failure.
@@ -114,15 +115,20 @@ pub fn Store.create(
     directory.write_manifest(engine.manifest_defined())?
     // An import may have left the directory.
     directory.unmark()?
-    Store.at_root(move engine, move directory)
+    Store.at_root(move engine, move directory, options)
 }
 
 /// A store whose defined root is durable, and which has no records after it.
-pub fn Store.at_root(move engine: xf.Store, move directory: Directory) -> Store {
+pub fn Store.at_root(
+    move engine: xf.Store,
+    move directory: Directory,
+    options: xf.LocalOptions,
+) -> Store {
     assert engine.unpublished() is .None
     assert engine.root_defined() == engine.root_published()
     assert engine.applied() == engine.root_published().lsn
-    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
+    let files = OpenFiles.new(directory.path, options.open_files_max)
+    Store { engine, directory, files, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -174,7 +180,7 @@ pub fn Store.open(
     for id in directory.leftovers(engine.held())? { directory.delete_table(id)? }
     directory.reserve_again(manifest)?
     assert engine.root_published().lsn == manifest.lsn
-    Store.at_root(move engine, move directory)
+    Store.at_root(move engine, move directory, options)
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
@@ -188,9 +194,11 @@ pub fn Store.stop_cause(s: Store) -> Option<StopCause> { s.stopped.clone() }
 /// Gives up the directory. Records after `lsn_durable` have to be replayed next time. Snapshots
 /// that are still held expire. A `Loan` must be back first.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
-    let Store { engine, directory, turn, .. } = move s
+    let Store { engine, directory, files, turn, .. } = move s
     xf.Store.close(move engine)
     DiskTurn.release(move turn)
+    files.close()
+    OpenFiles.release(move files)
     Directory.close(move directory)
 }
 
@@ -232,7 +240,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bo
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
-        provide { SharedTables(s.directory.path, s.turn.failure) } {
+        provide { SharedTables(s.files.dir, s.files.held, s.turn.failure) } {
             s.engine.apply_record(lsn, mut record)?
         }
         true
@@ -292,6 +300,7 @@ priv fn Store.delete_leftover(mut s: Store) -> bool needs { DiskLock, std.sys.Fs
         // The same table may have been written again. Nobody can begin to do so before this ends.
         if !s.engine.is_held(id) {
             s.directory.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
+            forget_file(s.files.held, id)
         }
         .Ok(())
     } } catch { std.sys.IoError { .. } => { is_gone = false } }
@@ -323,49 +332,51 @@ pub fn Store.traffic(s: Store) -> xf.Traffic { s.engine.traffic() }
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, xf.Corrupt }
 {
-    provide { DirectoryTables(s.directory.path) } { s.engine.get(key)? }
+    provide { OpenTables(s.files.dir, s.files.held) } { s.engine.get(key)? }
 }
 
 /// The store after the last applied record. Release it when done.
 pub fn Store.snapshot(s: Store) -> Snapshot {
-    Snapshot { inner: s.engine.snapshot(), dir: s.directory.path.clone() }
+    Snapshot { inner: s.engine.snapshot(), files: s.files.share() }
 }
 
 /// Takes snapshots on other threads. Release it when done.
 pub fn Store.reader(s: Store) -> Reader {
-    Reader { inner: s.engine.reader(), dir: s.directory.path.clone() }
+    Reader { inner: s.engine.reader(), files: s.files.share() }
 }
 
 /// An `xf.Reader` with the place of the files. See there for what the calls do.
-pub linear struct Reader { priv inner: xf.Reader, priv dir: str }
+pub linear struct Reader { priv inner: xf.Reader, priv files: OpenFiles }
 
 /// See `xf.Reader.snapshot`.
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed } {
-    Snapshot { inner: r.inner.snapshot()?, dir: r.dir.clone() }
+    Snapshot { inner: r.inner.snapshot()?, files: r.files.share() }
 }
 
 /// Gives the reader back. Its snapshots stay.
 pub fn Reader.release(move r: Reader) {
-    let Reader { inner, .. } = move r
+    let Reader { inner, files } = move r
+    OpenFiles.release(move files)
     xf.Reader.release(move inner)
 }
 
 /// An `xf.Snapshot` with the place of its files. See there for what the calls do.
 ///
 /// It can outlive the store, but only to find that it has expired.
-pub linear struct Snapshot { priv inner: xf.Snapshot, priv dir: str }
+pub linear struct Snapshot { priv inner: xf.Snapshot, priv files: OpenFiles }
 
 /// The last record that the snapshot sees.
 pub fn Snapshot.lsn(s: Snapshot) -> xf.Lsn { s.inner.lsn }
 
 /// Another handle on the same view, for another thread. Each one must be released.
 pub fn Snapshot.share(s: Snapshot) -> Snapshot {
-    Snapshot { inner: s.inner.share(), dir: s.dir.clone() }
+    Snapshot { inner: s.inner.share(), files: s.files.share() }
 }
 
 /// Gives the snapshot back. Its scans keep a share of their own.
 pub fn Snapshot.release(move s: Snapshot) {
-    let Snapshot { inner, .. } = move s
+    let Snapshot { inner, files } = move s
+    OpenFiles.release(move files)
     xf.Snapshot.release(move inner)
 }
 
@@ -373,7 +384,7 @@ pub fn Snapshot.release(move s: Snapshot) {
 pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
-    provide { DirectoryTables(s.dir) } { s.inner.get(key)? }
+    provide { OpenTables(s.files.dir, s.files.held) } { s.inner.get(key)? }
 }
 
 /// The answer is in a file. Ask again with the call that may wait for the disk.
@@ -415,7 +426,7 @@ pub fn Snapshot.scan(
 ) -> Scan
     fails { xf.SnapshotTooOld }
 {
-    Scan { inner: s.inner.scan(from, to)?, dir: s.dir.clone() }
+    Scan { inner: s.inner.scan(from, to)?, files: s.files.share() }
 }
 
 /// See `xf.Snapshot.scan_back`.
@@ -426,24 +437,24 @@ pub fn Snapshot.scan_back(
 ) -> Scan
     fails { xf.SnapshotTooOld }
 {
-    Scan { inner: s.inner.scan_back(from, to)?, dir: s.dir.clone() }
+    Scan { inner: s.inner.scan_back(from, to)?, files: s.files.share() }
 }
 
 /// An `xf.Scan` with the place of its files. See there for what the calls do.
-pub linear struct Scan { priv inner: xf.Scan, priv dir: str }
+pub linear struct Scan { priv inner: xf.Scan, priv files: OpenFiles }
 
 /// See `xf.Scan.next`. It may read files.
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
-    provide { DirectoryTables(s.dir) } { s.inner.next(bytes_max)? }
+    provide { OpenTables(s.files.dir, s.files.held) } { s.inner.next(bytes_max)? }
 }
 
 /// See `xf.Scan.visit`. It may read files.
 pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
-    provide { DirectoryTables(s.dir) } { s.inner.visit(bytes_max, f)? }
+    provide { OpenTables(s.files.dir, s.files.held) } { s.inner.visit(bytes_max, f)? }
 }
 
 /// The same as `visit`, as far as that takes no file: see `Snapshot.get_in_memory`. After
@@ -461,6 +472,7 @@ pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) 
 
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
-    let Scan { inner, .. } = move s
+    let Scan { inner, files } = move s
+    OpenFiles.release(move files)
     xf.Scan.close(move inner)
 }

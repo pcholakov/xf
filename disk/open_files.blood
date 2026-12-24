@@ -1,0 +1,133 @@
+/// Keeps the files of tables open between reads, since a compaction reads a file block by block.
+///
+/// A file that is deleted takes up space until it is closed, so `forget` closes it. One that a
+/// reader is using at that moment is closed when the reader is done with it.
+namespace xf.disk
+
+/// The table files in a directory, some of them open. Each thread has its own share.
+pub linear struct OpenFiles {
+    /// The directory, which must stay locked while a store uses this.
+    pub dir: str,
+    /// Nobody uses the disk while holding this lock.
+    pub held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+}
+
+/// The files that nobody is reading right now. A reader takes one out, and puts it back.
+pub struct HeldFiles {
+    /// The one used last is at the end.
+    priv files: Vec<HeldFile>,
+    priv files_max: u64,
+    /// How often `forget` was called. A reader puts nothing back that it took before the last time.
+    priv forgotten: u64,
+}
+
+/// A file and its descriptor, which nobody else has.
+@derive(Copy)
+priv struct HeldFile { priv id: xf.ContentId, priv raw: i32 }
+
+/// None is open yet. At most `files_max` stay open while nobody reads them.
+pub fn OpenFiles.new(dir: str, files_max: u64) -> OpenFiles {
+    let held = HeldFiles { files: [], files_max, forgotten: 0 }
+    OpenFiles { dir: dir.clone(), held: std.sync.Shared.new_mutex<HeldFiles>(held) }
+}
+
+/// The same files, for another thread. Each share must be released.
+pub fn OpenFiles.share(o: OpenFiles) -> OpenFiles {
+    OpenFiles { dir: o.dir.clone(), held: o.held.share() }
+}
+
+/// Gives up one share. One of them must have called `close` before the last is gone.
+pub fn OpenFiles.release(move o: OpenFiles) {
+    let OpenFiles { held, .. } = move o
+    std.sync.Shared.release_mutex(move held)
+}
+
+/// Closes every file, and keeps none open from now on.
+pub fn OpenFiles.close(o: OpenFiles) needs { std.sys.Fs } {
+    let files: Vec<HeldFile> = []
+    std.sync.Shared.with_mutex(o.held) { mut h =>
+        files = std.mem.take(mut h.files)
+        h.files_max = 0
+    }
+    for file in files { file.close() }
+}
+
+/// Closes the file of table `id`. Call it after the file is deleted or replaced, not before.
+pub fn forget_file(held: std.sync.Shared<std.sync.Mutex<HeldFiles>>, id: xf.ContentId)
+    needs { std.sys.Fs }
+{
+    let found: Option<HeldFile> = .None
+    std.sync.Shared.with_mutex(held) { mut h =>
+        h.forgotten += 1
+        found = h.take(id)
+    }
+    if found is .Some(file) { file.close() }
+}
+
+/// The bytes from `start` to `end` of the file of table `id` in the directory `dir`.
+pub fn read_file(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+    id: xf.ContentId,
+    start: u64,
+    end: u64,
+) -> Vec<u8>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    assert start <= end
+    let found: Option<HeldFile> = .None
+    let forgotten: u64 = 0
+    std.sync.Shared.with_mutex(held) { mut h =>
+        found = h.take(id)
+        forgotten = h.forgotten
+    }
+    let file = found ?? HeldFile.open(dir, id)?
+    let fd = std.os.from_raw(file.raw)
+    let bytes = std.sys.Fs.read_exact_at(fd, start, end - start) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    assert bytes.len() == end - start
+    let _ = std.os.into_raw(move fd)
+    let extra: Option<HeldFile> = .Some(file)
+    std.sync.Shared.with_mutex(held) { mut h =>
+        if h.forgotten == forgotten { extra = h.put(file) }
+    }
+    if extra is .Some(unwanted) { unwanted.close() }
+    bytes
+}
+
+priv fn HeldFile.open(dir: str, id: xf.ContentId) -> HeldFile
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    HeldFile { id, raw: std.os.into_raw(move std.sys.Fs.open(table_path(dir, id), .Read)?) }
+}
+
+priv fn HeldFile.close(f: HeldFile) needs { std.sys.Fs } {
+    std.sys.Fs.close_quiet(move std.os.from_raw(f.raw))
+}
+
+priv fn HeldFiles.take(mut h: HeldFiles, id: xf.ContentId) -> Option<HeldFile> {
+    let i = h.files.len()
+    while i > 0 {
+        i -= 1
+        if h.files[i].id == id { return h.remove(i) }
+    }
+    .None
+}
+
+/// Keeps `file` open. Returns the file to close instead, if that makes too many, or if another
+/// reader has put back the same one.
+priv fn HeldFiles.put(mut h: HeldFiles, file: HeldFile) -> Option<HeldFile> {
+    assert h.files.len() <= h.files_max
+    let same = h.take(file.id)
+    h.files.push(file)
+    if same is .Some(_) { return same }
+    if h.files.len() > h.files_max { h.remove(0) } else { .None }
+}
+
+priv fn HeldFiles.remove(mut h: HeldFiles, i: u64) -> Option<HeldFile> {
+    .Some(h.files.remove(i) catch { std.NotFound => return .None })
+}

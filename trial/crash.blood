@@ -30,6 +30,7 @@ priv fn local() -> xf.LocalOptions {
         snapshot_disk_bytes_max: 1_048_576,
         snapshot_memory_bytes_max: 1_048_576,
         cache_bytes_max: 65_536,
+        open_files_max: 4,
     }
 }
 

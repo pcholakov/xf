@@ -92,12 +92,18 @@ pub fn local() -> LocalOptions {
         snapshot_disk_bytes_max: unlimited,
         snapshot_memory_bytes_max: unlimited,
         cache_bytes_max: 2048,
+        open_files_max: 2,
     }
 }
 
 /// Lets snapshots keep nothing that the store does not need anyway.
 pub fn local_brief() -> LocalOptions {
-    LocalOptions { snapshot_disk_bytes_max: 0, snapshot_memory_bytes_max: 0, cache_bytes_max: 0 }
+    LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 0,
+        open_files_max: 0,
+    }
 }
 
 priv struct FileMap {

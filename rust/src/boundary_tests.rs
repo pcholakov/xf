@@ -455,6 +455,7 @@ fn run(seed: u64) {
         snapshot_disk_bytes_max: r.below(200_000),
         snapshot_memory_bytes_max: r.below(200_000),
         cache_bytes_max: r.below(3) * 32_768,
+        open_files_max: r.below(3),
     };
     let path = dir.join("store");
     let (store, lock) = create(&shared, &path, LogRange::default(), config, options).unwrap();
@@ -546,6 +547,7 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
             snapshot_disk_bytes_max: 0,
             snapshot_memory_bytes_max: 0,
             cache_bytes_max: 0,
+            open_files_max: 0,
         };
         let refused = create(&shared, &path, LogRange::default(), config, options);
         assert_eq!(refused, Err(Error::BadConfig), "{config:?}");
