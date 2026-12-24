@@ -1017,6 +1017,7 @@ storage.
 - *If M3 shows values that need it:* large values in files of their own. See
   [TENANTS.md](TENANTS.md#large-values).
 - *Not placed yet:* deleting shared tables.
+- *Only ideas:* [speculative near future](#speculative-near-future).
 
 A throughput target comes later. For pauses, see [Pauses](#pauses).
 
@@ -1061,6 +1062,54 @@ In this order, each measured on the recorded workload in [`compare/`](compare/RE
    already.
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](FINDINGS.md#compression-and-filters).
+
+### Speculative near future
+
+**Ideas, not commitments.** Nobody works on these, and each may turn out not to be worth it. Most
+come from Neon, an outside reviewer, on 2026-12-24. We compared what they say about `xf` with this
+repository on that day.
+
+**More confidence**
+
+| idea | why | worth it if |
+|---|---|---|
+| Run for days, with 50 to 100 GiB on 4 to 8 GiB of memory: writes, snapshots, scans, exports, waves of deletes and crashes | Our longest runs take hours, on small stores. Slow leaks of memory, open files or space need longer. | memory, files, space or the slowest reads still grow after the first day |
+| Syncs that fail on a real file system (`dm-flakey`), also with a helper thread | Our own faulty disk does it, but a real one may keep other data: step 5 of [FAULTS.md](FAULTS.md#what-a-lost-disk-holds) has lost power only. | a store opens with less than it had reported |
+| Lost power during an import, on a real file system | `trial/replay.sh` imports the newest export after every flush, but does not interrupt an import. The faulty disk does. | a file system passes without one of the syncs of an import |
+| Release what a store that trapped still holds. | It can be opened again. But its memory stays taken, and a trap during `create` or `open` leaves the directory locked. | a host has to restart because of it |
+| Counters for the host, and a tool that inspects and checks a store, and finds the first key at which two roots differ | The Rust binding tells only how far a store is. Different roots do not say which rows differ. | the next difference between replicas takes hours to find by hand |
+| Compare roots on ARM64 with `golden/`, and again with each version of Blood | Roots were equal once, on emulated ARM64. A compiler could change that. | Restate mixes both, or Blood changes its code generation |
+| Shadow a real cluster, in which RocksDB answers | The run beside RocksDB took one hour, with a made-up load, on one kind of machine. | M3 passes, and before anything relies on `xf` |
+
+**What RocksDB or Restate has, and we lack**
+
+| idea | why | worth it if |
+|---|---|---|
+| Change the format through a log record, as M4 does for the configuration and the operators | A new version refuses stores of an older format, so an upgrade needs a new store. | a store must outlive a change of format: before production |
+| Filters on key prefixes, for scans | On EBS, reads make up 93% of what a transaction takes longer than on NVMe, and three quarters of that is scans. A quarter of the scans that precede a removal find nothing. [FINDINGS.md](FINDINGS.md#unfinished-work) has both. | such filters avoid most of those scans, and cost little memory |
+| Delete a range: in slices that are logged, or with one entry that covers it | Restate deletes ranges in six places. Slices need nothing from `xf`. | slices make a migration too slow: see [question 4](#open-questions) |
+| Check tables that nobody reads, in the background, and repair them from a replica or an export | Damage there shows only when an export copies the table. M6 repairs tables, but only once something notices. | stores have data that is read less than once a month |
+| Scans that jump to a key, and reads of many keys at once | Restate does both. Today each jump is a new scan, and each key a call. | they show up in a profile of M3 |
+| One memory budget for all partitions of a process | Each store has its own cache and limits: see [TENANTS.md](TENANTS.md#one-partition-for-each-tenant). M5 needs a part of this. | a node with many partitions wastes memory on quiet ones |
+
+Exports from Rust are part of M5.
+
+**Experiments**
+
+| idea | why | worth it if |
+|---|---|---|
+| 24 partitions on one machine, against 24 RocksDB stores, with a pool of helper threads that they share | We measured one partition, whose helper had a CPU to itself. | the helpers wait for each other, and pauses grow |
+| Direct I/O, and reading ahead or in parallel for scans, with data that does not fit in memory | A scan reads one block after another. Reading ahead for *compaction* was tried and [left out](FINDINGS.md#unfinished-work). | scans on EBS get much faster, and pauses do not grow |
+| Leave the flush and level 1 uncompressed, and move tables with many deletes first | Those tables are soon rewritten. Deletes hide data that still takes space and time. | runs of 5,000,000 records or more get faster. Both change roots, so a new format has to pay off. |
+| TigerBeetle's LSM as a second yardstick, with fixed records of 128 bytes, driven as its forest fuzzer does | It is deterministic too, so it shows what that costs when done well. RocksDB cannot. | it is much faster at the same work, and we can say why |
+| Move existing data over: convert one RocksDB snapshot to a root for all replicas, or put `xf` over a frozen RocksDB and rewrite it by key range, at fixed records of the log | Restate's partitions have data already, and replicas must start from equal bytes. | M3 says yes. Converting a snapshot is simpler, so the other needs a store that takes too long to convert. |
+
+**Only if a need shows up**
+
+| idea | why | worth it if |
+|---|---|---|
+| Large values in files of their own, named by content | Compaction then stops rewriting them: see [TENANTS.md](TENANTS.md#large-values). | M3 shows many values of more than a few KiB |
+| Replicas adopt each other's compaction results | It saves CPU time. But a wrong result that all adopt leaves their roots equal, so two others must agree first: see [Object storage and sharing](#object-storage-and-sharing). | compaction is a large part of a node's CPU time |
 
 ### M2.5: can Restate use it?
 
