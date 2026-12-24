@@ -312,7 +312,43 @@ From when a record arrives until it is committed, in milliseconds. The runs with
   records a second then took 3.0 and 2.3 ms in two runs. In the runs before, it took 11 and 22 ms.
 - **While the store was filled, a transaction took up to 0.6 seconds on NVMe and 2.4 on EBS,** and
   one took 0.28 seconds on EBS after that. The thread was behind, and one record waited for all that
-  was left. That waiting has since been spread over many records. It is not measured again on disks.
+  was left. That waiting has since been spread over many records, as the next section shows.
+
+### With the waiting spread out
+
+When the helper falls behind, each record now waits for a part of what is left, and not one record
+for all of it. The helper publishes roots too. Before is the engine with a helper, compression and
+filters, and after is `3afcea8`. Both ran on one machine, with both disks measured at the same time.
+The output is in [`compare/results/3afcea8`](results/3afcea8), in the files that end in `before` and
+`publish`. All runs of one length ended with the same contents.
+
+At full speed, in transactions of 32 records. The short runs are the mean of three. Of the long
+ones there is one before and three after:
+
+| before / after | NVMe | EBS |
+|---|---|---|
+| records a second, right after filling | 19,140 / 18,890 | 11,830 / 11,300 |
+| the same, over 6,000,000 records | 18,620 / 18,640 | 10,260 / 10,610 |
+| 99% of the transactions, 6,000,000 records | 4.1 / 5.6 ms | 9.2 / 11.8 ms |
+| 99.9% | 11.5 / 8.4 ms | 28 / 16 ms |
+| slowest transaction | 751 / 13 to 15 ms | 1,133 / 36 to 39 ms |
+| seconds with one above 200 ms | 147 of 324 / none | 141 of 586 / none |
+
+At a set rate, for 60 seconds that start right after the store was filled at full speed. Two runs
+each at 1,000 a second, and one at 4,000:
+
+| before / after | NVMe, 1,000 | NVMe, 4,000 | EBS, 1,000 | EBS, 4,000 |
+|---|---|---|---|---|
+| slowest transaction after the first 10 seconds | 2.4, 3.5 / 2.6, 2.8 ms | 6.1 / 4.7 ms | 19, 18 / 9.1, 6.6 ms | 19 / 6.9 ms |
+| 99.9% of the records, all 60 seconds | 1.1, 1.5 / 2.1, 2.1 ms | 5.0 / 4.3 ms | 6.0, 5.1 / 13, 11 ms | 21 / 206 ms |
+
+- **The long pauses at full speed are gone,** and over 6,000,000 records that costs no speed. Right
+  after filling it costs 1% on NVMe and 4% on EBS.
+- **Publishing no longer shows.** On EBS, every cycle had one transaction of 17 to 19 ms before.
+- **After a burst, the first seconds are slower.** The store is behind when the filling ends. Before,
+  one record paid for that at once, with 91 to 629 ms on EBS, and it counted as the last of the
+  filling. Now it is spread over the first second or two. At 4,000 records a second on EBS, records
+  then queued for up to 0.22 seconds.
 
 ## Bytes written
 
@@ -369,7 +405,8 @@ Over 6,000,000 records after filling, one run each, with both disks measured at 
   memory. That is *not measured*.
 - **At full speed the helper now falls behind more,** since the store asks for more. One record then
   waited for up to 0.7 seconds on NVMe and 1.0 on EBS, and in the long runs more than 0.2 seconds in
-  139 of the 282 seconds on NVMe. These runs came before that waiting was spread over the records.
+  139 of the 282 seconds on NVMe. That waiting has since been
+  [spread out](#with-the-waiting-spread-out).
 - **Filling a store takes a third more CPU time,** 134 seconds and not 100, to compress what is
   soon compacted again.
 
@@ -391,6 +428,24 @@ ran in memory on the development machine, the mean of two runs each:
 - **Decompressing each new block to compare it** came after these runs, and costs another 2%.
 - **Filters answer most lookups of absent keys.** The rest of a lookup, such as the search in the
   memtables, stays.
+
+### With files kept open
+
+A store now keeps up to 64 table files open between reads. Before, a compaction opened its input
+again for each block. The runs without are those of
+[the last comparison](#with-the-waiting-spread-out), and those with it end in `files64`. Each figure
+is the mean of three runs:
+
+| without / with | NVMe | EBS |
+|---|---|---|
+| records a second, right after filling | 18,890 / 19,250 | 11,300 / 11,560 |
+| the same, over 6,000,000 records | 18,640 / 19,160 | 10,610 / 11,390 |
+| read from the disk, 6,000,000 records | 11,400 / 10,230 MiB | 11,450 / 10,200 MiB |
+
+- **It gains 3% on NVMe and 7% on EBS over 6,000,000 records,** and 2% right after filling. On EBS
+  the slowest run with it was faster than the fastest without.
+- **It reads a tenth less from the disk.** That explains why EBS gains more. Why it reads less is
+  *not measured*.
 
 ### What EBS still costs
 
@@ -474,9 +529,6 @@ The gains are *estimates*.
 - **A faster BLAKE3.** Blood's is not scalar: it uses AVX2, and hashes 3.1 GB/s in pieces of the size
   of our blocks. The BLAKE3 crate for Rust does 3.9 with AVX2 and 8.4 with AVX-512, on the same
   machine.
-- **Keeping files open between reads.** Opening one costs 1.0 µs for each block that is read, which
-  is under 3% of the CPU time of this workload. A cache would keep hundreds of files open for each
-  store, and a cluster should hold [1,000 tenants](../docs/TENANTS.md) with a store each.
 
 **Tried and left out: reading ahead for compaction.** With `trial measure` and 2 GiB of records, the
 mean of two runs took 5% less time on EBS (221 s, from 233) and 6% more on NVMe (80 s, from 76). The
