@@ -52,6 +52,8 @@ DIR must not exist, and belongs on the disk to measure.
   scaled=1             0 gives each store all limits of the preset, not a share of them (group)
   indexes=1            0 leaves out secondary indexes, and with them all merges
   compression=1        0 turns it off (rocksdb)
+  split=0              1 gives each partition a database of its own, not a column family; 2 also
+                       starts only as many background threads as Restate then does (rocksdb)
   files=64             the files that each store keeps open between reads (xf)
   helper=0             1 gives each store a thread that writes its tables (xf)
   checkpoint=0         records from one that asks for a checkpoint to the next; 0 asks for none (xf)
@@ -74,6 +76,7 @@ struct Options {
     table_kib: u64,
     has_indexes: bool,
     is_compressed: bool,
+    layout: rocks::Layout,
     open_files_max: u64,
     has_helper: bool,
     checkpoint: u64,
@@ -108,6 +111,7 @@ fn options(args: &[String]) -> Option<Options> {
         table_kib: 256,
         has_indexes: true,
         is_compressed: true,
+        layout: rocks::Layout::Shared,
         open_files_max: 64,
         has_helper: false,
         checkpoint: 0,
@@ -136,6 +140,14 @@ fn options(args: &[String]) -> Option<Options> {
             "scaled" => o.is_scaled = number()? != 0,
             "indexes" => o.has_indexes = number()? != 0,
             "compression" => o.is_compressed = number()? != 0,
+            "split" => {
+                o.layout = match number()? {
+                    0 => rocks::Layout::Shared,
+                    1 => rocks::Layout::Split,
+                    2 => rocks::Layout::SplitWithFewThreads,
+                    _ => return None,
+                }
+            }
             "files" => o.open_files_max = number()?,
             "helper" => o.has_helper = number()? != 0,
             "checkpoint" => o.checkpoint = number()?,
@@ -690,6 +702,7 @@ fn compare(o: &Options) -> Result<(), Failure> {
             memory_bytes,
             memtable_bytes: (memory_bytes as f64 * 0.85 * 0.49) as usize,
             is_compressed: o.is_compressed,
+            layout: o.layout,
         };
         let shared = rocks::Shared::create(&o.dir.join("db"), &settings)?;
         let engines = (0..o.partitions)

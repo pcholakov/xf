@@ -19,15 +19,22 @@ impl Scratch {
     }
 
     fn engines(&self) -> (xf::Xf, rocks::Rocks) {
-        let settings = rocks::Settings {
-            partitions: 1,
-            memory_bytes: 64 << 20,
-            memtable_bytes: 16 << 20,
-            is_compressed: true,
-        };
-        let shared = rocks::Shared::create(&self.0.join("rocksdb"), &settings).expect("opens");
         let xf = xf::Xf::create(&self.0.join("xf"), 1 << 20, 4, true, 0).expect("opens");
-        (xf, rocks::Rocks::new(shared, 0))
+        (xf, self.rocks(rocks::Layout::Shared))
+    }
+
+    /// The second of two partitions, which share a database unless it is split.
+    fn rocks(&self, layout: rocks::Layout) -> rocks::Rocks {
+        let settings = rocks::Settings {
+            partitions: 2,
+            memory_bytes: 64 << 20,
+            memtable_bytes: 32 << 20,
+            is_compressed: true,
+            layout,
+        };
+        let dir = self.0.join(format!("rocksdb-{layout:?}"));
+        let shared = rocks::Shared::create(&dir, &settings).expect("opens");
+        rocks::Rocks::new(shared, 1)
     }
 }
 
@@ -81,6 +88,7 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
         let (mut xf, mut rocks) = scratch.engines();
         seen.push(digests(&mut xf, batch));
         seen.push(digests(&mut rocks, batch));
+        seen.push(digests(&mut scratch.rocks(rocks::Layout::Split), batch));
         for (tenants, skew) in [(1, 0), (7, 0), (7, 80)] {
             let settings = group::Settings {
                 tenants,

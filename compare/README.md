@@ -75,6 +75,13 @@ By default it gets the memory that the partitions would have on a node with 2 Gi
 85 MiB each, of which 36 MiB for memtables. `xf` uses `Config.small_partition()`, with up to 64 MiB
 of memtables and 64 MiB of cache. `memory=128` gives RocksDB as much.
 
+All partitions share one database, as they do in Restate unless `use_multi_db_layout` is on.
+`split=1` gives each a database of its own, with at most one flush and one compaction at a time. The databases
+share the cache, the limit on memtables, the limit on writes and the background threads. With
+`split=1` there are as many of those threads as in the shared layout. Restate starts 2 for flushes
+and 1 for compactions, and RocksDB adds more only when a single database may use more, so on a node
+that only runs partitions all databases wait for those 3. `split=2` does the same.
+
 ## What to keep in mind
 
 - **Estimated, not measured:** the mix of requests, the payloads of 512 bytes to 1 KiB, how many
