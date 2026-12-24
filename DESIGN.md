@@ -901,7 +901,7 @@ The third column no longer waits for production. Most of it is being built now, 
 | Snapshots never change, and never change a root | random tests | same, plus linearizable reads in a simulation of readers beside a writer | snapshots held for the whole run |
 | Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof that the budget suffices for every configuration `validate` accepts, including the constant in `level_work_max` | six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
-| Old formats stay readable | one pinned root hash | golden files for every format version | current format only |
+| Old formats stay readable | a kept store and export in `golden/`, which open with a pinned root and reads, and which the code still writes byte for byte | same for every format version that is in use | one small store of the current format; a store of any other format is refused and left alone |
 
 Each model has planted bugs that it must catch. They show that the properties can fail. The engine's
 tests were checked the same way: 16 deliberate bugs were put into it one at a time. Tests caught 14.
@@ -987,7 +987,7 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 | A gate before each commit | **Done:** `gate/run.sh`. One command checks the rules that [TOOLCHAIN.md](TOOLCHAIN.md#enforcement) leaves to review. | rules that drift |
 | Mutation testing | A program plants bugs in the modules that hold data. Each is caught, or is on a list with a reason. | tests that pass whatever the code does |
 | Pinned regressions, and a check for weakened tests | Each bug that was found stays as a test with its seed. **Done, in the gate:** a change that removes a test or an assertion says so. | a test edited until it passes |
-| Stores of each format version, kept in the repository | Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
+| Stores of each format version, kept in the repository | **Done:** `disk/golden_tests.blood`. Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
 | A record of benchmarks | Each entry names its commit, and counts what does not depend on the machine's mood: instructions, system calls and bytes, for each log record. | slow decline, hidden by noisy timings |
 | Allocation budgets | Each hot path gets a test with a budget when it is optimized. | copies that come back |
 

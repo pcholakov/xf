@@ -25,7 +25,8 @@ pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3
 @derive(Copy)
 pub enum Corrupt { BadHash, BadFormat, Missing }
 
-priv const TABLE_MAGIC: u32 = 0x3254_4658
+/// `XFT` and the version of the format, which changes whenever the bytes of a table do.
+pub const TABLE_MAGIC: u32 = 0x3254_4658
 priv const FOOTER_BYTES: u64 = 12
 
 /// What a manifest records about a table.
@@ -55,8 +56,8 @@ pub struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// Builds a table from entries that are added in key order. Its bytes can be taken while it grows, so
-/// that memory never holds all of them.
+/// Builds a table from entries that are added in key order. Its bytes can be taken while it grows,
+/// so that memory never holds all of them.
 pub struct TableBuilder {
     priv block_bytes_target: u64,
     priv builder: BlockBuilder,

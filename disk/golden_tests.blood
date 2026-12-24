@@ -1,0 +1,243 @@
+/// Stores that were written once and are kept in `golden/`, so that no change to stored bytes goes
+/// unnoticed. Breaking the format is allowed at any time, but only on purpose: with a new version
+/// in the magic number of tables or manifests, and a new directory here.
+///
+/// ```text
+/// golden/<manifest magic>-<table magic>/
+///     log.txt      the records, as `log_text` writes them
+///     reads.txt    the root, then every key with its value, all in hexadecimal
+///     store/       the store's directory after the last record was published
+///     export/      a directory with an export of that root
+/// ```
+///
+/// To add the directory for a new version:
+///
+/// ```sh
+/// XF_GOLDEN=write blood test disk/golden_tests.blood -k 'new directory'
+/// ```
+namespace xf.disk
+
+priv const GOLDEN_PATH: str = "golden"
+
+priv fn hex_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn hex_bytes(text: str) -> Vec<u8> {
+    let digit = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0..text.len() / 2 {
+        let high = digit.find(text[2 * i..2 * i + 1]) ?? 0
+        let low = digit.find(text[2 * i + 1..2 * i + 2]) ?? 0
+        out.push((16 * high + low).to_u8()) // Fits: two digits.
+    }
+    out
+}
+
+/// One line for each record with its LSN and a 1 for a checkpoint, and one for each of its writes.
+priv fn log_text(log: Vec<(xf.Lsn, xf.Batch)>) -> str {
+    let out = ""
+    for record in log {
+        let checkpoint: u64 = if record.1.is_checkpoint { 1 } else { 0 }
+        out.push("record ${record.0.raw} $checkpoint\n")
+        for w in record.1.writes {
+            match w {
+                .Put { key, value } => out.push("put ${hex_text(key)} ${hex_text(value)}\n")
+                .Delete { key } => out.push("delete ${hex_text(key)}\n")
+                .Merge { key, operand } => {
+                    out.push("merge ${hex_text(key)} ${hex_text(operand)}\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads what `log_text` wrote.
+priv fn log_from(text: str) -> Vec<(xf.Lsn, xf.Batch)>
+    needs { std.test.Asserts } fails { std.Malformed, std.Overflow }
+{
+    let out: Vec<(xf.Lsn, xf.Batch)> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words[0] == "record" {
+            let lsn = xf.Lsn { raw: std.num.parse_u64(words[1])? }
+            out.push((lsn, xf.Batch { writes: [], is_checkpoint: words[2] == "1" }))
+            continue
+        }
+        let key = hex_bytes(words[1])
+        let write: xf.Write = if words[0] == "put" {
+            .Put { key, value: hex_bytes(words[2]) }
+        } else if words[0] == "merge" {
+            .Merge { key, operand: hex_bytes(words[2]) }
+        } else {
+            assert words[0] == "delete"
+            .Delete { key }
+        }
+        let last = out.len() - 1
+        out[last].1.writes.push(write)
+    }
+    out
+}
+
+/// The root, and everything that a scan of the store returns.
+priv fn reads_text(s: Store) -> str
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    let root = s.root_defined()
+    let out = "root ${root.lsn.raw} ${hex_text(root.id.raw)}\n"
+    let snapshot = s.snapshot()
+    defer Snapshot.release(move snapshot)
+    let scan = snapshot.scan([], [255, 255, 255, 255])?
+    defer Scan.close(move scan)
+    loop {
+        let pairs = scan.next(4096)?
+        if pairs.is_empty() { return out }
+        for pair in pairs { out.push("${hex_text(pair.0)} ${hex_text(pair.1)}\n") }
+    }
+}
+
+/// Every file of a directory but the lock and the reserve, which hold nothing, by name.
+priv fn files_in(path: str) -> std.BTreeMap<str, Vec<u8>>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let out: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new()
+    for entry in std.sys.Fs.list(path)? {
+        if entry.name == "lock" || entry.name == "reserve" { continue }
+        out.insert(entry.name.clone(), std.sys.Fs.read(std.path.join(path, entry.name))?)
+    }
+    out
+}
+
+priv fn copy_files(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for entry in std.sys.Fs.list(from)? {
+        let bytes = std.sys.Fs.read(std.path.join(from, entry.name))?
+        std.sys.Fs.write(std.path.join(to, entry.name), bytes)?
+    }
+}
+
+/// Writes the store and its export for a log into a directory, and returns the text of its reads.
+priv fn write_golden(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> str
+    needs { std.sys.Fs, xf.Operators, std.test.Asserts }
+    fails {
+        std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt,
+        xf.SnapshotTooOld, ExportUnderway, ExportRefused,
+    }
+{
+    let zero = xf.Lsn { raw: 0 }
+    let range = LogRange { trimmed: zero, highest: zero }
+    let s = Store.create(std.path.join(path, "store"), range, xf.tiny(), xf.local())?
+    defer Store.close(move s)
+    for record in log { s.apply(record.0, record.1)? }
+    s.publish()?
+    assert s.lsn_durable() == s.applied()
+    // Enough for tables in the flush and in two levels, with every kind of entry.
+    let set = s.engine.tables_visible()
+    assert !set.flush.is_empty()
+    assert !set.level(1).is_empty()
+    assert !set.level(2).is_empty()
+    let e = s.export()?
+    defer Export.release(move e)
+    let _ = e.copy_to(std.path.join(path, "export"))?
+    reads_text(s)?
+}
+
+/// The directory for what this version of the code writes.
+priv fn golden_name() -> str {
+    let magics = [xf.MANIFEST_MAGIC, xf.TABLE_MAGIC]
+    let names: Vec<str> = []
+    for magic in magics {
+        let bytes: Vec<u8> = []
+        bytes.push_u32_le(magic)
+        names.push(std.text.from_utf8_lossy(bytes))
+    }
+    "${names[0]}-${names[1]}"
+}
+
+/// A log with every kind of write, whose last record makes everything durable.
+priv fn golden_log() -> Vec<(xf.Lsn, xf.Batch)> {
+    let log = xf.log_of(1, .Uniform, 500)
+    let last = xf.Lsn { raw: log[log.len() - 1].0.raw + 1 }
+    // Its write gives the last cycle something to flush.
+    let writes: Vec<xf.Write> = [.Put { key: [1, 2, 3, 4], value: [5, 6, 7, 8] }]
+    log.push((last, xf.Batch { writes, is_checkpoint: true }))
+    log
+}
+
+test "golden: a new directory is written when asked for" {
+    provide { std.sys.Host, xf.Tail } {
+        let path = std.path.join(GOLDEN_PATH, golden_name())
+        if std.sys.Env.var("XF_GOLDEN") != .Some("write") || std.sys.Fs.exists(path)? { return }
+        std.sys.Fs.make_dir_all(path)?
+        let log = golden_log()
+        std.sys.write_text(std.path.join(path, "log.txt"), log_text(log))?
+        std.sys.write_text(std.path.join(path, "reads.txt"), write_golden(path, log)?)?
+    }
+}
+
+/// If this fails, stored bytes have changed. If that was the purpose, change the magic number and
+/// add a directory. Never change the one that is there.
+test "golden: this version writes the same bytes as when its format was new" {
+    provide { std.sys.Host, xf.Tail } {
+        let golden = std.path.join(GOLDEN_PATH, golden_name())
+        let t = std.r#test.TempDir.with_prefix("xf-golden")?
+        defer std.r#test.TempDir.close(move t)?
+        let log = log_from(std.sys.Fs.read_text(std.path.join(golden, "log.txt"))?)?
+        let reads = write_golden(t.path(), log)?
+        assert reads == std.sys.Fs.read_text(std.path.join(golden, "reads.txt"))?
+        for part in ["store", "export"] {
+            let written = files_in(t.join(part)?)?
+            assert written.len() > 10
+            assert written == files_in(std.path.join(golden, part))?
+        }
+    }
+}
+
+test "golden: the kept store and its export open with the pinned root and reads" {
+    provide { std.sys.Host, xf.Tail } {
+        let golden = std.path.join(GOLDEN_PATH, golden_name())
+        let t = std.r#test.TempDir.with_prefix("xf-golden")?
+        defer std.r#test.TempDir.close(move t)?
+        let reads = std.sys.Fs.read_text(std.path.join(golden, "reads.txt"))?
+        let store = t.join("store")?
+        copy_files(std.path.join(golden, "store"), store)?
+        let root = exports_in(std.path.join(golden, "export"))?[0]
+        let log = LogRange { trimmed: root.lsn, highest: root.lsn }
+        let opened = Store.open(store, log, xf.local())?
+        defer Store.close(move opened)
+        assert opened.root_defined() == root
+        assert reads_text(opened)? == reads
+        let from = std.path.join(golden, "export")
+        let imported = Store.import(from, root, t.join("imported")?, log, xf.local())?
+        defer Store.close(move imported)
+        assert reads_text(imported)? == reads
+    }
+}
+
+/// Nothing reads older formats. The store has to say so, and leave the files as they are.
+test "golden: a store of another format is refused, and stays as it was" {
+    provide { std.sys.Host, xf.Tail } {
+        let t = std.r#test.TempDir.with_prefix("xf-golden")?
+        defer std.r#test.TempDir.close(move t)?
+        for entry in std.sys.Fs.list(GOLDEN_PATH)? {
+            if entry.name == golden_name() || !(entry.kind is .Dir) { continue }
+            let golden = std.path.join(GOLDEN_PATH, entry.name)
+            let store = t.join(entry.name)?
+            copy_files(std.path.join(golden, "store"), store)?
+            let root = exports_in(std.path.join(golden, "export"))?[0]
+            let log = LogRange { trimmed: root.lsn, highest: root.lsn }
+            let is_refused = try {
+                Store.close(move Store.open(store, log, xf.local())?)
+                false
+            } catch {
+                StoreRefused.Corrupt => true
+                e => fail e
+            }
+            assert is_refused
+            assert files_in(store)? == files_in(std.path.join(golden, "store"))?
+        }
+    }
+}

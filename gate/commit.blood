@@ -55,6 +55,9 @@ pub fn Commit.of(move text: CommitText) -> Commit {
             if line.starts_with("--- a/") || line.starts_with("+++ b/") {
                 path = line[6..line.len()].clone()
             }
+            if golden_changed(line) is .Some(file) {
+                c.removed.push(Change { path: file, text: "a kept store" })
+            }
         } else if line.starts_with("-") {
             c.removed.push(Change { path: path.clone(), text: line[1..line.len()].trim() })
         } else if line.starts_with("+") {
@@ -62,6 +65,16 @@ pub fn Commit.of(move text: CommitText) -> Commit {
         }
     }
     c
+}
+
+/// The kept store's file that a line of a diff's header says is changed, renamed or gone. Git calls
+/// them binary, so a diff has no more than that.
+priv fn golden_changed(line: str) -> Option<str> {
+    if line.starts_with("Binary files a/golden/") {
+        return .Some(before(after(line, "a/"), " and "))
+    }
+    if line.starts_with("rename from golden/") { return .Some(after(line, "from ")) }
+    .None
 }
 
 priv fn Commit.finding(c: Commit, rule: str, item: str, what: str) -> Finding {
@@ -137,8 +150,8 @@ priv fn check_body(c: Commit, mut out: Vec<Finding>) {
     if !has_body { out.push(c.finding("message", subject, "the body says why")) }
 }
 
-/// Fails a commit that removes or changes an assertion or a test, lowers a number in a test, or
-/// adds an exception to a rule, unless its message says why after `Checks: `.
+/// Fails a commit that removes or changes an assertion, a test or a kept store, lowers a number in
+/// a test, or adds an exception to a rule, unless its message says why after `Checks: `.
 ///
 /// It compares lines, not meaning. So a new name in an assertion counts as a change, and a check
 /// that is weakened in some other way does not.
@@ -181,6 +194,7 @@ priv fn is_test_path(path: str) -> bool {
 
 /// Whether a line is an assertion or declares a test, in Blood or in Rust.
 priv fn is_check(c: Change) -> bool {
+    if c.path.starts_with("golden/") { return true }
     if !c.path.ends_with(".blood") && !c.path.ends_with(".rs") { return false }
     let code = lines_of(c.text)
     if code.is_empty() { return false }

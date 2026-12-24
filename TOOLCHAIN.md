@@ -42,7 +42,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
 | Conformance between model and code | `pkg/verify`: `conform`, `refine` and `linearizable` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz` |
-| Example tests | `blood test`; golden vectors for disk formats |
+| Example tests | `blood test`; golden stores for disk formats, see [below](#golden-stores) |
 
 ## The rules in Blood
 
@@ -115,3 +115,15 @@ Breaking any other rule needs a fix, not an entry here.
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
 | Tests check for allocation on hot paths | none do | the same: the change that optimizes a path adds its budget |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
+
+## Golden stores
+
+`golden/` holds a small store and an export of it for each format version. Tests in
+`disk/golden_tests.blood` open them, compare the root and all reads with a pinned text, and write the
+same log again to compare every byte. If one fails, stored bytes have changed.
+
+- If that was an accident, fix the code. Do not change the kept files.
+- If it was meant, change `MANIFEST_MAGIC` or `TABLE_MAGIC`. Then write the new directory, which is
+  named after both, with `XF_GOLDEN=write blood test disk/golden_tests.blood -k 'new directory'`,
+  and commit it. The directories of older formats stay: they check that those stores are refused
+  and left alone.

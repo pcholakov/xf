@@ -1,6 +1,7 @@
 namespace xf
 
-priv const MANIFEST_MAGIC: u32 = 0x344d_4658
+/// `XFM` and the version of the format, which changes whenever the bytes of a manifest do.
+pub const MANIFEST_MAGIC: u32 = 0x344d_4658
 
 /// The tables a read consults, newest first: the last cycle's flush, then each level.
 pub struct TableSet {
