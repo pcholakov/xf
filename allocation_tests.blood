@@ -45,6 +45,25 @@ priv fn search(l: EntryList, keys: Vec<Vec<u8>>) -> u64 {
     sum
 }
 
+@budget(max_heap_allocs: 0)
+priv fn compress(mut c: Compressor, input: [u8], mut out: Vec<u8>) { c.add(input, mut out) }
+
+@budget(max_heap_allocs: 0)
+priv fn decompress_into(packed: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
+    decompress(packed, bytes, mut out)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ask(filter: [u8], hashes: [u64]) -> u64 {
+    let passed: u64 = 0
+    for hash in hashes { if filter_may_have(filter, hash) { passed += 1 } }
+    passed
+}
+
+/// Only the key of the position that it returns takes memory: one allocation, or more if it grows.
+@budget(max_heap_allocs: 1)
+priv fn seek_once(b: Block, key: [u8]) -> BlockPosition { b.seek(key) }
+
 test "blocks are written without allocating, once the first has made room" {
     let keys = entry_keys()
     let body = [7u8; 30]
@@ -70,4 +89,34 @@ test "blocks are walked, and entries copied and found, without allocating" {
     l.clear()
     let again = b.seek(keys[0])
     assert copy_through(mut l, b, mut again) == ENTRIES
+}
+
+test "blocks are compressed and read again without allocating, once there is room" {
+    let input: Vec<u8> = []
+    for key in entry_keys() {
+        input.push_bytes(key)
+        input.push_bytes([7u8; 30])
+    }
+    let c = Compressor.new()
+    let packed: Vec<u8> = []
+    c.add(input, mut packed)
+    assert packed.len() < input.len()
+    let again: Vec<u8> = Vec.with_capacity_u8(packed.len())
+    compress(mut c, input, mut again)
+    assert again == packed
+    let out: Vec<u8> = Vec.with_capacity_u8(input.len())
+    decompress_into(packed, input.len(), mut out)?
+    assert out == input
+}
+
+test "a filter is asked without allocating, and a search in a block allocates only its key" {
+    let keys = entry_keys()
+    let hashes: Vec<u64> = [filter_hash(key) for key in keys]
+    let filter: Vec<u8> = []
+    filter_add(hashes, mut filter)
+    assert ask(filter, hashes) == ENTRIES
+    let builder = BlockBuilder.new()
+    for key in keys { builder.push(key, .Value, [1, 2, 3]) }
+    let b = Block.unpack(bytes_copy(builder.end_block()))?
+    for key in keys { assert seek_once(b, key).key() == key }
 }

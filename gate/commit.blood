@@ -170,7 +170,7 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
         if is_moved { continue }
         if is_check(r) {
             out.push(c.finding("weakened", r.path, "gone or changed: ${r.text}"))
-        } else if is_test_path(r.path) && is_lowered(c, r) {
+        } else if has_limits(r.path) && is_lowered(c, r) {
             out.push(c.finding("weakened", r.path, "a number is lower: ${r.text}"))
         }
     }
@@ -190,6 +190,9 @@ priv fn is_list_of_exceptions(path: str) -> bool {
 
 /// Lists that only ever grow: the bugs that were found, and what each commit measured.
 priv fn is_record(path: str) -> bool { path == BUGS_PATH || path == "compare/ledger.tsv" }
+
+/// Files where a lower number may mean that less is checked.
+priv fn has_limits(path: str) -> bool { is_test_path(path) || path == DENSITY_PATH }
 
 priv fn is_test_path(path: str) -> bool {
     path.ends_with("_tests.blood") || path.contains("/tests/") || path.ends_with("/tests.rs")

@@ -106,6 +106,14 @@ test "density counts assertions in functions that do something" {
     assert d.assertions == 1
 }
 
+test "a package keeps its share of assertions" {
+    let all: Vec<Density> = [Density { package: "a", functions: 3, assertions: 1 }]
+    let list = "# Comment.\na\t33\na\t34\nb\t1\na\n"
+    let found: Vec<Finding> = []
+    check_density(all, list, mut found)
+    assert [f.line for f in found] == [3, 4, 5]
+}
+
 /// The rules that a commit breaks, in order.
 priv fn broken_by(message: str, diff: str) -> Vec<str> {
     let text = CommitText {

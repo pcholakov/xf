@@ -49,6 +49,11 @@ jobs:
       - name: Check the commits
         if: steps.new.outputs.count != '0'
         run: gate/run.sh commits "${{ steps.new.outputs.before }}..HEAD"
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: steps.new.outputs.count != '0' && !cancelled()
+      - name: Check the proof
+        if: steps.new.outputs.count != '0' && !cancelled()
+        run: proof/run.sh
       - name: Run the whole gate
         if: steps.new.outputs.count != '0' && !cancelled()
         run: gate/run.sh

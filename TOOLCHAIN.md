@@ -74,7 +74,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 |---|---|
 | Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
 | Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
-| [`gate/run.sh`](gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, `blood check`, `blood lint` without a single finding of ours, and all tests |
+| [`gate/run.sh`](gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, the proof, `blood check`, `blood lint` without a single finding of ours, and all tests |
 | Review only | everything else in STYLE.md |
 
 The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`:
@@ -95,8 +95,13 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 
 An `expect` in Rust is an assertion if its message names what must hold, so it stays allowed.
 
-The gate also prints how many assertions each package has for each function that is not trivial. That
-number has no limit. It is there so that a decline shows.
+**Assertions** may not become rarer. The gate prints how many each package has for each function that
+is not trivial, and fails below the number in [`gate/density.tsv`](gate/density.tsv).
+
+**The proof** in `proof/` is checked when `plan.blood`, `config.blood` or the proof itself changes.
+
+**The ledger** in [`compare/`](compare/README.md) falls behind when the engine changes. The gate says so
+and lists the commits, but does not fail, because measuring needs a machine that others use too.
 
 **Exceptions** go in [`gate/exceptions.tsv`](gate/exceptions.tsv), each with a reason. One that is no
 longer needed fails the gate.
@@ -128,7 +133,7 @@ Breaking any other rule needs a fix, not an entry here.
 | deferred rule | today | applies from |
 |---|---|---|
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
-| Tests check for allocation on hot paths | `allocation_tests.blood` covers the paths that were optimized: writing, walking and searching blocks, and copying entries | the same: the change that optimizes a path adds its budget |
+| Tests check for allocation on hot paths | `allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, and copying entries | the same: the change that optimizes a path adds its budget |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
 
 ## Golden stores

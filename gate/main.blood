@@ -53,6 +53,7 @@ priv fn check_files(list: str) -> Vec<Finding>
         let each = "${tenths / 10}.${tenths % 10}"
         say("    ${d.package}: ${d.assertions} in ${d.functions}, $each each")
     }
+    check_density(densities, std.sys.Fs.read_text(DENSITY_PATH)?, mut found)
     check_bugs(std.sys.Fs.read_text(BUGS_PATH)?, tests, mut found)
     let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
     without_exceptions(found, exceptions)

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Checks the rules that `STYLE.md` and `AGENTS.md` set. Exits with 1 if one is broken.
 #
-#   gate/run.sh            everything: what `quick` does, the tests, Rust, and the commits that
-#                          `origin/main` does not have
+#   gate/run.sh            everything: what `quick` does, the tests, Rust, the commits that
+#                          `origin/main` does not have, and the proof if they change what it covers
 #   gate/run.sh quick      the source files, `blood check` and `blood lint`; a few seconds
 #   gate/run.sh commits [RANGE]    the messages and changes of these commits, by default those that
 #                          `origin/main` does not have
@@ -49,6 +49,31 @@ quick() {
     # shellcheck disable=SC2046 # The names are words.
     blood show --callers --json $(cat "$scratch/names") > "$scratch/calls"
     "$scratch/gate" calls "$scratch/calls" || fail recursion
+}
+
+# Whether a file whose path matches the pattern differs from `origin/main`, committed or not.
+has_changed() {
+    { git diff --name-only "$(git merge-base origin/main HEAD)"
+      git ls-files --others --exclude-standard; } | grep -E "$1" > /dev/null
+}
+
+prove() {
+    has_changed '^(plan|config|proof_tests)\.blood$|^proof/' || return 0
+    proof/run.sh > "$scratch/proof" 2>&1 || { cat "$scratch/proof"; fail proof/run.sh; }
+    tail -n 1 "$scratch/proof"
+}
+
+# Says so when the engine changed and `compare/ledger.tsv` has no line for it. It does not fail, as
+# measuring takes a machine that others use too.
+ledger() {
+    local last commits
+    last=$(tail -n 1 compare/ledger.tsv | cut -f 2)
+    commits=$(git log --oneline "$last..HEAD" -- '*.blood' embed/host/src \
+        ':!*_tests.blood' ':!gate' ':!trial' 2> /dev/null) || return 0
+    [ -z "$commits" ] || {
+        echo "warning: these changed the engine since compare/ledger.sh last ran, for $last:"
+        echo "$commits"
+    }
 }
 
 commits() {
@@ -101,7 +126,9 @@ case ${1:-all} in
         BLOOD_TEST_TIMEOUT_MS=120000 blood test . > "$scratch/tests" ||
             { cat "$scratch/tests"; fail "blood test"; }
         tail -n 1 "$scratch/tests"
+        prove
         rust
+        ledger
         ;;
     quick) build; quick ;;
     commits) build; commits "${2:-origin/main..HEAD}" ;;

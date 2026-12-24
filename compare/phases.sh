@@ -13,7 +13,7 @@ set -euo pipefail
 [ $# = 3 ] || { echo "usage: phases.sh XF_COMPARE TRIAL DIR" >&2; exit 2; }
 here=$(dirname "$(realpath "$0")")
 program=$(realpath "$1") trial=$(realpath "$2") dir=$3
-settings=(records=1000000 batch=2 retained=100000)
+settings=(records=1000000 batch=2 retained=300000)
 
 mkdir -p "$dir"
 trap 'sudo rm -rf "$dir/store" "$dir/samples" "$dir/script"' EXIT

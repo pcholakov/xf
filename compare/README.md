@@ -45,8 +45,12 @@ With `rate`, records arrive at a steady pace and a transaction takes those that 
 
 ## Every commit that could change the speed
 
-`ledger.sh` runs one workload that never changes and adds a line to [`ledger.tsv`](ledger.tsv), for
-the commit that it measured. It then prints that line beside the one before it. The columns:
+`ledger.sh` runs two workloads that never change and adds a line for each to
+[`ledger.tsv`](ledger.tsv), for the commit that it measured. It then prints that line beside the one
+before it with the same work. The columns:
+
+- **`work`:** 2 runs on one thread, and 3 has a helper thread. 1 is an older one that is too small to
+  read from the disk now that blocks are compressed. Compare only lines of the same work.
 
 - **Counts, for each log record:** instructions and cycles in the program, misses of the first and
   second cache, system calls, and bytes read from and written to the disk. They hardly depend on what
