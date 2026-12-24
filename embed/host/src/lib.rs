@@ -15,6 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+use ffi::Wait;
 pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
 
 /// The merge operators and the compaction filter. The laws are in `entry.blood`.
@@ -49,6 +50,9 @@ pub enum Error {
     Refused(i32),
     /// The store has applied records since the [`Transaction`] began. The store goes on.
     Outdated,
+    /// A read that must not wait for the disk would have to. Nothing was lost: the same read may
+    /// be tried again with the call that waits.
+    WouldBlock,
 }
 
 /// The `Error::Refused` for an LSN that is not above the last one.
@@ -205,11 +209,32 @@ impl Snapshot {
     }
 
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        ffi::snapshot_get(&self.shared, self.raw, key, &mut self.buffer)
+        ffi::snapshot_get(&self.shared, self.raw, key, Wait::ForDisk, &mut self.buffer)
     }
 
+    /// The same as `get`, but fails with [`Error::WouldBlock`] instead of reading a file.
+    pub fn get_in_memory(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        ffi::snapshot_get(&self.shared, self.raw, key, Wait::Never, &mut self.buffer)
+    }
+
+    /// The keys in `from..to`, from the first to the last.
     pub fn scan(&mut self, from: &[u8], to: &[u8]) -> Result<Scan, Error> {
-        let raw = ffi::scan(&self.shared, self.raw, from, to)?;
+        self.scan_towards(from, to, false)
+    }
+
+    /// The keys in `from..to`, from the last to the first.
+    pub fn scan_back(&mut self, from: &[u8], to: &[u8]) -> Result<Scan, Error> {
+        self.scan_towards(from, to, true)
+    }
+
+    /// The last key in `from..to`, and its value.
+    pub fn last(&mut self, from: &[u8], to: &[u8]) -> Result<Option<Pair>, Error> {
+        // A batch has at least one pair, unless there is none.
+        Ok(self.scan_back(from, to)?.next_batch(0)?.into_iter().next())
+    }
+
+    fn scan_towards(&mut self, from: &[u8], to: &[u8], is_backward: bool) -> Result<Scan, Error> {
+        let raw = ffi::scan(&self.shared, self.raw, from, to, is_backward)?;
         Ok(Scan {
             raw,
             shared: self.shared.clone(),
@@ -221,7 +246,15 @@ impl Snapshot {
 impl Scan {
     /// The next pairs, about `bytes_max` bytes of them, or none at the end.
     pub fn next_batch(&mut self, bytes_max: u64) -> Result<Vec<Pair>, Error> {
-        ffi::scan_next(&self.shared, self.raw, bytes_max, &mut self.buffer)
+        let buffer = &mut self.buffer;
+        ffi::scan_next(&self.shared, self.raw, bytes_max, Wait::ForDisk, buffer)
+    }
+
+    /// The same as `next_batch`, but fails with [`Error::WouldBlock`] instead of reading a file.
+    /// The scan then stays where it was, so `next_batch` goes on from there.
+    pub fn next_batch_in_memory(&mut self, bytes_max: u64) -> Result<Vec<Pair>, Error> {
+        let buffer = &mut self.buffer;
+        ffi::scan_next(&self.shared, self.raw, bytes_max, Wait::Never, buffer)
     }
 }
 

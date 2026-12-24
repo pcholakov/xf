@@ -15,14 +15,40 @@ impl std.Ord for MemtableKey {
 ///
 /// It keeps every version until the cycle ends, whether or not a snapshot needs them, so its size
 /// depends only on the records.
-pub struct Memtable { priv versions: std.BTreeMap<MemtableKey, Vec<Version>> }
+pub struct Memtable {
+    priv versions: std.BTreeMap<MemtableKey, Vec<Version>>,
+    /// About one key in `FENCE_INTERVAL`, sorted. The map can only be read forwards, so going
+    /// backwards means reading from one fence to the next, and then turning that around. A key's
+    /// hash decides whether it is a fence, so a write rarely has to look here.
+    priv fences: Vec<Vec<u8>>,
+}
 
-pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new() } }
+priv const FENCE_INTERVAL: u64 = 64
+
+pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), fences: [] } }
+
+/// How many fences are before `key`.
+priv fn Memtable.fences_before(m: Memtable, key: [u8]) -> u64 {
+    loop (low: u64 = 0, high: u64 = m.fences.len()) {
+        if low == high { break low }
+        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
+        if is_key_before(m.fences[middle], key) { continue(middle + 1, high) }
+        continue(low, middle)
+    }
+}
+
+/// Makes a key that was just added a fence if its hash says so.
+priv fn Memtable.add_fence(mut m: Memtable, key: [u8]) {
+    if std.hash.xxh64(key, 0) % FENCE_INTERVAL != 0 { return }
+    let at = m.fences_before(key)
+    m.fences.insert(at, bytes_copy(key)) catch { std.NotFound => assert false }
+}
 
 pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
     let Entry { key, kind, body } = move entry
     let key = MemtableKey { raw: key }
     let all = m.versions.remove(key) ?? []
+    if all.is_empty() { m.add_fence(key.raw) }
     all.push(Version { lsn, kind, body })
     m.versions.insert(key, all)
 }
@@ -131,4 +157,73 @@ pub fn Memtable.chunk(
         }
         .None
     } catch { ChunkFull { key } => .Some(key) }
+}
+
+/// The same from the other end: the keys of `from..to` from the last to the first, at least one of
+/// them. Adds them in that order.
+///
+/// Returns the lowest key it looked at, before which all others are, or `None` at the end.
+pub fn Memtable.chunk_back(
+    m: Memtable,
+    lsn: Lsn,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    bytes_max: u64,
+    mut out: EntryList,
+) -> Option<Vec<u8>> needs { Operators } {
+    let end = to.clone()
+    let bytes: u64 = 0
+    // Bounded: each pass goes back by a fence.
+    while bytes < std.num.max(bytes_max, 1) {
+        let fence = m.fences_before(end)
+        let start = if fence > 0 { m.fences[fence - 1].clone() } else { [] }
+        let is_last = !is_key_before(from, start)
+        if is_last { start = from.clone() }
+        if m.push_back(lsn, start, end, bytes_max, mut bytes, mut out) is .Some(lowest) {
+            return .Some(lowest)
+        }
+        if is_last { return .None }
+        end = start
+    }
+    .Some(end)
+}
+
+/// Adds the keys of `from..to` in falling order, until `bytes` reaches `bytes_max`. Returns the
+/// lowest key it looked at if that left some out.
+priv fn Memtable.push_back(
+    m: Memtable,
+    lsn: Lsn,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    bytes_max: u64,
+    mut bytes: u64,
+    mut out: EntryList,
+) -> Option<Vec<u8>> needs { Operators } {
+    let first: std.Bound<MemtableKey> = .Included { value: MemtableKey { raw: from.clone() } }
+    let until: std.Bound<MemtableKey> = .Excluded { value: MemtableKey { raw: to.clone() } }
+    // Sizes first, so that nothing is copied that does not fit.
+    let sizes: Vec<u64> = []
+    m.versions.for_each_range(first, until) { held, versions =>
+        let size: u64 = 0
+        for v in versions { size += ENTRY_HEADER_BYTES + held.raw.len() + v.body.len() }
+        sizes.push(size)
+    }
+    let left_out = sizes.len()
+    while left_out > 0 && bytes < std.num.max(bytes_max, 1) {
+        left_out -= 1
+        bytes += sizes[left_out]
+    }
+    let some = EntryList.new()
+    let lowest: Option<Vec<u8>> = .None
+    let at: u64 = 0
+    m.versions.for_each_range(first, until) { held, versions =>
+        if at == left_out && at > 0 { lowest = .Some(held.raw.clone()) }
+        if at >= left_out { push_collapsed(mut some, held.raw, versions, lsn) }
+        at += 1
+    }
+    for i in 0..some.len() {
+        let last = some.len() - 1 - i
+        out.push(some.key(last), some.kind(last), some.body(last))
+    }
+    lowest
 }

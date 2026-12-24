@@ -84,22 +84,43 @@ pub fn Lookup.finish(
     .Some(resolved.body)
 }
 
-/// Goes through a range of keys in order. It holds its own share of the snapshot, one block for
-/// each run of tables, and one batch of the memtable.
+/// Goes through a range of keys in order, or in the opposite one. It holds its own share of the
+/// snapshot, one block for each run of tables, and one batch of the memtable.
 pub linear struct Scan {
     priv snapshot: Snapshot,
+    priv direction: Direction,
     /// Newest first.
     priv runs: Vec<RunReader>,
-    /// What was copied from the memtable and not used yet.
+    /// What was copied from the memtable and not used yet, in the order of the scan.
     priv recent: EntryList,
-    /// Where the memtable goes on after `recent`. `None` at its end.
+    /// Where the memtable goes on after `recent`: at this key, or if the scan goes backward, at
+    /// the last one before it. `None` at its end.
     priv rest: Option<Vec<u8>>,
+    priv from: Vec<u8>,
     priv to: Vec<u8>,
 }
 
-/// The keys in `from..to`. Close it when done.
-pub fn Snapshot.scan(
+/// The keys in `from..to`, from the first to the last. Close it when done.
+pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan fails { SnapshotTooOld } {
+    s.scan_towards(.Forward, from, to)?
+}
+
+/// The keys in `from..to`, from the last to the first. Close it when done.
+///
+/// So its first pair is the last one in the range. Going on costs a little more than forwards.
+pub fn Snapshot.scan_back(
     s: Snapshot,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Scan
+    fails { SnapshotTooOld }
+{
+    s.scan_towards(.Backward, from, to)?
+}
+
+priv fn Snapshot.scan_towards(
+    s: Snapshot,
+    direction: Direction,
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Scan
@@ -116,9 +137,11 @@ pub fn Snapshot.scan(
     let .Some(runs) = move found else { fail SnapshotTooOld {} }
     Scan {
         snapshot: s.share(),
-        runs: [RunReader.cached(run, from) for run in runs],
+        direction,
+        runs: [RunReader.between(run, from, to, direction) for run in runs],
         recent: EntryList.new(),
-        rest: .Some(from.clone()),
+        rest: .Some(if direction is .Forward { from.clone() } else { to.clone() }),
+        from: from.clone(),
         to: to.clone(),
     }
 }
@@ -128,8 +151,8 @@ pub fn Scan.close(move s: Scan) {
     Snapshot.release(move snapshot)
 }
 
-/// The next keys and values, in key order: about `bytes_max` bytes, but at least one pair. An empty
-/// batch means that the scan is over.
+/// The next keys and values, in the order of the scan: about `bytes_max` bytes, but at least one
+/// pair. An empty batch means that the scan is over.
 ///
 /// After an `IoError`, call again: nothing was skipped.
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
@@ -162,15 +185,20 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
 {
     while s.recent.len() == 0 {
         // If this fails, the snapshot has expired, and the scan is over for good.
-        let .Some(from) = std.mem.take(mut s.rest) else { break }
+        let .Some(at) = std.mem.take(mut s.rest) else { break }
         let pin = s.snapshot.pin
         let recent = std.mem.replace(mut s.recent, EntryList.new())
         let is_served = false
         let rest: Option<Vec<u8>> = .None
         s.snapshot.state.with { mut state =>
             if state.pinned(pin) is .Some(point) {
-                let until: Option<Vec<u8>> = .Some(s.to.clone())
-                rest = state.chunk(point, from, until, bytes_max, mut recent)
+                rest = match s.direction {
+                    .Forward => {
+                        let until: Option<Vec<u8>> = .Some(s.to.clone())
+                        state.chunk(point, at, until, bytes_max, mut recent)
+                    }
+                    .Backward => state.chunk_back(point, s.from, at, bytes_max, mut recent)
+                }
                 is_served = true
             }
         }
@@ -181,23 +209,39 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
     for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
 }
 
-/// Takes the lowest key from every source that has it. `load` must have succeeded.
+/// Whether the scan comes to key `a` before key `b`.
+priv fn Scan.is_first(s: Scan, a: [u8], b: [u8]) -> bool {
+    match s.direction {
+        .Forward => is_key_before(a, b)
+        .Backward => is_key_before(b, a)
+    }
+}
+
+/// Whether the scan ends before it comes to `key`.
+priv fn Scan.is_past_end(s: Scan, key: [u8]) -> bool {
+    match s.direction {
+        .Forward => !is_key_before(key, s.to)
+        .Backward => is_key_before(key, s.from)
+    }
+}
+
+/// Takes the next key from every source that has it. `load` must have succeeded.
 priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
     let key: Option<Vec<u8>> = .None
     if s.recent.len() > 0 { key = .Some(bytes_copy(s.recent.key(0))) }
     for r in s.runs {
-        if r.is_end() || !is_key_before(r.key(), s.to) { continue }
-        if key is .Some(lowest) && !is_key_before(r.key(), lowest) { continue }
+        if r.is_end() || s.is_past_end(r.key()) { continue }
+        if key is .Some(first) && !s.is_first(r.key(), first) { continue }
         key = .Some(bytes_copy(r.key()))
     }
-    let .Some(lowest) = key else { return .None }
+    let .Some(next) = key else { return .None }
     let found: Option<Entry> = .None
-    if s.recent.len() > 0 && std.bytes.eq(s.recent.key(0), lowest) {
+    if s.recent.len() > 0 && std.bytes.eq(s.recent.key(0), next) {
         found = .Some(s.recent.entry(0))
         s.recent.drop_front(1)
     }
     for i in 0..s.runs.len() {
-        if s.runs[i].is_end() || !std.bytes.eq(s.runs[i].key(), lowest) { continue }
+        if s.runs[i].is_end() || !std.bytes.eq(s.runs[i].key(), next) { continue }
         if found is .Some(newer) && !(newer.kind is .Operand) {
             s.runs[i].skip() // Nothing older counts.
             continue

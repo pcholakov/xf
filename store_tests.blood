@@ -46,7 +46,13 @@ pub fn scanned(
 ) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
-    let scan = snapshot.scan(from, to)?
+    drained(snapshot.scan(from, to)?, mut r)?
+}
+
+/// The rest of a scan, in batches of random size. Closes it.
+priv fn drained(move scan: Scan, mut r: Random) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
     defer Scan.close(move scan)
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     loop {
@@ -56,7 +62,8 @@ pub fn scanned(
     }
 }
 
-/// Whether point reads, a full scan and a partial one all match what the snapshot should hold.
+/// Whether point reads, and full and partial scans in both directions, all match what the snapshot
+/// should hold.
 pub fn holds(
     snapshot: Snapshot,
     values: std.BTreeMap<Vec<u8>, Vec<u8>>,
@@ -76,7 +83,11 @@ pub fn holds(
         .Included { value: from.clone() },
         .Excluded { value: to.clone() },
     )
-    scanned(snapshot, from, to, mut r)? == between
+    if scanned(snapshot, from, to, mut r)? != between { return false }
+    all.reverse()
+    if drained(snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?, mut r)? != all { return false }
+    between.reverse()
+    drained(snapshot.scan_back(from, to)?, mut r)? == between
 }
 
 /// Checks reads of the current state against the reference.

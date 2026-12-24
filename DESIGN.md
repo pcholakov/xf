@@ -435,6 +435,8 @@ pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
 pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
     fails { SnapshotTooOld }
+pub fn Snapshot.scan_back(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
+    fails { SnapshotTooOld }
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     fails { SnapshotTooOld }
 pub fn Scan.close(move s: Scan)
@@ -445,6 +447,11 @@ pub fn Store.close(move s: Store)
 In `xf.disk`:
 
 ```blood
+pub fn Snapshot.get_in_memory(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+    fails { SnapshotTooOld, WouldBlock }
+pub fn Scan.next_in_memory(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    fails { SnapshotTooOld, WouldBlock }
+
 pub fn Store.export(s: Store) -> Export fails { ExportUnderway }
 pub fn Export.root(e: Export) -> Root
 pub fn Export.copy_to(e: Export, to: str) -> ExportCount fails { ExportRefused }
@@ -504,6 +511,13 @@ One thread applies records. Any number of others read, each through its own `Sna
 - **A scan returns batches,** so the caller chooses how much memory they take. A batch holds at
   least one pair, even if that pair alone is larger than `bytes_max`. An empty batch means that the
   scan is over. Besides the batch, a scan holds one block for each level.
+- **`scan_back` goes from the last key to the first.** So its first pair is the last one in the
+  range, and there is no other call for that.
+- **`get_in_memory` and `next_in_memory` never use the disk.** They answer from the memtable and
+  the cache, or fail with `WouldBlock`. The caller can then make the same read on a thread that may
+  wait. A scan goes on from where it was, with either call. They can still wait for the lock, which
+  nobody holds while using the disk. A scan reads no block that is wholly outside its range, so the
+  end of the range does not cause a `WouldBlock` either.
 - **A failed read and a damaged table are different errors,** as [FAULTS.md](FAULTS.md) promises.
   `IoError` means that the disk did not answer; the same call can be tried again, and a scan skips
   nothing. `Corrupt` means that it answered with the wrong bytes, or that the file is missing.
@@ -521,6 +535,19 @@ and the store would still have to ask which tables are in use before it deletes 
   applies.
 - *A concurrent skip list, as RocksDB has.* Fast, but it needs unsafe code, which the engine does
   without so far.
+
+*Considered instead for going backwards in the memtable.* Blood's `BTreeMap` can only be read
+forwards. So the memtable also keeps a sorted list of about one key in 64, its fences, and turns
+around what is between two of them. A key's hash decides whether it is a fence, so most writes only
+pay for a hash. Keys that were chosen to have no fences would make each batch slower, but not wrong.
+
+- *A second map in the opposite order.* Simple, but every write goes into both.
+- *A link from each key to the one before it.* Finding that key needs a second search on each write.
+- *A search tree or skip list of our own.* The right answer if the lock above has to go, too.
+
+*Considered instead for reads that must not wait:* an argument through every read of the engine. But
+the engine reaches files only through `TableFiles`, so `xf.disk` gives such a read a `TableFiles`
+that has none.
 
 *Considered instead for the whole:* one thread that takes turns between records and reads. It needs
 no sharing, but a slow read from disk would delay `apply`, and reads could not use more than one
@@ -782,7 +809,7 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 | A store made from an export gets the same roots | random tests | same, on large stores of a real workload | logs of 1,400 records; two workloads of 4 and 5 GiB |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
 | Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
-| Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
+| Reads match the records applied | random tests against a sorted map | same | point reads and scans in both directions, two operators, logs of 1,500 records |
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | A transaction reads its own writes, and how records are grouped into transactions does not change a root | random tests against a sorted map, against a store without transactions, and against RocksDB; 13 planted bugs, all caught | same, on a recorded log of Restate's | logs of 6,000 records, up to 60 in a transaction, with nested save points |
 | Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |

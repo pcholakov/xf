@@ -10,6 +10,7 @@ const TRAPPED: i32 = 0;
 const OK: i32 = 1;
 const NONE: i32 = 2;
 const TOO_SMALL: i32 = 3;
+const WOULD_BLOCK: i32 = -17;
 const HOST_OK: i32 = 0;
 const HOST_FAILED: i32 = -1;
 
@@ -24,11 +25,24 @@ unsafe extern "C" {
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
-    fn xf_snapshot_get(snapshot: u64, context: u64, key: *const u8, key_len: usize, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
-    fn xf_scan(snapshot: u64, from: *const u8, from_len: usize, to: *const u8, to_len: usize, scan: *mut u64) -> i32;
-    fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
+    fn xf_snapshot_get(snapshot: u64, context: u64, key: *const u8, key_len: usize, in_memory: u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
+    fn xf_scan(snapshot: u64, from: *const u8, from_len: usize, to: *const u8, to_len: usize, is_backward: u32, scan: *mut u64) -> i32;
+    fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, in_memory: u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
     fn xf_scan_close(scan: u64) -> i32;
     fn blood_last_trap_msg() -> *const c_char;
+}
+
+/// Whether a read may wait for the disk.
+#[derive(Clone, Copy)]
+pub enum Wait {
+    ForDisk,
+    Never,
+}
+
+impl Wait {
+    fn in_memory(self) -> u32 {
+        matches!(self, Wait::Never).into()
+    }
 }
 
 fn context_of(shared: &Shared) -> u64 {
@@ -54,6 +68,7 @@ fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
             let trap = Stop::Trapped(message.to_string_lossy().into_owned());
             Err(Error::Stopped(shared.stop.get_or_init(|| trap).clone()))
         }
+        WOULD_BLOCK => Err(Error::WouldBlock),
         status if status > 0 => Ok(status),
         status => Err(Error::Refused(status)),
     }
@@ -222,6 +237,7 @@ pub fn snapshot_get(
     shared: &Shared,
     snapshot: u64,
     key: &[u8],
+    wait: Wait,
     buffer: &mut Vec<u8>,
 ) -> Result<Option<Vec<u8>>, Error> {
     buffer.resize(buffer.capacity().max(4096), 0);
@@ -233,6 +249,7 @@ pub fn snapshot_get(
             context_of(shared),
             key.as_ptr(),
             key.len(),
+            wait.in_memory(),
             at,
             room,
             len,
@@ -264,7 +281,13 @@ fn fill(
     Ok(status)
 }
 
-pub fn scan(shared: &Shared, snapshot: u64, from: &[u8], to: &[u8]) -> Result<u64, Error> {
+pub fn scan(
+    shared: &Shared,
+    snapshot: u64,
+    from: &[u8],
+    to: &[u8],
+    is_backward: bool,
+) -> Result<u64, Error> {
     let mut raw = 0;
     // SAFETY: the pointers cover live slices.
     call(shared, || unsafe {
@@ -274,6 +297,7 @@ pub fn scan(shared: &Shared, snapshot: u64, from: &[u8], to: &[u8]) -> Result<u6
             from.len(),
             to.as_ptr(),
             to.len(),
+            is_backward.into(),
             &mut raw,
         )
     })?;
@@ -284,13 +308,15 @@ pub fn scan_next(
     shared: &Shared,
     scan: u64,
     bytes_max: u64,
+    wait: Wait,
     buffer: &mut Vec<u8>,
 ) -> Result<Vec<crate::Pair>, Error> {
     buffer.resize(buffer.capacity().max(4096), 0);
     // SAFETY: as in `snapshot_get`.
     let status = fill(shared, buffer, |out, len| unsafe {
         let (at, room) = (out.as_mut_ptr(), out.len());
-        xf_scan_next(scan, context_of(shared), bytes_max, at, room, len)
+        let context = context_of(shared);
+        xf_scan_next(scan, context, bytes_max, wait.in_memory(), at, room, len)
     })?;
     if status == NONE {
         return Ok(Vec::new());

@@ -279,6 +279,33 @@ pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
     provide { DirectoryTables(s.dir) } { s.inner.get(key)? }
 }
 
+/// The answer is in a file. Ask again with the call that may wait for the disk.
+@derive(Copy)
+pub struct WouldBlock {}
+
+/// Has no files to read, so that the engine gets no further than what is in memory.
+priv layer MemoryOnly: xf.TableFiles {
+    fn write(_id: xf.ContentId, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "")
+    }
+    fn read(_id: xf.ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "")
+    }
+}
+
+/// The same as `get`, if that takes no file: only memtables and cached blocks. It may still wait
+/// for a lock, which nobody holds while using the disk.
+pub fn Snapshot.get_in_memory(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+    needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
+{
+    provide { MemoryOnly } {
+        s.inner.get(key) catch {
+            std.sys.IoError { .. } => fail WouldBlock {}
+            e => fail e
+        }
+    }
+}
+
 pub fn Snapshot.scan(
     s: Snapshot,
     from: Vec<u8>,
@@ -289,6 +316,16 @@ pub fn Snapshot.scan(
     Scan { inner: s.inner.scan(from, to)?, dir: s.dir.clone() }
 }
 
+pub fn Snapshot.scan_back(
+    s: Snapshot,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Scan
+    fails { xf.SnapshotTooOld }
+{
+    Scan { inner: s.inner.scan_back(from, to)?, dir: s.dir.clone() }
+}
+
 /// An `xf.Scan` with the place of its files. See there for what the calls do.
 pub linear struct Scan { priv inner: xf.Scan, priv dir: str }
 
@@ -296,6 +333,19 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.dir) } { s.inner.next(bytes_max)? }
+}
+
+/// The same as `next`, as far as that takes no file: see `Snapshot.get_in_memory`. After
+/// `WouldBlock` the scan is where it was, and `next` goes on from there.
+pub fn Scan.next_in_memory(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
+{
+    provide { MemoryOnly } {
+        s.inner.next(bytes_max) catch {
+            std.sys.IoError { .. } => fail WouldBlock {}
+            e => fail e
+        }
+    }
 }
 
 pub fn Scan.close(move s: Scan) {

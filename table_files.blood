@@ -80,21 +80,30 @@ pub fn Table.block_for(t: Table, key: Vec<u8>) -> u64 {
     }
 }
 
-/// Reads a sorted run of tables in key order. Holds one block.
+/// Which way a reader goes through the keys.
+@derive(Copy, Eq, Show)
+pub enum Direction { Forward, Backward }
+
+/// Reads a sorted run of tables in key order, or in the opposite one. Holds one block.
 ///
 /// Every call takes the same `state`, which must hold each table of the run.
 pub struct RunReader {
     priv run: Vec<TableInfo>,
-    /// The number of tables of the run opened so far.
-    priv opened: u64,
-    /// The next block to read of the table opened last, and how many it has.
-    priv block_next: u64,
-    priv blocks: u64,
+    priv direction: Direction,
+    /// The tables that were not opened yet: `tables_low..tables_high`.
+    priv tables_low: u64,
+    priv tables_high: u64,
+    /// The table opened last, and its blocks that were not read yet: `blocks_low..blocks_high`.
+    priv table: u64,
+    priv blocks_low: u64,
+    priv blocks_high: u64,
     /// The last block read, and the position in it. Empty before the first.
     priv block: Block,
     priv position: BlockPosition,
-    /// Entries before this key are passed over.
+    /// No block is read that has only entries before `from`, or at or after `to`. Entries on the
+    /// near side of the range are passed over, but those on the far side can still appear.
     priv from: Vec<u8>,
+    priv to: Option<Vec<u8>>,
     /// Whether blocks come from the cache and go into it.
     priv is_cached: bool,
 }
@@ -107,19 +116,31 @@ pub fn RunReader.new(run: [TableInfo]) -> RunReader { RunReader.starting_at(run,
 pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     RunReader {
         run: run.to_vec(),
-        opened: run_seek(run, from),
-        block_next: 0,
-        blocks: 0,
+        direction: .Forward,
+        tables_low: run_seek(run, from),
+        tables_high: run.len(),
+        table: 0,
+        blocks_low: 0,
+        blocks_high: 0,
         block: Block.empty(),
         position: BlockPosition.end(),
         from: from.clone(),
+        to: .None,
         is_cached: false,
     }
 }
 
-/// A reader for a scan, which goes through the cache.
-pub fn RunReader.cached(run: [TableInfo], from: Vec<u8>) -> RunReader {
+/// A reader for a scan of the keys `from..to`, which goes through the cache. No table of the run may
+/// be wholly outside that range.
+pub fn RunReader.between(
+    run: [TableInfo],
+    from: Vec<u8>,
+    to: Vec<u8>,
+    direction: Direction,
+) -> RunReader {
     let r = RunReader.starting_at(run, from)
+    r.to = .Some(to.clone())
+    r.direction = direction
     r.is_cached = true
     r
 }
@@ -129,26 +150,63 @@ pub fn RunReader.cached(run: [TableInfo], from: Vec<u8>) -> RunReader {
 pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    // Bounded: each pass opens a table or reads a block.
+    // Bounded: each pass opens a table, or reads a block or passes it over.
     while r.position.is_end() {
-        if r.block_next < r.blocks {
-            let id = r.run[r.opened - 1].id
-            let .Some(place) = state.place(id, r.block_next) else { fail Corrupt.Missing }
-            let block = if r.is_cached { state.block(place)? } else { place.read()? }
-            r.position = block.seek(r.from)
-            r.block = block
-            r.block_next += 1
-            continue
+        if r.blocks_low < r.blocks_high {
+            r.load_block(state)?
+        } else if r.tables_low < r.tables_high {
+            r.open_table(state)?
+        } else {
+            return
         }
-        if r.opened == r.run.len() { return }
-        // Only the first table can hold keys before `from`. For the others this is block zero.
-        let .Some(start) = state.table_seek(r.run[r.opened].id, r.from) else {
-            fail Corrupt.Missing
-        }
-        r.block_next = start.block
-        r.blocks = start.blocks
-        r.opened += 1
     }
+}
+
+/// Finds which blocks of the next table may have keys in the range. Reads none of them.
+priv fn RunReader.open_table(mut r: RunReader, state: ReadHandle) fails { Corrupt } {
+    let is_forward = r.direction is .Forward
+    let next = if is_forward { r.tables_low } else { r.tables_high - 1 }
+    let id = r.run[next].id
+    // Only the first table opened can have keys on the near side of the range. For the others, this
+    // takes all blocks.
+    if is_forward {
+        let .Some(start) = state.table_seek(id, r.from) else { fail Corrupt.Missing }
+        r.blocks_low = start.block
+        r.blocks_high = start.blocks
+        r.tables_low += 1
+    } else {
+        let to = r.to ?? []
+        let .Some(start) = state.table_seek(id, to) else { fail Corrupt.Missing }
+        r.blocks_low = 0
+        r.blocks_high = start.block + 1
+        r.tables_high -= 1
+    }
+    r.table = next
+}
+
+/// Reads the next block of the table and finds the first position in it, unless the block's lower
+/// bound shows that it is outside the range.
+priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let is_forward = r.direction is .Forward
+    let next = if is_forward { r.blocks_low } else { r.blocks_high - 1 }
+    let .Some(place) = state.place(r.run[r.table].id, next) else { fail Corrupt.Missing }
+    if r.to is .Some(to) && !is_key_before(place.block.lower, to) {
+        // So are the blocks after it.
+        r.blocks_high = next
+        return
+    }
+    let block = if r.is_cached { state.block(place)? } else { place.read()? }
+    if is_forward {
+        r.position = block.seek(r.from)
+        r.blocks_low = next + 1
+    } else {
+        r.position = block.seek_before(r.to ?? [])
+        // The blocks before this one have only keys before its lower bound.
+        r.blocks_high = if is_key_before(r.from, place.block.lower) { next } else { 0 }
+    }
+    r.block = block
 }
 
 /// Whether the run has no more entries. `load` must have succeeded since the last `skip`. So it
@@ -169,7 +227,10 @@ pub fn RunReader.bytes_len(r: RunReader) -> u64 { r.position.bytes_len() }
 
 /// Moves past the entry at the reader's position.
 pub fn RunReader.skip(mut r: RunReader) {
-    r.block.advance(mut r.position)
+    match r.direction {
+        .Forward => r.block.advance(mut r.position)
+        .Backward => r.block.retreat(mut r.position)
+    }
 }
 
 /// A copy of the entry at the reader's position. Moves past it.

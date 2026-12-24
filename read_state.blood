@@ -340,6 +340,22 @@ pub fn ReadState.runs_between(
     out
 }
 
+/// The same as `chunk`, from the other end: see `Memtable.chunk_back`.
+pub fn ReadState.chunk_back(
+    s: ReadState,
+    point: ReadPoint,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    bytes_max: u64,
+    mut out: EntryList,
+) -> Option<Vec<u8>> needs { Operators } {
+    let .Some(m) = s.memtables.get_view(point.cycle) else {
+        assert false
+        return .None
+    }
+    m.chunk_back(point.lsn, from, to, bytes_max, mut out)
+}
+
 /// Adds a part of what a point's memtable holds to `out`: see `Memtable.chunk`.
 pub fn ReadState.chunk(
     s: ReadState,

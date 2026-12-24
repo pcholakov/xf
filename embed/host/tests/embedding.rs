@@ -209,7 +209,27 @@ fn check(snapshot: &mut Snapshot, model: &Model, random: &mut Random) -> u64 {
     }
     let bytes_max = 1 + random.below(20_000);
     assert_eq!(scanned(snapshot, bytes_max).unwrap(), *model);
-    51
+    let (a, b) = (key_of(random.below(KEYS)), key_of(random.below(KEYS)));
+    let (from, to) = if a < b { (a, b) } else { (b, a) };
+    let mut expected = model.range(from.clone()..to.clone()).rev();
+    let mut scan = snapshot.scan_back(&from, &to).unwrap();
+    loop {
+        let pairs = match scan.next_batch_in_memory(bytes_max) {
+            Err(Error::WouldBlock) => scan.next_batch(bytes_max).unwrap(),
+            pairs => pairs.unwrap(),
+        };
+        if pairs.is_empty() {
+            break;
+        }
+        for (key, value) in &pairs {
+            assert_eq!(expected.next(), Some((key, value)));
+        }
+    }
+    assert_eq!(expected.next(), None);
+    let last = snapshot.last(&from, &to).unwrap();
+    let expected = model.range(from..to).next_back();
+    assert_eq!(last.as_ref().map(|(k, v)| (k, v)), expected);
+    53
 }
 
 /// Applies `lsns` while other threads check a snapshot of every tenth record.

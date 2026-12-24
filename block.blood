@@ -90,7 +90,7 @@ pub struct Block {
 
 /// Where a reader is in a block. It belongs to the block that made it.
 pub struct BlockPosition {
-    /// `None` after the last entry.
+    /// `None` after the last entry, and before the first.
     priv at: Option<EntryLayout>,
     priv key: Vec<u8>,
 }
@@ -99,6 +99,7 @@ pub struct BlockPosition {
 /// the rest of the key and the body are. The body goes on to `end`, where the next entry starts.
 @derive(Copy)
 priv struct EntryLayout {
+    priv start: u64,
     priv shared: u64,
     priv kind: EntryKind,
     priv key_start: u64,
@@ -135,7 +136,7 @@ priv fn entry_layout(entries: [u8], start: u64) -> EntryLayout fails { Corrupt }
     let body_start = at + rest
     let end = body_start + body / 4 // Rounds down: the remainder is the kind.
     if end > entries.len() { fail Corrupt.BadFormat }
-    EntryLayout { shared, kind, key_start: at, body_start, end }
+    EntryLayout { start, shared, kind, key_start: at, body_start, end }
 }
 
 /// Checks everything that a reader of the block relies on. It does not check that the entries are
@@ -178,6 +179,8 @@ pub fn Block.empty() -> Block { Block { bytes: [], entries_end: 0 } }
 
 pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
 
+priv fn Block.restarts(b: Block) -> u64 { (b.bytes.len() - b.entries_end) / 4 - 1 } // Exact.
+
 /// Where the entry of a restart begins.
 priv fn Block.restart(b: Block, i: u64) -> u64 {
     std.bytes.load_u32_le(b.bytes, b.entries_end + 4 * i).to_u64()
@@ -203,11 +206,10 @@ priv fn Block.enter(b: Block, mut p: BlockPosition, start: u64) {
 
 /// The first entry whose key is at or after `key`.
 pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
-    let restarts = (b.bytes.len() - b.entries_end) / 4 - 1 // Exact.
     let p = BlockPosition { at: .None, key: [] }
     // The last restart before `key`, or the first one.
     let low: u64 = 0
-    let high = restarts
+    let high = b.restarts()
     while high - low > 1 {
         let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
         b.enter(mut p, b.restart(middle))
@@ -222,6 +224,39 @@ pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
 pub fn Block.advance(b: Block, mut p: BlockPosition) {
     let .Some(e) = p.at else { assert false; return }
     b.enter(mut p, e.end)
+}
+
+/// The last entry whose key is before `key`.
+pub fn Block.seek_before(b: Block, key: [u8]) -> BlockPosition {
+    let p = b.seek(key)
+    let start = if p.at is .Some(e) { e.start } else { b.entries_end }
+    b.enter_before(mut p, start)
+    p
+}
+
+/// Moves to the entry before, or to the end if there is none. The position must not be at the end.
+/// Costs more than `advance`: it goes through the entries since the last restart.
+pub fn Block.retreat(b: Block, mut p: BlockPosition) {
+    let .Some(e) = p.at else { assert false; return }
+    b.enter_before(mut p, e.start)
+}
+
+/// Moves to the entry that ends at `end`, which is where an entry starts or where they all end.
+priv fn Block.enter_before(b: Block, mut p: BlockPosition, end: u64) {
+    if end == 0 {
+        p.at = .None
+        return
+    }
+    // The last restart before `end`. The first one is at zero.
+    let low: u64 = 0
+    let high = b.restarts()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
+        if b.restart(middle) < end { low = middle } else { high = middle }
+    }
+    b.enter(mut p, b.restart(low))
+    // Bounded by `RESTART_INTERVAL`.
+    while p.at is .Some(e) && e.end < end { b.enter(mut p, e.end) }
 }
 
 /// A position at the end of any block.

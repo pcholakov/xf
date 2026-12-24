@@ -575,6 +575,43 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
     }
 }
 
+test "a read in memory gives what the others give, or says that it needs a file" (seed: u64) {
+    let r = Reference.new(seed, 200)?
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        // Room for every block.
+        let options = xf.LocalOptions { snapshot_cycles_max: 1000, cache_bytes_max: 1_048_576 }
+        let s = Store.create(STORE_PATH, c.log, xf.tiny(), options)?
+        defer Store.close(move s)
+        replay(mut s, mut c, r)?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let first: Vec<(Vec<u8>, Vec<u8>)> = []
+        let blocked: u64 = 0
+        for pass in 0..2u64 {
+            let scan = snapshot.scan_back(xf.key_of(0), xf.key_of(xf.KEY_SPACE))?
+            defer Scan.close(move scan)
+            let rows: Vec<(Vec<u8>, Vec<u8>)> = []
+            loop {
+                let batch = scan.next_in_memory(60) catch {
+                    WouldBlock {} => {
+                        assert pass == 0 // The first pass left every block in the cache.
+                        blocked += 1
+                        scan.next(60)?
+                    }
+                    e => fail e
+                }
+                if batch.len() == 0 { break }
+                for row in move batch { rows.push(row) }
+            }
+            if pass == 0 { first = rows } else { assert rows == first }
+        }
+        assert blocked > 0
+        assert first.len() > 10
+        for row in first { assert snapshot.get_in_memory(row.0)? == .Some(row.1.clone()) }
+    }
+}
+
 test "a scan of an empty range reads no table" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
@@ -592,6 +629,9 @@ test "a scan of an empty range reads no table" {
             let scan = snapshot.scan(xf.key_of(5), to)?
             defer Scan.close(move scan)
             assert scan.next(100)?.len() == 0
+            let back = snapshot.scan_back(xf.key_of(5), to)?
+            defer Scan.close(move back)
+            assert back.next(100)?.len() == 0
         }
     }
 }

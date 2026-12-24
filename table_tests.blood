@@ -136,7 +136,42 @@ test "a reader finds its place in a run from any key" (seed: u64) {
                 reader.load(state)?
                 assert reader.is_end()
             }
+            for _ in 0..40 {
+                let from = keys[r.below(keys.len())].clone()
+                let to = keys[r.below(keys.len())].clone()
+                check_range(state, run, entries, from, to)?
+            }
         }
+    }
+}
+
+/// Whether a reader finds the entries in `from..to`, in both directions.
+priv fn check_range(
+    state: ReadHandle,
+    run: Vec<TableInfo>,
+    entries: Vec<Entry>,
+    from: Vec<u8>,
+    to: Vec<u8>,
+)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let within = [t.clone() for t in run if !(t.key_last < from) && t.key_first < to]
+    let wanted = [e.key.clone() for e in entries if !(e.key < from) && e.key < to]
+    let directions: Vec<Direction> = [.Forward, .Backward]
+    for direction in directions {
+        let reader = RunReader.between(within, from, to, direction)
+        for key in wanted {
+            reader.load(state)?
+            assert std.bytes.eq(reader.key(), key)
+            reader.skip()
+        }
+        reader.load(state)?
+        if !reader.is_end() {
+            // What the caller has to stop at.
+            let next = bytes_copy(reader.key())
+            assert if direction is .Forward { !(next < to) } else { next < from }
+        }
+        wanted.reverse()
     }
 }
 
@@ -244,6 +279,14 @@ test "a block finds exactly the keys that it holds" (seed: u64) {
             assert found.kind == entry.kind
         }
         for other in assorted_entries(mut r, 100) {
+            let before = [e.key.clone() for e in entries if e.key < other.key]
+            let p = block.seek_before(other.key)
+            while before.len() > 0 {
+                let wanted = before.pop()?
+                assert std.bytes.eq(p.key(), wanted)
+                block.retreat(mut p)
+            }
+            assert p.is_end()
             let is_held = false
             for entry in entries { if entry.key == other.key { is_held = true } }
             assert (block.find(other.key) is .Some(_)) == is_held

@@ -56,6 +56,9 @@ pub const SNAPSHOT_TOO_OLD: i32 = -15
 /// The library can hold no more stores, snapshots and scans.
 @export("XF_TOO_MANY")
 pub const TOO_MANY: i32 = -16
+/// Only for a call that must not wait for the disk: it would have to.
+@export("XF_WOULD_BLOCK")
+pub const WOULD_BLOCK: i32 = -17
 
 /// A snapshot, and the last key read from it with its value, if the host had no room for that yet.
 priv linear struct HostSnapshot {
@@ -301,11 +304,16 @@ pub fn c_snapshot_release(snapshot: u64) -> i32 {
 }
 
 /// The value of `key`. The second call for a value that did not fit does not look it up again.
-priv fn HostSnapshot.find(mut s: HostSnapshot, key: Vec<u8>) -> Option<Vec<u8>>
-    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+priv fn HostSnapshot.find(
+    mut s: HostSnapshot,
+    key: Vec<u8>,
+    is_in_memory: bool,
+) -> Option<Vec<u8>>
+    needs { std.sys.Fs, xf.Operators }
+    fails { xf.SnapshotTooOld, std.sys.IoError, xf.disk.WouldBlock, xf.Corrupt }
 {
     if std.mem.take(mut s.waiting) is .Some(pair) && pair.0 == key { return .Some(pair.1) }
-    s.snapshot.get(key)?
+    if is_in_memory { s.snapshot.get_in_memory(key)? } else { s.snapshot.get(key)? }
 }
 
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
@@ -316,11 +324,13 @@ priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     OK
 }
 
+/// With `in_memory` set, returns `WOULD_BLOCK` instead of reading a file.
 @export("xf_snapshot_get")
 pub fn c_snapshot_get(
     snapshot: u64,
     context: u64,
     key: [u8],
+    in_memory: u32,
     mut out: [u8],
     mut len: u64,
 ) -> i32 {
@@ -331,7 +341,7 @@ pub fn c_snapshot_get(
     }
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try {
-            if held.find(key.to_vec())? is .Some(found) {
+            if held.find(key.to_vec(), in_memory != 0)? is .Some(found) {
                 let given = give(found, mut out, mut len)
                 if given == TOO_SMALL { held.waiting = .Some((key.to_vec(), found)) }
                 given
@@ -341,6 +351,7 @@ pub fn c_snapshot_get(
         } catch {
             xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
             std.sys.IoError { .. } => IO
+            xf.disk.WouldBlock {} => WOULD_BLOCK
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
         }
     }
@@ -348,15 +359,28 @@ pub fn c_snapshot_get(
     status
 }
 
-/// Starts a scan of the keys in `from..to`. It keeps its own hold on the snapshot's state.
+/// Starts a scan of the keys in `from..to`, from the last to the first if `is_backward` is set. It
+/// keeps its own hold on the snapshot's state.
 @export("xf_scan")
-pub fn c_scan(snapshot: u64, from: [u8], to: [u8], mut scan: u64) -> i32 {
+pub fn c_scan(
+    snapshot: u64,
+    from: [u8],
+    to: [u8],
+    is_backward: u32,
+    mut scan: u64,
+) -> i32 {
     let held = match std.hot.try_box_claim<HostSnapshot>(snapshot) {
         .Claimed(s) => move s
         .Busy => return BUSY
         .Invalid => return INVALID
     }
-    let started = try held.snapshot.scan(from.to_vec(), to.to_vec())
+    let started = try {
+        if is_backward != 0 {
+            held.snapshot.scan_back(from.to_vec(), to.to_vec())?
+        } else {
+            held.snapshot.scan(from.to_vec(), to.to_vec())?
+        }
+    }
     std.hot.box_put<HostSnapshot>(snapshot, move held)
     let inner = match move started {
         .Ok(s) => move s
@@ -376,8 +400,16 @@ pub fn c_scan(snapshot: u64, from: [u8], to: [u8], mut scan: u64) -> i32 {
 }
 
 /// The next pairs: about `bytes_max` bytes, as `host/src/xf.rs` reads them. `NONE` at the end.
+/// With `in_memory` set, returns `WOULD_BLOCK` instead of reading a file.
 @export("xf_scan_next")
-pub fn c_scan_next(scan: u64, context: u64, bytes_max: u64, mut out: [u8], mut len: u64) -> i32 {
+pub fn c_scan_next(
+    scan: u64,
+    context: u64,
+    bytes_max: u64,
+    in_memory: u32,
+    mut out: [u8],
+    mut len: u64,
+) -> i32 {
     let held = match std.hot.try_box_claim<HostScan>(scan) {
         .Claimed(s) => move s
         .Busy => return BUSY
@@ -386,7 +418,12 @@ pub fn c_scan_next(scan: u64, context: u64, bytes_max: u64, mut out: [u8], mut l
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try {
             if held.waiting.is_empty() {
-                for pair in held.scan.next(bytes_max)? {
+                let pairs = if in_memory != 0 {
+                    held.scan.next_in_memory(bytes_max)?
+                } else {
+                    held.scan.next(bytes_max)?
+                }
+                for pair in pairs {
                     held.waiting.push_u32_le(pair.0.len().to_u32()) // Fits: a record is smaller.
                     held.waiting.push_u32_le(pair.1.len().to_u32()) // Fits: a record is smaller.
                     held.waiting.push_bytes(pair.0)
@@ -397,6 +434,7 @@ pub fn c_scan_next(scan: u64, context: u64, bytes_max: u64, mut out: [u8], mut l
         } catch {
             xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
             std.sys.IoError { .. } => IO
+            xf.disk.WouldBlock {} => WOULD_BLOCK
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
         }
     }
