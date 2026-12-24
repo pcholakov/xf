@@ -64,8 +64,8 @@ pub fn StoreGroup.create(config: Config, options: Vec<LocalOptions>) -> StoreGro
 {
     let members: Vec<Member> = Vec.new_linear<Member>()
     errdefer close_all(move members)
-    for o in options {
-        let store = Store.create(config, o)?
+    for i in 0..options.len() {
+        let store = Store.create(config, own_options(options, i))?
         store.go_to_rest()
         members.push_linear(Member { store: move store, is_resting: true })
     }
@@ -81,7 +81,11 @@ pub fn StoreGroup.open(manifest: GroupManifest, options: Vec<LocalOptions>) -> S
     errdefer close_all(move members)
     for i in 0..options.len() {
         let m = manifest.members[i]
-        let store = Store.open_towards(m.manifest.clone(), options[i], m.level_1_goal)?
+        let store = Store.open_towards(
+            m.manifest.clone(),
+            own_options(options, i),
+            m.level_1_goal,
+        )?
         if m.is_resting { store.go_to_rest() }
         store.applied = manifest.lsn
         members.push_linear(Member { store: move store, is_resting: m.is_resting })
@@ -95,6 +99,11 @@ priv fn StoreGroup.start(
     lsn: Lsn,
     cycle: u64,
 ) -> StoreGroup {
+    if members.len_linear() > 0 {
+        let first = members[0].store.state.share()
+        for i in 1..members.len_linear() { members[i].store.state.join_cache(first) }
+        ReadHandle.release(move first)
+    }
     let none = Root { id: ContentId.of([]), lsn }
     let g = StoreGroup {
         config,
@@ -118,6 +127,13 @@ priv fn StoreGroup.start(
     g.published = g.defined
     g.begin_stage(.First)
     g
+}
+
+/// Those of store `i`, except that the first gets the cache of all, which they then share.
+priv fn own_options(options: Vec<LocalOptions>, i: u64) -> LocalOptions {
+    let cache: u64 = 0
+    if i == 0 { for o in options { cache += o.cache_bytes_max } }
+    LocalOptions { cache_bytes_max: cache, ..options[i] }
 }
 
 priv fn close_all(move members: Vec<Member>) {
