@@ -1,22 +1,23 @@
-# Tenants, encryption and large values: proposal
+# Tenants and large values: proposal
 
 Status: proposal, not built. [DESIGN.md](DESIGN.md) is the design note, and its milestones say when
 each part comes. What it says about other systems was read in their code and documents on
-2026-12-24. Two reviewers read earlier versions, and this one answers them. Nobody who is qualified
-to approve the cryptography has reviewed it. That has to happen before any of it is built.
+2026-12-24. Two reviewers read earlier versions, and this one answers them.
 
 ## What we want
 
 1. Split a store in two, or move one tenant to another partition, without rewriting the data.
-2. Encrypt a tenant's data with a key of its own. Destroying the key makes the data unreadable.
-3. Compress as well as encrypt.
-4. Stop rewriting large values.
-5. Keep what `xf` is for: replicas that apply the same log hold the same bytes, and one hash shows
+2. Serve about 1,000 such tenants in one cluster. With Restate's default of 24 partitions, that is
+   about 40 in each, and 60 in an unlucky one.
+3. Stop rewriting large values, if they turn out to matter.
+4. Keep what `xf` is for: replicas that apply the same log hold the same bytes, and one hash shows
    it.
+
+A key for each tenant is Restate's concern, not the store's: see [Encryption](#encryption).
 
 ## A group of stores
 
-A tenant that needs a key of its own, or that has to move on its own, gets **a store of its own**
+A tenant that has to move on its own gets **a store of its own**
 inside the partition. All other data shares one store. Together they are a **group**, which has one
 root.
 
@@ -37,21 +38,21 @@ root.
 | stop serving a tenant | Its store is no longer read, written or compacted. No other store notices. |
 
 **What it costs is the open question.** A cycle writes and syncs at least one file for each store
-that changed. That should be fine for tens of tenants, and is unlikely to be for thousands. The
-stores share the memory of one memtable, so each flush is divided among them.
+that changed. That should be fine for the 40 to 60 in a partition that we aim for, and is unlikely
+to be for thousands. The stores share the memory of one memtable, so each flush is divided among
+them.
 
 *Considered instead:*
 
 - **One tree, with tables cut where the tenant changes.** Small tenants can share a table, so it
-  could serve thousands of them. This was our first version. It has four problems:
+  could serve thousands of them. This was our first version. It has three problems:
   - Tables of a tenant that moves in can overlap one that holds its neighbours, and can put a level
     over its limit, which stops the store for good.
-  - A tenant without a key blocks merges that others need.
   - Small tables between large ones exceed the limit on tables for each level.
   - It needs a new format and new rules for planning, where a group keeps those of a
     single store.
 
-  Reconsider it if thousands of tenants in one partition need keys of their own.
+  Reconsider it if hundreds of tenants in one partition have to move on their own.
 - **Independent stores, each with its own root.** They would come back from a crash at different
   records, as described above.
 - **A tree for each table and index,** as in Egres. Its unit is smaller than ours needs to be.
@@ -96,85 +97,32 @@ its manifest. Tables with nothing for one side leave its manifest at once.
   Restate would choose a store by.
 - **Some rows with a tenant's data belong to the partition.** The outbox holds whole invocations,
   with their arguments. Old timers do too. Their keys start with the partition's number and not
-  with the tenant. While that is so, a key for each tenant does not cover them, and they do not move
-  with it. Restate has to change this, whatever `xf` does.
+  with the tenant. While that is so, they do not move with it. Restate has to change
+  this, whatever `xf` does.
 - **Restate cannot split a partition yet.** The outbox is one reason that its code gives.
 - **A scan over many partition keys** has to merge one scan for each store. Whether a hot path does
   that has to be checked.
 
 ## Encryption
 
-### First decide where it belongs
+**Decided on 2026-12-24:** a key for each tenant is designed in Restate, from end to end, and not in
+`xf`. Restate's log has the same data as the store, and so do its snapshots. If only `xf` encrypted,
+destroying a key would erase nothing until the log is trimmed.
 
-`xf` is one of the places that hold a tenant's data. Restate's log has it too, and so do its
-snapshots. If only `xf` encrypts, destroying a key erases nothing: the log still has the data until
-it is trimmed.
+If Restate seals a payload before it enters the log, every replica stores the same sealed bytes. So
+equal roots cost nothing extra, and `xf` needs no keys.
 
-| | payloads sealed where they enter Restate | `xf` seals its files |
-|---|---|---|
-| covers | the log, the network, the store, exports | the store and exports |
-| does not cover | keys and metadata: names of services and objects, state keys | the log |
-| compression | before sealing, one payload at a time | before sealing, a block at a time, which should compress small values better |
-| work for `xf` | none | what follows |
+What keeps this easy later:
 
-Restate would need the first to promise that a withdrawn key erases a tenant. The second adds keys
-and metadata. **Recommendation:** decide this before building either. The rest of this section is
-for the case that `xf` seals its files.
-
-### The order of steps
-
-Compress a block, seal it, then hash it. Sealed bytes do not compress. Names are hashes of sealed
-bytes, so a replica, a scrubber or object storage can check a file without a key.
-
-A store with a key holds one tenant, so no block mixes two. That matters for compression: the length
-of a block shared by two tenants would tell one something about the other.
-
-### Sealing must be deterministic
-
-SurrealKV draws a random salt for each file and derives the file's key from it. That is the usual
-way, but two replicas would write different bytes and never have equal roots. It also binds a file
-to its database, so the file could not move.
-
-`xf` would seal each block so that the result depends only on the block and the store's key:
-
-- The nonce is a keyed hash of the compressed block, under a key used for nothing else. It is stored
-  with the block.
-- The cipher is AES-256-GCM-SIV ([RFC 8452](https://www.rfc-editor.org/rfc/rfc8452.html)). With
-  AES-GCM, a nonce used for two different blocks would break the encryption. Here a repeat shows
-  only whether two blocks are equal. The RFC advises against a fixed nonce and recommends random
-  ones, so using one that is derived from the content is a point for the cryptographer.
-- The tenant's identity and the key's number are authenticated with the block. The group's identity
-  is not, so that a store can move.
-- Each block grows by 28 bytes: 0.2% of 16 KiB.
-- A table's index and a store's manifest hold keys of entries, so they are sealed the same way.
-
-**What the files show:** when a tenant stores the same block twice, how much it stores, and when it
-changes. The tenant's identity must be random. If it were a hash of a name, anybody could test for
-that name.
-
-*Considered instead:* **one replica writes each table and all adopt it,** as Egres plans for object
-storage. Random salts would then work. But replicas no longer check each other, which is why
-adoption needs a model first: see [DESIGN.md](DESIGN.md#object-storage-and-sharing).
-
-### Keys
-
-- **Two layers.** A store has a data key. A key service outside holds the key that wraps it. The
-  group's manifest has the wrapped key. `xf` asks the caller for keys, as it does for operators, and
-  never talks to a key service.
-- **Every change of either key is a record** that holds the result. Wrapping is random, so one node
-  does it and logs it. A new key is announced in one record and used from a later one, so that
-  replicas can fetch it in between. One that has not got it by then waits.
-- **A new data key takes effect as compaction rewrites tables.** Quiet tables at the bottom are
-  never rewritten, so a cycle must also rewrite some of those, within its budget.
-- **A key may be destroyed only after a record stopped the tenant,** and after the published root of
-  every replica is past that record. Exports from before it must be gone too. A replica that is
-  still behind needs the key to replay, even for rows of others that depend on this tenant's.
-  Restate has to track this. If a tenant destroys its key without waiting, replicas that are behind
-  have to start again from a newer export.
-- **The group's manifest says that a tenant is stopped,** outside anything sealed. A group must open
-  and export with such a store unopened, because reading its manifest and indexes takes the key.
-- **Memtables and cached blocks are not encrypted.** Nor does this replace encrypting the volume,
-  which already covers a stolen disk.
+- **`xf` treats values as bytes.** Operators and filters should need only a small header, and never
+  the payload.
+- **Sealed bytes do not compress,** so Restate has to compress a payload before it seals it. `xf` can
+  still compress keys and metadata, a block at a time.
+- **Names are hashes of the bytes in the file.** Should `xf` ever seal its own files, for names and
+  other metadata, a replica or object storage could still check them without a key. Sealing would
+  have to give equal bytes on every replica, so the usual random salt for each file, as in
+  SurrealKV, would not do.
+- **A tenant has a store of its own,** so its files hold nobody else's data.
 
 ## Large values
 
@@ -206,8 +154,6 @@ The run beside RocksDB will show what sizes occur, so this waits for it.
 |---|---|---|---|
 | unit | one database, one active key | a tree for each table and index; a tenant is a database | a store in a group |
 | memtables | one database, one set | shared by all trees | shared by the group |
-| compress, then seal | yes, block by block | encryption is a future plan | yes |
-| salt or nonce | random salt for each file | | from the content |
 | splitting | | a tree splits in place, and both sides name the same files | the same, for a store |
 | object storage | no | tables in S3, the log on local disk | planned |
 | compaction by replicas | not replicated | one compacts and the others adopt; a cluster is planned for the next release | each one, then adoption |
@@ -221,7 +167,5 @@ The group should count bytes for each store, so that the caller knows whom to li
 
 | question | how | what the answer decides |
 |---|---|---|
-| What does a store for each tenant cost? | Replay the recorded session into 1, 20 and 200 stores that end their cycles together. Then again with one tenant that has most of the data. Count files, syncs, bytes on disk with indexes and manifests, compaction work, memory and pauses. | Up to how many tenants a group works, and whether we need the single tree. |
-| Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot, a move between two groups and a key that is gone, before any code. | The rules above. |
-| Where does encryption belong? | A decision by Restate. | Whether `xf` seals anything. |
-| What does sealing cost? | Time compression and AES-256-GCM-SIV on 16 KiB blocks, called from Blood through C. | Whether every store can have it, or only those that ask. |
+| What does a store for each tenant cost? | Replay the recorded session into 1, 20, 60 and 200 stores that end their cycles together. Then again with one tenant that has most of the data. Count files, syncs, bytes on disk with indexes and manifests, compaction work, memory and pauses. | Up to how many tenants a group works, and whether we need the single tree. |
+| Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot and a move between two groups, before any code. | The rules above. |

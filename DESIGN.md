@@ -52,7 +52,8 @@ One store holds one partition: one ordered key space, one writer, any number of 
 **Out of scope for v1:** transactions in the engine (the Rust binding has [its
 own](#transactions)), several key spaces in one store, range deletes, values stored
 apart from keys, compression, custom key order, and any write that is not in the log.
-[TENANTS.md](TENANTS.md) proposes how tenants, encryption and large values could come later.
+[TENANTS.md](TENANTS.md) proposes how tenants and large values could come later, and says why
+encryption belongs in Restate.
 
 ## Guarantees
 
@@ -381,8 +382,8 @@ work does not know the name. It needs two more things:
 
 - **A job key:** a hash of everything that decides the output. That is the names of the input tables
   in order, the key range, whether the output is the bottom, the table and block size targets, the
-  operators' identifier and the format version. Compression settings and the number of an encryption
-  key would have to be added.
+  operators' identifier and the format version. Compression settings would have to be
+  added.
 - **A receipt,** stored under the job key, that lists the resulting tables.
 
 A replica that finds no receipt in time does the work itself, so receipts change only how long a
@@ -881,7 +882,6 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
 | **M5** | A group of stores, so that tenants can be split off, moved and dropped. See [TENANTS.md](TENANTS.md) | The protocol is modelled first. A store of 100 GiB splits, and one moves to another partition, without rewriting a table. It survives a crash at every step. | proposal |
 | **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas adopt each other's results under a rule that was modelled first. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
-| **M7** | A key for each tenant | It is decided what Restate encrypts itself. Replicas still reach equal roots. A tenant that withdraws its key stops nobody else. | proposal |
 
 **Why this order.** M3 needs nothing from the later ones, and tells us whether `xf` is right for
 Restate at all. M4 comes next because sharing tables and adopting results only work if replicas
@@ -893,8 +893,8 @@ move and delete.
 
 - *Now:* the model of adopting results that M6 needs. It needs no engine code and does not depend on
   M3. It is the largest unknown left in the design.
-- *After M3:* Bloom filters and compression, measured on the real workload. Compression must come
-  before M7. A compression library's version must be pinned, because its output is stored bytes.
+- *After M3:* Bloom filters and compression, measured on the real workload. A compression library's
+  version must be pinned, because its output is stored bytes.
 - *If M3 shows values that need it:* large values in files of their own. See
   [TENANTS.md](TENANTS.md#large-values).
 - *Not placed yet:* deleting shared tables.
