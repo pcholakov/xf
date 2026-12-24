@@ -208,7 +208,7 @@ Each step fakes less than the one before, and finds different bugs.
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 108 were killed, and unsynced data dropped after 135 of them. 20 stores were made from exports, and all 479 exports that were reported could be imported. With a helper thread in a random half of the lives: three more seeds, 180 lives of which 163 were killed, and all 842 exports could be imported |
-| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | next, beside M3; needs a machine on which we are root |
+| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | **done** for lost power, with `dm-log-writes`: `trial/replay.sh`, see [below](#what-a-lost-disk-holds). `dm-flakey`, for syncs that fail on a real file system, is not done |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
 Every run in steps 2 to 6 checks the same thing: after recovery and replay, the root hashes equal
@@ -282,6 +282,38 @@ that lock, and releasing it before the sync are caught too.
 - A tiny writer that follows the rules keeps every reported root, with a failed sync at each sync, a
   crash at each step, and both together.
 - The same writer is caught when it breaks rule 2 or 3, and on a lying disk when it breaks rule 5.
+
+### What a lost disk holds
+
+`trial/replay.sh` runs a store on a real file system, on a device that logs every write and flush.
+Then it plays the log up to each flush in turn, mounts what the disk would have held, and opens the
+store. It must have every root that it had called durable, and every pair must read. The newest
+export that was reported must import. After the rest of the log, the roots and the contents must be
+those of a store that nobody disturbed. Each disk is checked once more with a random part of the
+writes that came after the flush, whole or torn between sectors of 4 KiB.
+
+On `334912d` with Linux 7.0, the store kept every promise: 1,000 records with a helper thread and
+1,000 without, on each of the three, which made 6,014 flushes. No reported export was lost.
+
+To see that it bites, we left out one sync at a time:
+
+| left out | ext4 | XFS | Btrfs |
+|---|---|---|---|
+| syncing the contents of tables | caught | caught | caught |
+| syncing the contents of the manifest | caught | caught | caught |
+| syncing the directory after the manifest has its name | caught | caught | caught |
+| syncing the directory after an export has its name | caught | caught | caught |
+| syncing the names of tables before the manifest (rule 1) | missed | missed | missed |
+
+The last one is missed because these file systems happen to write changes of names in the order in
+which they were made. POSIX does not promise that. Our own faulty disk catches it.
+
+A helper thread can hide a missing sync, because its own syncs make other changes durable too: with
+one, XFS and Btrfs passed the first export without its sync, and failed only at a later one. So run
+it with and without a helper.
+
+It needs root and the kernel module `dm-log-writes`. Its disks are files in memory, so that nothing
+else on the machine is touched.
 
 ## Open question
 

@@ -59,7 +59,8 @@ On a machine that others measure on too, run every benchmark, and any large buil
 `trial/fuzz.sh` fuzzes everything that decodes bytes, guided by coverage. `trial/boundary.sh` calls
 the C interface with anything, with a sanitizer in the store. `trial/simulate.sh` runs two stores,
 their readers and their exports on a faulty disk, in orders that seeds decide. Each runs for as long
-as you say.
+as you say. As root, `trial/replay.sh` checks what a store's disk held after every flush, on ext4,
+XFS or Btrfs.
 
 ## Rules for agents
 

@@ -1,0 +1,186 @@
+/// Plays the log of `dm-log-writes` on another disk, so that it holds what the first one held at
+/// some moment.
+///
+/// The log has every write that a disk got, in the order in which they became safe: a write is
+/// logged once a flush that began after it is done, or at once if it was forced to the medium. In
+/// between are marks, which `replay.sh` makes whenever the store promises something.
+///
+/// A step ends with a flush or a forced write, and takes in all marks up to the next write. The
+/// power can fail right after the last of those, with nothing more on the disk. So all that they
+/// promise must hold then.
+///
+/// The format is that of `drivers/md/dm-log-writes.c` in Linux. A sector holds the magic number,
+/// the version, the number of entries and the size of a sector. Then comes one sector for each
+/// entry, followed by the data that was written. All numbers are little-endian.
+namespace xf.trial
+
+priv const LOG_MAGIC: u64 = 0x6a736677736872
+priv const LOG_VERSION: u64 = 1
+priv const LOG_FLUSH: u64 = 1
+priv const LOG_FORCED: u64 = 2
+priv const LOG_DISCARD: u64 = 4
+priv const LOG_MARK: u64 = 8
+priv const LOG_ENTRY_BYTES: u64 = 32
+
+priv struct LogEntry {
+    priv at: u64,
+    priv len: u64,
+    priv flags: u64,
+    priv mark: Vec<u8>,
+    /// Where its data is in the log.
+    priv data: u64,
+}
+
+/// The files that playing a log needs.
+pub struct LogPaths {
+    pub log: str,
+    /// The disk to play it on.
+    pub disk: str,
+    /// Has the place in the log. There is none before the first step.
+    pub state: str,
+}
+
+/// How far a log has been played.
+@derive(Copy)
+priv struct LogPlace {
+    priv offset: u64,
+    /// Entries before that.
+    priv entries: u64,
+    priv entries_all: u64,
+    priv sector: u64,
+}
+
+priv fn u64_at(bytes: Vec<u8>, at: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8u64 { out = out | (bytes[at + i].to_u64() << (8 * i)) }
+    out
+}
+
+/// Finds the place that `state` has, or the first one.
+priv fn log_place(log: std.os.Fd, state: str) -> LogPlace
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow, Failure }
+{
+    let head = std.sys.Fs.read_exact_at(log, 0, LOG_ENTRY_BYTES)?
+    if u64_at(head, 0) != LOG_MAGIC || u64_at(head, 8) != LOG_VERSION {
+        fail Failure { what: "not a log of dm-log-writes" }
+    }
+    let sector = u64_at(head, 24) % (1 << 32)
+    let first = LogPlace { offset: sector, entries: 0, entries_all: u64_at(head, 16), sector }
+    if !std.sys.Fs.exists(state)? { return first }
+    let words = std.sys.Fs.read_text(state)?.split(" ")
+    let offset = std.num.parse_u64(words[0])?
+    LogPlace { offset, entries: std.num.parse_u64(words[1])?, ..first }
+}
+
+/// The entry at `p`. `None` at the end of the log.
+priv fn log_entry(log: std.os.Fd, p: LogPlace) -> Option<LogEntry>
+    needs { std.sys.Fs } fails { std.sys.IoError, Failure }
+{
+    if p.entries == p.entries_all { return .None }
+    let head = std.sys.Fs.read_exact_at(log, p.offset, p.sector)?
+    let flags = u64_at(head, 16)
+    // What a disk returns for discarded sectors is its own choice, so there must be none.
+    if flags & LOG_DISCARD != 0 { fail Failure { what: "the log has a discard" } }
+    let mark: Vec<u8> = []
+    if flags & LOG_MARK != 0 {
+        mark = head.view_range(LOG_ENTRY_BYTES, LOG_ENTRY_BYTES + u64_at(head, 24)).to_vec()
+    }
+    .Some(LogEntry {
+        at: u64_at(head, 0) * p.sector,
+        len: u64_at(head, 8) * p.sector,
+        flags,
+        mark,
+        data: p.offset + p.sector,
+    })
+}
+
+priv fn LogPlace.after(p: LogPlace, e: LogEntry) -> LogPlace {
+    LogPlace { offset: e.data + e.len, entries: p.entries + 1, ..p }
+}
+
+/// Plays the log up to the next flush or forced write. Adds what was promised by then to `trace`, a
+/// line for each, and keeps its place in `paths.state`. Returns how many entries were
+/// played so far, or `end`.
+pub fn step_log(paths: LogPaths, trace: str) -> str needs { std.sys.Fs } fails { Failure }
+{
+    try {
+        let log: std.os.Fd = std.sys.Fs.open(paths.log, .Read)?
+        defer std.sys.Fs.close_quiet(move log)
+        let disk: std.os.Fd = std.sys.Fs.open(paths.disk, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let promises: std.os.Fd = std.sys.Fs.open(trace, .Append)?
+        defer std.sys.Fs.close_quiet(move promises)
+        let p = log_place(log, paths.state)?
+        let is_safe = false
+        loop {
+            let .Some(e) = log_entry(log, p)? else { break }
+            if e.flags & LOG_MARK != 0 {
+                let line = std.text.replace(std.text.from_utf8(e.mark)?, ":", " ")
+                if !line.starts_with("dm-") {
+                    std.sys.Fs.write_all(promises, std.bytes.of_str("$line\n"))?
+                }
+            } else {
+                if is_safe { break }
+                if e.len > 0 {
+                    let bytes = std.sys.Fs.read_exact_at(log, e.data, e.len)?
+                    write_all_at(disk, e.at, bytes)?
+                }
+                is_safe = e.flags & (LOG_FLUSH | LOG_FORCED) != 0
+            }
+            p = p.after(e)
+        }
+        std.sys.Fs.sync(disk, .Stable)?
+        std.sys.Fs.write(paths.state, std.bytes.of_str("${p.offset} ${p.entries}"))?
+        if is_safe { "${p.entries}" } else { "end" }
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged log or state" }
+        Failure { what } => fail Failure { what }
+    }
+}
+
+priv fn write_all_at(disk: std.os.Fd, at: u64, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let done: u64 = 0
+    while done < bytes.len() {
+        done += std.sys.Fs.write_at(disk, at + done, bytes[done..bytes.len()])?
+    }
+}
+
+/// Plays some of what comes after the place in `paths.state`, up to the next flush: of each
+/// write all sectors, none, or some. A disk that loses power before it has flushed may hold just
+/// that. Does not move the place. Returns how many writes there were.
+pub fn tear_log(paths: LogPaths, seed: u64) -> str needs { std.sys.Fs } fails { Failure }
+{
+    try {
+        let log: std.os.Fd = std.sys.Fs.open(paths.log, .Read)?
+        defer std.sys.Fs.close_quiet(move log)
+        let disk: std.os.Fd = std.sys.Fs.open(paths.disk, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let r = Random.of(seed)
+        let p = log_place(log, paths.state)?
+        let writes: u64 = 0
+        loop {
+            let .Some(e) = log_entry(log, p)? else { break }
+            if e.len > 0 {
+                writes += 1
+                let luck = r.below(3)
+                let bytes = std.sys.Fs.read_exact_at(log, e.data, e.len)?
+                for i in 0..e.len / p.sector {
+                    if luck == 0 || (luck == 1 && r.below(2) == 0) { continue }
+                    let at = i * p.sector
+                    write_all_at(disk, e.at + at, bytes[at..at + p.sector])?
+                }
+            }
+            if e.flags & (LOG_FLUSH | LOG_FORCED) != 0 { break }
+            p = p.after(e)
+        }
+        std.sys.Fs.sync(disk, .Stable)?
+        "$writes"
+    } catch {
+        std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged log or state" }
+        Failure { what } => fail Failure { what }
+    }
+}
