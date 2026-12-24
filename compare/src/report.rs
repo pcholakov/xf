@@ -49,7 +49,7 @@ impl Times {
     }
 
     /// A time that `part` in 1,000 do not exceed.
-    fn within(&self, part: u64) -> Duration {
+    pub fn within(&self, part: u64) -> Duration {
         let mut left = (self.count * part).div_ceil(1000);
         for (bucket, count) in self.counts.iter().enumerate() {
             if left <= *count {

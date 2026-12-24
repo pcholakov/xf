@@ -1,0 +1,93 @@
+/// Says which phase of applying a record the time goes to, from what Linux's `perf` recorded. The
+/// engine has no clock, so nothing in it can measure this. `compare/phases.sh` makes the recording.
+namespace xf.trial
+
+/// The functions called `part` and all that they call belong to `phase`, except for callees that
+/// another claim names. If two claims fit one function, the first counts.
+priv struct Claim { phase: str, part: str }
+
+/// By a part of the symbol. A function that is renamed loses its claim. Its time then shows as `the
+/// rest of applying`, so look here if that grows. A function that the compiler put into its caller
+/// has no symbol, so the caller stands for both.
+priv fn claims() -> Vec<Claim> {
+    // Parts have a space between them.
+    let claims = [
+        // Of blocks, tails and manifests, to write them and to check them.
+        ("BLAKE3", "xf_xf.ContentId.of std.hash.hash_multi_chunk"),
+        ("write", "sys_pwrite64 sys_write sys_fallocate"),
+        ("sync", "sys_fsync sys_fdatasync"),
+        ("memtable", "xf_xf.Memtable. xf_xf.collapse xf_xf.push_collapsed"),
+        ("read for compaction", "xf_xf.RunReader."),
+        ("merge", "xf_xf.Cutter.push_from xf_xf.Cutter.push_merged xf_xf.Job. xf_xf.Flush."),
+        ("encode blocks and tables", "xf_xf.Cutter. xf_xf.BlockBuilder. xf_xf.TableBuilder."),
+        // With the copy of the batch that comes from the host.
+        ("the rest of applying", "xf.disk.Store.apply xf.embed.c_apply"),
+        ("publish", "xf.disk.Store.publish xf.embed.c_publish"),
+    ]
+    let out: Vec<Claim> = []
+    for claim in claims {
+        for part in claim.1.split(" ") {
+            out.push(Claim { phase: claim.0.clone(), part: part.clone() })
+        }
+    }
+    out
+}
+
+/// Gets and scans use many of the same functions, so all that these call is theirs.
+priv const READS: [str; 2] = ["xf.embed.c_snapshot", "xf.embed.c_scan"]
+
+priv const UNCLAIMED: str = "the caller, and everything else"
+
+/// Adds up what `perf script -F comm,ip,sym` printed: samples with a header, their functions from
+/// the innermost on, and an empty line.
+pub fn count_phases(script: str) -> std.BTreeMap<str, u64> {
+    let claims = claims()
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let phase: Option<str> = .None
+    let is_sample = false
+    for line in script.lines() {
+        if line.trim().is_empty() {
+            if is_sample { add_sample(mut counts, phase ?? UNCLAIMED) }
+            is_sample = false
+            phase = .None
+        } else {
+            is_sample = true
+            if line.contains(READS[0]) || line.contains(READS[1]) {
+                phase = .Some("gets and scans")
+            }
+            if phase is .Some(_) { continue }
+            for c in claims {
+                if line.contains(c.part) { phase = .Some(c.phase.clone()); break }
+            }
+        }
+    }
+    if is_sample { add_sample(mut counts, phase ?? UNCLAIMED) }
+    counts
+}
+
+priv fn add_sample(mut counts: std.BTreeMap<str, u64>, phase: str) {
+    let before = counts.get_cloned(phase) ?? 0
+    counts.insert(phase.clone(), before + 1)
+}
+
+/// Prints the share of each phase in the samples of a file.
+priv fn print_phases(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let script = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail Failure { what: "cannot read $path" }
+    }
+    let counts = count_phases(std.text.from_utf8_lossy(script))
+    let rows: Vec<(u64, str)> = []
+    let total: u64 = 0
+    for entry in counts.entries_cloned() {
+        rows.push((entry.1, entry.0.clone()))
+        total += entry.1
+    }
+    if total == 0 { fail Failure { what: "no samples in $path" } }
+    rows.sort()
+    rows.reverse()
+    say("| phase | of $total samples |\n|---|---|")
+    for row in rows {
+        let tenths = (row.0 * 1000 + total / 2) / total
+        say("| ${row.1} | ${tenths / 10}.${tenths % 10}% |")
+    }
+}

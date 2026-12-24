@@ -54,7 +54,9 @@ DIR must not exist, and belongs on the disk to measure.
   helper=0             1 gives each store a thread that writes its tables (xf)
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
   timeline=            a file for what happened in each second
-  statistics=          a file for what RocksDB counted (rocksdb)";
+  statistics=          a file for what RocksDB counted (rocksdb)
+  summary=             a file for the figures of the steady phase that ledger.sh keeps
+  perf=                the named pipe of `perf stat --control`, to count in the steady phase only";
 
 struct Options {
     engine: String,
@@ -73,6 +75,8 @@ struct Options {
     memory_mib: usize,
     timeline: Option<PathBuf>,
     statistics: Option<PathBuf>,
+    summary: Option<PathBuf>,
+    perf: Option<PathBuf>,
 }
 
 fn options(args: &[String]) -> Option<Options> {
@@ -102,6 +106,8 @@ fn options(args: &[String]) -> Option<Options> {
         memory_mib: 0,
         timeline: None,
         statistics: None,
+        summary: None,
+        perf: None,
     };
     for setting in settings {
         let (name, value) = setting.split_once('=')?;
@@ -125,6 +131,8 @@ fn options(args: &[String]) -> Option<Options> {
             "memory" => o.memory_mib = number()? as usize,
             "timeline" => o.timeline = Some(value.into()),
             "statistics" => o.statistics = Some(value.into()),
+            "summary" => o.summary = Some(value.into()),
+            "perf" => o.perf = Some(value.into()),
             _ => return None,
         }
     }
@@ -385,7 +393,9 @@ fn run<E: Engine + Send>(
     for partition in &mut partitions {
         partition.workload.burst();
     }
+    tell_perf(o, "enable")?;
     let steady = phase(&mut partitions, |p| p.measure(o.records, o.batch, o.rate))?;
+    tell_perf(o, "disable")?;
     live.is_done.store(true, Ordering::Relaxed);
 
     let (settling, before) = (Instant::now(), Usage::now()?);
@@ -406,6 +416,17 @@ fn run<E: Engine + Send>(
         settled,
         contents,
     })
+}
+
+/// Starts or stops the counters of `perf stat`, if it runs this program.
+fn tell_perf(o: &Options, command: &str) -> Result<(), Failure> {
+    if let Some(path) = &o.perf {
+        fs::write(path, format!("{command}\n"))?;
+        // It answers on another pipe, but that would need a second setting. It looks at this one
+        // many times a second.
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 fn phase<E: Engine + Send>(
@@ -582,6 +603,22 @@ fn print(o: &Options, outcome: &Outcome) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Writes what `ledger.sh` keeps of a run, one figure on each line.
+fn summarize(o: &Options, outcome: &Outcome, path: &Path) -> Result<(), Failure> {
+    let steady = &outcome.steady;
+    let ms = |part| steady.tally.transactions.within(part).as_secs_f64() * 1000.0;
+    let mut text = String::new();
+    writeln!(text, "records {}", o.records * o.partitions as u64)?;
+    writeln!(text, "read_bytes {}", steady.usage.read)?;
+    writeln!(text, "written_bytes {}", steady.usage.written)?;
+    writeln!(text, "p99_ms {:.3}", ms(990))?;
+    writeln!(text, "p999_ms {:.3}", ms(999))?;
+    writeln!(text, "memory_bytes {}", memory_max()?)?;
+    writeln!(text, "file_bytes {}", files(&o.dir)?.1)?;
+    writeln!(text, "contents {:016x}", outcome.contents.hash)?;
+    Ok(fs::write(path, text)?)
+}
+
 fn compare(o: &Options) -> Result<(), Failure> {
     const MIB: usize = 1 << 20;
     let live = Arc::new(Live::default());
@@ -650,6 +687,9 @@ fn compare(o: &Options) -> Result<(), Failure> {
     };
     if let Some(watching) = watching {
         watching.join().expect("no panic in the timeline")?;
+    }
+    if let Some(path) = &o.summary {
+        summarize(o, &outcome, path)?;
     }
     print(o, &outcome)
 }

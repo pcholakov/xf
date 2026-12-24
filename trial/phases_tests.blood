@@ -1,0 +1,44 @@
+namespace xf.trial
+
+/// The symbols are as `perf` prints them: with a hash, and without for functions that were inlined.
+test "a sample counts for the innermost function that a phase claims" {
+    let hash = "0123456789abcdef"
+    let apply = "\t 55d0 blood$$xf.disk_xf.disk.Store.apply_$hash\n\t 55d1 main\n"
+    let load = "\t 55d2 xf_xf.RunReader.load\n\t 55d3 blood$$xf_xf.Job.advance_$hash\n$apply"
+    let script = "
+xf-compare
+\t 55d4 std.hash.compress_8chunks_x8_blocks
+\t 55d5 blood$$xf_xf.ContentId.of_$hash
+$load
+xf-compare
+\tffff copy_page_to_iter
+\tffff __x64_sys_pread64
+$load
+xf-compare
+\tffff __x64_sys_fdatasync
+$apply
+xf-compare
+$apply
+xf-compare
+\t 55d6 xf_xf.Cutter.push
+\t 55d7 xf_xf.Cutter.push_from
+$load
+xf-compare
+\t 55d7 xf_xf.Cutter.push_from
+$load
+xf-compare
+\t 55d8 xf_xf.RunReader.load
+\t 55d9 blood$$xf.embed_xf.embed.c_scan_next_$hash
+
+xf-compare
+\t 55d1 main
+"
+    let counts = count_phases(script)
+    for phase in [
+        "BLAKE3", "read for compaction", "sync", "the rest of applying", UNCLAIMED, "merge",
+        "encode blocks and tables", "gets and scans",
+    ] {
+        assert (counts.get_cloned(phase) ?? 0) == 1
+    }
+    assert counts.len() == 8
+}

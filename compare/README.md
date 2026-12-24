@@ -43,6 +43,27 @@ With `rate`, records arrive at a steady pace and a transaction takes those that 
 [`results/`](results) has the output of our runs, by the commit of `xf` that ran, and
 [FINDINGS.md](../FINDINGS.md) says what we make of it.
 
+## Every commit that could change the speed
+
+`ledger.sh` runs one workload that never changes and adds a line to [`ledger.tsv`](ledger.tsv), for
+the commit that it measured. It then prints that line beside the one before it. The columns:
+
+- **Counts, for each log record:** instructions and cycles in the program, misses of the first and
+  second cache, system calls, and bytes read from and written to the disk. They hardly depend on what
+  else the machine does, so a small change means something.
+- **Times and sizes:** the slowest 1% and 0.1% of transactions, the most memory, and the files at the
+  end. The times are noisy. Look at them in `measure.sh` instead when they matter.
+- **`contents`,** a digest of what the store holds at the end. It changes only with the workload.
+
+The script never decides that a change is bad: a commit may cost instructions for a good reason, and
+its message should say so. Nothing removes or edits a line. The gate checks that.
+
+`phases.sh` says where the time goes: the memtable, reading for compaction, merging, encoding, BLAKE3,
+writing, syncing, and waiting in system calls. It samples from outside, because the engine must not
+read a clock.
+
+Two runs of one commit differ by less than 0.001% in instructions, and by about 1% in cycles.
+
 ## RocksDB's settings
 
 `src/rocks.rs` follows Restate's partition store at the same commit, with its default configuration.
