@@ -268,7 +268,9 @@ memtable on its way into tables, or one half of a cycle's compaction. `Loan.adva
 on any thread, and `Store.take_back` returns it.
 
 - **It also publishes the root that waits,** before anything else, so that the caller does not have
-  to call `publish` and wait for its syncs. The store notices when it applies the next record.
+  to call `publish` and wait for its syncs. The store notices when it applies the next record. So
+  the caller asks for a loan after each record, not before the next, which may be long in coming: a
+  checkpoint record before a quiet log has to become durable by itself.
 - **It cannot change a root.** What a loan writes depends only on what it began with, and becomes
   visible at a fixed record. If it is not back by then, `is_waiting` says that this record has to
   wait. Records, reads and publishing go on meanwhile, and a replica without a second thread gets

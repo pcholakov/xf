@@ -245,15 +245,20 @@ impl Store {
     }
 
     fn apply_encoded(&mut self, lsn: u64, writes: &[u8], is_checkpoint: bool) -> Result<(), Error> {
-        let mut must_wait = false;
         loop {
-            if let Some(helper) = &mut self.helper {
-                helper.turn(&self.shared, self.raw, must_wait)?;
-            }
             match ffi::apply(&self.shared, self.raw, lsn, writes, is_checkpoint) {
-                Err(e) if ffi::is_waiting(&e) => must_wait = true,
-                result => return result,
+                Err(e) if ffi::is_waiting(&e) => self.turn(true)?,
+                Err(e) => return Err(e),
+                // Not before the next record: the log may stay quiet, and a root has to go out.
+                Ok(()) => return self.turn(false),
             }
+        }
+    }
+
+    fn turn(&mut self, must_wait: bool) -> Result<(), Error> {
+        match &mut self.helper {
+            Some(helper) => helper.turn(&self.shared, self.raw, must_wait),
+            None => Ok(()),
         }
     }
 
@@ -262,6 +267,8 @@ impl Store {
     pub fn start_helper(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
             self.helper = Some(Helper::start(&self.shared)?);
+            // A root may wait already. If this fails, the store has stopped, as the next call says.
+            let _ = self.turn(false);
         }
         Ok(())
     }

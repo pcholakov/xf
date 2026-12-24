@@ -371,6 +371,7 @@ impl Operators for Append {
     }
 }
 
+/// No further record has to come for it, as the log may stay quiet.
 #[test]
 fn a_helper_publishes_without_being_asked() {
     let roots = in_time(|| {
@@ -382,12 +383,11 @@ fn a_helper_publishes_without_being_asked() {
         for lsn in 1..=5000 {
             write(&mut store, lsn, &record(lsn)).unwrap();
             let root = store.progress().unwrap().root_lsn;
-            // The record after the one that defined a root lends it out. Then only time passes.
-            while last != 0 && store.progress().unwrap().durable < last {
+            roots += u64::from(root > last);
+            last = root;
+            while store.progress().unwrap().durable < root {
                 thread::yield_now();
             }
-            last = if root > last { root } else { 0 };
-            roots += u64::from(last != 0);
         }
         roots
     });

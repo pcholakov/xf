@@ -19,7 +19,8 @@ pub linear struct Loan {
 }
 
 /// Lends out the work that comes next. `None` if there is none now, if some is lent already, or if
-/// the store has stopped. Call it before each record, so that the store has little to do itself.
+/// the store has stopped. Call it after each record, so that the store has little to do itself, and
+/// so that a root which that record defined is published even if no other record comes.
 pub fn Store.lend(mut s: Store) -> Option<Loan> {
     if s.stopped is .Some(_) { return .None }
     // `apply` may not have noticed yet what the last loan published.
