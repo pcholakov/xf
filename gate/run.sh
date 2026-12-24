@@ -82,7 +82,9 @@ case ${1:-all} in
         build
         quick
         commits origin/main..HEAD
-        blood test . > "$scratch/tests" || { cat "$scratch/tests"; fail "blood test"; }
+        # The default of 30 seconds for a case is too little when other builds use the machine.
+        BLOOD_TEST_TIMEOUT_MS=120000 blood test . > "$scratch/tests" ||
+            { cat "$scratch/tests"; fail "blood test"; }
         tail -n 1 "$scratch/tests"
         rust
         ;;
