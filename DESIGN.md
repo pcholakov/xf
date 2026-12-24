@@ -976,7 +976,7 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 |---|---|---|
 | Conformance of the models with the code | Traces of the real `Store` and `Export` are steps that the models allow, for all four protocols that are built: publishing, the life of a root, the contract with the log, and exports. A planted difference between code and model fails. | a model that stays green while the code drifts |
 | A simulator with one thread and one seed | A store, snapshots, scans, exports and faults take turns in an order that the seed decides. Reads are linearizable, replicas reach equal roots, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
-| Fuzzing | Everything that decodes bytes is covered: manifests, tables, names of roots, and batches from Rust. Two stores with different local settings, compaction schedules and crashes get the same log, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
+| Fuzzing | **Done, for what decodes bytes:** manifests, tables, names of roots, and batches from Rust, in `trial/fuzz.sh`; and any calls through the C interface, with operators that panic, in `trial/boundary.sh`. *Missing:* two stores with different local settings, compaction schedules and crashes get the same log, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
 | Replay of `dm-log-writes` | The store opens from what the disk held at each flush, on ext4, XFS and Btrfs. This is step 5 of [FAULTS.md](FAULTS.md). | file systems that differ, which LazyFS cannot show |
 | A proof in Lean of the compaction budget | For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. Outputs of the code are compared with the proof's model. | the one bound that rests on random tests |
 
@@ -1056,7 +1056,9 @@ crate over it, which calls operators written in Rust. Its tests show:
   Only a trap while a store is being created or opened still leaves the directory locked.
 - **A store that stops without a trap says why:** the disk is full, it failed, or a table is damaged.
   Reads go on.
-- **Sanitizers.** The address sanitizer finds no error, and no leak unless a store trapped. The
+- **Sanitizers.** The address sanitizer finds no error, and no leak unless a store trapped. Neither
+  do it and the one for undefined behaviour when four threads call the C interface with anything:
+  closed and made-up numbers, damaged writes, and operators that panic (`trial/boundary.sh`). The
   thread sanitizer reports races only between accesses in Rust, where it cannot see the
   synchronisation inside Rust's precompiled standard library.
 - **Using a store installs no signal handlers.**

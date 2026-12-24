@@ -167,6 +167,9 @@ pub fn c_create(
     mut store: u64,
     mut lock: i32,
 ) -> i32 {
+    if config.len != 8 { return INVALID }
+    // It would not fit in `Config.levels`, and is far too many.
+    if config[7] > 255 { return CONFIG }
     let options = xf.LocalOptions {
         snapshot_disk_bytes_max,
         snapshot_memory_bytes_max,
@@ -223,6 +226,7 @@ priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrup
         let body_len = reader.u32()?.to_u64()
         let key = reader.bytes(key_len)?
         let body = reader.bytes(body_len)?
+        if kind == 1 && body_len > 0 { fail xf.Corrupt.BadFormat }
         writes.push(match kind {
             0 => .Put { key, value: body }
             1 => .Delete { key }

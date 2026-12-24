@@ -1,0 +1,62 @@
+/// The batches that the host sends, as a fuzzer makes them.
+namespace xf.embed
+
+priv fn push_part(mut out: Vec<u8>, part: Vec<u8>) {
+    out.push_u32_le(part.len().to_u32()) // Fits: the test makes short ones.
+}
+
+/// The bytes of a batch, as the host writes them.
+priv fn encoded(batch: xf.Batch) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for write in batch.writes {
+        let kind: u8 = 0
+        let key: Vec<u8> = []
+        let body: Vec<u8> = []
+        match write {
+            .Put { key: k, value } => { key = k.clone(); body = value.clone() }
+            .Delete { key: k } => { kind = 1; key = k.clone() }
+            .Merge { key: k, operand } => { kind = 2; key = k.clone(); body = operand.clone() }
+        }
+        out.push_byte(kind)
+        push_part(mut out, key)
+        push_part(mut out, body)
+        out.push_bytes(key)
+        out.push_bytes(body)
+    }
+    out
+}
+
+test "a batch is accepted only as the host would write it" (seed: u64, mut t: std.Tape) {
+    let bytes: Vec<u8> = []
+    if t.pick(4) == 0 {
+        bytes = t.bytes(60)
+    } else {
+        for _ in 0..t.pick(5) {
+            let key = t.bytes(4)
+            let body = t.bytes(4)
+            bytes.push_byte(t.pick(4).to_u8()) // Fits: below 4.
+            push_part(mut bytes, key)
+            push_part(mut bytes, body)
+            bytes.push_bytes(key)
+            bytes.push_bytes(body)
+        }
+        for _ in 0..t.pick(3) {
+            if bytes.len() == 0 { break }
+            let at = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8() // Fits: below 256.
+        }
+    }
+    let batch = batch_of(bytes, false) catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return
+    }
+    assert encoded(batch) == bytes
+}
+
+test "a delete that comes with a body is refused" {
+    let bytes: Vec<u8> = [1]
+    bytes.push_u32_le(1)
+    bytes.push_u32_le(1)
+    bytes.push_bytes([7u8, 8])
+    let refused = try batch_of(bytes, false)
+    assert refused is .Err(xf.Corrupt.BadFormat)
+}

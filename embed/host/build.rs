@@ -11,10 +11,12 @@ fn main() {
     build
         .current_dir("../..")
         .args(["build", "xf.embed", "--release", "--emit", "staticlib"]);
-    // `address` or `thread`. The host must then link with clang and the same sanitizer.
+    // `address`, `thread` or `undefined`. The host must then link with clang and the same
+    // sanitizer.
     match env::var("XF_SANITIZER").as_deref() {
         Ok("address") => drop(build.arg("--asan")),
         Ok("thread") => drop(build.arg("--tsan")),
+        Ok("undefined") => drop(build.arg("--ubsan")),
         Ok(other) => panic!("unknown XF_SANITIZER: {other}"),
         Err(_) => {}
     }

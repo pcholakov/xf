@@ -1,0 +1,257 @@
+/// Bytes from outside, as a fuzzer makes them: whatever is accepted has to make sense, and nothing
+/// may trap.
+///
+/// `blood test` runs a few cases of each. `trial/fuzz.sh` searches for hours, guided by coverage.
+/// Every input has a valid hash, since a fuzzer would otherwise get no further than that.
+namespace xf
+
+/// Changes up to three bytes, and sometimes cuts the end off.
+pub fn harm(mut t: std.Tape, mut bytes: Vec<u8>) {
+    for _ in 0..t.pick(4) {
+        if bytes.len() == 0 { return }
+        let at = t.pick(bytes.len())
+        bytes[at] = t.pick(256).to_u8() // Fits: below 256.
+    }
+    if t.pick(8) == 7 { bytes.truncate(t.pick(bytes.len() + 1)) }
+}
+
+/// Entries of any shape, mostly with keys that increase, and restarts where they could be.
+priv fn drawn_block(mut t: std.Tape) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if t.pick(4) == 0 {
+        out.push_bytes(t.bytes(48))
+        return out
+    }
+    let restarts: Vec<u64> = []
+    let first: u64 = 0
+    for i in 0..1 + t.pick(24) {
+        let shared = if i == 0 { 0 } else { t.pick(4) }
+        if shared == 0 && (i == 0 || t.bool()) { restarts.push(out.len()) }
+        push_varint(mut out, shared)
+        // A first byte that rises keeps most keys in order.
+        first = std.num.min(first + t.pick(12), 255)
+        let rest: Vec<u8> = [first.to_u8()] // Fits: at most 255.
+        rest.push_bytes(t.bytes(3))
+        let kind = t.pick(4)
+        let body = if kind == 1 { [] } else { t.bytes(3) }
+        push_varint(mut out, rest.len())
+        push_varint(mut out, 4 * body.len() + kind)
+        out.push_bytes(rest)
+        out.push_bytes(body)
+    }
+    for at in restarts { out.push_u32_le(at.to_u32()) } // Fits: the block is short.
+    out.push_u32_le(restarts.len().to_u32()) // Fits: at most 24.
+    harm(mut t, mut out)
+    out
+}
+
+priv fn is_same_entry(a: Entry, b: Entry) -> bool {
+    a.key == b.key && a.kind == b.kind && a.body == b.body
+}
+
+/// Whether `p` is at entry `i`, or at the end if there is no such entry.
+priv fn is_at(b: Block, p: BlockPosition, entries: Vec<Entry>, i: Option<u64>) -> bool {
+    let .Some(at) = i else { return p.is_end() }
+    if at == entries.len() { return p.is_end() }
+    !p.is_end() && is_same_entry(b.entry(p), entries[at])
+}
+
+test "a block that passes its check reads the same in every direction" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let block = Block.check(drawn_block(mut t)) catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
+    }
+    let entries: Vec<Entry> = []
+    let p = block.seek([])
+    while !p.is_end() {
+        entries.push(block.entry(p))
+        block.advance(mut p)
+    }
+    assert entries.len() > 0
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        assert i == 0 || is_key_before(entries[i - 1].key, key)
+        let here = block.seek(key)
+        assert is_at(block, here, entries, .Some(i))
+        let before: Option<u64> = if i == 0 { .None } else { .Some(i - 1) }
+        block.retreat(mut here)
+        assert is_at(block, here, entries, before)
+        assert is_at(block, block.seek_before(key), entries, before)
+        let found = block.find(key) ?? Entry { key: [], kind: .Delete, body: [] }
+        assert is_same_entry(found, entries[i])
+    }
+    let probe = t.bytes(5)
+    let at: u64 = 0
+    while at < entries.len() && is_key_before(entries[at].key, probe) { at += 1 }
+    assert is_at(block, block.seek(probe), entries, .Some(at))
+    let before: Option<u64> = if at == 0 { .None } else { .Some(at - 1) }
+    assert is_at(block, block.seek_before(probe), entries, before)
+}
+
+test "the tail of a table is accepted only as it would be written" (seed: u64, mut t: std.Tape) {
+    let tail: Vec<u8> = []
+    let end: u64 = 0
+    let first: u64 = 0
+    for i in 0..t.pick(6) {
+        for _ in 0..32 { tail.push_byte(7) }
+        end += t.pick(300)
+        tail.push_u64_le(end)
+        let lower: Vec<u8> = []
+        if i > 0 {
+            first += t.pick(8)
+            lower.push_byte(first.to_u8()) // Fits: at most 5 * 7.
+            lower.push_bytes(t.bytes(2))
+        }
+        tail.push_u32_le(lower.len().to_u32()) // Fits: at most 3.
+        tail.push_bytes(lower)
+    }
+    tail.push_u64_le(tail.len())
+    tail.push_u32_le(TABLE_MAGIC)
+    harm(mut t, mut tail)
+    let off = if t.pick(8) == 7 { t.pick(4) } else { 0 }
+    let info = TableInfo {
+        id: ContentId.of(tail),
+        entry_bytes: 100,
+        entries: 1,
+        deletes: 0,
+        operands: 0,
+        file_bytes: end + tail.len() + off,
+        tail_bytes: tail.len() + if off == 3 { 1 } else { 0 },
+        key_first: [],
+        key_last: [],
+    }
+    let blocks = tail_blocks(tail, info) catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
+    }
+    let again: Vec<u8> = []
+    let start: u64 = 0
+    for b in blocks {
+        assert b.start == start
+        assert b.end > start
+        start = b.end
+        again.push_bytes(b.id.raw)
+        again.push_u64_le(b.end)
+        again.push_u32_le(b.lower.len().to_u32()) // Fits: the tail is short.
+        again.push_bytes(b.lower)
+    }
+    assert start == info.file_bytes - info.tail_bytes
+    assert std.bytes.eq(again, tail[0..tail.len() - FOOTER_BYTES])
+    let probe = t.bytes(4)
+    let table = Table { info, blocks }
+    let expected: u64 = 0
+    for i in 0..table.blocks.len() { if table.blocks[i].lower <= probe { expected = i } }
+    assert table.block_for(probe) == expected
+}
+
+/// Any number, but often one near a limit.
+priv fn drawn_number(mut t: std.Tape, usual: u64) -> u64 {
+    match t.pick(8) {
+        0 => t.uint_span(0, std.u64.MAX)
+        1 => (1u64 << t.pick(64)).wrapping_sub(t.pick(3))
+        2 => t.pick(40)
+        3 => usual.wrapping_add(1)
+        _ => usual
+    }
+}
+
+priv fn drawn_config(mut t: std.Tape) -> Config {
+    let c = tiny()
+    Config {
+        memtable_bytes_max: drawn_number(mut t, c.memtable_bytes_max),
+        cycle_records_max: drawn_number(mut t, c.cycle_records_max),
+        record_bytes_max: drawn_number(mut t, c.record_bytes_max),
+        table_bytes_target: drawn_number(mut t, c.table_bytes_target),
+        block_bytes_target: drawn_number(mut t, c.block_bytes_target),
+        level_1_bytes_max: drawn_number(mut t, c.level_1_bytes_max),
+        level_growth: drawn_number(mut t, c.level_growth),
+        levels: t.pick(10).to_u8(), // Fits: below 10.
+    }
+}
+
+/// Whether a store may have this configuration.
+priv fn is_config_valid(c: Config) -> bool {
+    try { c.validate()?; true } catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
+    }
+}
+
+/// Whether the deepest level is planned to hold `bytes` with this growth factor.
+priv fn has_room_with(c: Config, growth: u64, bytes: u64) -> bool {
+    let planned = c.level_1_bytes_max
+    for _ in 1..c.levels { planned = planned.saturating_mul(growth) }
+    planned >= bytes
+}
+
+test "every limit of a valid configuration can be worked out" (seed: u64, mut t: std.Tape) {
+    let c = drawn_config(mut t)
+    if !is_config_valid(c) { return }
+    let bytes = drawn_number(mut t, 1_000_000)
+    let grown = c.grown_for(bytes)
+    assert grown.level_growth >= c.level_growth
+    assert has_room_with(c, grown.level_growth, bytes)
+    // No smaller factor would do.
+    assert grown.level_growth == c.level_growth || !has_room_with(c, grown.level_growth - 1, bytes)
+    for level in 1..c.levels + 1 {
+        let limit = c.level_bytes_max(level)
+        assert limit >= c.level_1_bytes_max
+        assert c.level_tables_max(level) >= limit / c.table_bytes_target
+    }
+    assert grown.cycle_work_max() >= c.cycle_work_max()
+    assert c.flush_work_max() <= c.cycle_work_max()
+    assert c.record_ahead_max() < c.cycle_work_max()
+}
+
+/// Tables in order, with sizes of any kind.
+priv fn drawn_run(mut t: std.Tape, count_max: u64) -> Vec<TableInfo> {
+    let run: Vec<TableInfo> = []
+    let key: u64 = 0
+    for _ in 0..t.pick(count_max) {
+        let entries = drawn_number(mut t, 5)
+        key += t.pick(3)
+        let first = key_of(key)
+        key += t.pick(3)
+        run.push(TableInfo {
+            id: ContentId.of(key_of(t.pick(4))),
+            entry_bytes: drawn_number(mut t, 60 + t.pick(200)),
+            entries,
+            deletes: t.pick(3),
+            operands: if t.pick(4) == 3 { 1 } else { 0 },
+            file_bytes: drawn_number(mut t, 200),
+            tail_bytes: drawn_number(mut t, 60),
+            key_first: first,
+            key_last: key_of(key),
+        })
+        if t.pick(8) > 0 { key += 1 }
+    }
+    run
+}
+
+test "a manifest is accepted only as it would be written, and can be planned" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let config = if t.pick(4) == 3 { drawn_config(mut t) } else { tiny() }
+    let levels: Vec<Vec<TableInfo>> = []
+    for _ in 0..config.levels { levels.push(drawn_run(mut t, 6)) }
+    let bytes = Manifest {
+        config,
+        operators_id: 1,
+        lsn: Lsn { raw: t.pick(100) },
+        cycle: 3,
+        tables: TableSet { flush: drawn_run(mut t, 3), levels },
+    }.encode()
+    harm(mut t, mut bytes)
+    let m = Manifest.decode(bytes, ContentId.of(bytes)) catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
+    }
+    assert m.encode() == bytes
+    // The first half also needs the flush's entries, but the second is planned from the root's own
+    // tables once the flush has gone.
+    let set = m.tables.clone()
+    set.flush = []
+    let first = parts_work(plan(m.config, .First, set, []))
+    let second = parts_work(plan(m.config, .Second, set, []))
+    assert first + second <= set.grown(m.config).cycle_work_max()
+}

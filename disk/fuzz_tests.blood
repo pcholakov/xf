@@ -1,0 +1,23 @@
+/// Names from outside, as a fuzzer makes them. See `fuzz_tests.blood` in the engine.
+namespace xf.disk
+
+test "a file's name is taken for a root or a table only if we would write it" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let raw: [u8; 32] = [t.pick(256).to_u8(); 32] // Fits: below 256.
+    let id = xf.ContentId { raw }
+    let digits = 1u64 << t.pick(64)
+    let root = xf.Root { id, lsn: xf.Lsn { raw: digits - t.pick(2) } }
+    let table = table_name(id)
+    assert root_of_name(root_name(root)) == .Some(root)
+    assert table_named(table) == .Some(id)
+    assert root_of_name(table) is .None
+    let bytes = std.bytes.of_str(if t.bool() { root_name(root) } else { table })
+    if t.pick(4) == 0 { bytes = t.bytes(100) }
+    xf.harm(mut t, mut bytes)
+    // The operating system gives us names that are text.
+    let name = bytes.to_str() catch { std.Malformed { .. } => return }
+    if root_of_name(name) is .Some(found) { assert root_name(found) == name }
+    if table_named(name) is .Some(found) { assert table_name(found) == name }
+}

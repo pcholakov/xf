@@ -7,6 +7,10 @@ use std::slice;
 
 use crate::{Config, Error, LocalOptions, LogRange, Progress, Shared, Stop, Write};
 
+#[cfg(test)]
+#[path = "boundary_tests.rs"]
+mod boundary_tests;
+
 const TRAPPED: i32 = 0;
 const OK: i32 = 1;
 const NONE: i32 = 2;

@@ -45,6 +45,9 @@ cargo test --release
 On a machine that others measure on too, run every benchmark, and any large build, through
 `trial/bench-lock`, so that one runs at a time. The file says how.
 
+`trial/fuzz.sh` fuzzes everything that decodes bytes, guided by coverage. `trial/boundary.sh` calls
+the C interface with anything, with a sanitizer in the store. Both run for as long as you say.
+
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.
