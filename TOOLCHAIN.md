@@ -8,7 +8,7 @@ technique, or a stronger one, for every claim it covers.
 
 | tool | use it for | status |
 |---|---|---|
-| Blood 0.0.19 | the whole system | chosen |
+| Blood 0.0.22 | the whole system | chosen |
 | `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
 | Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |

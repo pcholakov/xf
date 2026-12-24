@@ -178,7 +178,7 @@ import finds.
 ### Known gaps
 
 **An interrupted sync is retried.** An interrupted sync should count as failed, since rule 2 forbids
-a second one. But Blood's `std.os.sync` (0.0.19) calls `fsync` again after `EINTR` and does not tell
+a second one. But Blood's `std.os.sync` (0.0.22) calls `fsync` again after `EINTR` and does not tell
 us. Avoiding that takes a foreign function call of our own. We have not checked which file systems
 can be interrupted after they have dropped data.
 

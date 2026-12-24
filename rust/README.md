@@ -9,7 +9,7 @@ This is an experiment. The interface and the files change without notice.
 
 ## Build
 
-It takes Rust, `clang` 16 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.19 with
+It takes Rust, `clang` 16 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.22 with
 `blood` on the path. It is only tested on Linux on x86-64. Then, in this directory:
 
 ```sh

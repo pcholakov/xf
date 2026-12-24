@@ -14,14 +14,19 @@ runs=() names=()
 while IFS=: read -r file line; do
     name=$(sed -E 's/^test "([^"]*)".*/\1/' <<< "$line")
     log=$logs/${name//[^a-z]/_}.log
-    blood test "$(dirname "$file")" --fuzz "${seconds}s" -k "$name" > "$log" 2>&1 &
+    # Runs that share a store wait for each other, so each has its own.
+    blood test --db "$log.store" "$(dirname "$file")" --fuzz "${seconds}s" -k "$name" \
+        > "$log" 2>&1 &
     runs+=($!) names+=("$log")
 done < <(grep -HE '^test ".*" \(' ./fuzz_tests.blood ./*/fuzz_tests.blood)
 [ ${#runs[@]} -gt 0 ] || { echo "no fuzz tests"; exit 1; }
 
 failed=0
 for i in "${!runs[@]}"; do
-    wait "${runs[$i]}" && continue
+    status=0
+    wait "${runs[$i]}" || status=$?
+    rm -rf "${names[$i]}.store"
+    [ $status != 0 ] || continue
     failed=1
     echo "FAILED: ${names[$i]}"
     tail -n 20 "${names[$i]}"
