@@ -5,17 +5,18 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 
 ## In short
 
-- **RocksDB is 1.7 to 2 times as fast on local NVMe, and 2.8 to 2.9 times on EBS.** Before the work
-  on scans and pauses, it was 6 to 7 times as fast on NVMe, and 4 to 5 on EBS. RocksDB also leaves
-  work for after the clock stops, 4 to 8 seconds of it. With that counted, it is 1.3 to 1.5 times as
-  fast on NVMe, and 2.3 to 2.4 on EBS.
-- **`xf` slows down as it runs, which those figures hide.** Over 3,000,000 records on NVMe it went
-  from 12,700 a second to 9,500, while its files grew by 36% around the same amount of data. See
-  [Longer runs](#longer-runs). This is the first thing to look into.
-- **On NVMe, two thirds of what is left in short runs is in commits,** where `xf` compacts and
-  RocksDB does not. `xf` takes less CPU time in all, but on the one thread that applies records.
-- **On EBS, a third to a half of what is left goes away when RocksDB does not compress.** Whether
-  compression would do as much for `xf` is *not measured*.
+- **Once both have settled down, RocksDB is 2.5 times as fast on local NVMe, and 3.9 times on EBS.**
+  In short runs on a store that was just filled, it is 1.7 to 2 times as fast on NVMe, and 2.8 to
+  2.9 on EBS. Before the work on scans and pauses, those were 6 to 7 and 4 to 5.
+- **`xf` slows down as it runs.** Over 5,000,000 records it loses a third of its speed on NVMe and
+  almost half on EBS, while its files grow by 46% around the same amount of data. Then it levels
+  off. RocksDB loses 8% on NVMe and 16% on EBS. See [Longer runs](#longer-runs). This is the first
+  thing to fix.
+- **In the long runs, more than half of the gap on NVMe and three quarters on EBS is in reads.** The
+  rest is in commits, where `xf` compacts and RocksDB does not. `xf` takes no more CPU time in all,
+  but on the one thread that applies records.
+- **In short runs on EBS, about half of what is left goes away when RocksDB does not compress.**
+  Whether compression would do as much for `xf` is *not measured*.
 - **Pauses are the largest gap.** At 1,000 records a second, one record in a thousand waits 43 ms or
   more in `xf` on NVMe, and 1.3 ms in RocksDB. Close to the most that `xf` can do on EBS, records
   queue for up to a second.
@@ -57,19 +58,10 @@ Records a second:
 RocksDB's figures are from the later set of runs, and those without compression from the earlier
 one.
 
-RocksDB flushes and compacts in the background, and is not done when the clock stops. `xf` puts no
-compaction off, though what is in its memtable is not in its files yet. Counting the time that
-RocksDB then takes to catch up, and to flush its own memtable:
-
-| RocksDB's speed divided by that of `xf` | typical | busy | follower |
-|---|---|---|---|
-| NVMe, as measured | 1.9 | 2.0 | 1.7 |
-| NVMe, with catching up | 1.5 | 1.3 | 1.4 |
-| EBS, as measured | 2.8 | 2.9 | 2.9 |
-| EBS, with catching up | 2.4 | 2.3 | 2.4 |
-
-The first is what a partition sees while the disk and other CPUs have time to spare. The second is
-closer to what can be kept up.
+RocksDB flushes and compacts in the background, and is not done when the clock stops. In these short
+runs it needs 4 to 8 seconds more, to catch up and to flush its memtable. With that counted, it is
+1.3 to 1.5 times as fast on NVMe, and 2.3 to 2.4 on EBS. In the longer runs below this hardly
+counts: 10 seconds after 372 on NVMe, and 5 after 829 on EBS.
 
 The size of a transaction hardly matters to either. Seconds for the 400,000 records of the typical
 leader, by what the partition's thread was doing:
@@ -93,40 +85,49 @@ leader, by what the partition's thread was doing:
   which would add up to 3 of their 11 seconds. *Estimate:* most of the rest is compaction, and
   building, hashing and syncing tables. No timer in the store tells them apart yet.
 - **On EBS, waiting for the disk is most of the time:** the thread computes for less than a third of
-  it. Without compression RocksDB waits too: it took 58 seconds, and 30 to 40 with it. That is 18 to
-  28 of the 54 seconds between the two engines. Half of each value here compresses very well, and
-  RocksDB still read 1.4 GiB from the disk with compression, so this may not carry over to `xf`.
+  it. Without compression RocksDB waits too: by the middle one of its runs, it took 58 seconds, and
+  30 with it. That is half of the 54 seconds between the two engines, but [runs differ
+  widely](#how-far-to-trust-this). Half of each value here compresses very well, and RocksDB still
+  read 1.4 GiB from the disk with compression, so this may not carry over to `xf`.
 - **Gets are no longer behind** those of RocksDB without compression, though `xf` has no filters.
 
 ### Longer runs
 
-The runs above measure 30 seconds on NVMe, and 85 on EBS. One of `xf` on NVMe went on for 3,000,000
-records. Seconds that belong wholly to the measured part, about 250,000 records at a time:
+The runs above measure 30 seconds of `xf` on NVMe, and 85 on EBS. It takes about 5,000,000 records
+to replace every request that is kept. Runs of 8,000,000, with 2 records a transaction, counting
+only seconds that belong wholly to the measured part:
 
-| records | records a second | read from the disk, for each record | files, on average |
-|---|---|---|---|
-| at the start | 12,700 | 5.7 kB | 1,660 MiB |
-| after 1,000,000 | 12,000 | 6.8 kB | 1,810 MiB |
-| after 2,000,000 | 9,800 | 8.9 kB | 2,030 MiB |
-| at the end | 9,500 | 10.1 kB | 2,250 MiB |
+| records | NVMe, `xf` | NVMe, RocksDB | EBS, `xf` | EBS, RocksDB | files, `xf` |
+|---|---|---|---|---|---|
+| the first 1,000,000 | 12,500 | 23,000 | 4,430 | 11,300 | 1,740 MiB |
+| the third | 9,600 | 21,500 | 2,930 | 9,600 | 2,160 MiB |
+| the fifth | 8,800 | 21,100 | 2,610 | 9,600 | 2,490 MiB |
+| the seventh | 8,400 | 21,100 | 2,440 | 9,500 | 2,540 MiB |
 
-- **The data did not grow.** The store holds 8.15 million pairs after 400,000 records, and 8.18
-  million after 3,000,000. By the sizes in the script, that is 1.57 and 1.58 GiB.
-- **Four fifths of the added time is in reads:** 14 of 18 µs for each record.
+All columns but the last are records a second. Both engines ended with the same contents on both
+disks.
+
+- **The data did not grow.** The store holds 8.15 million pairs after 400,000 records, and 8.19
+  million after 8,000,000: about 1.6 GiB by the sizes in the script.
 - **What grows is what was deleted.** Level 2 may hold 1 GiB before anything has to move to level 3,
   where deletions take effect, and all data together is 1.6 GiB. In a run in memory on another
   machine, about half of the entries in level 2 became deletions, and it stayed near 880 MiB, below
-  its limit, so level 3 kept what they hide. There the growth ended after about 3,500,000 records.
-  Also, of the tables that could move, `plan.blood` takes the cheapest to merge, whatever they
-  delete. RocksDB sizes its levels from the deepest one up, and compacts tables with many deletions
-  early.
-- **RocksDB did 2,000,000 records at 22,200 a second,** and ended with 819 MiB, about as after
-  400,000. Over its first 2,000,000 `xf` did 11,300, so RocksDB was twice as fast. Whether RocksDB
-  slowed down within that run was not recorded.
-- **Not measured:** whether `xf` levels off. Replacing every request that is kept takes about
-  5,000,000 records. TODO: runs of 8,000,000 with both engines, on both disks.
+  its limit, so level 3 kept what they hide. Also, of the tables that could move, `plan.blood` takes
+  the cheapest to merge, whatever they delete. RocksDB sizes its levels from the deepest one up, and
+  compacts tables with many deletions early.
+- **Reads pay for it.** `xf` reads 6 kB from the disk for each record at first, and 12 in the end.
+  RocksDB reads 4.5, and then 5.5 to 6.
+- **RocksDB's files swing** between 0.8 and 1.7 GiB while it runs, 1.1 to 1.3 on average, and are
+  back at 0.8 after it has caught up.
 
-A profiler ran during a part of both.
+Microseconds for each record, over all 8,000,000:
+
+| | scans | gets | commits |
+|---|---|---|---|
+| NVMe, `xf` | 36 | 34 | 34 |
+| NVMe, RocksDB | 22 | 14 | 6 |
+| EBS, `xf` | 163 | 123 | 65 |
+| EBS, RocksDB | 55 | 37 | 7 |
 
 ## Pauses
 
@@ -159,16 +160,15 @@ At 4,000 a second, which on EBS is close to the most that `xf` can do:
 
 ## Bytes written
 
-For each byte received, over a whole run, which includes filling the store:
+For each byte received:
 
-| `xf` | RocksDB | RocksDB, not compressed |
-|---|---|---|
-| 6.0 | 2.8 | 5.0 |
+| | `xf` | RocksDB | RocksDB, not compressed |
+|---|---|---|---|
+| filling the store and 400,000 records | 6.0 | 2.8 | 5.0 |
+| 8,000,000 records after filling | 7.1 | 5.7 on NVMe, 6.3 on EBS | *not measured* |
 
-So most of this gap is compression too, for values that compress this well. Filling is 92% of the
-bytes received. RocksDB also merges two memtables into each flush, and two flushes at a time into
-level 1. The steady part of a run is too short to compare: `xf` writes the same in every cycle, but
-RocksDB can put its compaction off until later.
+So `xf` writes twice as much while a store is filled, but only 13 to 24% more once it runs. RocksDB
+also merges two memtables into each flush, and two flushes at a time into level 1.
 
 ## Exports
 
@@ -212,9 +212,10 @@ details:
 
 In the order that these measurements suggest. The gains are *estimates*.
 
-1. **Stop the store from growing and slowing down.** A fix is being measured. Candidates are levels
-   whose sizes follow the data (question 3 in [DESIGN.md](DESIGN.md#open-questions)), and a choice
-   of tables that prefers deletions. Reads and exports gain from both.
+1. **Stop the store from growing and slowing down.** A fix is being measured. It needs runs of at
+   least 5,000,000 records to judge. Candidates are levels whose sizes follow the data (question 3
+   in [DESIGN.md](DESIGN.md#open-questions)), and a choice of tables that prefers deletions. Reads
+   and exports gain from both.
 2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
    find anything, where RocksDB has filters. `Memtable.find` also combined all versions of a key,
    which `d4ce4f4` fixed after these runs.
@@ -237,15 +238,18 @@ records a second without it and 10,500 with it, over 3,000,000.
 
 ## How far to trust this
 
-- **One run for each figure.** RocksDB's own results differed by up to 32% between two runs on EBS,
-  and 7% on NVMe. Differences smaller than that mean nothing here.
+- **One run for most figures, and EBS varies widely.** We ran RocksDB three or four times on EBS:
+
+  | records a second, lowest to highest | compressed | not compressed |
+  |---|---|---|
+  | 2 records a transaction | 9,985 to 15,483 | 6,015 to 8,821 |
+  | 8 | 9,780 to 15,704 | 6,499 to 7,932 |
+  | 128 | 12,228 to 13,801 | 6,751 to 8,266 |
+
+  The tables above have the middle one, or one close to it. On NVMe two runs differed by up to 7%.
 - **The machine was shared for part of the earlier runs on EBS.** Someone else ran short benchmarks
-  between 21:46 and 22:40 UTC. They overlap two of the runs that the tables use or that we compared
-  with them: RocksDB without compression, 2 records a transaction, and the first run of compressed
-  RocksDB, 40 seconds against 30 when repeated. The run with 8 records a transaction and without
-  compression had the machine to itself, and says the same: 7,316 records a second. All of "after"
-  ran later, and so did both long runs. To be repeated.
-- **Short runs.** Steady parts of 400,000 records replace less than a tenth of the store.
+  between 21:46 and 22:40 UTC. They overlap the slowest compressed run with 2 records a transaction,
+  and one without compression. The repeats had the machine to themselves and vary as much.
 - **One recorded request.** The mix of requests, the payloads of 512 bytes to 1 KiB, and that half
   of each value compresses away are *estimates*. How much compression gains depends on them.
 - **Not quite what Restate does by default.** It commits up to 32 records at a time, writes its

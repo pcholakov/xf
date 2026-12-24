@@ -1,4 +1,4 @@
-perf, while the 3,000,000 records of xf.md ran. Of CPU samples, with callees and without.
+perf, while the 3,000,000 records of profiled-xf.md ran. Of CPU samples, with callees and without.
 
     24.14%     0.12%  std.sync.Shared.with_mutex
     23.64%     0.00%  xf.disk_xf.disk.Store.apply_once
