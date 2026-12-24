@@ -29,6 +29,9 @@ fail() {
 }
 
 build() {
+    # A new machine does not have the package that tests use. Blood refuses the workspace then.
+    blood pkg fetch > "$scratch/fetch" 2>&1 ||
+        { cat "$scratch/fetch"; fail "blood pkg fetch"; exit 1; }
     blood build xf.gate.main -o "$scratch/gate" > "$scratch/build" ||
         { cat "$scratch/build"; fail build; exit 1; }
 }

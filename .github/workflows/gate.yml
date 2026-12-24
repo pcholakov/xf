@@ -1,0 +1,56 @@
+# Runs the gate on `main`, for what a clone without the hooks pushes.
+#
+# Every push through `gate/run.sh push` has already passed all of this. A run takes about 12
+# minutes, and `main` gets 60 pushes on a busy day, which is far more than the minutes that GitHub
+# includes for a private repository. So this runs three times a day, about 1,200 minutes a month at
+# most, and checks every commit since the run before.
+name: gate
+
+on:
+  schedule:
+    - cron: "17 5,13,21 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency: gate
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find what is new since the last run
+        id: new
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          before=$(gh run list --workflow gate.yml --branch main --status completed --limit 1 \
+              --json headSha --jq '.[].headSha')
+          git merge-base --is-ancestor "${before:-none}" HEAD 2> /dev/null ||
+              before=$(git rev-parse HEAD~1)
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "count=$(git rev-list --count "$before..HEAD")" >> "$GITHUB_OUTPUT"
+      - name: Install Blood and Rust
+        if: steps.new.outputs.count != '0'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.19/tools/install/install.sh
+          echo "2e2c0e901fda87443130bc45e69678974c581a466e645b441b3dc0d0dfe44ab8" \
+              "$RUNNER_TEMP/install.sh" | sha256sum --check
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.19
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.96.1 --profile minimal -c rustfmt -c clippy
+          rustup default 1.96.1
+      - name: Check the commits
+        if: steps.new.outputs.count != '0'
+        run: gate/run.sh commits "${{ steps.new.outputs.before }}..HEAD"
+      - name: Run the whole gate
+        if: steps.new.outputs.count != '0' && !cancelled()
+        run: gate/run.sh
