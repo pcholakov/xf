@@ -330,9 +330,9 @@ priv fn Store.is_first_hidden(s: Store) -> bool {
     s.job.half is .First || s.halfway is .Some(_)
 }
 
-/// Does up to about `bytes` of the cycle's work early, for example while the store is idle. It
-/// never changes a root. Does nothing while work is lent out. The operators must be the ones that
-/// the store was opened with.
+/// Does up to about `bytes` of the cycle's work early. It never changes a root, which is what the
+/// tests use it for: they stop work where neither a record nor a loan would. Does nothing while
+/// work is lent out. The operators must be the ones that the store was opened with.
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {

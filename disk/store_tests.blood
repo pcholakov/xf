@@ -680,16 +680,21 @@ test "a read in memory gives what the others give, or says that it needs a file"
             defer Scan.close(move scan)
             let rows: Vec<(Vec<u8>, Vec<u8>)> = []
             loop {
-                let batch = scan.next_in_memory(60) catch {
+                let before = rows.len()
+                scan.visit_in_memory(60) { key, value =>
+                    rows.push((key.to_vec(), value.to_vec()))
+                } catch {
                     WouldBlock {} => {
                         assert pass == 0 // The first pass left every block in the cache.
+                        assert rows.len() == before
                         blocked += 1
-                        scan.next(60)?
+                        scan.visit(60) { key, value =>
+                            rows.push((key.to_vec(), value.to_vec()))
+                        }?
                     }
                     e => fail e
                 }
-                if batch.len() == 0 { break }
-                for row in move batch { rows.push(row) }
+                if rows.len() == before { break }
             }
             if pass == 0 { first = rows } else { assert rows == first }
         }

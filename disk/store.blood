@@ -446,19 +446,6 @@ pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) 
     }
 }
 
-/// The same as `next`, as far as that takes no file: see `Snapshot.get_in_memory`. After
-/// `WouldBlock` the scan is where it was, and `next` goes on from there.
-pub fn Scan.next_in_memory(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
-{
-    provide { MemoryOnly } {
-        s.inner.next(bytes_max) catch {
-            std.sys.IoError { .. } => fail WouldBlock {}
-            e => fail e
-        }
-    }
-}
-
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
     let Scan { inner, .. } = move s

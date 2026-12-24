@@ -240,8 +240,7 @@ store finish both halves at once. That is the longest pause, and one cycle's wor
 
 So that a checkpoint finds less to do, the store works ahead: it goes twice as fast as it must, and
 has usually compacted everything once little more than half of the cycle has passed. A record reads at most
-`Config.record_ahead_max` bytes this way, 1 MiB in the preset. The caller may also ask for work
-early with `compact_ahead`, for example while idle.
+`Config.record_ahead_max` bytes this way, 1 MiB in the preset.
 
 Working ahead goes from the first half into the second. The second half's plan depends only on the
 first half's outputs, so it is made as soon as they are written. They stay invisible until their
@@ -522,8 +521,7 @@ pub fn Store.create(config: Config, options: LocalOptions) -> Store
 pub fn Store.open(move manifest: Manifest, options: LocalOptions) -> Store
 
 pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch) fails { ApplyError }
-pub fn Store.compact_ahead(mut s: Store, bytes: u64)
-pub fn Store.lend(mut s: Store) -> Option<Loan>
+pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan>
 pub fn Store.is_waiting(s: Store, batch: Batch) -> bool
 pub fn Loan.advance(mut l: Loan, bytes: u64)
 pub fn Store.take_back(mut s: Store, move l: Loan)
@@ -561,7 +559,7 @@ In `xf.disk`:
 ```blood
 pub fn Snapshot.get_in_memory(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     fails { SnapshotTooOld, WouldBlock }
-pub fn Scan.next_in_memory(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     fails { SnapshotTooOld, WouldBlock }
 
 pub fn Store.export(s: Store) -> Export fails { ExportUnderway }
@@ -580,7 +578,8 @@ Every call that compacts or reads also `needs { TableFiles, Operators }`, and ca
 
 - **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
 - **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
-- **`compact_ahead` is safe to call at any time.** It changes when work happens, never the result.
+- **When work happens never changes the result.** `compact_ahead` is there for tests of this: it
+  does any part of the work early, which a loan cannot, since it comes back only when it is done.
 - **`apply` can fail in different ways, and callers must not confuse them.**
   - `RecordTooLarge`: the record itself is invalid. Every replica rejects it the same way, and the
     store is unchanged. The caller must then apply an empty batch at the same LSN. Skipping it
@@ -634,7 +633,7 @@ One thread applies records. Any number of others read, each through its own `Sna
   pairs to a function instead, so a pair that needs no merge is not copied at all.
 - **`scan_back` goes from the last key to the first.** So its first pair is the last one in the
   range, and there is no other call for that.
-- **`get_in_memory` and `next_in_memory` never use the disk.** They answer from the memtable and
+- **`get_in_memory` and `visit_in_memory` never use the disk.** They answer from the memtable and
   the cache, or fail with `WouldBlock`. The caller can then make the same read on a thread that may
   wait. A scan goes on from where it was, with either call. They can still wait for the lock, which
   nobody holds while using the disk. A scan reads no block that is wholly outside its range, so the
