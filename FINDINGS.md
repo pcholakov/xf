@@ -17,8 +17,9 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   but on the one thread that applies records.
 - **In short runs on EBS, about half of what is left goes away when RocksDB does not compress.**
   Compression and filters did more than that for `xf`: with both and a helper thread it does 13,000
-  records a second there, from 5,800, and 23,500 on NVMe, from 17,500. RocksDB did not run again:
-  see [Compression and filters](#compression-and-filters).
+  records a second there, from 5,800, and 23,500 on NVMe, from 17,500. Over 6,000,000 records it is
+  11,200, from 4,900, and 21,600, from 14,900. RocksDB did not run again: see
+  [Compression and filters](#compression-and-filters).
 - **Pauses were the largest gap, and are close on NVMe since `8e5b59c`.** At 1,000 records a second,
   one record in a thousand waits 2.4 ms or more there, from 44, and 1.3 ms in RocksDB. On EBS it is
   38 ms, from 82, against 5.5. Close to the most that `xf` can do on EBS, records still queue for
@@ -248,12 +249,27 @@ At 1,000 records a second, from when a record arrives until it is committed, in 
 | NVMe | 1.2 / 2.0 / 5.1 | 0.5 / 0.8 / 3.4 |
 | EBS | 6.6 / 27 / 44 | 2.3 / 5.0 / 27 |
 
+Over 6,000,000 records after filling, one run each, with both disks measured at the same time:
+
+| before / after | NVMe | EBS |
+|---|---|---|
+| records a second, in the engine | 14,950 / 21,590 | 4,930 / 11,200 |
+| the first 1,000,000 | 15,600 / 22,200 | 5,590 / 12,050 |
+| the sixth | 14,700 / 20,400 | 4,740 / 10,420 |
+| written for each byte received | 7.3 / 4.4 | 7.3 / 4.4 |
+| read from the disk | 46,500 / 12,230 MiB | 45,950 / 12,300 MiB |
+| files at the end | 1,995 / 1,133 MiB | 1,955 / 1,133 MiB |
+| CPU time, all threads | 320 / 339 s | 381 / 358 s |
+| slowest transaction | 24 / 680 ms | 218 / 989 ms |
+
+- **The gain lasts.** It is 44% on NVMe and 127% on EBS, and all four runs ended with the same
+  contents.
 - **Most of the gain is in reads.** The store has 1 GiB of memory, Linux's cache of files included,
   and is now no larger than that. So the gain should be smaller for a store that is far larger than
   memory. That is *not measured*.
 - **At full speed the helper now falls behind more,** since the store asks for more. One record then
-  waited for up to 0.4 seconds on NVMe and 0.5 on EBS. These runs came before that waiting was
-  spread over the records.
+  waited for up to 0.7 seconds on NVMe and 1.0 on EBS, and in the long runs more than 0.2 seconds in
+  139 of the 282 seconds on NVMe. These runs came before that waiting was spread over the records.
 - **Filling a store takes a third more CPU time,** 134 seconds and not 100, to compress what is
   soon compacted again.
 
