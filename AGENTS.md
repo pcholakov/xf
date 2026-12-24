@@ -49,7 +49,8 @@ On a machine that others measure on too, run every benchmark, and any large buil
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.
 - Push to `main`. There are no pull requests for now.
-- Do not tune performance until there is a real workload to measure.
+- Tune performance only in the order of [DESIGN.md](DESIGN.md#speed), and measure each change on the
+  recorded workload in `compare/`.
 - Commit subjects are imperative, capitalised and under 72 characters. The body says why.
 - Report a check as passing only if you ran it.
 - Record design decisions in the repository, not only in a conversation.

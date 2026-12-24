@@ -199,7 +199,7 @@ Each step fakes less than the one before, and finds different bugs.
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 68 were killed, and unsynced data dropped after 135 of them. 39 stores were made from exports, and all 893 exports that were reported could be imported |
-| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | before production |
+| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | next, beside M3; needs a machine on which we are root |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
 Every run in steps 2 to 6 checks the same thing: after recovery and replay, the root hashes equal

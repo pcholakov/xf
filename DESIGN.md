@@ -286,7 +286,8 @@ of the tree would have to be stored in any case.
 *Also considered:* a short checksum after each block, as RocksDB does. It finds flipped bits, but a
 stale or misplaced block has a checksum that matches.
 
-Bloom filters and compression will need a new format version, since they change stored bytes.
+Bloom filters and compression will need a new format version, since they change stored bytes. They
+come together, so that there is one change and not two: see [Speed](#speed).
 
 ### Recovery
 
@@ -738,7 +739,8 @@ Preset `Config.small_partition()`:
     two flushes at a time into level 1. So RocksDB rewrites level 1 less often, and drops
     overwritten keys before they reach disk. A larger memtable narrows the gap but does not close
     it.
-  - **Decision:** no tuning until we have a real workload. The preset keeps its values.
+  - **Decision:** the preset keeps its values until a run of the recorded workload in
+    [`compare/`](compare/README.md) shows that others are better.
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
   would avoid most of these and are the first optimization to consider.
@@ -854,12 +856,15 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 
 ## Assurance
 
+The third column no longer waits for production. Most of it is being built now, beside M3: see
+[Stronger checks](#stronger-checks). A row's second and last columns change only when a check runs.
+
 | claim | now | required before production | coverage today |
 |---|---|---|---|
 | The caller never trims a record it still needs | exhaustive check of a model | same, plus conformance with the store | logs of up to 6 records |
 | A published root is always readable after crashes | exhaustive check of a model | same, plus conformance, plus simulated power loss | 3 cycles, 2 crashes, 324 states |
 | A reported root survives failed syncs, restarts and power loss | exhaustive check of a model | same, plus the test steps in `FAULTS.md` | one publication, 3 faults, 109 states |
-| A reported export survives later exports, failed syncs, restarts and power loss | exhaustive check of a model; random tests with faults | same, plus steps 5 and 6 of `FAULTS.md` | one export on top of two, 3 faults, 4,854 states; every fault at every step of an export and of an import; kills on LazyFS |
+| A reported export survives later exports, failed syncs, restarts and power loss | exhaustive check of a model; random tests with faults | same, plus conformance, plus steps 5 and 6 of `FAULTS.md` | one export on top of two, 3 faults, 4,854 states; every fault at every step of an export and of an import; kills on LazyFS |
 | A store made from an export gets the same roots | random tests | same, on large stores of a real workload | logs of 1,400 records; two workloads of 4 and 5 GiB |
 | With one faulty replica, no replica adopts a wrong result | exhaustive check of a model; the protocol is not built | same, plus conformance | one job, three replicas, one death, one restart, 11,111 states |
 | Every record becomes durable, even on a quiet log | exhaustive check of a model, under fair scheduling | same, plus simulation | 3 cycles, 2 crashes |
@@ -867,7 +872,7 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans in both directions, two operators, logs of 1,500 records |
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | A transaction reads its own writes, and how records are grouped into transactions does not change a root | random tests against a sorted map, against a store without transactions, and against RocksDB; 13 planted bugs, all caught | same, on a recorded log of Restate's | logs of 6,000 records, up to 60 in a transaction, with nested save points |
-| Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |
+| Snapshots never change, and never change a root | random tests | same, plus linearizable reads in a simulation of readers beside a writer | snapshots held for the whole run |
 | Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof that the budget suffices for every configuration `validate` accepts, including the constant in `level_work_max` | six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
 | Old formats stay readable | one pinned root hash | golden files for every format version | current format only |
@@ -925,13 +930,55 @@ move and delete.
 
 - *Done:* the model of adopting results. M6 can start without it: see [Object storage and
   sharing](#object-storage-and-sharing).
-- *After M3:* Bloom filters and compression, measured on the real workload. A compression library's
-  version must be pinned, because its output is stored bytes.
+- *Now:* [stronger checks](#stronger-checks). They do not wait for production, because each is
+  cheapest while the layout of files can still change, and because they guard every later change.
+- *Now, pauses first:* [speed](#speed).
 - *If M3 shows values that need it:* large values in files of their own. See
   [TENANTS.md](TENANTS.md#large-values).
 - *Not placed yet:* deleting shared tables.
 
 A throughput target comes later. For pauses, see [Pauses](#pauses).
+
+### Stronger checks
+
+A rule that a program checks is kept. A rule in prose is forgotten, by people and by agents. So each
+of these ends as a command that passes or fails, and a failure can be replayed.
+
+**Is the store correct?**
+
+| build | done when | closes |
+|---|---|---|
+| Conformance of the models with the code | Traces of the real `Store` and `Export` are steps that the models allow, for all four protocols that are built: publishing, the life of a root, the contract with the log, and exports. A planted difference between code and model fails. | a model that stays green while the code drifts |
+| A simulator with one thread and one seed | A store, snapshots, scans, exports and faults take turns in an order that the seed decides. Reads are linearizable, replicas reach equal roots, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
+| Fuzzing | Everything that decodes bytes is covered: manifests, tables, names of roots, and batches from Rust. Two stores with different local settings, compaction schedules and crashes get the same log, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
+| Replay of `dm-log-writes` | The store opens from what the disk held at each flush, on ext4, XFS and Btrfs. This is step 5 of [FAULTS.md](FAULTS.md). | file systems that differ, which LazyFS cannot show |
+| A proof in Lean of the compaction budget | For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. Outputs of the code are compared with the proof's model. | the one bound that rests on random tests |
+
+**Do changes keep it so?**
+
+| build | done when | closes |
+|---|---|---|
+| A gate before each commit | One command checks the rules that [TOOLCHAIN.md](TOOLCHAIN.md#enforcement) leaves to review. | rules that drift |
+| Mutation testing | A program plants bugs in the modules that hold data. Each is caught, or is on a list with a reason. | tests that pass whatever the code does |
+| Pinned regressions, and a check for weakened tests | Each bug that was found stays as a test with its seed. A change that removes a test or an assertion says so. | a test edited until it passes |
+| Stores of each format version, kept in the repository | Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
+| A record of benchmarks | Each entry names its commit, and counts what does not depend on the machine's mood: instructions, system calls and bytes, for each log record. | slow decline, hidden by noisy timings |
+| Allocation budgets | Each hot path gets a test with a budget when it is optimized. | copies that come back |
+
+Three limits. A conformance check covers the traces it ran, not all of them. The proof covers a
+model of the budget, not the Blood code. And replaying a block device needs a machine on which we
+are root.
+
+### Speed
+
+In this order, each measured on the recorded workload in [`compare/`](compare/README.md):
+
+1. **Pauses,** which are under way.
+2. **Changes that leave stored bytes alone:** keep files open between reads, use a vectorized BLAKE3
+   if Blood's is scalar, and build, hash and sync tables on another thread. None may change a root.
+3. **Bloom filters and block compression,** in one new format version. The kept stores of the old
+   version come first, so that the change is a deliberate one. A compression library's version must
+   be pinned, because its output is stored bytes.
 
 ### M2.5: can Restate use it?
 
@@ -1005,7 +1052,7 @@ What it costs, or does not do:
    have a smaller limit than one record? A table's largest size allows for one entry as large as a
    whole record. A separate `entry_bytes_max` would let large batches of small keys through without
    that allowance, but operator results would have to obey it too.
-2. **How should write cost be tuned?** Deferred until there is a real workload. The options are a
+2. **How should write cost be tuned?** After the steps in [Speed](#speed). The options are a
    larger memtable, several memtables merged into one flush, or merging two flushes at once.
 3. **Should tables with many deletes move down first?** RocksDB compacts them early. Here a level's
    share bounds how much its deletes can hide, but not how long.

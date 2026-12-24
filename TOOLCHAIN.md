@@ -82,6 +82,6 @@ here.
 
 | deferred rule | today | applies from |
 |---|---|---|
-| Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | before production, once a real workload shows the hot path |
-| Tests check for allocation on hot paths | none do | the same |
-| Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production |
+| Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
+| Tests check for allocation on hot paths | none do | the same: the change that optimizes a path adds its budget |
+| Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
