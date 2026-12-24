@@ -214,8 +214,8 @@ In the order that these measurements suggest. The gains are *estimates*.
    [DESIGN.md](DESIGN.md#open-questions)), and a choice of tables that prefers deletions. Reads and
    exports gain from both.
 2. **Read less.** Two things stand out. `Memtable.find` combines all versions of a key from the
-   oldest, even if the newest is a plain value, and this workload reads and overwrites
-   the key of its duplicate check all the time. And a finished request is removed after scans of its journal, a quarter of which never
+   oldest, even if the newest is a plain value, and this workload overwrites the key
+   of its duplicate check with every record, and reads it in some. And a finished request is removed after scans of its journal, a quarter of which never
    find anything, where RocksDB has filters.
 3. **Shorten the queues under load.** Measure several rates, with and without checkpoints, and with
    less working ahead.
