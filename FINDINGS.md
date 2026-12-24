@@ -113,11 +113,13 @@ records. Seconds that belong wholly to the measured part, about 250,000 records 
 - **The data did not grow.** The store holds 8.15 million pairs after 400,000 records, and 8.18
   million after 3,000,000. By the sizes in the script, that is 1.57 and 1.58 GiB.
 - **Four fifths of the added time is in reads:** 14 of 18 µs for each record.
-- **What grows is probably what was deleted.** *Estimate:* requests that ended account for up to 880
-  MiB of values in this run. Two rules let them stay. Level 2 may hold 1 GiB before anything has to
-  move to level 3, where deletions take effect, and all data together is 1.6 GiB. And of the tables
-  that could move, `plan.blood` takes those that are cheapest to merge, whatever they delete.
-  RocksDB sizes its levels from the deepest one up, and compacts tables with many deletions early.
+- **What grows is what was deleted.** Level 2 may hold 1 GiB before anything has to move to level 3,
+  where deletions take effect, and all data together is 1.6 GiB. In a run in memory on another
+  machine, about half of the entries in level 2 became deletions, and it stayed near 880 MiB, below
+  its limit, so level 3 kept what they hide. There the growth ended after about 3,500,000 records.
+  Also, of the tables that could move, `plan.blood` takes the cheapest to merge, whatever they
+  delete. RocksDB sizes its levels from the deepest one up, and compacts tables with many deletions
+  early.
 - **RocksDB did 2,000,000 records at 22,200 a second,** and ended with 819 MiB, about as after
   400,000. Over its first 2,000,000 `xf` did 11,300, so RocksDB was twice as fast. Whether RocksDB
   slowed down within that run was not recorded.
@@ -152,7 +154,8 @@ At 4,000 a second, which on EBS is close to the most that `xf` can do:
 - **The next worst take 10 to 40 ms.** *Estimate:* these build and sync a table of 8 MiB.
 - **This workload has no checkpoint records.** With files in memory, working ahead took the typical
   checkpoint from about 190 to 22 ms, and the slowest from about 610 to 410 ms. The target is 100
-  ms. *Not measured* on NVMe or EBS since the change.
+  ms. On disk, with `trial measure`, the typical checkpoint takes 30 ms on NVMe and 51 on EBS, and
+  the slowest 0.9 and 3.2 seconds.
 
 ## Bytes written
 
@@ -209,14 +212,12 @@ details:
 
 In the order that these measurements suggest. The gains are *estimates*.
 
-1. **Stop the store from growing and slowing down.** First count bytes, deletions and reads by
-   level. Then try levels whose sizes follow the data (question 3 in
-   [DESIGN.md](DESIGN.md#open-questions)), and a choice of tables that prefers deletions. Reads and
-   exports gain from both.
-2. **Read less.** Two things stand out. `Memtable.find` combines all versions of a key from the
-   oldest, even if the newest is a plain value, and this workload overwrites the key
-   of its duplicate check with every record, and reads it in some. And a finished request is removed after scans of its journal, a quarter of which never
-   find anything, where RocksDB has filters.
+1. **Stop the store from growing and slowing down.** A fix is being measured. Candidates are levels
+   whose sizes follow the data (question 3 in [DESIGN.md](DESIGN.md#open-questions)), and a choice
+   of tables that prefers deletions. Reads and exports gain from both.
+2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
+   find anything, where RocksDB has filters. `Memtable.find` also combined all versions of a key,
+   which `d4ce4f4` fixed after these runs.
 3. **Shorten the queues under load.** Measure several rates, with and without checkpoints, and with
    less working ahead.
 4. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
@@ -227,7 +228,12 @@ In the order that these measurements suggest. The gains are *estimates*.
    what is left of the gain when other partitions use the CPUs.
 6. **Sync tables outside `apply`.** This shortens pauses in the middle of a cycle, but must not move
    them all to `publish`.
-7. **Read ahead for compaction.** Being measured. TODO: its result on both disks.
+
+**Tried and left out: reading ahead for compaction.** With `trial measure` and 2 GiB of records, the
+mean of two runs took 5% less time on EBS (221 s, from 233) and 6% more on NVMe (80 s, from 76). The
+99% of ordinary records rose from 1.6 to 2.4 ms on EBS, past the target of 2 ms, and the typical
+checkpoint stayed at 50 and 30 ms. On this comparison's workload it changed nothing on NVMe: 10,700
+records a second without it and 10,500 with it, over 3,000,000.
 
 ## How far to trust this
 
