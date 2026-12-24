@@ -145,7 +145,8 @@ case ${1:-all} in
     message) file=$(realpath "$2"); build; message "$file" ;;
     install) install ;;
     push)
-        exec 9> "$(git rev-parse --git-common-dir)/gate-push.lock"
+        # In one place for all clones on this machine, which would only race each other.
+        exec 9> "${XDG_RUNTIME_DIR:-/tmp}/xf-gate-push.lock"
         flock 9
         git fetch --quiet origin main
         git rebase --quiet --autostash origin/main
