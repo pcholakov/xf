@@ -803,7 +803,7 @@ preset is measured against.
 - *Measured* with `trial/`: 8 GiB of records of about 2 KiB each, with keys spread evenly, and
   memory limited to 1 GiB so that reads reach the disk. The machine is an `i7i.4xlarge` with ext4.
   EBS is a gp3 volume with 16,000 IOPS and 500 MiB/s. "None" keeps the files in memory, without the
-  limit.
+  limit. This was before `8e5b59c`, which spread out what an ordinary record waits for.
 
   | milliseconds, half within / 99% / worst | NVMe | EBS | none |
   |---|---|---|---|
@@ -999,9 +999,11 @@ are root.
 
 In this order, each measured on the recorded workload in [`compare/`](compare/README.md):
 
-1. **Pauses,** which are under way.
-2. **Changes that leave stored bytes alone:** keep files open between reads, use a vectorized BLAKE3
-   if Blood's is scalar, and build, hash and sync tables on another thread. None may change a root.
+1. **Pauses,** which `8e5b59c` made 10 to 20 times as short on NVMe: see
+   [FINDINGS.md](FINDINGS.md#pauses).
+2. **Changes that leave stored bytes alone:** build, hash and sync tables on another thread, and
+   then perhaps keep files open between reads. None may change a root. Blood's BLAKE3 is vectorized
+   already.
 3. **Bloom filters and block compression,** in one new format version. The kept stores of the old
    version come first, so that the change is a deliberate one. A compression library's version must
    be pinned, because its output is stored bytes.

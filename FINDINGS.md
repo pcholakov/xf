@@ -17,9 +17,10 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   but on the one thread that applies records.
 - **In short runs on EBS, about half of what is left goes away when RocksDB does not compress.**
   Whether compression would do as much for `xf` is *not measured*.
-- **Pauses are the largest gap.** At 1,000 records a second, one record in a thousand waits 43 ms or
-  more in `xf` on NVMe, and 1.3 ms in RocksDB. Close to the most that `xf` can do on EBS, records
-  queue for up to a second.
+- **Pauses were the largest gap, and are close on NVMe since `8e5b59c`.** At 1,000 records a second,
+  one record in a thousand waits 2.4 ms or more there, from 44, and 1.3 ms in RocksDB. On EBS it is
+  38 ms, from 82, against 5.5. Close to the most that `xf` can do on EBS, records still queue for
+  more than a second.
 - **We found little that the design rules out fixing.** Compression, filters, more threads and
   another choice of what to compact all fit stores that must be equal. But they are new versions of
   the protocol where they change what is stored.
@@ -153,30 +154,32 @@ no longer fills up with deletions. Runs of 6,000,000 records with 2 a transactio
 
 At 1,000 records a second, from when a record arrives until it is committed, in milliseconds:
 
-| 99% / 99.9% / worst | `xf` before | `xf` after | RocksDB |
-|---|---|---|---|
-| NVMe | 36 / 210 / 244 | 3.0 / 43 / 73 | 0.6 / 1.3 / 2.0 |
-| EBS | 96 / 260 / 302 | 17 / 80 / 106 | 2.4 / 5.5 / 24 |
+| 99% / 99.9% / worst | `xf` at first | `xf` before `8e5b59c` | `xf` at `8e5b59c` | RocksDB |
+|---|---|---|---|---|
+| NVMe | 36 / 210 / 244 | 4.3 / 44 / 75 | 1.2 / 2.4 / 6.9 | 0.6 / 1.3 / 2.0 |
+| EBS | 96 / 260 / 302 | 21 / 82 / 109 | 11 / 38 / 74 | 2.4 / 5.5 / 24 |
 
 At 4,000 a second, which on EBS is close to the most that `xf` can do:
 
-| half within / 99% / 99.9% / worst | `xf` after | RocksDB |
-|---|---|---|
-| NVMe | 0.08 / 29 / 65 / 74 | 0.07 / 1.0 / 1.8 / 6.3 |
-| EBS | 78 / 1,007 / 1,102 / 1,102 | 0.07 / 62 / 193 / 205 |
+| half within / 99% / 99.9% / worst | `xf` at `e363782` | `xf` at `8e5b59c` | RocksDB |
+|---|---|---|---|
+| NVMe | 0.08 / 29 / 65 / 74 | 0.08 / 3.0 / 12 / 20 | 0.07 / 1.0 / 1.8 / 6.3 |
+| EBS | 78 / 1,007 / 1,102 / 1,102 | 436 / 1,577 / 1,611 / 1,624 | 0.07 / 62 / 193 / 205 |
 
-- **Close to its limit, `xf` queues.** On EBS no transaction took more than 104 ms, but records
-  waited for up to a second, because pauses follow each other faster than the queue drains. Working
-  ahead puts a cycle's compaction into its first quarter, which may add to this. *Not measured.*
-- **The worst pauses are the ends of cycles.** One comes after every 32 MiB of writes. A run at
-  1,000 a second has only three of them. The record that ends a cycle takes 56 ms on NVMe and 75 ms
-  on EBS, most of it to copy the memtable out and build and sync its tables. `publish` adds 11 and
-  24 ms.
-- **The next worst take 10 to 40 ms.** *Estimate:* these build and sync a table of 8 MiB.
-- **This workload has no checkpoint records.** With files in memory, working ahead took the typical
-  checkpoint from about 190 to 22 ms, and the slowest from about 610 to 410 ms. The target is 100
-  ms. On disk, with `trial measure`, the typical checkpoint takes 30 ms on NVMe and 51 on EBS, and
-  the slowest 0.9 and 3.2 seconds.
+One run each, with the output in [`compare/results/8e5b59c`](compare/results/8e5b59c). RocksDB did
+not run again.
+
+- **The long pauses were the ends of cycles.** One comes after every 32 MiB of writes. The record
+  that ended a cycle took 59 ms on NVMe and 78 on EBS, to copy the memtable out and to build and
+  sync its tables, and `publish` added 11 and 24. That work is now spread over the records after it:
+  see [what ordinary records wait for](DESIGN.md#pauses). The end of a cycle takes 1.7 and 6.9 ms.
+- **What is left on EBS is waiting for syncs.** `publish` takes 19 ms there and 3.3 on NVMe, and a
+  piece of a table up to 10. `apply` waits for each of them, because it has only one thread.
+- **Close to its limit, `xf` queues.** On EBS no transaction took more than 54 ms at 4,000 records a
+  second, but records waited for up to 1.6 seconds. `xf` can do 4,370 a second there while nothing
+  waits, so a queue drains slowly. That is a lack of speed, not a pause. It is no better than at
+  `e363782`, but EBS varies too much to say that it is worse.
+- **This workload has no checkpoint records.** [DESIGN.md](DESIGN.md#pauses) has their times.
 
 ## Bytes written
 
@@ -238,16 +241,23 @@ In the order that these measurements suggest. The gains are *estimates*.
 2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
    find anything, where RocksDB has filters. `Memtable.find` also combined all versions of a key,
    which `d4ce4f4` fixed after these runs.
-3. **Shorten the queues under load.** Measure several rates, with and without checkpoints, and with
-   less working ahead.
-4. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
+3. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
    than these.
-5. **Compact and build tables on other threads.** What a job writes depends only on its inputs, so
+4. **Compact and build tables on other threads.** What a job writes depends only on its inputs, so
    replicas stay equal whichever thread runs it. At best this takes 8 of the 12 seconds of commits
    on NVMe off the partition's thread. First add timers that show what those seconds are, and see
    what is left of the gain when other partitions use the CPUs.
-6. **Sync tables outside `apply`.** This shortens pauses in the middle of a cycle, but must not move
-   them all to `publish`.
+5. **Have several syncs under way at once.** On EBS this would hide most of what a sync costs. It
+   changes how a failed write is noticed: see question 7 in [DESIGN.md](DESIGN.md#open-questions).
+
+**Looked at and put off:**
+
+- **A faster BLAKE3.** Blood's is not scalar: it uses AVX2, and hashes 3.1 GB/s in pieces of the size
+  of our blocks. The BLAKE3 crate for Rust does 3.9 with AVX2 and 8.4 with AVX-512, on the same
+  machine.
+- **Keeping files open between reads.** Opening one costs 1.0 µs for each block that is read, which
+  is under 3% of the CPU time of this workload. A cache would keep hundreds of files open for each
+  store, and a cluster should hold [1,000 tenants](TENANTS.md) with a store each.
 
 **Tried and left out: reading ahead for compaction.** With `trial measure` and 2 GiB of records, the
 mean of two runs took 5% less time on EBS (221 s, from 233) and 6% more on NVMe (80 s, from 76). The
