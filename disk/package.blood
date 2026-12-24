@@ -4,5 +4,5 @@ Package {
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     ffi: Ffi { symbols: ["fsync"] }
-    deps: [Dep { name: "xf", source: .Path { path: ".." } }]
+    deps: [Dep { name: "xf", source: .Path { path: "../engine" } }]
 }

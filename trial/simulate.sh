@@ -13,7 +13,7 @@ log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
 run() {
-    XF_SIMULATE=$1:$2 blood test --release disk/simulation_tests.blood -k "$title" --seed 0 \
+    XF_SIMULATE=$1:$2 blood test --release disk/tests/simulation_tests.blood -k "$title" --seed 0 \
         --timeout="xf.disk.$title=3600" > "$log" 2>&1
 }
 

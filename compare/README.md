@@ -41,7 +41,7 @@ With `rate`, records arrive at a steady pace and a transaction takes those that 
 `batch`. That is how Restate forms batches, so use it to look at pauses.
 
 [`results/`](results) has the output of our runs, by the commit of `xf` that ran, and
-[FINDINGS.md](../FINDINGS.md) says what we make of it.
+[FINDINGS.md](FINDINGS.md) says what we make of it.
 
 ## Every commit that could change the speed
 

@@ -9,5 +9,5 @@ cd "$(dirname "$0")/.."
 nixpkgs=github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575
 results=$(mktemp)
 trap 'rm -f "$results"' EXIT
-XF_PROOF=$results blood test proof_tests.blood
+XF_PROOF=$results blood test engine/tests/proof_tests.blood
 nix shell "$nixpkgs#lean4" --command lean -DwarningAsError=true --run proof/budget.lean "$results"

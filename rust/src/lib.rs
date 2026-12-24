@@ -8,8 +8,8 @@
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
 //! go on. Once it is dropped, this process can open its directory again.
 //!
-//! The store itself is written in Blood, and `DESIGN.md` in its repository describes it. Reads lend
-//! memory of the store instead of copying it, so they cost little more than from Blood.
+//! The store itself is written in Blood, and `docs/DESIGN.md` in its repository describes it. Reads
+//! lend memory of the store instead of copying it, so they cost little more than from Blood.
 //!
 //! # Example
 //!

@@ -43,8 +43,8 @@ priv const NOT_CALLS: [str; 16] = [
 /// The files that hold data, or decide where it goes.
 pub const MUTATED: [str; 12] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
-    "plan.blood", "manifest.blood", "snapshot.blood", "loan.blood",
-    "table.blood", "block.blood", "compress.blood", "filter.blood",
+    "engine/plan.blood", "engine/manifest.blood", "engine/snapshot.blood", "engine/loan.blood",
+    "engine/table.blood", "engine/block.blood", "engine/compress.blood", "engine/filter.blood",
 ]
 
 /// All mutants of a file's functions, in the order of its lines.

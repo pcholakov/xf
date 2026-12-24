@@ -21,8 +21,8 @@ its own promise, the store may become unavailable. It must not become wrong.
 
 ## Rules
 
-Each rule prevents a specific failure. "Model" means a planted bug in `publish_order_tests.blood`
-breaks the rule, and the model catches it.
+Each rule prevents a specific failure. "Model" means a planted bug in
+`engine/tests/publish_order_tests.blood` breaks the rule, and the model catches it.
 
 1. **Publish in this order:** write the tables, sync them, sync their directory; write the manifest
    to a temporary name, sync it; rename it; sync the directory; only then report `lsn_durable`, and
@@ -100,7 +100,7 @@ republishing only has to make the name durable. If that ever changes, the tables
 
 An export has a promise of its own: **once `copy_to` returns, the export survives a crash or power
 loss, and so do those that were reported before it.** `import` makes the same store from it, or
-refuses. "Model" now means a planted bug in `export_order_tests.blood`.
+refuses. "Model" now means a planted bug in `engine/tests/export_order_tests.blood`.
 
 11. **Hold the root while copying it.** Its tables stay in the store's directory until the hold is
     released, whatever the store publishes meanwhile. The hold is in memory only, so a crash leaves
@@ -203,7 +203,7 @@ Each step fakes less than the one before, and finds different bugs.
 
 | | method | finds | status |
 |---|---|---|---|
-| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `publish_order_tests.blood`, and `export_order_tests.blood` for exports; the code is held to both, see below |
+| 1 | **Model of publishing,** with separate cache and disk | mistakes in the rules | **done**: `engine/tests/publish_order_tests.blood`, and `engine/tests/export_order_tests.blood` for exports; the code is held to both, see below |
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 108 were killed, and unsynced data dropped after 135 of them. 20 stores were made from exports, and all 479 exports that were reported could be imported. With a helper thread in a random half of the lives: three more seeds, 180 lives of which 163 were killed, and all 842 exports could be imported |
@@ -231,11 +231,11 @@ The model of exports puts one export on top of two, under the same three faults:
 new export may also be older than those two. The seven planted bugs named above break it. It does not
 cover making the directory, the mark, or imports.
 
-The code is held to both models. `disk/publish_conformance_tests.blood` and
-`disk/export_conformance_tests.blood` run the real store and the real export on a disk that follows a
-script. From every state of the model, the code takes every step that the model has, and the disk
-must then hold what the model says. A change to the order of the steps in the code fails there until
-the model changes too, and the model then has to pass its own checks.
+The code is held to both models. `disk/tests/publish_conformance_tests.blood` and
+`disk/tests/export_conformance_tests.blood` run the real store and the real export on a disk that
+follows a script. From every state of the model, the code takes every step that the model has, and
+the disk must then hold what the model says. A change to the order of the steps in the code fails
+there until the model changes too, and the model then has to pass its own checks.
 
 ### Why we need our own faulty disk
 
@@ -248,9 +248,9 @@ names, failed and short writes, failed reads, a full disk and locks. Two gaps ma
   could pass on the simulated disk and lose data on a real one.
 - **It has no lying syncs, changed bits, misplaced writes or stale reads.**
 
-So we have our own disk, in `disk/faulty_disk_tests.blood`. This is our version of a Jepsen nemesis. A
-test makes a chosen fault strike the nth call that it can strike, so a sweep covers every sync and
-every step, and a seed decides what luck saves in a power loss.
+So we have our own disk, in `disk/tests/faulty_disk_tests.blood`. This is our version of a Jepsen
+nemesis. A test makes a chosen fault strike the nth call that it can strike, so a sweep covers every
+sync and every step, and a seed decides what luck saves in a power loss.
 
 It replaces Blood's simulated disk below `std.sys.SimFs`. The other design was a layer that passes
 calls on to that disk and adds faults. We rejected it because such a layer cannot make the disk
@@ -275,7 +275,7 @@ whole tree where `create` removes an empty directory. It only matters if another
 that very moment, which our disk does not simulate. Not locking the directory above, not waiting for
 that lock, and releasing it before the sync are caught too.
 
-`disk/faulty_writer_tests.blood` checks the disk itself:
+`disk/tests/faulty_writer_tests.blood` checks the disk itself:
 
 - Without faults, it agrees with Blood's disk on random calls.
 - A tiny writer that follows the rules keeps every reported root, with a failed sync at each sync, a

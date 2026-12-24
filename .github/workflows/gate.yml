@@ -78,4 +78,4 @@ jobs:
       - name: Compare the kept stores
         run: |
           blood pkg fetch
-          blood test disk/golden_tests.blood
+          blood test disk/tests/golden_tests.blood

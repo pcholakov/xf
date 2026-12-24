@@ -1,0 +1,33 @@
+# On real disks
+
+A program, `xf.trial.main`, that runs a store on a real file system, and scripts that make life hard
+for it. Each script says at its top how to run it and what it needs.
+
+| what breaks it | |
+|---|---|
+| `crash.sh` | Kills a store on LazyFS again and again, and drops what it had not synced. |
+| `replay.sh` | Checks what a store's disk held after every flush, on ext4, XFS or Btrfs. Needs root. |
+| `flakey.sh` | Makes the syncs of those file systems fail. Needs root. |
+| `simulate.sh` | Runs two stores, their readers and their exports on a faulty disk, in orders that seeds decide. |
+| `fuzz.sh` | Fuzzes everything that decodes bytes, guided by coverage. |
+| `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |
+| [`soak/`](soak/README.md) | Runs two replicas for days, kills them, and checks every read. |
+
+| what it costs | |
+|---|---|
+| `run.sh` | Runs a program with a limit on memory, and says how it used the disk. |
+| `disk.sh` | Measures the disk alone. |
+| `export.sh` | Exports a store while it runs, and compares what a new process makes from an export. |
+| `cost.sh` | Compares what calls cost from Blood and from Rust. |
+
+To measure a store:
+
+```sh
+blood build xf.trial.main -o /tmp/xf-trial/trial
+/tmp/xf-trial/trial workload MIB | /tmp/xf-trial/trial measure DIR
+```
+
+`DIR` must not exist, and belongs on the disk to measure.
+
+On a machine that others measure on too, run every benchmark, and any large build, through
+`bench-lock`, so that one runs at a time. The file says how.

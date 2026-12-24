@@ -79,8 +79,8 @@ belongs in Restate.
 1. **One ordered log.** Records arrive in LSN order. Only committed records are applied, because the
    store cannot undo one.
 2. **Retention.** The caller keeps every record after `lsn_durable`. Trimming to the applied
-   position instead loses data (see `log_contract_tests.blood`). A record must also be durable in
-   the log before it is applied, or a power loss can leave the store ahead of its log.
+   position instead loses data (see `engine/tests/log_contract_tests.blood`). A record must also be
+   durable in the log before it is applied, or a power loss can leave the store ahead of its log.
 3. **Record boundaries.** The caller may commit many records together, but passes each one
    separately. Otherwise replicas that group commits differently would end cycles at different
    records.
@@ -109,7 +109,7 @@ it.
 
 ### Two packages
 
-- **`xf`,** in the root directory, is the engine: a state machine that takes log records and defines
+- **`xf`,** in `engine/`, is the engine: a state machine that takes log records and defines
   roots. It has no clock and no I/O of its own, so nothing outside the log can reach a root.
 - **`xf.disk`,** in `disk/`, keeps that state machine on a disk. It holds the files, the lock, the
   order of publishing, recovery and exports. All of [FAULTS.md](FAULTS.md) is about this package.
@@ -249,7 +249,7 @@ record, and the store holds on to them until then.
 **Why this rules out stalls.** RocksDB stalls when compaction falls behind and a limit is reached.
 Here a level must shed in each cycle what it received in the last one, and the budget is large
 enough for that whatever the keys are. No cycle exceeds its budget, which an assertion checks. That
-the budget suffices is proved in [`proof/budget.lean`](proof/budget.lean) for every configuration
+the budget suffices is proved in [`proof/budget.lean`](../proof/budget.lean) for every configuration
 that `validate` accepts:
 
 - While a store does not shrink, levels 1 to *n* together end a cycle with at most the sum of their
@@ -298,9 +298,10 @@ Table indexes and filters stay in memory, so a lookup reads at most one block fr
 and one per level, and mostly none from a table that lacks the key.
 
 Blocks that reads use stay in a cache with a fixed budget, `LocalOptions.cache_bytes_max`
-(`cache.blood`). Each is held under its hash, so the cache cannot return the wrong block, even after
-a table was deleted and built again. The policy is S3-FIFO: blocks used only once, as in a scan,
-leave soon and do not push out the ones that are used often. Compaction leaves the cache alone.
+(`engine/cache.blood`). Each is held under its hash, so the cache cannot return the wrong block,
+even after a table was deleted and built again. The policy is S3-FIFO: blocks used only once, as in
+a scan, leave soon and do not push out the ones that are used often. Compaction leaves the cache
+alone.
 
 *Considered instead:* a cache below `TableFiles`, which the engine would not know about. It would be
 simpler, but it would hold bytes before anyone checked them, so one bad read would keep coming back.
@@ -314,8 +315,8 @@ says how other threads use them.
 
 ### Tables and blocks
 
-`table.blood`, `block.blood` and `filter.blood` give the layout byte by byte. A table is a run of
-blocks, an index, a filter and a footer.
+`engine/table.blood`, `engine/block.blood` and `engine/filter.blood` give the layout byte by byte. A
+table is a run of blocks, an index, a filter and a footer.
 
 - **A read fetches one block.** The index gives each block's place, its hash, and a key at or
   before everything in it.
@@ -327,11 +328,11 @@ blocks, an index, a filter and a footer.
 - **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
   file. Bounds then depend on the records alone, and not on how well keys compress.
 - **Blocks are compressed,** in LZ4's block format, unless that saves less than an eighth. Replicas
-  must store the same bytes, so the compressor, `compress.blood`, is part of the engine, and a change
-  to what it makes is a change of the format. Hashes cover the compressed bytes, so damage is found
-  before anything is decompressed. The original is gone by then, so an error in the compressor
-  would lose data. That is why the builder decompresses each block and compares, before it drops
-  what it had.
+  must store the same bytes, so the compressor, `engine/compress.blood`, is part of the engine, and
+  a change to what it makes is a change of the format. Hashes cover the compressed bytes, so damage
+  is found before anything is decompressed. The original is gone by then, so an error in the
+  compressor would lose data. That is why the builder decompresses each block and compares, before
+  it drops what it had.
 - **A filter tells which keys a table does not have,** and stays in memory with the index. It is the
   split-block Bloom filter of Parquet, with ten bits for each key. About one absent key in a hundred
   passes. Scans do not use it.
@@ -375,7 +376,7 @@ the same result.
 A table may be deleted only when nothing needs it. It is needed while any of these names it: the
 published root, the newest defined root, the cycle in progress (tables visible now, and outputs
 still being built), a hold, or a snapshot. Deleting at *define* rather than *publish* would lose
-data in a crash; `root_lifecycle_tests.blood` finds that in 12 steps.
+data in a crash; `engine/tests/root_lifecycle_tests.blood` finds that in 12 steps.
 
 This rule covers one store's own directory. Deleting from storage shared by several machines needs a
 protocol of its own. Until it is designed and checked, nothing is deleted from shared storage.
@@ -458,8 +459,8 @@ still agree, and the comparison that should reveal the fault shows nothing.
 
 **The rule: adopt a result only when two other replicas posted the same one.** With one faulty
 replica, nobody then adopts a wrong result, no sound replica stops, and nobody waits for one that
-died. `adoption_tests.blood` checks this for one job and three replicas, and shows what the rule
-needs:
+died. `engine/tests/adoption_tests.blood` checks this for one job and three replicas, and shows what
+the rule needs:
 
 - A receipt names the replica that posted it. Otherwise a faulty one could confirm itself after a
   restart.
@@ -599,11 +600,11 @@ configuration and operators it was created with.
 
 One thread applies records. Any number of others read, each through its own `Snapshot`.
 
-- **The store and its readers share one small state behind a lock** (`read_state.blood`): memtables,
-  table indexes, the sets of tables that were visible, and which snapshots still need which. Nobody
-  reads a file while holding the lock. A reader takes it to look up one key or to copy one batch of
-  the memtable, then reads blocks and runs the operators without it. That bounds how long a reader
-  can hold up `apply` by the versions it copies, and never by the host's code.
+- **The store and its readers share one small state behind a lock** (`engine/read_state.blood`):
+  memtables, table indexes, the sets of tables that were visible, and which snapshots still need
+  which. Nobody reads a file while holding the lock. A reader takes it to look up one key or to copy
+  one batch of the memtable, then reads blocks and runs the operators without it. That bounds how
+  long a reader can hold up `apply` by the versions it copies, and never by the host's code.
 - **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
   was pinned to. A whole record becomes visible while the lock is held once, and so does each new
   set of tables, which reads the same as the one before.
@@ -715,7 +716,7 @@ fn Transaction::commit(self, &mut Store) -> Result<(), Error>
   them in a transaction. A read goes back through all operands since the last value, so reading a key
   after each of many merges is slow.
 
-*Measured* with [`compare/`](compare/README.md), files in memory, median of three runs, means in
+*Measured* with [`compare/`](../compare/README.md), files in memory, median of three runs, means in
 microseconds. "Eager" is what this replaced: a map of what the writes add up to, which merges at
 once.
 
@@ -743,9 +744,9 @@ disk all happen outside transactions, on the store or a snapshot.
 
 ### From Rust
 
-The crate [`xf`](rust/README.md) is a Rust program's way to a store: `Store`, `Snapshot`, `Scan`, `Transaction`,
-`Export` and the trait `Operators`. Under it is a C interface (`embed/`). A call through it should
-cost what the same call costs inside Blood, so:
+The crate [`xf`](../rust/README.md) is a Rust program's way to a store: `Store`, `Snapshot`, `Scan`,
+`Transaction`, `Export` and the trait `Operators`. Under it is a C interface (`embed/`). A call
+through it should cost what the same call costs inside Blood, so:
 
 - **Reads lend.** `Snapshot::get` returns `&[u8]` in the store's own memory. `Scan` gets many pairs
   in one call and goes through them without another. The borrow ends at the next call on the same
@@ -857,7 +858,7 @@ Preset `Config.small_partition()`:
     overwritten keys before they reach disk. A larger memtable narrows the gap but does not close
     it.
   - **Decision:** the preset keeps its values until a run of the recorded workload in
-    [`compare/`](compare/README.md) shows that others are better.
+    [`compare/`](../compare/README.md) shows that others are better.
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. The
   filters avoid most of these for keys that a table does not have.
@@ -883,8 +884,8 @@ Preset `Config.small_partition()`:
 - **Exports.** Each copies what compaction rewrote since the one before.
   - *Measured* with `trial/export.sh` on a gp3 volume of EBS that other programs were using. Another
     thread exported the root while the store took records. Figures are for the last quarter of each
-    run. The second workload is that of [`compare/`](compare/README.md): 5.6 million records, about
-    5 GiB of writes.
+    run. The second workload is that of [`compare/`](../compare/README.md): 5.6 million records,
+    about 5 GiB of writes.
 
     | | even keys | what Restate does |
     |---|---|---|
@@ -943,11 +944,11 @@ preset is measured against.
   - **Decision:** `publish` stays a call that the caller makes, without a thread of its own. It is
     not what makes a checkpoint slow. Even without a disk it takes 15 ms. Since then a
     [loan](#lending-the-work-out) does it too, for callers that have a thread for that.
-- **The byte bound is far above them.** *Calculated* from `config.blood`, a cycle of the preset may
-  read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record may have to
-  do all of it at once: about 14 seconds, *estimated* from the 300 MB/s that the run without a disk
-  wrote. One 4 MiB record may be charged about 1 GiB. Typical work is far lower: see the
-  measurements above.
+- **The byte bound is far above them.** *Calculated* from `engine/config.blood`, a cycle of the
+  preset may read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record
+  may have to do all of it at once: about 14 seconds, *estimated* from the 300 MB/s that the run
+  without a disk wrote. One 4 MiB record may be charged about 1 GiB. Typical work is far lower: see
+  the measurements above.
 
 Working ahead shortens most checkpoints, but not that bound: a checkpoint that comes right after the
 last one still does a whole cycle's work. *Measured* on another machine with 2 GiB of records and no
@@ -1029,7 +1030,7 @@ The third column no longer waits for production. Most of it is being built now, 
 | Snapshots never change, and never change a root | random tests, a simulation of readers beside writers on a faulty disk, and a search for one order of all calls that explains what threads saw | same | snapshots held for the whole run; 40,000 simulated runs, and 14 planted bugs, all caught; 20 histories of three threads |
 | Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the backlog by a proof in Lean of a model, `proof/budget.lean`, whose results `proof/run.sh` compares with the code's; both by random tests | the same | the proof takes from the code that tables are no larger than `table_bytes_max`, and that merging adds no bytes. The work of a single record rests on random tests: six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
-| Old formats stay readable | a kept store and export in `golden/`, which open with a pinned root and reads, and which the code still writes byte for byte | same for every format version that is in use | one small store of the current format; a store of any other format is refused and left alone |
+| Old formats stay readable | a kept store and export in `disk/golden/`, which open with a pinned root and reads, and which the code still writes byte for byte | same for every format version that is in use | one small store of the current format; a store of any other format is refused and left alone |
 
 Each model has planted bugs that it must catch. They show that the properties can fail. The engine's
 tests were checked the same way: 16 deliberate bugs were put into it one at a time. Tests caught 14.
@@ -1103,8 +1104,8 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 
 | build | done when | closes |
 |---|---|---|
-| Conformance of the models with the code | **Done:** `disk/*_conformance_tests.blood`. The real `Store` and `Export` take every step of the models of publishing, exports and the contract with the log, and end in the same states. For the life of a root, whatever random runs show is among the steps that the model allows. A model with any planted bug fails, and so does a store with one. | a model that stays green while the code drifts |
-| A simulator with one seed | **Done:** `disk/simulation_tests.blood`, and `trial/simulate.sh` for many seeds. Two stores, the threads that work on what they lend out, their snapshots, scans and exports, and faults and power losses, take turns in an order that the seed decides. Turns change around each call to the disk and around the lock of a store, inside of it too, and only a thread that asks for a lock which is taken waits for it. A change of files without the lock, a deadlock, and threads that never end stop the run with its seed. `disk/every_order_tests.blood` takes one publish of a store beside its helper, and tries every order with up to two forced changes of turn, without a fault and with a failure of each sync. Each snapshot sees exactly the records that were applied when it was taken, both stores reach the roots of an undisturbed one, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
+| Conformance of the models with the code | **Done:** `disk/tests/*_conformance_tests.blood`. The real `Store` and `Export` take every step of the models of publishing, exports and the contract with the log, and end in the same states. For the life of a root, whatever random runs show is among the steps that the model allows. A model with any planted bug fails, and so does a store with one. | a model that stays green while the code drifts |
+| A simulator with one seed | **Done:** `disk/tests/simulation_tests.blood`, and `trial/simulate.sh` for many seeds. Two stores, the threads that work on what they lend out, their snapshots, scans and exports, and faults and power losses, take turns in an order that the seed decides. Turns change around each call to the disk and around the lock of a store, inside of it too, and only a thread that asks for a lock which is taken waits for it. A change of files without the lock, a deadlock, and threads that never end stop the run with its seed. `disk/tests/every_order_tests.blood` takes one publish of a store beside its helper, and tries every order with up to two forced changes of turn, without a fault and with a failure of each sync. Each snapshot sees exactly the records that were applied when it was taken, both stores reach the roots of an undisturbed one, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
 | Fuzzing | **Done:** what decodes bytes, which is manifests, tables with their filters, compressed blocks, names of roots, and batches from Rust, in `trial/fuzz.sh`; and any calls through the C interface, with operators that panic, in `trial/boundary.sh`. Two stores with different local settings, compaction schedules and faults get the same log in the simulator, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
 | Replay of `dm-log-writes` | **Done:** `trial/replay.sh`, by hand on a machine on which we are root. The store opens from what the disk held at each flush, on ext4, XFS and Btrfs. This is step 5 of [FAULTS.md](FAULTS.md#what-a-lost-disk-holds). | file systems that differ, which LazyFS cannot show |
 | A proof in Lean of the compaction budget | **Done:** `proof/run.sh`. For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. Limits, goals and chosen tables of the code are compared with the proof's model on 9,000 random cases. | the one bound that rests on random tests |
@@ -1116,9 +1117,9 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 | A gate before each commit | **Done:** `gate/run.sh`. One command checks the rules that [TOOLCHAIN.md](TOOLCHAIN.md#enforcement) leaves to review. | rules that drift |
 | Mutation testing | **Done:** `gate/mutate.sh`. It plants bugs in the modules that hold data. Each is caught, or is on a list with a reason. | tests that pass whatever the code does |
 | Pinned regressions, and a check for weakened tests | **Done, in the gate:** each bug that was found is in `gate/bugs.tsv` with the test that would catch it again, and a change that removes a test or an assertion says so. | a test edited until it passes |
-| Stores of each format version, kept in the repository | **Done:** `disk/golden_tests.blood`. Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
+| Stores of each format version, kept in the repository | **Done:** `disk/tests/golden_tests.blood`. Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
 | A record of benchmarks | **Done:** `compare/ledger.sh` and `compare/ledger.tsv`, by hand on the benchmark machine. Each entry names its commit, and counts what does not depend on the machine's mood: instructions, system calls and bytes, for each log record. | slow decline, hidden by noisy timings |
-| Allocation budgets | **Started:** `allocation_tests.blood`. Each hot path gets a test with a budget when it is optimized. | copies that come back |
+| Allocation budgets | **Started:** `engine/tests/allocation_tests.blood`. Each hot path gets a test with a budget when it is optimized. | copies that come back |
 
 Three limits. A conformance check covers the traces it ran, not all of them. The proof covers a
 model of the budget, not the Blood code. And replaying a block device needs a machine on which we
@@ -1126,15 +1127,15 @@ are root.
 
 ### Speed
 
-In this order, each measured on the recorded workload in [`compare/`](compare/README.md):
+In this order, each measured on the recorded workload in [`compare/`](../compare/README.md):
 
 1. **Pauses,** which `8e5b59c` made 10 to 20 times as short on NVMe: see
-   [FINDINGS.md](FINDINGS.md#pauses).
+   [FINDINGS.md](../compare/FINDINGS.md#pauses).
 2. **Changes that leave stored bytes alone:** build, hash and sync tables on another thread, and
    then perhaps keep files open between reads. None may change a root. Blood's BLAKE3 is vectorized
    already.
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
-   in [FINDINGS.md](FINDINGS.md#compression-and-filters).
+   in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
 ### Speculative near future
 
@@ -1151,7 +1152,7 @@ repository on that day.
 | Lost power during an import, on a real file system | `trial/replay.sh` imports the newest export after every flush, but does not interrupt an import. The faulty disk does. | a file system passes without one of the syncs of an import |
 | Release what a store that trapped still holds. | It can be opened again. But its memory stays taken, and a trap during `create` or `open` leaves the directory locked. | a host has to restart because of it |
 | Counters for the host, and a tool that inspects and checks a store, and finds the first key at which two roots differ | The Rust binding tells only how far a store is. Different roots do not say which rows differ. | the next difference between replicas takes hours to find by hand |
-| Compare roots on ARM64 with `golden/`, and again with each version of Blood | Roots were equal once, on emulated ARM64. A compiler could change that. | Restate mixes both, or Blood changes its code generation |
+| Compare roots on ARM64 with `disk/golden/`, and again with each version of Blood | Roots were equal once, on emulated ARM64. A compiler could change that. | Restate mixes both, or Blood changes its code generation |
 | Shadow a real cluster, in which RocksDB answers | The run beside RocksDB took one hour, with a made-up load, on one kind of machine. | M3 passes, and before anything relies on `xf` |
 
 **What RocksDB or Restate has, and we lack**
@@ -1159,7 +1160,7 @@ repository on that day.
 | idea | why | worth it if |
 |---|---|---|
 | Change the format through a log record, as M4 does for the configuration and the operators | A new version refuses stores of an older format, so an upgrade needs a new store. | a store must outlive a change of format: before production |
-| Filters on key prefixes, for scans | On EBS, reads make up 93% of what a transaction takes longer than on NVMe, and three quarters of that is scans. A quarter of the scans that precede a removal find nothing. [FINDINGS.md](FINDINGS.md#unfinished-work) has both. | such filters avoid most of those scans, and cost little memory |
+| Filters on key prefixes, for scans | On EBS, reads make up 93% of what a transaction takes longer than on NVMe, and three quarters of that is scans. A quarter of the scans that precede a removal find nothing. [FINDINGS.md](../compare/FINDINGS.md#unfinished-work) has both. | such filters avoid most of those scans, and cost little memory |
 | Delete a range: in slices that are logged, or with one entry that covers it | Restate deletes ranges in six places. Slices need nothing from `xf`. | slices make a migration too slow: see [question 4](#open-questions) |
 | Check tables that nobody reads, in the background, and repair them from a replica or an export | Damage there shows only when an export copies the table. M6 repairs tables, but only once something notices. | stores have data that is read less than once a month |
 | Scans that jump to a key, and reads of many keys at once | Restate does both. Today each jump is a new scan, and each key a call. | they show up in a profile of M3 |
@@ -1170,7 +1171,7 @@ repository on that day.
 | idea | why | worth it if |
 |---|---|---|
 | 24 partitions on one machine, against 24 RocksDB stores, with a pool of helper threads that they share | We measured one partition, whose helper had a CPU to itself. | the helpers wait for each other, and pauses grow |
-| Direct I/O, and reading ahead or in parallel for scans, with data that does not fit in memory | A scan reads one block after another. Reading ahead for *compaction* was tried and [left out](FINDINGS.md#unfinished-work). | scans on EBS get much faster, and pauses do not grow |
+| Direct I/O, and reading ahead or in parallel for scans, with data that does not fit in memory | A scan reads one block after another. Reading ahead for *compaction* was tried and [left out](../compare/FINDINGS.md#unfinished-work). | scans on EBS get much faster, and pauses do not grow |
 | Leave the flush and level 1 uncompressed, and move tables with many deletes first | Those tables are soon rewritten. Deletes hide data that still takes space and time. | runs of 5,000,000 records or more get faster. Both change roots, so a new format has to pay off. |
 | TigerBeetle's LSM as a second yardstick, with fixed records of 128 bytes, driven as its forest fuzzer does | It is deterministic too, so it shows what that costs when done well. RocksDB cannot. | it is much faster at the same work, and we can say why |
 | Move existing data over: convert one RocksDB snapshot to a root for all replicas, or put `xf` over a frozen RocksDB and rewrite it by key range, at fixed records of the log | Restate's partitions have data already, and replicas must start from equal bytes. | M3 says yes. Converting a snapshot is simpler, so the other needs a store that takes too long to convert. |
@@ -1199,7 +1200,7 @@ Done when:
 For item 3, a leader's batch is about 1 KiB on average in a typical deployment, and 4 to 8 KiB in busy
 ones. Followers' batches average 60 to 140 KiB. Recording one partition gave keys of 16 to 66 bytes,
 values of up to about 1 KiB, and about 900 bytes of writes for each log record.
-[`compare/`](compare/README.md) replays that recording against `xf` and RocksDB.
+[`compare/`](../compare/README.md) replays that recording against `xf` and RocksDB.
 
 What reading Restate's code has shown so far:
 
@@ -1269,4 +1270,4 @@ What it costs, or does not do:
    helper take turns at the disk. EBS could sync several files in the time of one. But then a sync
    could succeed while another has just failed, and rule 2 of [FAULTS.md](FAULTS.md) would need to
    say which data that puts in doubt. The answer for now is no: it would gain
-   [12% at most](FINDINGS.md#what-ebs-still-costs).
+   [12% at most](../compare/FINDINGS.md#what-ebs-still-costs).

@@ -1,0 +1,18 @@
+# The engine
+
+The package `xf`: a state machine that takes log records and defines roots. It reaches files only
+through the service `TableFiles`, which [`disk/`](../disk) provides. [How it
+works](../docs/DESIGN.md#how-it-works) explains the ideas. This is where to find them, from the
+outside in:
+
+| part | files |
+|---|---|
+| The store that callers see | `store.blood`, `config.blood` |
+| Reads, while records are applied | `snapshot.blood`, `read_state.blood`, `cache.blood` |
+| Compaction: what to do, doing it, and lending it to another thread | `plan.blood`, `job.blood`, `loan.blood` |
+| Roots, and holding one for an export | `manifest.blood`, `root_hold.blood` |
+| Writes in memory | `memtable.blood`, `entry.blood`, `entry_list.blood` |
+| Tables, from the file down to the bytes | `table_files.blood`, `table.blood`, `block.blood`, `filter.blood`, `compress.blood`, `bytes.blood` |
+
+A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, and the tests
+that are about more than one file.

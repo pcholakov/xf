@@ -25,7 +25,8 @@ limited() { (ulimit -v 16777216 && timeout 600 blood test --fail-fast "$@"); }
 # Prints what the tests say. The release build is much faster, but refuses the tests that a fuzzer
 # can drive. Those run in the development build. Fails if any other test was refused.
 tests() {
-    limited fuzz_tests.blood disk/fuzz_tests.blood embed/fuzz_tests.blood || return 1
+    limited engine/tests/fuzz_tests.blood disk/tests/fuzz_tests.blood embed/fuzz_tests.blood ||
+        return 1
     local said
     said=$(limited --release . 2>&1) && { echo "$said"; return; }
     echo "$said"

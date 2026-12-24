@@ -63,7 +63,7 @@ has_changed() {
 }
 
 prove() {
-    has_changed '^(plan|config|proof_tests)\.blood$|^proof/' || return 0
+    has_changed '^engine/(plan|config|tests/proof_tests)\.blood$|^proof/' || return 0
     proof/run.sh > "$scratch/proof" 2>&1 || { cat "$scratch/proof"; fail proof/run.sh; }
     tail -n 1 "$scratch/proof"
 }

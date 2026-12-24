@@ -13,7 +13,7 @@ technique, or a stronger one, for every claim it covers.
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
 | Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |
 
-Blood is pre-alpha and part of the trusted computing base. `package.blood` pins its version. An
+Blood is pre-alpha and part of the trusted computing base. `workspace.blood` pins its version. An
 upgrade gets its own change, with every quality gate passing.
 
 ### Choosing a verification tool
@@ -40,9 +40,9 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Impossible by construction | Blood's types, `linear`, `needs`, `caps: []`, `const` assertions |
 | Deductive proof | Lean, for models and algorithms: `proof/budget.lean`. Nothing proves Blood code directly. |
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
-| Conformance between model and code | `pkg/verify`: `refine`, through `disk/replay_tests.blood`, which runs the code again for each step of a model; `linearizable` for calls on several threads. Where one call takes several steps of a model, follow every state it could be in: `disk/lifecycle_conformance_tests.blood` |
+| Conformance between model and code | `pkg/verify`: `refine`, through `disk/tests/replay_tests.blood`, which runs the code again for each step of a model; `linearizable` for calls on several threads. Where one call takes several steps of a model, follow every state it could be in: `disk/tests/lifecycle_conformance_tests.blood` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz`, which is guided by coverage: `trial/fuzz.sh` |
-| Simulation | `disk/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds. `disk/every_order_tests.blood`: every order of two threads around one publish, up to a bound. Both need every wait to go through a service: `DiskLock` for the lock of a store |
+| Simulation | `disk/tests/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds. `disk/tests/every_order_tests.blood`: every order of two threads around one publish, up to a bound. Both need every wait to go through a service: `DiskLock` for the lock of a store |
 | Example tests | `blood test`; golden stores for disk formats, see [below](#golden-stores) |
 
 ## The rules in Blood
@@ -58,7 +58,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
 | Integers with limits | `type Progress = u64 where self <= PROGRESS_FULL`. A value that the compiler cannot prove to be one is refused, unless `Progress(x)` checks it at runtime. Two such types with the same limits are still interchangeable, so different quantities need structs. |
 | Compile-time checks | A `const` whose initializer asserts. `blood check` does not evaluate it. `blood test` and `blood build` do, if what they reach uses it, so put the assertion into a constant that is in use. |
-| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`, in `allocation_tests.blood`. It traps when the budget is exceeded. |
+| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`, in `engine/tests/allocation_tests.blood`. It traps when the budget is exceeded. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
 | Unreachable code | `assert false`, which never returns since Blood 0.0.22: `let .Some(x) = y else { assert false }`. No exit after it, because nothing could test that. In tests, let the failure out with `?`. |
@@ -75,7 +75,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 |---|---|
 | Compiler | effects, `linear`, typed failures, overflow checks, assertions in release builds |
 | Tests | allocation budgets; undefined behaviour with `--asan`, `--tsan` and `--ubsan` |
-| [`gate/run.sh`](gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, the proof, `blood check`, `blood lint` without a single finding of ours, and all tests |
+| [`gate/run.sh`](../gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, the proof, `blood check`, `blood lint` without a single finding of ours, and all tests |
 | Review only | everything else in STYLE.md |
 
 The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`:
@@ -97,31 +97,34 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 An `expect` in Rust is an assertion if its message names what must hold, so it stays allowed.
 
 **Assertions** may not become rarer. The gate prints how many each package has for each function that
-is not trivial, and fails below the number in [`gate/density.tsv`](gate/density.tsv).
+is not trivial, and fails below the number in [`gate/density.tsv`](../gate/density.tsv).
 
-**The proof** in `proof/` is checked when `plan.blood`, `config.blood` or the proof itself changes.
+**The proof** in `proof/` is checked when `engine/plan.blood`, `engine/config.blood` or the proof
+itself changes.
 
-**The ledger** in [`compare/`](compare/README.md) falls behind when the engine changes. The gate says so
-and lists the commits, but does not fail, because measuring needs a machine that others use too.
+**The ledger** in [`compare/`](../compare/README.md) falls behind when the engine changes. The gate
+says so and lists the commits, but does not fail, because measuring needs a machine that others use
+too.
 
-**Exceptions** go in [`gate/exceptions.tsv`](gate/exceptions.tsv), each with a reason. One that is no
-longer needed fails the gate.
+**Exceptions** go in [`gate/exceptions.tsv`](../gate/exceptions.tsv), each with a reason. One that
+is no longer needed fails the gate.
 
 **A commit that touches a check says why.** The gate looks for assertions and tests that are gone or
 changed, for lower numbers in tests, and for new exceptions. It wants a line in the message that
 starts with `Checks: `. It compares lines, so a new name in an assertion counts too, and a test that
 was weakened in some other way does not.
 
-**Bugs that were found** are listed in [`gate/bugs.tsv`](gate/bugs.tsv): the commit that fixed each
-one, what found it, its cause, and the test that would catch it again. The gate fails if that test is
-gone. Bugs without a short test of their own get one in `regressions_tests.blood` of their package.
+**Bugs that were found** are listed in [`gate/bugs.tsv`](../gate/bugs.tsv): the commit that fixed
+each one, what found it, its cause, and the test that would catch it again. The gate fails if that
+test is gone. Bugs without a short test of their own get one in `regressions_tests.blood` of their
+package.
 
 ### Mutation testing
 
 `gate/mutate.sh` plants small bugs in the modules that hold data, one at a time, and runs all tests
 on each. It turns `<` into `<=`, `==` into `!=` and `&&` into `||`, drops `+ 1`, `- 1` and `!`, and
 deletes calls and assertions. A bug that no test notices needs a test, or a line in
-[`gate/survivors.tsv`](gate/survivors.tsv) that says why it cannot matter.
+[`gate/survivors.tsv`](../gate/survivors.tsv) that says why it cannot matter.
 
 It takes about half an hour, so it is not part of the gate. Run it after a change to one of those modules,
 with the module's name to try only its bugs.
@@ -134,17 +137,17 @@ Breaking any other rule needs a fix, not an entry here.
 | deferred rule | today | applies from |
 |---|---|---|
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
-| Tests check for allocation on hot paths | `allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, and copying entries | the same: the change that optimizes a path adds its budget |
+| Tests check for allocation on hot paths | `engine/tests/allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, and copying entries | the same: the change that optimizes a path adds its budget |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
 
 ## Golden stores
 
-`golden/` holds a small store and an export of it for each format version. Tests in
-`disk/golden_tests.blood` open them, compare the root and all reads with a pinned text, and write the
-same log again to compare every byte. If one fails, stored bytes have changed.
+`disk/golden/` holds a small store and an export of it for each format version. Tests in
+`disk/tests/golden_tests.blood` open them, compare the root and all reads with a pinned text, and
+write the same log again to compare every byte. If one fails, stored bytes have changed.
 
 - If that was an accident, fix the code. Do not change the kept files.
 - If it was meant, change `MANIFEST_MAGIC` or `TABLE_MAGIC`. Then write the new directory, which is
-  named after both, with `XF_GOLDEN=write blood test disk/golden_tests.blood -k 'new directory'`,
-  and commit it. The directories of older formats stay: they check that those stores are refused
-  and left alone.
+  named after both, with `XF_GOLDEN=write blood test disk/tests/golden_tests.blood -k 'new
+  directory'`, and commit it. The directories of older formats stay: they check that those stores
+  are refused and left alone.

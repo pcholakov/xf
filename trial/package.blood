@@ -4,7 +4,7 @@ Package {
     entry: "xf.trial.main"
     caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "xf", source: .Path { path: ".." } }
+        Dep { name: "xf", source: .Path { path: "../engine" } }
         Dep { name: "xf.disk", source: .Path { path: "../disk" }, caps: [.Fs], allow_ffi: true }
     ]
 }

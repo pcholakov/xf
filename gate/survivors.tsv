@@ -3,42 +3,42 @@ disk/directory.blood	table_named	for byte in std.bytes.of_str(name) { if byte >=
 disk/store.blood	Store.apply_record	assert is_applied // No root waits after `publish`.		An assertion that fires only if the engine has a bug, and no test can plant one.
 disk/export.blood	root_of_name	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
 disk/export.blood	exports_in	names.sort()		The only file system there is lists names in order, but its service does not promise that.
-plan.blood	FlushShares.read	if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }	if entries.bytes_between(0, entries.len()) <= c.block_bytes_target { continue }	Only decides how many entries are handed on at once. The shares are the same.
-plan.blood	plan_flush	if target.key_first < first { first = target.key_first.clone() }	if target.key_first <= first { first = target.key_first.clone() }	Equal keys, so the assignment changes nothing.
-plan.blood	plan_flush	if last < target.key_last { last = target.key_last.clone() }	if last <= target.key_last { last = target.key_last.clone() }	Equal keys, so the assignment changes nothing.
-plan.blood	plan_flush	assert bytes == tables_bytes(set.flush)		An assertion that fires only if the engine has a bug, and no test can plant one.
-plan.blood	plan_flush	assert parts_work(parts) - work_before <= c.flush_work_max()		An assertion that fires only if the engine has a bug, and no test can plant one.
-plan.blood	is_ratio_less	if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }	if left.hi == right.hi { left.lo < right.lo } else { left.hi <= right.hi }	The two sides differ here: the line is about the case where they do not.
-plan.blood	push_level_part	if targets[0].key_first < first { first = targets[0].key_first.clone() }	if targets[0].key_first <= first { first = targets[0].key_first.clone() }	Equal keys, so the assignment changes nothing.
-plan.blood	push_level_part	if last < target_last { last = target_last }	if last <= target_last { last = target_last }	Equal keys, so the assignment changes nothing.
-manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
-snapshot.blood	Scan.visit	while pairs == 0 || bytes < bytes_max {	while pairs == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
-plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.
-plan.blood	groups_of	g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }	g = Group { low: i + 1, high: i, entry_bytes: 0, overlap_bytes: 0 }	The next pass sets `high` before anything reads it.
-loan.blood	Store.take_back	assert is_done		An assertion about the caller, or about the engine. No test can see a trap.
-loan.blood	Store.take_back	assert s.phase is .FlushLent { .. }		An assertion about the caller, or about the engine. No test can see a trap.
-loan.blood	Store.is_waiting_for	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
-table.blood	TableBuilder.finish	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
-table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }	if tail.len() != info.tail_bytes || tail.len() <= FOOTER_BYTES { fail Corrupt.BadFormat }	With nothing before the footer, the index cannot be shorter than what is there, which the next check wants.
-table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.
-table.blood	Table.of_tail	if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }	if footer.u32()? != TABLE_MAGIC || index_bytes > filter_end { fail Corrupt.BadFormat }	The filter would be empty, and a table with an entry has a longer one.
-block.blood	BlockBuilder.push	assert b.is_new || is_key_before(b.key_last, key)		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.check_packed	if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	if b.unpacked.cap() <= bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	Makes room again when there is just enough. The bytes are the same.
-block.blood	BlockBuilder.check_packed	assert is_read		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.check_packed	assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.end_block	assert b.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.end_block	assert b.bytes_len() <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.end_block	b.check_packed()		Reads back what was just compressed, and fails only if the compressor has a bug.
-block.blood	BlockBuilder.finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	BlockBuilder.take_finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
-block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
-block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
-block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
-block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
-block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
-compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
-compress.blood	decompress	assert out.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
-compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
-filter.blood	group_start	assert groups > 0		An assertion about the caller, or about the engine. No test can see a trap.
-filter.blood	group_start	assert groups <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
-filter.blood	filter_add	assert hashes.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/plan.blood	FlushShares.read	if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }	if entries.bytes_between(0, entries.len()) <= c.block_bytes_target { continue }	Only decides how many entries are handed on at once. The shares are the same.
+engine/plan.blood	plan_flush	if target.key_first < first { first = target.key_first.clone() }	if target.key_first <= first { first = target.key_first.clone() }	Equal keys, so the assignment changes nothing.
+engine/plan.blood	plan_flush	if last < target.key_last { last = target.key_last.clone() }	if last <= target.key_last { last = target.key_last.clone() }	Equal keys, so the assignment changes nothing.
+engine/plan.blood	plan_flush	assert bytes == tables_bytes(set.flush)		An assertion that fires only if the engine has a bug, and no test can plant one.
+engine/plan.blood	plan_flush	assert parts_work(parts) - work_before <= c.flush_work_max()		An assertion that fires only if the engine has a bug, and no test can plant one.
+engine/plan.blood	is_ratio_less	if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }	if left.hi == right.hi { left.lo < right.lo } else { left.hi <= right.hi }	The two sides differ here: the line is about the case where they do not.
+engine/plan.blood	push_level_part	if targets[0].key_first < first { first = targets[0].key_first.clone() }	if targets[0].key_first <= first { first = targets[0].key_first.clone() }	Equal keys, so the assignment changes nothing.
+engine/plan.blood	push_level_part	if last < target_last { last = target_last }	if last <= target_last { last = target_last }	Equal keys, so the assignment changes nothing.
+engine/manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
+engine/snapshot.blood	Scan.visit	while pairs == 0 || bytes < bytes_max {	while pairs == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
+engine/plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.
+engine/plan.blood	groups_of	g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }	g = Group { low: i + 1, high: i, entry_bytes: 0, overlap_bytes: 0 }	The next pass sets `high` before anything reads it.
+engine/loan.blood	Store.take_back	assert is_done		An assertion about the caller, or about the engine. No test can see a trap.
+engine/loan.blood	Store.take_back	assert s.phase is .FlushLent { .. }		An assertion about the caller, or about the engine. No test can see a trap.
+engine/loan.blood	Store.is_waiting_for	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
+engine/table.blood	TableBuilder.finish	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }	if tail.len() != info.tail_bytes || tail.len() <= FOOTER_BYTES { fail Corrupt.BadFormat }	With nothing before the footer, the index cannot be shorter than what is there, which the next check wants.
+engine/table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.
+engine/table.blood	Table.of_tail	if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }	if footer.u32()? != TABLE_MAGIC || index_bytes > filter_end { fail Corrupt.BadFormat }	The filter would be empty, and a table with an entry has a longer one.
+engine/block.blood	BlockBuilder.push	assert b.is_new || is_key_before(b.key_last, key)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.check_packed	if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	if b.unpacked.cap() <= bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	Makes room again when there is just enough. The bytes are the same.
+engine/block.blood	BlockBuilder.check_packed	assert is_read		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.check_packed	assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.end_block	assert b.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.end_block	assert b.bytes_len() <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.end_block	b.check_packed()		Reads back what was just compressed, and fails only if the compressor has a bug.
+engine/block.blood	BlockBuilder.finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	BlockBuilder.take_finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
+engine/block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
+engine/block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
+engine/block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
+engine/block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+engine/compress.blood	decompress	assert out.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
+engine/filter.blood	group_start	assert groups > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/filter.blood	group_start	assert groups <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+engine/filter.blood	filter_add	assert hashes.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.

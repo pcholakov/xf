@@ -167,11 +167,12 @@ test "a check that goes away or gets weaker needs a reason" {
         // Two that are the same, of which one stays.
         diff_of("a.blood", "-assert a\n-assert a\n+assert a"),
     ]
-    let files = "a/golden/1/manifest b/golden/1/manifest"
-    let binary = "diff --git $files\nindex 1..2 100644\nBinary files a/golden/1/manifest and"
-    weakened.push("$binary b/golden/1/manifest differ\n")
+    let files = "a/disk/golden/1/manifest b/disk/golden/1/manifest"
+    let binary = "diff --git $files\nindex 1..2 100644\nBinary files a/disk/golden/1/manifest and"
+    weakened.push("$binary b/disk/golden/1/manifest differ\n")
     weakened.push("$binary /dev/null differ\n")
-    weakened.push("diff --git $files\nrename from golden/1/manifest\nrename to golden/2/m\n")
+    let renamed = "rename from disk/golden/1/manifest\nrename to disk/golden/2/m"
+    weakened.push("diff --git $files\n$renamed\n")
     for diff in weakened {
         assert broken_by(WHY, diff) == ["weakened"]
         assert broken_by("$WHY\n\nChecks: it was wrong.", diff) == []
@@ -189,7 +190,7 @@ test "a check that goes away or gets weaker needs a reason" {
         diff_of("gate/exceptions.tsv", "-docs\ta.blood\tf\tBecause."),
         diff_of("gate/bugs.tsv", "+abc\treview\ta test\tBecause."),
     ]
-    kept.push("diff --git $files\nBinary files /dev/null and b/golden/1/manifest differ\n")
+    kept.push("diff --git $files\nBinary files /dev/null and b/disk/golden/1/manifest differ\n")
     for diff in kept { assert broken_by(WHY, diff) == [] }
 }
 

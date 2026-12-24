@@ -10,7 +10,8 @@
 ///
 /// Fault model: the store crashes and restarts. The log itself does not lose records.
 /// Bound: logs of up to `RECORDS_MAX` records, in cycles of `CYCLE_LENGTH`. The result is
-/// exhaustive within that bound only. `disk/log_conformance_tests.blood` holds the store to it.
+/// exhaustive within that bound only. `disk/tests/log_conformance_tests.blood` holds the store
+/// to it.
 namespace xf
 
 priv const RECORDS_MAX: u8 = 6

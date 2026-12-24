@@ -15,10 +15,11 @@ clone that has it.
 
 ## Read first
 
-1. [DESIGN.md](DESIGN.md): what we are building, why, and the milestones.
-2. [STYLE.md](STYLE.md): how we design, write, verify and review. It applies to every change.
-3. [TOOLCHAIN.md](TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
-4. [FAULTS.md](FAULTS.md): what the store promises about files. Read it before touching storage.
+1. [DESIGN.md](docs/DESIGN.md): what we are building, why, and the milestones.
+2. [STYLE.md](docs/STYLE.md): how we design, write, verify and review. It applies to every change.
+3. [TOOLCHAIN.md](docs/TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
+4. [FAULTS.md](docs/FAULTS.md): what the store promises about files. Read it before touching
+   storage.
 
 Then load the language guide with `blood guide`. Blood is new and changes quickly, so check syntax
 with `blood guide` and `blood map --sig` instead of relying on memory.
@@ -32,53 +33,35 @@ proof/run.sh         # the proof that compaction keeps up; the gate runs it afte
 blood test .         # tests and models only
 ```
 
-`trial/` runs the store on a real file system. `trial/crash.sh` says how to crash it on LazyFS, and
-this measures it:
+In `rust/`, `cargo test --release` tests the [crate for Rust programs](rust/README.md).
 
-```sh
-blood build xf.trial.main -o /tmp/xf-trial/trial
-/tmp/xf-trial/trial workload MIB | /tmp/xf-trial/trial measure DIR    # DIR must not exist
-```
+- [`trial/`](trial/README.md) has the runs on real disks, the simulator and the fuzzer.
+- [`compare/`](compare/README.md) measures `xf` beside RocksDB, and
+  [FINDINGS.md](compare/FINDINGS.md) says what we learned.
+- On a machine that others measure on too, run every benchmark, and any large build, through
+  `trial/bench-lock`, so that one runs at a time. The file says how.
 
-`DIR` belongs on the disk to measure. `trial/run.sh` does the same with a limit on memory, and says
-how the disk was used. `trial/disk.sh` measures the disk alone. `trial/export.sh` exports the store
-while it runs, and compares what a new process makes from one of the exports.
+## Where things go
 
-`rust/` is the [crate for Rust programs](rust/README.md). In that directory:
+The [README](README.md#find-your-way) has a map. Keep the root of the repository to what it lists.
 
-```sh
-cargo test --release
-```
-
-`compare/` runs what a Restate partition does against `xf` and RocksDB. Its
-[README](compare/README.md) says how, and [FINDINGS.md](FINDINGS.md) what we learned.
-
-`trial/soak/` runs two replicas for days, kills them, and checks every read. Its
-[README](trial/soak/README.md) says how.
-
-On a machine that others measure on too, run every benchmark, and any large build, through
-`trial/bench-lock`, so that one runs at a time. The file says how.
-
-`trial/cost.sh` compares what calls cost from Blood and from Rust.
-
-`trial/fuzz.sh` fuzzes everything that decodes bytes, guided by coverage. `trial/boundary.sh` calls
-the C interface with anything, with a sanitizer in the store. `trial/simulate.sh` runs two stores,
-their readers and their exports on a faulty disk, in orders that seeds decide. Each runs for as long
-as you say. As root, `trial/replay.sh` checks what a store's disk held after every flush, on ext4,
-XFS or Btrfs, and `trial/flakey.sh` makes the syncs of those fail.
+- A test of one file goes beside it, in `NAME_tests.blood`. A model, or a test of more than one
+  file, goes in `tests/` of its package.
+- A design note goes in `docs/`, and gets a line in the README.
+- What a run printed goes beside the program that ran it, as in `compare/results/`.
 
 ## Rules for agents
 
 - Commit as `Pavel Tcholakov <pavel@tcholakov.net>`, with no bot trailer.
 - Push to `main` with `gate/run.sh push`. There are no pull requests for now.
-- Tune performance only in the order of [DESIGN.md](DESIGN.md#speed), and measure each change on the
-  recorded workload in `compare/`.
+- Tune performance only in the order of [DESIGN.md](docs/DESIGN.md#speed), and measure each change
+  on the recorded workload in `compare/`.
 - Commit subjects are imperative, capitalised and under 72 characters. The body says why.
 - Do not go around the gate with `--no-verify`. If a rule is wrong for one place, add that place to
   `gate/exceptions.tsv` with a reason. If it is wrong everywhere, change the gate.
 - If a commit removes or changes an assertion or a test, lowers a number in a test, or adds an
   exception, say why on a line of its message that starts with `Checks: `.
-- When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one, to
-  `regressions_tests.blood` of its package. Then add a line to `gate/bugs.tsv`.
+- When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one,
+  to `regressions_tests.blood` of its package. Then add a line to `gate/bugs.tsv`.
 - Report a check as passing only if you ran it.
 - Record design decisions in the repository, not only in a conversation.

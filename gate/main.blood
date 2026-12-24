@@ -18,13 +18,12 @@ priv fn say(line: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn package_of(path: str) -> str {
-    let at = path.rfind("/") ?? 0
-    if at == 0 { "xf" } else { path[0..at].clone() }
-}
+/// The directory of the package that a file belongs to.
+priv fn package_of(path: str) -> str { before(path, "/") }
 
 priv fn add_density(mut all: Vec<Density>, s: Source) {
-    if s.is_test() { return }
+    // A file at the root, such as `workspace.blood`, belongs to none.
+    if s.is_test() || !s.path.contains("/") { return }
     let package = package_of(s.path)
     let at = all.find_index { d => d.package == package } ?? all.len()
     if at == all.len() { all.push(Density { package, functions: 0, assertions: 0 }) }

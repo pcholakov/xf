@@ -30,7 +30,7 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 
 `xf` at `55f17e2`, built with Blood 0.0.19, with a helper thread, beside RocksDB with the settings
 of Restate: LZ4, and Zstd for the deepest level. The workload is [described
-below](#what-was-compared). The output is in [`compare/results/55f17e2`](compare/results/55f17e2),
+below](#what-was-compared). The output is in [`compare/results/55f17e2`](results/55f17e2),
 one run for each figure. In all 20 pairs of runs, both engines read the same and ended with the
 same contents.
 
@@ -128,8 +128,8 @@ they name, and older than the ones above.
 
 ## What was compared
 
-[`compare/README.md`](compare/README.md) describes the work, the settings of RocksDB and their
-limits, and [`compare/results/`](compare/results) has the output of every run. In short:
+[`compare/README.md`](README.md) describes the work, the settings of RocksDB and their
+limits, and [`compare/results/`](results) has the output of every run. In short:
 
 - One partition, one request to Restate recorded once and played by many at a time, with reads that
   see the transaction's own writes. Each log record writes about 900 bytes.
@@ -212,9 +212,9 @@ disks.
 - **What grows is what was deleted.** Level 2 may hold 1 GiB before anything has to move to level 3,
   where deletions take effect, and all data together is 1.6 GiB. In a run in memory on another
   machine, about half of the entries in level 2 became deletions, and it stayed near 880 MiB, below
-  its limit, so level 3 kept what they hide. Also, of the tables that could move, `plan.blood` takes
-  the cheapest to merge, whatever they delete. RocksDB sizes its levels from the deepest one up, and
-  compacts tables with many deletions early.
+  its limit, so level 3 kept what they hide. Also, of the tables that could move,
+  `engine/plan.blood` takes the cheapest to merge, whatever they delete. RocksDB sizes its levels
+  from the deepest one up, and compacts tables with many deletions early.
 - **Reads pay for it.** `xf` reads 6 kB from the disk for each record at first, and 12 in the end.
   RocksDB reads 4.5, and then 5.5 to 6.
 - **RocksDB's files swing** between 0.8 and 1.7 GiB while it runs, 1.1 to 1.3 on average, and are
@@ -268,26 +268,28 @@ At 4,000 a second, which on EBS is close to the most that `xf` can do:
 | NVMe | 0.08 / 29 / 65 / 74 | 0.08 / 3.0 / 12 / 20 | 0.07 / 1.0 / 1.8 / 6.3 |
 | EBS | 78 / 1,007 / 1,102 / 1,102 | 436 / 1,577 / 1,611 / 1,624 | 0.07 / 62 / 193 / 205 |
 
-One run each, with the output in [`compare/results/8e5b59c`](compare/results/8e5b59c). RocksDB did
+One run each, with the output in [`compare/results/8e5b59c`](results/8e5b59c). RocksDB did
 not run again.
 
 - **The long pauses were the ends of cycles.** One comes after every 32 MiB of writes. The record
   that ended a cycle took 59 ms on NVMe and 78 on EBS, to copy the memtable out and to build and
   sync its tables, and `publish` added 11 and 24. That work is now spread over the records after it:
-  see [what ordinary records wait for](DESIGN.md#pauses). The end of a cycle takes 1.7 and 6.9 ms.
+  see [what ordinary records wait for](../docs/DESIGN.md#pauses). The end of a cycle takes 1.7 and
+  6.9 ms.
 - **What is left on EBS is waiting for syncs.** `publish` takes 19 ms there and 3.3 on NVMe, and a
   piece of a table up to 10. `apply` waits for each of them, because it has only one thread.
 - **Close to its limit, `xf` queues.** On EBS no transaction took more than 54 ms at 4,000 records a
   second, but records waited for up to 1.6 seconds. `xf` can do 4,370 a second there while nothing
   waits, so a queue drains slowly. That is a lack of speed, not a pause. It is no better than at
   `e363782`, but EBS varies too much to say that it is worse.
-- **This workload has no checkpoint records.** [DESIGN.md](DESIGN.md#pauses) has their times.
+- **This workload has no checkpoint records.** [DESIGN.md](../docs/DESIGN.md#pauses) has their
+  times.
 
 ### With a helper thread
 
 Since `7b38bdd` another thread can make the tables: see
-[DESIGN.md](DESIGN.md#lending-the-work-out). Transactions of 32 records, one run each, with the
-output in [`compare/results/7b38bdd`](compare/results/7b38bdd):
+[DESIGN.md](../docs/DESIGN.md#lending-the-work-out). Transactions of 32 records, one run each, with
+the output in [`compare/results/7b38bdd`](results/7b38bdd):
 
 | records a second, in the engine | without | with |
 |---|---|---|
@@ -327,8 +329,8 @@ also merges two memtables into each flush, and two flushes at a time into level 
 ## Compression and filters
 
 Blocks are now compressed, and tables have filters: see
-[DESIGN.md](DESIGN.md#tables-and-blocks). With a helper thread on the benchmark machine, over 400,000
-records after filling, in transactions of 32, one run each:
+[DESIGN.md](../docs/DESIGN.md#tables-and-blocks). With a helper thread on the benchmark machine,
+over 400,000 records after filling, in transactions of 32, one run each:
 
 | before / after | NVMe | EBS |
 |---|---|---|
@@ -371,8 +373,8 @@ Over 6,000,000 records after filling, one run each, with both disks measured at 
 - **Filling a store takes a third more CPU time,** 134 seconds and not 100, to compress what is
   soon compacted again.
 
-The output is in [`compare/results/XFT3`](compare/results/XFT3), and that of the runs before in
-[`compare/results/7b38bdd`](compare/results/7b38bdd). To tell the two changes apart, 300,000 records
+The output is in [`compare/results/XFT3`](results/XFT3), and that of the runs before in
+[`compare/results/7b38bdd`](results/7b38bdd). To tell the two changes apart, 300,000 records
 ran in memory on the development machine, the mean of two runs each:
 
 | | before | compressed | and with filters |
@@ -411,8 +413,8 @@ The mean transaction of the long runs after compression, in microseconds. It has
 ## Exports
 
 From the trials of exports, on an EBS volume that others were using. They store what this comparison
-writes, but with another merge operator and without its reads. [DESIGN.md](DESIGN.md#sizing) has the
-details:
+writes, but with another merge operator and without its reads. [DESIGN.md](../docs/DESIGN.md#sizing)
+has the details:
 
 - **A new process imports a root, replays the rest of the log and ends in the same root hash,** for
   two workloads of 4 and 5 GiB of writes.
@@ -424,7 +426,7 @@ details:
   were reported as done survived.
 - **Unfinished:** an interrupted export or import starts over, damage inside a file of an export
   shows only on import, and one machine at a time can export to a directory.
-  [FAULTS.md](FAULTS.md#exports) has the remaining gaps in crash safety.
+  [FAULTS.md](../docs/FAULTS.md#exports) has the remaining gaps in crash safety.
 
 ## What the design costs
 
@@ -434,9 +436,10 @@ details:
   compact, and later a compression library. A change to any of them needs a new version, and all
   replicas have to switch at the same record.
 - **Tables are named by their contents,** so every one is hashed: about 14% of the CPU samples of a
-  [profile](compare/results/e363782/long/profile.txt) on NVMe. That meets the condition under which
-  [DESIGN.md](DESIGN.md#alternatives-considered) wanted to reconsider it. It is also what makes
-  roots comparable and exports share tables, so our advice is to keep it, and to make it cheaper.
+  [profile](results/e363782/long/profile.txt) on NVMe. That meets the condition under which
+  [DESIGN.md](../docs/DESIGN.md#alternatives-considered) wanted to reconsider it. It is also what
+  makes roots comparable and exports share tables, so our advice is to keep it, and to make it
+  cheaper.
 
 **Because of the protocol that we chose,** which could change without giving up equal stores:
 
@@ -451,8 +454,8 @@ details:
 The gains are *estimates*.
 
 1. **Compact tables with many deletions first,** as RocksDB does (question 3 in
-   [DESIGN.md](DESIGN.md#open-questions)). It may help less now that levels follow the data. It
-   needs runs of at least 5,000,000 records to judge.
+   [DESIGN.md](../docs/DESIGN.md#open-questions)). It may help less now that levels follow the data.
+   It needs runs of at least 5,000,000 records to judge.
 2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
    find anything, where RocksDB has filters. The filters of `xf` are of whole keys, so scans cannot
    use them yet. `Memtable.find` also combined all versions of a key, which `d4ce4f4` fixed after
@@ -461,8 +464,8 @@ The gains are *estimates*.
    there, much of it for tables that are soon compacted again. The levels near the top could stay
    uncompressed.
 4. **Compact and build tables on another thread.** A caller now can:
-   [DESIGN.md](DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread) is what
-   it gains. It still has to be measured with other partitions that use the CPUs.
+   [DESIGN.md](../docs/DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread)
+   is what it gains. It still has to be measured with other partitions that use the CPUs.
 5. **Have several syncs under way at once.** It would gain little now, and it changes how a failed
    write is noticed: see [below](#what-ebs-still-costs).
 
@@ -473,7 +476,7 @@ The gains are *estimates*.
   machine.
 - **Keeping files open between reads.** Opening one costs 1.0 µs for each block that is read, which
   is under 3% of the CPU time of this workload. A cache would keep hundreds of files open for each
-  store, and a cluster should hold [1,000 tenants](TENANTS.md) with a store each.
+  store, and a cluster should hold [1,000 tenants](../docs/TENANTS.md) with a store each.
 
 **Tried and left out: reading ahead for compaction.** With `trial measure` and 2 GiB of records, the
 mean of two runs took 5% less time on EBS (221 s, from 233) and 6% more on NVMe (80 s, from 76). The

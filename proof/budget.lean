@@ -1,10 +1,10 @@
 /-!
 The compaction budget suffices: no level of a store grows without limit, whatever the keys are.
 
-The first part is a model of `groups_of` and `choose` in `plan.blood`, and of the limits in
-`config.blood`. It proves that a level above its limit gets back to it, or sheds at least what one
-cycle brings. The second part follows all levels from one half of a cycle to the next, with a growth
-factor that may change each time. The last part compares the model with what the code chose:
+The first part is a model of `groups_of` and `choose` in `engine/plan.blood`, and of the limits in
+`engine/config.blood`. It proves that a level above its limit gets back to it, or sheds at least
+what one cycle brings. The second part follows all levels from one half of a cycle to the next, with
+a growth factor that may change each time. The last part compares the model with what the code chose:
 
     proof/run.sh
 
@@ -775,7 +775,7 @@ def isGrown (c : Config) (bytes growth : Nat) : Bool :=
 /-! ## Comparison with the code
 
 Each line of the file has the fields of a `Config`, what the code was given, and what it returned.
-`proof_tests.blood` writes them. -/
+`engine/tests/proof_tests.blood` writes them. -/
 
 def inOrder : Nat → List Table → Bool
   | _, [] => true

@@ -70,10 +70,10 @@ pub fn Commit.of(move text: CommitText) -> Commit {
 /// The kept store's file that a line of a diff's header says is changed, renamed or gone. Git calls
 /// them binary, so a diff has no more than that.
 priv fn golden_changed(line: str) -> Option<str> {
-    if line.starts_with("Binary files a/golden/") {
+    if line.starts_with("Binary files a/disk/golden/") {
         return .Some(before(after(line, "a/"), " and "))
     }
-    if line.starts_with("rename from golden/") { return .Some(after(line, "from ")) }
+    if line.starts_with("rename from disk/golden/") { return .Some(after(line, "from ")) }
     .None
 }
 
@@ -200,7 +200,7 @@ priv fn is_test_path(path: str) -> bool {
 
 /// Whether a line is an assertion or declares a test, in Blood or in Rust.
 priv fn is_check(c: Change) -> bool {
-    if c.path.starts_with("golden/") || is_record(c.path) { return true }
+    if c.path.starts_with("disk/golden/") || is_record(c.path) { return true }
     if !c.path.ends_with(".blood") && !c.path.ends_with(".rs") { return false }
     let code = lines_of(c.text)
     if code.is_empty() { return false }

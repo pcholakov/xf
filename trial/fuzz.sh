@@ -18,7 +18,7 @@ while IFS=: read -r file line; do
     blood test --db "$log.store" "$(dirname "$file")" --fuzz "${seconds}s" -k "$name" \
         > "$log" 2>&1 &
     runs+=($!) names+=("$log")
-done < <(grep -HE '^test ".*" \(' ./fuzz_tests.blood ./*/fuzz_tests.blood)
+done < <(grep -HE '^test ".*" \(' ./*/fuzz_tests.blood ./*/tests/fuzz_tests.blood)
 [ ${#runs[@]} -gt 0 ] || { echo "no fuzz tests"; exit 1; }
 
 failed=0

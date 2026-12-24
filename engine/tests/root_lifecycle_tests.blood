@@ -12,8 +12,8 @@
 /// output per cycle. The last cycle gets only one record, like a partition that goes quiet. The
 /// results are exhaustive within that bound only.
 ///
-/// `disk/lifecycle_conformance_tests.blood` checks that what the real store does is among the steps
-/// here.
+/// `disk/tests/lifecycle_conformance_tests.blood` checks that what the real store does is among the
+/// steps here.
 namespace xf
 
 pub const CYCLES: u8 = 3

@@ -13,11 +13,11 @@
 /// To add the directory for a new version:
 ///
 /// ```sh
-/// XF_GOLDEN=write blood test disk/golden_tests.blood -k 'new directory'
+/// XF_GOLDEN=write blood test disk/tests/golden_tests.blood -k 'new directory'
 /// ```
 namespace xf.disk
 
-priv const GOLDEN_PATH: str = "golden"
+priv const GOLDEN_PATH: str = "disk/golden"
 
 priv fn hex_text(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.new()

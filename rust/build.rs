@@ -42,7 +42,7 @@ fn main() {
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=xf_embed");
     println!("cargo:rerun-if-env-changed=XF_SANITIZER");
-    for sources in ["..", "../disk", "../embed"] {
+    for sources in ["../engine", "../disk", "../embed"] {
         for entry in std::fs::read_dir(sources).expect("the sources are there") {
             let path = entry.expect("a readable entry").path();
             if path.extension().is_some_and(|e| e == "blood") {

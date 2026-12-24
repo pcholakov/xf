@@ -2,7 +2,7 @@
 
 An embedded, ordered key-value store for programs that already have a log. The log is the only one:
 after a crash, the program replays what the store had not made durable. Replicas that apply the same
-records hold the same bytes, and comparing one hash shows it. [DESIGN.md](../DESIGN.md) has the
+records hold the same bytes, and comparing one hash shows it. [DESIGN.md](../docs/DESIGN.md) has the
 rest.
 
 This is an experiment. The interface and the files change without notice.
@@ -45,5 +45,5 @@ that another store is made from. `cargo doc --open` describes every call. In sho
 ## What a call costs
 
 A point read takes 20 to 45 ns longer than the same read inside Blood, and a scanned pair 10 ns.
-[DESIGN.md](../DESIGN.md#from-rust) has the numbers and says what is left, and `trial/cost.sh`
+[DESIGN.md](../docs/DESIGN.md#from-rust) has the numbers and says what is left, and `trial/cost.sh`
 measures them.

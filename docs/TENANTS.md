@@ -28,9 +28,9 @@ belong to the tenant.
 - **Limits for many small stores.** With `Config.small_partition`, a store can hold up to two
   memtables of 32 MiB and a cache of 64 MiB. With 1,000 partitions, a node may have hundreds of
   stores. Smaller limits help a lot: 60 stores with limits that fit their data [needed 45 MiB
-  more](compare/results/8e5b59c/tenants-nvme) than one store, and 200 needed 140 MiB more. A cache
-  that all stores of a process share would help too. Blocks go by their hash, so it is safe, and the
-  branch below has it.
+  more](../compare/results/8e5b59c/tenants-nvme) than one store, and 200 needed 140 MiB more. A
+  cache that all stores of a process share would help too. Blocks go by their hash, so it is safe,
+  and the branch below has it.
 - **Partitions that go quiet.** They do no work, but keep a memtable that is partly full, and the
   log since the last root. Restate can send a checkpoint record.
 
