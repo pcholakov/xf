@@ -23,9 +23,8 @@ engine writes the records to a file in `DIR`, which the programs in `trial/` rea
 - **The same for both.** The stream depends only on the settings. The last lines of the output have
   digests of everything read and of the final contents. If they differ between two runs with the same
   `records`, `retained`, `active`, `objects`, `indexes` and `partitions`, one engine is wrong.
-- **Transactions read their own writes.** RocksDB uses its `WriteBatchWithIndex`, as in Restate. For
-  `xf`, `src/xf.rs` keeps the pending writes in a sorted map over a snapshot. The time for that is
-  counted.
+- **Transactions read their own writes.** RocksDB uses its `WriteBatchWithIndex`, as in Restate. `xf`
+  uses the `Transaction` of its Rust binding. The time for both is counted.
 - **A transaction can span several records.** RocksDB writes them at once. `xf` gets each record on
   its own, because replicas may group records differently and must still build the same tables.
 

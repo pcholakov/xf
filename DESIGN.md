@@ -1,8 +1,8 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-engine (M1), its files (M2) and exports to a directory are built. Object storage and the Rust
-binding are not built.
+engine (M1), its files (M2) and exports to a directory are built. So is a Rust binding for trials,
+with transactions. Object storage is not built.
 
 ## Summary
 
@@ -49,7 +49,8 @@ One store holds one partition: one ordered key space, one writer, any number of 
 | hold | What keeps a published root's tables from being deleted while they are exported. |
 | checkpoint record | A record that asks for the cycle to end after it. |
 
-**Out of scope for v1:** transactions, several key spaces in one store, range deletes, values stored
+**Out of scope for v1:** transactions in the engine (the Rust binding has [its
+own](#transactions)), several key spaces in one store, range deletes, values stored
 apart from keys, compression, custom key order, and any write that is not in the log.
 
 ## Guarantees
@@ -523,6 +524,68 @@ and the store would still have to ask which tables are in use before it deletes 
 no sharing, but a slow read from disk would delay `apply`, and reads could not use more than one
 core.
 
+### Transactions
+
+A caller may need to read writes that it has not applied yet. Restate does: one of its transactions
+spans up to 32 log records, and later ones read what earlier ones wrote. RocksDB has
+`WriteBatchWithIndex` for this. Here it is `Transaction`, in the Rust binding
+(`embed/host/src/transaction.rs`). The engine knows nothing of it and only ever gets finished
+records.
+
+```rust
+fn Store::begin(&mut self) -> Result<Transaction, Error>
+fn Transaction::put(&mut self, key, value)               // and delete, merge
+fn Transaction::get(&self, key) -> Result<Option<Cow<[u8]>>, Error>
+fn Transaction::scan(&self, from, to) -> Result<TransactionScan, Error>
+fn Transaction::save_point(&self) -> SavePoint
+fn Transaction::roll_back_to(&mut self, SavePoint)
+fn Transaction::end_record(&mut self, lsn, is_checkpoint) -> Result<(), Error>
+fn Transaction::commit(self, &mut Store) -> Result<(), Error>
+```
+
+- **A transaction is a snapshot and the writes on top.** Reads merge the two, with the operators of
+  the store. It owns its snapshot, so a caller cannot read its writes over the wrong state. The
+  snapshot can expire like any other.
+- **Each write belongs to a record,** and `commit` applies the records one at a time. Replicas may put
+  different records into one transaction, so applying it as a whole would give them different roots.
+- **A record that is too large is refused when it ends,** not when it is applied. By then, later
+  records could have read its writes on one replica, and not on another that put them into a
+  transaction of their own.
+- **`commit` refuses with `Outdated`** if the store has applied other records since the transaction
+  began, because it did not read them.
+- **Writes are kept once, in the order they came,** already encoded for the engine. A sorted map has
+  the newest write to each key, and each write names the one before it to the same key. So rolling
+  back takes writes off the end and costs no more than making them did.
+- **Merging waits for a read.** Restate merges into its statistics with every record but does not read
+  them in a transaction. A read goes back through all operands since the last value, so reading a key
+  after each of many merges is slow.
+
+*Measured* with [`compare/`](compare/README.md), files in memory, median of three runs, means in
+microseconds. "Eager" is what this replaced: a map of what the writes add up to, which merges at
+once.
+
+| | `Transaction` | eager | RocksDB |
+|---|---|---|---|
+| buffer the writes of a record, 2 records in a transaction | 0.6 | 0.7 | 1.8 |
+| the same, 128 records | 1.1 | 1.2 | 2.7 |
+| begin, 128 records in the transaction before | 0.5 | 12.1 | 0.4 |
+| calls of merge operators in the run, 128 records, thousands | 284 | 499 | 265 |
+
+Reads take as long as with the eager map. What still separates them from RocksDB is in the engine.
+
+*Considered instead:*
+
+- *Merging at once.* Reads after merges are faster, but each merge calls an operator, and rolling back
+  has to restore what was merged.
+- *A buffer without a snapshot, which takes one for each read.* It could be used again after a commit,
+  but nothing would stop a caller from passing the wrong snapshot. The store keeps the memory of the
+  last buffer instead.
+- *In the engine.* It would then need a way to undo.
+
+What Restate's transactions use at `c9ec13e60` is all here: point reads, scans forward, one save
+point at a time. Its backward scans, the last key of a range, and reads that must not wait for the
+disk all happen outside transactions, on the store or a snapshot.
+
 ### Merge operators and filters
 
 ```blood
@@ -719,6 +782,7 @@ sync, since Linux can forget a failed write once a file is closed, which rule 2 
 | Same records, same root hash | by construction for the whole `xf` package (its tests call the store without providing I/O, a clock or randomness, so they stop compiling if it asks for one); random tests of whole stores | same, plus a run on every supported platform | crashes, early work and readers at random; six key orders; random configurations; equal roots on x86-64 and on emulated ARM64 |
 | Reads match the records applied | random tests against a sorted map | same | point reads and scans, two operators, logs of 1,500 records |
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
+| A transaction reads its own writes, and how records are grouped into transactions does not change a root | random tests against a sorted map, against a store without transactions, and against RocksDB; 13 planted bugs, all caught | same, on a recorded log of Restate's | logs of 6,000 records, up to 60 in a transaction, with nested save points |
 | Snapshots never change, and never change a root | random tests | same | snapshots held for the whole run |
 | Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the rest by random tests | proof that the budget suffices for every configuration `validate` accepts, including the constant in `level_work_max` | six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
@@ -798,7 +862,7 @@ What reading Restate's code has shown so far:
 | The blob operator turns an update to a missing blob into a header longer than the update | Restate changes: missing and dead blobs become an empty value, which `keep` rejects |
 | The gauge operators fail on overflow and on negative totals | Restate changes: wrapping arithmetic. Their sizes fit |
 | A few range deletes, for dropped indexes and old tables | open: scan and delete in logged slices, or support them |
-| One transaction spans up to 32 log records by default, whichever have arrived, and its reads see its own writes | fits: the caller keeps pending writes apart by record in an indexed buffer over a snapshot, and applies each record on its own. `compare/src/xf.rs` does this |
+| One transaction spans up to 32 log records by default, whichever have arrived, and its reads see its own writes | fits: see [Transactions](#transactions) |
 | A partition's position in the log is written once for each transaction, with the size of that transaction | Restate changes: it writes the position with each record, and keeps the size elsewhere |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
 

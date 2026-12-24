@@ -1,16 +1,21 @@
 //! An `xf` store for Rust programs.
 //!
 //! One thread at a time writes, through [`Store`]. Any thread reads, through a [`Snapshot`] of its
-//! own. The merge operators are written in Rust: see [`Operators`].
+//! own. The merge operators are written in Rust: see [`Operators`]. A caller that must read what it
+//! has not applied yet uses a [`Transaction`].
 //!
 //! A trap in the store, or a panic in an operator, stops the store and everything that came from
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
 //! go on. The files stay locked until the process ends, so this process cannot open them again.
 
 mod ffi;
+mod transaction;
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+
+pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
 
 /// The merge operators and the compaction filter. The laws are in `entry.blood`.
 ///
@@ -42,7 +47,15 @@ pub enum Error {
     Stopped(Stop),
     /// Any other refusal: one of the negative `XF_` statuses in `store.blood`.
     Refused(i32),
+    /// The store has applied records since the [`Transaction`] began. The store goes on.
+    Outdated,
 }
+
+/// The `Error::Refused` for an LSN that is not above the last one.
+pub const OUT_OF_ORDER: i32 = -12;
+/// The `Error::Refused` for a record that writes more than `Config.record_bytes_max`. Every replica
+/// refuses it. Apply one without writes at its LSN instead.
+pub const RECORD_TOO_LARGE: i32 = -13;
 
 /// Positions in the caller's log: see `LogRange` in `disk/store.blood`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -95,6 +108,9 @@ struct Shared {
 pub struct Store {
     raw: u64,
     shared: Arc<Shared>,
+    record_bytes_max: u64,
+    /// For the next transaction.
+    spare: transaction::Buffer,
 }
 
 /// The state after one record. Reads the same however far the store has gone on.
@@ -123,7 +139,7 @@ impl Store {
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
         let raw = ffi::create(&shared, path, log, config, options)?;
-        Ok(Store { raw, shared })
+        Store::new(raw, shared)
     }
 
     pub fn open(
@@ -134,11 +150,33 @@ impl Store {
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
         let raw = ffi::open(&shared, path, log, options)?;
-        Ok(Store { raw, shared })
+        Store::new(raw, shared)
+    }
+
+    fn new(raw: u64, shared: Arc<Shared>) -> Result<Store, Error> {
+        let mut store = Store {
+            raw,
+            shared,
+            record_bytes_max: 0,
+            spare: transaction::Buffer::default(),
+        };
+        store.record_bytes_max = ffi::record_bytes_max(&store.shared, raw)?;
+        Ok(store)
     }
 
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
-        ffi::apply(&self.shared, self.raw, lsn, writes, is_checkpoint)
+        let mut encoded = Vec::new();
+        for write in writes {
+            ffi::encode(write, &mut encoded);
+        }
+        ffi::apply(&self.shared, self.raw, lsn, &encoded, is_checkpoint)
+    }
+
+    /// Begins a transaction after the last applied record. It holds a snapshot, so it may expire.
+    pub fn begin(&mut self) -> Result<Transaction, Error> {
+        let snapshot = self.snapshot()?;
+        let buffer = std::mem::take(&mut self.spare);
+        Ok(Transaction::new(snapshot, self.record_bytes_max, buffer))
     }
 
     pub fn publish(&mut self) -> Result<(), Error> {
@@ -209,5 +247,31 @@ impl Shared {
             operators: Box::new(operators),
             stop: OnceLock::new(),
         })
+    }
+
+    /// Runs operators for Rust code, unless the store has stopped. Stops it if one panics.
+    fn operate<R>(&self, f: impl FnOnce(&dyn Operators) -> R) -> Result<R, Error> {
+        if self.stop.get().is_none()
+            && let Some(result) = self.catch(|| f(&*self.operators))
+        {
+            return Ok(result);
+        }
+        let stop = self.stop.get().expect("it has stopped");
+        Err(Error::Stopped(stop.clone()))
+    }
+
+    /// Runs `f`, which calls operators. Returns nothing if it panics, and the store has stopped.
+    fn catch<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let caught = catch_unwind(AssertUnwindSafe(f));
+        caught
+            .map_err(|payload| {
+                let message = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "(no message)".into());
+                let _ = self.stop.set(Stop::OperatorPanicked(message));
+            })
+            .ok()
     }
 }

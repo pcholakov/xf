@@ -1,0 +1,401 @@
+//! Transactions that read their own writes.
+//!
+//! A transaction spans one or more records of the caller's log. Its writes stay here, over a
+//! snapshot, until it commits. The store then gets them one record at a time, because replicas may
+//! put different records into one transaction and must still define the same roots.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::collections::btree_map;
+use std::iter::Peekable;
+use std::ops::Bound;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::vec;
+
+use crate::ffi;
+use crate::{Error, OUT_OF_ORDER, Pair, RECORD_TOO_LARGE, Scan, Shared, Snapshot, Store, Write};
+
+/// Writes that are not in the store yet, over the state of the store when the transaction began.
+///
+/// Writes belong to the record that the next [`Transaction::end_record`] ends. Reads see all of
+/// them, whichever record they belong to. Dropping the transaction gives them up.
+pub struct Transaction {
+    /// Reads of the snapshot take turns.
+    snapshot: Mutex<Snapshot>,
+    shared: Arc<Shared>,
+    record_bytes_max: u64,
+    buffer: Buffer,
+}
+
+/// A place in the writes of one record: see [`Transaction::roll_back_to`].
+#[derive(Clone, Copy, Debug)]
+pub struct SavePoint {
+    writes: usize,
+}
+
+/// The pairs of a range in key order, with the transaction's writes among them.
+pub struct TransactionScan<'a> {
+    transaction: &'a Transaction,
+    stored: Scan,
+    /// Read from `stored`, and not used yet.
+    batch: vec::IntoIter<Pair>,
+    batch_bytes: u64,
+    is_stored_over: bool,
+    written: Peekable<btree_map::Range<'a, Box<[u8]>, u32>>,
+    current: Option<PairCow<'a>>,
+}
+
+/// A key and its value, for as long as the scan stays where it is.
+pub type PairRef<'a> = (&'a [u8], &'a [u8]);
+
+type PairCow<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+
+/// The writes of a transaction. A [`Store`] keeps an empty one, for the memory.
+#[derive(Default)]
+pub(crate) struct Buffer {
+    /// All writes in order, in the form that `ffi::apply` takes.
+    encoded: Vec<u8>,
+    writes: Vec<Written>,
+    /// The position in `writes` of the newest write to each key.
+    newest: BTreeMap<Box<[u8]>, u32>,
+    ended: Vec<Record>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Put,
+    Delete,
+    Merge,
+}
+
+/// One write. Its key and then its body end at `end` in `Buffer.encoded`.
+struct Written {
+    kind: Kind,
+    key_len: u32,
+    body_len: u32,
+    /// The write to the same key before this one.
+    previous: Option<u32>,
+    end: usize,
+}
+
+struct Record {
+    lsn: u64,
+    is_checkpoint: bool,
+    /// Where the record ends in `Buffer.encoded`, and in `Buffer.writes`.
+    encoded_end: usize,
+    writes_end: usize,
+}
+
+/// A buffer that grew beyond this is not kept.
+const BUFFER_KEPT_BYTES: usize = 1 << 20;
+
+/// Many scans stop at their first pair, so the first batch is small, and each one is twice as large
+/// as the one before.
+const BATCH_BYTES_FIRST: u64 = 4 << 10;
+const BATCH_BYTES_MAX: u64 = 64 << 10;
+
+impl Transaction {
+    pub(crate) fn new(snapshot: Snapshot, record_bytes_max: u64, buffer: Buffer) -> Transaction {
+        assert!(buffer.is_empty());
+        Transaction {
+            shared: snapshot.shared.clone(),
+            snapshot: Mutex::new(snapshot),
+            record_bytes_max,
+            buffer,
+        }
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) {
+        self.buffer.push(Write::Put { key, value });
+    }
+
+    pub fn delete(&mut self, key: &[u8]) {
+        self.buffer.push(Write::Delete { key });
+    }
+
+    /// Calls no operator. A read does, once for each operand that it finds.
+    pub fn merge(&mut self, key: &[u8], operand: &[u8]) {
+        self.buffer.push(Write::Merge { key, operand });
+    }
+
+    /// Ends the record at `lsn`. The writes since the last call are its writes. It may have none,
+    /// but each record of the log must be ended, since the store counts them.
+    ///
+    /// - `RECORD_TOO_LARGE`: the record writes more than `Config.record_bytes_max`. Its writes are
+    ///   gone, and it is not ended. Every replica refuses it, so end it again without writes.
+    /// - `OUT_OF_ORDER`: `lsn` is not above that of the last record. Nothing has changed.
+    pub fn end_record(&mut self, lsn: u64, is_checkpoint: bool) -> Result<(), Error> {
+        if lsn <= self.lsn() {
+            return Err(Error::Refused(OUT_OF_ORDER));
+        }
+        let (encoded_start, writes_start) = self.buffer.record_start();
+        // The encoding adds as much to each write as the store counts for an entry's header.
+        let bytes = self.buffer.encoded.len() - encoded_start;
+        if bytes as u64 > self.record_bytes_max {
+            self.buffer.truncate(writes_start);
+            return Err(Error::Refused(RECORD_TOO_LARGE));
+        }
+        self.buffer.ended.push(Record {
+            lsn,
+            is_checkpoint,
+            encoded_end: self.buffer.encoded.len(),
+            writes_end: self.buffer.writes.len(),
+        });
+        Ok(())
+    }
+
+    /// The last record that was ended, or the one that the transaction began after.
+    pub fn lsn(&self) -> u64 {
+        let begun = || self.snapshot().lsn;
+        self.buffer.ended.last().map_or_else(begun, |r| r.lsn)
+    }
+
+    /// Bytes of all writes so far, as `Config.record_bytes_max` counts them.
+    pub fn bytes_len(&self) -> usize {
+        self.buffer.encoded.len()
+    }
+
+    /// Whether there are no writes. There may be records.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.writes.is_empty()
+    }
+
+    /// Marks this place, to give up only the writes that follow.
+    pub fn save_point(&self) -> SavePoint {
+        SavePoint {
+            writes: self.buffer.writes.len(),
+        }
+    }
+
+    /// Gives up the writes since `point`. It may be used again.
+    ///
+    /// Panics if the record that `point` was taken in has ended, or if an earlier place was rolled
+    /// back to since.
+    pub fn roll_back_to(&mut self, point: SavePoint) {
+        let (_, writes_start) = self.buffer.record_start();
+        assert!(point.writes >= writes_start, "the record has ended");
+        assert!(point.writes <= self.buffer.writes.len(), "it was given up");
+        self.buffer.truncate(point.writes);
+    }
+
+    pub fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error> {
+        let stored = || self.snapshot().get(key);
+        match self.buffer.newest.get(key) {
+            Some(newest) => self.read(key, *newest, stored),
+            None => Ok(stored()?.map(Cow::Owned)),
+        }
+    }
+
+    /// The keys in `from..to`, starting before the first pair.
+    pub fn scan(&self, from: &[u8], to: &[u8]) -> Result<TransactionScan<'_>, Error> {
+        let to = to.max(from); // `BTreeMap::range` panics on a range that ends before it starts.
+        let range = (Bound::Included(from), Bound::Excluded(to));
+        Ok(TransactionScan {
+            transaction: self,
+            stored: self.snapshot().scan(from, to)?,
+            batch: Vec::new().into_iter(),
+            batch_bytes: BATCH_BYTES_FIRST,
+            is_stored_over: false,
+            written: self.buffer.newest.range::<[u8], _>(range).peekable(),
+            current: None,
+        })
+    }
+
+    /// Applies the records to the store that the transaction came from, one at a time.
+    ///
+    /// `Error::Outdated` means that the store has applied other records since the transaction began.
+    /// Nothing was applied then, and the caller has to begin again. After any other error the store
+    /// may have applied some of the records, and it takes no more.
+    ///
+    /// Panics if there are writes after the last record.
+    pub fn commit(self, store: &mut Store) -> Result<(), Error> {
+        self.commit_with(store, |_| Ok(()))
+    }
+
+    /// Like `commit`, but calls `applied` after each record, for example to publish a root as soon
+    /// as there is one. An error from it ends the commit where it is.
+    pub fn commit_with(
+        self,
+        store: &mut Store,
+        mut applied: impl FnMut(&mut Store) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        assert!(Arc::ptr_eq(&self.shared, &store.shared), "another store's");
+        let mut buffer = self.buffer;
+        let (encoded_start, writes_start) = buffer.record_start();
+        assert_eq!(writes_start, buffer.writes.len(), "a record has not ended");
+        assert_eq!(encoded_start, buffer.encoded.len());
+
+        let begun = self.snapshot.into_inner();
+        let begun = begun.unwrap_or_else(PoisonError::into_inner).lsn;
+        if store.progress()?.applied != begun {
+            return Err(Error::Outdated);
+        }
+        let mut start = 0;
+        for record in &buffer.ended {
+            let writes = &buffer.encoded[start..record.encoded_end];
+            ffi::apply(
+                &store.shared,
+                store.raw,
+                record.lsn,
+                writes,
+                record.is_checkpoint,
+            )?;
+            applied(store)?;
+            start = record.encoded_end;
+        }
+        if buffer.encoded.capacity() <= BUFFER_KEPT_BYTES {
+            buffer.clear();
+            store.spare = buffer;
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+        // A panic cannot leave a snapshot half changed: the store has the state.
+        self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `key` reads as, given its newest write and how to get what the snapshot has for it.
+    fn read(
+        &self,
+        key: &[u8],
+        newest: u32,
+        stored: impl FnOnce() -> Result<Option<Vec<u8>>, Error>,
+    ) -> Result<Option<Cow<'_, [u8]>>, Error> {
+        let mut operands = Vec::new();
+        let mut next = Some(newest);
+        let mut value = loop {
+            let Some(position) = next else {
+                break stored()?.map(Cow::Owned);
+            };
+            let write = &self.buffer.writes[position as usize];
+            let body = self.buffer.body(write);
+            match write.kind {
+                Kind::Put => break Some(Cow::Borrowed(body)),
+                Kind::Delete => break None,
+                Kind::Merge => operands.push(body),
+            }
+            next = write.previous;
+        };
+        self.shared.operate(|operators| {
+            for operand in operands.into_iter().rev() {
+                let bytes_max = value.as_ref().map_or(0, |v| v.len()) + operand.len();
+                let merged = operators.apply(key, value.as_deref(), operand);
+                assert!(merged.len() <= bytes_max, "a result outgrew its inputs");
+                value = Some(Cow::Owned(merged));
+            }
+            value.filter(|value| operators.keep(key, value))
+        })
+    }
+}
+
+impl TransactionScan<'_> {
+    /// Moves to the next pair and returns it, or `None` at the end. After an error, call it again:
+    /// nothing was skipped.
+    #[allow(clippy::should_implement_trait)] // An iterator could not lend what it returns.
+    pub fn next(&mut self) -> Result<Option<PairRef<'_>>, Error> {
+        loop {
+            if self.batch.len() == 0 && !self.is_stored_over {
+                let batch = self.stored.next_batch(self.batch_bytes)?;
+                self.batch_bytes = (self.batch_bytes * 2).min(BATCH_BYTES_MAX);
+                self.is_stored_over = batch.is_empty();
+                self.batch = batch.into_iter();
+            }
+            let order = match (self.batch.as_slice().first(), self.written.peek()) {
+                (None, None) => {
+                    self.current = None;
+                    return Ok(None);
+                }
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (Some((stored, _)), Some((written, _))) => stored.as_slice().cmp(written),
+            };
+            let stored = if order.is_le() {
+                self.batch.next()
+            } else {
+                None
+            };
+            if order.is_lt() {
+                self.current = stored.map(|(key, value)| (Cow::Owned(key), Cow::Owned(value)));
+                return Ok(self.current());
+            }
+            let (key, newest) = self.written.next().expect("it was there above");
+            let stored = || Ok(stored.map(|(_, value)| value));
+            // It can only fail for good, so it does not matter that the pair is gone.
+            if let Some(value) = self.transaction.read(key, *newest, stored)? {
+                self.current = Some((Cow::Borrowed(key), value));
+                return Ok(self.current());
+            }
+        }
+    }
+
+    /// The pair that `next` returned last.
+    pub fn current(&self) -> Option<PairRef<'_>> {
+        self.current.as_ref().map(|(key, value)| (&**key, &**value))
+    }
+}
+
+impl Buffer {
+    fn is_empty(&self) -> bool {
+        self.writes.is_empty() && self.ended.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.encoded.clear();
+        self.writes.clear();
+        self.newest.clear();
+        self.ended.clear();
+    }
+
+    /// Where the record that has not ended starts in `encoded`, and in `writes`.
+    fn record_start(&self) -> (usize, usize) {
+        let last = self.ended.last();
+        last.map_or((0, 0), |r| (r.encoded_end, r.writes_end))
+    }
+
+    fn push(&mut self, write: Write) {
+        let (kind, key, body): (Kind, &[u8], &[u8]) = match write {
+            Write::Put { key, value } => (Kind::Put, key, value),
+            Write::Delete { key } => (Kind::Delete, key, &[]),
+            Write::Merge { key, operand } => (Kind::Merge, key, operand),
+        };
+        let position = u32::try_from(self.writes.len()).expect("fewer than 2^32 writes");
+        ffi::encode(&write, &mut self.encoded);
+        let previous = match self.newest.get_mut(key) {
+            Some(newest) => Some(std::mem::replace(newest, position)),
+            None => {
+                self.newest.insert(key.into(), position);
+                None
+            }
+        };
+        self.writes.push(Written {
+            kind,
+            key_len: key.len() as u32, // Fits: `ffi::encode` checks both.
+            body_len: body.len() as u32,
+            previous,
+            end: self.encoded.len(),
+        });
+    }
+
+    fn body(&self, write: &Written) -> &[u8] {
+        &self.encoded[write.end - write.body_len as usize..write.end]
+    }
+
+    /// Takes back the newest writes until `len` are left.
+    fn truncate(&mut self, len: usize) {
+        while self.writes.len() > len {
+            let write = self.writes.pop().expect("there are more than `len`");
+            let key_end = write.end - write.body_len as usize;
+            let key = &self.encoded[key_end - write.key_len as usize..key_end];
+            match write.previous {
+                Some(previous) => {
+                    *self.newest.get_mut(key).expect("it has a newest write") = previous;
+                }
+                None => drop(self.newest.remove(key)),
+            }
+        }
+        self.encoded
+            .truncate(self.writes.last().map_or(0, |write| write.end));
+    }
+}

@@ -232,6 +232,9 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
 /// Every record up to this one survives a crash. The caller may trim them from its log.
 pub fn Store.lsn_durable(s: Store) -> xf.Lsn { s.engine.root_published().lsn }
 
+/// What the store was created with.
+pub fn Store.config(s: Store) -> xf.Config { s.engine.config() }
+
 /// The last record applied. Replay continues after it.
 pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
 

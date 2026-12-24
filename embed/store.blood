@@ -246,6 +246,19 @@ pub fn c_progress(
     OK
 }
 
+/// The most that a record may write: `Config.record_bytes_max`.
+@export("xf_record_bytes_max")
+pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    bytes = held.config().record_bytes_max
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    OK
+}
+
 @export("xf_snapshot")
 pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     let held = match std.hot.try_box_claim<xf.disk.Store>(store) {

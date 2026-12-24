@@ -1,7 +1,6 @@
 //! The calls between Rust and Blood. `store.blood` and `operators.blood` are the other side.
 
 use std::ffi::{CStr, c_char};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::slice;
 
@@ -22,6 +21,7 @@ unsafe extern "C" {
     fn xf_apply(store: u64, context: u64, lsn: u64, writes: *const u8, writes_len: usize, is_checkpoint: u32) -> i32;
     fn xf_publish(store: u64) -> i32;
     fn xf_progress(store: u64, applied: *mut u64, durable: *mut u64, root_lsn: *mut u64, root: *mut u8, root_len: usize) -> i32;
+    fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
     fn xf_snapshot_get(snapshot: u64, context: u64, key: *const u8, key_len: usize, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
@@ -137,14 +137,14 @@ pub fn scan_close(shared: &Shared, scan: u64) {
     let _ = call(shared, || unsafe { xf_scan_close(scan) });
 }
 
+/// Applies `writes`, a run of what `encode` makes.
 pub fn apply(
     shared: &Shared,
     store: u64,
     lsn: u64,
-    writes: &[Write],
+    writes: &[u8],
     is_checkpoint: bool,
 ) -> Result<(), Error> {
-    let bytes = encode(writes);
     // SAFETY: as in `create`.
     call(shared, || unsafe {
         let context = context_of(shared);
@@ -152,38 +152,41 @@ pub fn apply(
             store,
             context,
             lsn,
-            bytes.as_ptr(),
-            bytes.len(),
+            writes.as_ptr(),
+            writes.len(),
             is_checkpoint.into(),
         )
     })?;
     Ok(())
 }
 
-/// For each write: its kind, the lengths of its key and body as little-endian `u32`, then both.
-fn encode(writes: &[Write]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for write in writes {
-        let (kind, key, body): (u8, &[u8], &[u8]) = match *write {
-            Write::Put { key, value } => (0, key, value),
-            Write::Delete { key } => (1, key, &[]),
-            Write::Merge { key, operand } => (2, key, operand),
-        };
-        out.push(kind);
-        for part in [key, body] {
-            let len = u32::try_from(part.len()).expect("keys and values are below 4 GiB");
-            out.extend_from_slice(&len.to_le_bytes());
-        }
-        out.extend_from_slice(key);
-        out.extend_from_slice(body);
+/// Adds one write: its kind, the lengths of its key and body as little-endian `u32`, then both.
+pub fn encode(write: &Write, out: &mut Vec<u8>) {
+    let (kind, key, body): (u8, &[u8], &[u8]) = match *write {
+        Write::Put { key, value } => (0, key, value),
+        Write::Delete { key } => (1, key, &[]),
+        Write::Merge { key, operand } => (2, key, operand),
+    };
+    out.push(kind);
+    for part in [key, body] {
+        let len = u32::try_from(part.len()).expect("keys and values are below 4 GiB");
+        out.extend_from_slice(&len.to_le_bytes());
     }
-    out
+    out.extend_from_slice(key);
+    out.extend_from_slice(body);
 }
 
 pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
     call(shared, || unsafe { xf_publish(store) })?;
     Ok(())
+}
+
+pub fn record_bytes_max(shared: &Shared, store: u64) -> Result<u64, Error> {
+    let mut bytes = 0;
+    // SAFETY: the pointer goes to `bytes`.
+    call(shared, || unsafe { xf_record_bytes_max(store, &mut bytes) })?;
+    Ok(bytes)
 }
 
 pub fn progress(shared: &Shared, store: u64) -> Result<Progress, Error> {
@@ -316,15 +319,7 @@ fn take_len(rest: &mut &[u8]) -> usize {
 unsafe fn operate<R>(context: u64, failed: R, f: impl FnOnce(&Shared) -> R) -> R {
     // SAFETY: the caller of `call` holds the `Shared` until that returns.
     let shared = unsafe { &*(context as *const Shared) };
-    catch_unwind(AssertUnwindSafe(|| f(shared))).unwrap_or_else(|payload| {
-        let message = payload
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| payload.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "(no message)".into());
-        let _ = shared.stop.set(Stop::OperatorPanicked(message));
-        failed
-    })
+    shared.catch(|| f(shared)).unwrap_or(failed)
 }
 
 /// # Safety

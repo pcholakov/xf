@@ -412,6 +412,9 @@ pub fn Store.hold_published(s: Store) -> Option<RootHold> {
     RootHold.new(s.state, s.published.manifest)
 }
 
+/// What the store was created with.
+pub fn Store.config(s: Store) -> Config { s.config }
+
 pub fn Store.applied(s: Store) -> Lsn { s.applied }
 
 pub fn Store.work(s: Store) -> Work { s.work }
