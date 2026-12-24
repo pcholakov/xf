@@ -65,6 +65,11 @@ needs a rule for the group:
 - **Bounded work.** Each store has a budget of its own, so 200 stores could do 200 times the work in
   one cycle. The group needs one budget, and an order in which stores use it. The same goes for
   the memory of running jobs, indexes and caches.
+- **An end of the cycle that is not a checkpoint.** A store that fills its own cycle writes its
+  memtable over the first sixteenth of the next one. A checkpoint record writes it at once, and
+  today that is the only way to end the cycles of several stores at the same record. So every store would
+  write its flush table within one record, and that pause grows with the number of stores. See
+  [Ending a cycle together](#ending-a-cycle-together).
 - **Publishing and deleting.** A store publishes its root and then deletes old tables. If the group
   is not published yet, a crash in between leaves a group that names missing files. So the stores'
   manifests are written first, then the group's, and only then is anything deleted.
@@ -74,6 +79,33 @@ needs a rule for the group:
   and the record in the new group names exactly that root.
 - **Snapshots and exports.** Both have to take all stores at the same record. If a reader took one
   store, a record was applied, and then it took another, it would see a state that never existed.
+
+### Ending a cycle together
+
+This is a design question, and has to be settled before a group is built. In a short trial on a
+noisy machine, the record that ends a cycle took 34 ms with one store and 116 ms with 61. Better
+measurements, on NVMe and EBS, are still to come.
+
+It is not enough to give `apply` a second flag that ends the cycle without a checkpoint. A store
+also paces its work by its own progress: the bytes and records of its cycle, against its own limits.
+A tenant's store gets a small part of the group's writes, so when the group's cycle ends, it has
+hardly begun. What is left of its flush and its compaction then falls to that one record, together
+with that of all other stores.
+
+**Proposal:** the group decides both. It adds up the bytes and records of all stores, ends the cycle
+when they reach the group's limits, and tells each store how far the cycle is. Then:
+
+- Roots still depend on the log alone, since the group counts only what is in it.
+- Work has to reach stores that a record does not write to. The group's order decides which store
+  works next, and that order must not change a root.
+- The group's root is defined when the last store's flush is written, at a fixed point of the
+  next cycle. Until then no store's new root can be published.
+- A checkpoint record still does everything at once, for all stores. Restate would need it only when
+  a log goes quiet.
+
+*Considered instead:* limits for each store that match its share of the writes, so that all fill at
+about the same time. But shares change. A tenant that is suddenly busy would fill its store and end
+that store's cycle alone, and the others would still have most of their work left.
 
 ### Splitting the shared store
 
@@ -168,4 +200,5 @@ The group should count bytes for each store, so that the caller knows whom to li
 | question | how | what the answer decides |
 |---|---|---|
 | What does a store for each tenant cost? | Replay the recorded session into 1, 20, 60 and 200 stores that end their cycles together. Then again with one tenant that has most of the data. Count files, syncs, bytes on disk with indexes and manifests, compaction work, memory and pauses. | Up to how many tenants a group works, and whether we need the single tree. |
+| How does a group end its cycles? | Build the proposal in [Ending a cycle together](#ending-a-cycle-together) for stores side by side, and compare the longest `apply` with that of one store. | Whether the pause stays the same as stores are added. |
 | Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot and a move between two groups, before any code. | The rules above. |
