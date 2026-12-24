@@ -36,7 +36,7 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
 /// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether that was the last
 /// of it, or it has met a failure. Either way, give it back. Publishing a root takes a call of its
 /// own, whatever `bytes` is.
-pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { std.sys.Fs, xf.Operators } {
+pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.Fs, xf.Operators } {
     if l.failure is .Some(_) { return true }
     try {
         if std.mem.take(mut l.waiting) is .Some(next) {

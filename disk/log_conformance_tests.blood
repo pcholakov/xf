@@ -25,7 +25,7 @@ priv fn CallerLog.range(c: CallerLog) -> LogRange {
 
 /// Does `a`, unless it changes nothing. Returns whether it did.
 priv fn log_step(mut s: Store, mut c: CallerLog, records_max: u8, a: xf.LogAction) -> bool
-    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     match a {
         .Append { is_checkpoint } => {
@@ -62,7 +62,7 @@ priv fn log_life(
     script: Vec<xf.LogAction>,
     mut at: u64,
 ) -> Option<xf.LogState>
-    needs { std.sys.Fs, xf.Operators }
+    needs { DiskLock, std.sys.Fs, xf.Operators }
     fails { std.sys.IoError, StoreRefused, RecordRefused, Stopped }
 {
     let s = Store.open(STORE_PATH, c.range(), xf.local())?
@@ -86,7 +86,7 @@ priv fn log_life(
 
 /// All lives of the process, from an empty log to the end of `script`.
 priv fn log_lives(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.LogState>
-    needs { std.sys.Fs, Nemesis, xf.Operators }
+    needs { DiskLock, std.sys.Fs, Nemesis, xf.Operators }
     fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
     let c = CallerLog { appended: 0, checkpoints: 0, trimmed: 0 }
@@ -103,7 +103,7 @@ priv fn log_lives(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.Log
 
 /// Where the store and its log are after `script`. `None` if some of that cannot happen.
 pub fn logged_by(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.LogState> {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         // A store that is used as the contract says never refuses, so no model has that.
         let got: Option<Option<xf.LogState>> = try log_lives(m, script)
         got ?? .None

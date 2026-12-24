@@ -31,7 +31,7 @@ priv const NEWEST_LSN: xf.Lsn = xf.Lsn { raw: 20 }
 
 /// Makes a store of `keys` whose one root has the LSN `lsn`.
 priv fn store_of(path: str, keys: Vec<u8>, lsn: xf.Lsn) -> Store
-    needs { std.sys.Fs, xf.Operators, std.test.Asserts }
+    needs { DiskLock, std.sys.Fs, xf.Operators, std.test.Asserts }
     fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
     let config = xf.Config { table_bytes_target: 128, ..xf.tiny() }
@@ -60,7 +60,7 @@ priv fn Exported.new(lsn: xf.Lsn) -> Exported
     }
 {
     let honest = Direction.new(FaultyDisk.new(1), [], .None, [])
-    provide { Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
         for (path, key, at) in [("/first", OLDER, OLDEST_LSN), ("/second", SHARED, NEWEST_LSN)] {
             let s = store_of(path, [key], at)?
             defer Store.close(move s)

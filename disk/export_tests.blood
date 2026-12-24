@@ -16,7 +16,7 @@ priv fn whole_log(r: Reference) -> LogRange {
 
 /// Applies the records up to index `end`, and publishes.
 priv fn apply_until(mut s: Store, r: Reference, end: u64)
-    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     for i in 0..end { if s.applied() < r.log[i].0 { s.apply(r.log[i].0, r.log[i].1)? } }
     s.publish()?
@@ -47,7 +47,7 @@ priv fn wake_copy(root: xf.Root, r: Reference) -> Store
 
 /// Replays the rest of the log on a copy, and compares every root, all values and the files.
 priv fn finish_copy(mut s: Store, r: Reference)
-    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    needs { DiskLock, std.sys.Fs, std.test.Asserts, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     for record in r.log {
@@ -66,7 +66,7 @@ priv fn finish_copy(mut s: Store, r: Reference)
 
 /// Imports `root` into a new directory, checks it as `finish_copy` does, and deletes it.
 priv fn assert_importable(root: xf.Root, r: Reference)
-    needs { std.sys.Fs, std.test.Asserts, xf.Operators }
+    needs { DiskLock, std.sys.Fs, std.test.Asserts, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, StoreRefused }
 {
     {
@@ -83,7 +83,7 @@ test "a store made from an export ends in the same roots, and a second export co
     seed: u64,
 ) {
     let r = Reference.new(seed, 1400)?
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         let before: Set<xf.ContentId> = Set.new()
@@ -117,7 +117,7 @@ test "a store made from an export ends in the same roots, and a second export co
 }
 
 test "an export keeps its tables while the store goes on, and only until it is released" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         // Snapshots expire long before the export ends.
         let options = xf.local_brief()
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
@@ -153,7 +153,7 @@ test "an export keeps its tables while the store goes on, and only until it is r
 }
 
 test "a table that two depths share is copied once" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
         let s = wake(c)?
         defer Store.close(move s)
@@ -174,7 +174,7 @@ test "a table that two depths share is copied once" {
 }
 
 test "closing the store ends its export" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
         let export: Export = {
             errdefer Store.close(move s)
@@ -204,7 +204,7 @@ priv fn export_through(faults: Vec<(Fault, u64)>, seed: u64, r: Reference) -> u6
     }
 {
     let struck: u64 = 0
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
         c.log.highest = r.log[r.log.len() - 1].0
         let roots: Vec<xf.Root> = []
@@ -272,7 +272,10 @@ test "writing a table of an older export again never loses that export" (seed: u
         let struck: u64 = 0
         loop {
             let is_over = false
-            provide { Nemesis.Fresh(seed * 100 + struck), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide {
+                DiskLock.Real, Nemesis.Fresh(seed * 100 + struck),
+                Nemesis.Disk, std.sys.SimFs, xf.Tail,
+            } {
                 let roots: Vec<xf.Root> = []
                 {
                     let s = wake(Caller.new())?
@@ -332,7 +335,7 @@ priv fn import_through(faults: Vec<(Fault, u64)>, seed: u64, r: Reference) -> u6
     }
 {
     let struck: u64 = 0
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let root: xf.Root = {
             let s = wake(Caller.new())?
             defer Store.close(move s)
@@ -389,7 +392,10 @@ test "a full disk costs an export or an import, and nothing that was reported" (
         let full: u64 = 0
         loop {
             let is_done = false
-            provide { Nemesis.Fresh(seed * 1000 + full), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide {
+                DiskLock.Real, Nemesis.Fresh(seed * 1000 + full),
+                Nemesis.Disk, std.sys.SimFs, xf.Tail,
+            } {
                 let s = wake(Caller.new())?
                 defer Store.close(move s)
                 apply_until(mut s, r, 100)?
@@ -427,7 +433,10 @@ test "damage is never exported or imported as good data" (seed: u64) {
         let found: u64 = 0
         loop {
             let is_over = false
-            provide { Nemesis.Fresh(seed * 200 + struck), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide {
+                DiskLock.Real, Nemesis.Fresh(seed * 200 + struck),
+                Nemesis.Disk, std.sys.SimFs, xf.Tail,
+            } {
                 let s = wake(Caller.new())?
                 defer Store.close(move s)
                 apply_until(mut s, r, 100)?
@@ -507,7 +516,7 @@ test "an export with a harmed table takes no new exports, even those that do not
     let r = Reference.new(1, 400)?
     for harm in [Harm.Gone, .Short, .Long] {
         for is_needed in [true, false] {
-            provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                 let s = wake(Caller.new())?
                 defer Store.close(move s)
                 apply_until(mut s, r, 100)?
@@ -533,7 +542,7 @@ test "an export with a harmed table takes no new exports, even those that do not
 test "a harmed table of the store is not exported" {
     let r = Reference.new(1, 200)?
     for harm in [Harm.Gone, .Short, .Long] {
-        provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let s = wake(Caller.new())?
             defer Store.close(move s)
             apply_until(mut s, r, 100)?
@@ -572,7 +581,7 @@ priv fn die_importing(root: xf.Root, log: LogRange, step: u64)
 
 test "an import refuses what does not fit, and leaves nothing behind" {
     let r = Reference.new(1, 200)?
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         apply_until(mut s, r, r.log.len() / 2)?
@@ -638,7 +647,7 @@ priv fn assert_left_alone(s: Store, root: xf.Root, path: str)
 
 test "a stranger's directory is left alone, even if its files have names like ours" {
     let r = Reference.new(1, 200)?
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         apply_until(mut s, r, 100)?
@@ -671,7 +680,7 @@ test "a stranger's directory is left alone, even if its files have names like ou
 }
 
 test "an export of another store at the same LSN is not imported by mistake" {
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let roots: Vec<xf.Root> = []
         for value in [1u8, 2] {
             let c = Caller.new()
@@ -694,7 +703,7 @@ test "an export of another store at the same LSN is not imported by mistake" {
 test "a store that lost its manifest is not taken for an unfinished import" (seed: u64) {
     let r = Reference.new(1, 200)?
     for is_import in [true, false] {
-        provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let s = wake(Caller.new())?
             defer Store.close(move s)
             apply_until(mut s, r, 100)?
@@ -728,7 +737,7 @@ test "an export takes over the directory of an unfinished import, whatever comes
     for step in 1..60u64 {
         for sync in 1..5u64 {
             let fresh = seed * 7919 + step * 8 + sync
-            provide { Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide { DiskLock.Real, Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                 let s = wake(Caller.new())?
                 defer Store.close(move s)
                 apply_until(mut s, r, 100)?
@@ -756,7 +765,7 @@ test "an import that fails and then dies can always start again" (seed: u64) {
     for sync in 1..6u64 {
         for step in 1..40u64 {
             let fresh = seed * 7919 + step * 8 + sync
-            provide { Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide { DiskLock.Real, Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                 let s = wake(Caller.new())?
                 defer Store.close(move s)
                 apply_until(mut s, r, 100)?
@@ -814,7 +823,7 @@ priv fn export_when_ready(s: Store, is_waiting: bool) -> Option<Export> {
 
 test "another thread exports while the store applies records, on a real file system" {
     let r = Reference.new(1, 400)?
-    provide { std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
+    provide { DiskLock.Real, std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
         let t = std.r#test.TempDir.with_prefix("xf-export")?
         defer std.r#test.TempDir.close(move t)?
         let to = t.join("exports")?
@@ -878,7 +887,7 @@ priv fn export_once(from: std.sync.Channel<Export>, to: str) -> ExportEnd needs 
 
 test "closing a store while another thread exports it is never taken for damage" {
     let r = Reference.new(1, 200)?
-    provide { std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
+    provide { DiskLock.Real, std.sys.Host, std.tasks.PoolTasks, xf.Tail } {
         let t = std.r#test.TempDir.with_prefix("xf-close")?
         defer std.r#test.TempDir.close(move t)?
         for i in 0..10u64 {

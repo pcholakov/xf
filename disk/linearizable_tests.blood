@@ -79,7 +79,7 @@ priv fn tick(clock: std.sync.Atomic<u64>) -> u64 { clock.fetch_add(1, .SeqCst) }
 /// The thread of the store. Applies the whole log, publishes now and then, and closes the store.
 priv fn serve_all(move s: Store, clock: std.sync.Atomic<u64>, meeting: std.sync.Barrier)
     -> Vec<verify.Call<Service>>
-    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     let calls: Vec<verify.Call<Service>> = []
     let met: u64 = 0
@@ -193,7 +193,7 @@ priv fn serve_history(slip: Slip) -> Vec<verify.Call<Service>>
 {
     let clock = std.sync.Atomic.new(0u64)
     let meeting = std.sync.Barrier.new(3)
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = Store.create(STORE_PATH, SERVED_LOG, xf.tiny(), xf.local())?
         let readers: std.sync.Channel<Reader> = std.sync.Channel.new(2)
         defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
@@ -234,7 +234,7 @@ priv fn overlaps(calls: Vec<verify.Call<Service>>) -> u64 {
 priv const HISTORIES: u64 = 20
 
 test "snapshots on other threads see the store as if every call were instant" {
-    provide { std.tasks.PoolTasks } {
+    provide { DiskLock.Real, std.tasks.PoolTasks } {
         for _ in 0..HISTORIES {
             let calls = serve_history(.None)?
             // Both readers, at each meeting.
@@ -245,7 +245,7 @@ test "snapshots on other threads see the store as if every call were instant" {
 }
 
 test "a snapshot that is stale, or reads on, has no place in any order" {
-    provide { std.tasks.PoolTasks } {
+    provide { DiskLock.Real, std.tasks.PoolTasks } {
         for slip in [Slip.StaleSnapshot, .ReadsOn] {
             assert explained(move serve_history(slip)?) is .Violated { .. }
         }

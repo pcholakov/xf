@@ -49,7 +49,7 @@ priv fn begin_export(s: xf.disk.Store, jobs: std.sync.Channel<xf.disk.Export>) -
 /// Applies the next record of the workload that the store lacks, or a checkpoint record at the end,
 /// and publishes the root if that defines one. Returns the bytes received, or `None` at the end.
 priv fn apply_next(mut s: xf.disk.Store, mut steps: StepReader, mut lsn: u64) -> Option<u64>
-    needs { std.sys.Fs, std.sys.Stdio, xf.Operators }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Stdio, xf.Operators }
     fails { std.sys.IoError, xf.Corrupt, xf.disk.RecordRefused, xf.disk.Stopped }
 {
     let received = s.traffic().received
@@ -70,7 +70,9 @@ priv fn apply_next(mut s: xf.disk.Store, mut steps: StepReader, mut lsn: u64) ->
 }
 
 priv fn export_during(dir: str, to: str, interval: u64) -> Vec<ExportLine>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators }
+    needs {
+        xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators,
+    }
     fails {
         std.sys.IoError, xf.Corrupt, xf.ConfigError, xf.disk.StoreRefused, xf.disk.RecordRefused,
         xf.disk.Stopped,
@@ -111,7 +113,9 @@ priv fn export_during(dir: str, to: str, interval: u64) -> Vec<ExportLine>
 /// `interval` bytes of writes, or when the last export is done if that comes later. Prints the hash
 /// of the last root, and a line for each export.
 pub fn export_all(dir: str, to: str, interval: u64)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators }
+    needs {
+        xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators,
+    }
     fails { Failure }
 {
     let lines = export_during(dir, to, interval) catch {
@@ -133,7 +137,8 @@ pub fn export_all(dir: str, to: str, interval: u64)
 /// Makes a store in `dir` from the export in the middle of those in `from`, and applies the rest of
 /// the workload. Fails unless the last root has the hash `expected`.
 pub fn import_midway(from: str, dir: str, expected: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators }
+    fails { Failure }
 {
     let found = try {
         let roots = xf.disk.exports_in(from)?

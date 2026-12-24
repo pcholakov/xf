@@ -42,7 +42,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
 | Conformance between model and code | `pkg/verify`: `refine`, through `disk/replay_tests.blood`, which runs the code again for each step of a model; `linearizable` for calls on several threads. Where one call takes several steps of a model, follow every state it could be in: `disk/lifecycle_conformance_tests.blood` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz`, which is guided by coverage: `trial/fuzz.sh` |
-| Simulation | `disk/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds |
+| Simulation | `disk/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds. `disk/every_order_tests.blood`: every order of two threads around one publish, up to a bound. Both need every wait to go through a service: `DiskLock` for the lock of a store |
 | Example tests | `blood test`; golden stores for disk formats, see [below](#golden-stores) |
 
 ## The rules in Blood

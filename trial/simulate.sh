@@ -20,7 +20,7 @@ run() {
 while [ "$count" -gt 0 ] && [ $SECONDS -lt "$seconds" ]; do
     batch=$((count < 20000 ? count : 20000))
     if ! run "$start" "$batch"; then
-        while ! grep -q '^XF_SIMULATE=' "$log" && [ "$batch" -gt 1 ]; do
+        while ! grep -q 'XF_SIMULATE=[0-9]' "$log" && [ "$batch" -gt 1 ]; do
             half=$((batch / 2))
             if run "$start" "$half"; then
                 start=$((start + half)) batch=$((batch - half))

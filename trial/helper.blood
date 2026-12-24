@@ -6,7 +6,7 @@ priv const SLICE_BYTES: u64 = 16_384
 
 /// What the thread does with each loan, until `lent` is closed.
 pub fn serve(lent: std.sync.Channel<xf.disk.Loan>, back: std.sync.Channel<xf.disk.Loan>)
-    needs { std.sys.Fs, xf.Operators }
+    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators }
 {
     loop {
         let loan = lent.recv() catch { std.sync.ChannelClosed {} => return }

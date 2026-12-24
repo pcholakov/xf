@@ -21,7 +21,7 @@ test "regression: a directory whose name was lost to a failed sync is made again
 
 test "regression: a store that filled the disk opens when no space at all is left" {
     let r = Reference.new(1, 160)?
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
         Store.close(move wake(c)?)
         Nemesis.limit(.Some(4000))

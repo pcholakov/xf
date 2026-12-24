@@ -1,11 +1,16 @@
-/// Threads that take turns in an order that a seed decides, so that a run can be repeated.
+/// Threads that take turns in an order that a seed or a script decides, so that a run can be
+/// repeated.
 ///
-/// Exactly one thread runs at a time: the one whose turn it is. It gives its turn away before each
-/// call to the disk, and wherever it calls `Turns.pass`. All that threads share is touched between
-/// two such points, so the order of turns is the only thing that chance could change.
+/// Exactly one thread runs at a time: the one whose turn it is. It can lose its turn around each
+/// call to the disk, around the lock of a store, inside of it too, and wherever it calls
+/// `Turns.pass`. All that threads share is touched between two such points, so the order of turns
+/// is the only thing that chance could change.
 ///
-/// A thread that waited for anything but its turn would stop the run for good. If code holds a lock
-/// while it uses the disk, `Turns.Beside` has to keep whoever wants that lock from having a turn.
+/// A thread must not wait for another in any way but these: `Turns.Lock` for the lock of a store,
+/// and `Turns.rest` for all else. If every thread waits, the run stops and says so.
+///
+/// Not tried: an order of memory that no order of turns explains, and a change of turns in the
+/// middle of the engine's own short locks, which it holds while it only computes.
 namespace xf.disk
 
 /// Decides whose turn it is.
@@ -16,49 +21,166 @@ pub shareable service Turns {
     fn begin(who: u64)
     /// Gives the turn to any thread, maybe to the caller again. Does nothing outside a round.
     fn pass()
+    /// The caller has nothing to do until another thread has done something, and has done nothing
+    /// itself since it last called `pass`.
+    fn rest()
+    /// The caller waits for a lock. Look at it again after this.
+    fn block()
+    /// The caller has released a lock. Also gives the turn away.
+    fn free()
     /// The thread is done, and takes no more turns.
     fn end()
-    /// Thread `who` has no turns from now on, or has them again.
-    fn hold(who: u64, is_held: bool)
+    /// Ends the program, and prints `what` with the name of the run.
+    fn stop(what: str)
     /// How many turns there were, and a sum over their order.
     fn trace() -> (u64, u64)
+    /// For a `Habit.Scripted`: what was picked of how many, wherever there was a choice.
+    fn choices() -> Vec<(u64, u64)>
 }
 
+/// Says what stopped the program. Only a test may provide it, since only tests may print.
+pub shareable service Alarm {
+    fn sound(what: str)
+}
+
+pub layer Alarm.Printed: Alarm needs { std.sys.Stdio } {
+    fn sound(what: str) { std.sys.Stdio.eprintln(what) }
+}
+
+/// How the next thread is picked.
+pub enum Habit {
+    /// Any thread that can go on, but with odds of `stay` out of 8 the same one again.
+    Sticky { stay: u64 },
+    /// Always the thread that ranks highest of those that can go on. The ranks are random, and with
+    /// odds of one out of `odds` a turn ends with its thread as the lowest. This keeps a thread
+    /// away for long, which finds bugs that need few changes of turn in the right places.
+    Ranked { odds: u64 },
+    /// What `picks` says wherever there is a choice, and then the first. A thread that could go on
+    /// loses its turn `spare` times at most.
+    Scripted { picks: Vec<u64>, spare: u64 },
+}
+
+/// One of the first two, with any strength.
+priv fn random_habit(mut r: xf.Random) -> Habit {
+    if r.below(2) == 0 { return .Sticky { stay: r.below(8) } }
+    .Ranked { odds: 4 << r.below(9) }
+}
+
+/// Why a thread gives its turn away.
+@derive(Copy, Eq)
+priv enum Reason { Passes, Rests, Blocks, Frees, Ends }
+
 priv struct Order {
+    priv habit: Habit,
     priv random: xf.Random,
     /// The threads that are not done.
     priv alive: Vec<u64>,
-    /// Those of them that have no turns for now. Never all.
-    priv held: Set<u64>,
+    /// Those that wait until another thread does something.
+    priv resting: Set<u64>,
+    /// Those that wait for a lock.
+    priv blocked: Set<u64>,
     priv current: u64,
-    /// The odds, out of 8, that a thread keeps its turn.
-    priv stickiness: u64,
+    /// One for each thread. Unused unless the habit is `Ranked`.
+    priv ranks: Vec<u64>,
+    /// Below every rank.
+    priv rank_next: u64,
+    priv choices: Vec<(u64, u64)>,
+    /// How often a thread lost its turn that could go on. Counted for a script only.
+    priv lost: u64,
     priv turns: u64,
     priv sum: u64,
 }
 
-/// Picks who runs next.
-priv fn Order.choose(mut o: Order) -> u64 {
-    let ready = o.alive.clone()
-    ready.retain { i => !o.held.contains(i) }
-    o.current = ready[o.random.below(ready.len())]
-    o.turns += 1
-    // Wraps: only a fingerprint.
-    o.sum = o.sum.wrapping_mul(1_000_003).wrapping_add(o.current + 1)
-    o.current
-}
-
-priv fn Order.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<Order>> {
+priv fn Order.new(habit: Habit, seed: u64) -> std.sync.Shared<std.sync.Mutex<Order>> {
     std.sync.Shared.new_mutex<Order>(Order {
+        habit: habit.clone(),
         random: xf.Random { state: seed },
         alive: [],
-        held: Set.new(),
+        resting: Set.new(),
+        blocked: Set.new(),
         current: 0,
-        stickiness: seed % 8,
+        ranks: [],
+        rank_next: 0,
+        choices: [],
+        lost: 0,
         turns: 0,
         sum: 0,
     })
 }
+
+/// Above every rank that a thread gets later.
+priv const RANK_FIRST: u64 = 1 << 40
+
+priv fn Order.open(mut o: Order, count: u64) -> u64 {
+    o.alive = [i for i in 0..count]
+    o.resting.clear()
+    o.blocked.clear()
+    o.ranks = [RANK_FIRST + o.random.below(RANK_FIRST) for _ in 0..count]
+    o.rank_next = RANK_FIRST - 1
+    let .Some(first) = o.pick(false) else { return 0 }
+    o.turn_to(first)
+    first
+}
+
+priv fn Order.turn_to(mut o: Order, who: u64) {
+    o.current = who
+    o.turns += 1
+    // Wraps: only a fingerprint.
+    o.sum = o.sum.wrapping_mul(1_000_003).wrapping_add(who + 1)
+}
+
+/// Who runs next. `None` if every thread waits.
+priv fn Order.pick(mut o: Order, can_stay: bool) -> Option<u64> {
+    let ready: Vec<u64> = if can_stay { [o.current] } else { [] }
+    for i in o.alive {
+        let is_waiting = o.resting.contains(i) || o.blocked.contains(i)
+        if !is_waiting && !(can_stay && i == o.current) { ready.push(i) }
+    }
+    if ready.len() == 0 { return .None }
+    match o.habit {
+        .Sticky { stay } => {
+            if can_stay && o.random.below(8) < stay { return .Some(o.current) }
+            .Some(ready[o.random.below(ready.len())])
+        }
+        .Ranked { odds } => {
+            if o.random.below(odds) == 0 {
+                o.ranks[o.current] = o.rank_next
+                o.rank_next -= 1
+            }
+            let best = ready[0]
+            for i in ready { if o.ranks[i] > o.ranks[best] { best = i } }
+            .Some(best)
+        }
+        .Scripted { picks, spare } => {
+            if ready.len() == 1 || (can_stay && o.lost == spare) { return .Some(ready[0]) }
+            let pick = picks.get_cloned(o.choices.len()) ?? 0
+            o.choices.push((pick, ready.len()))
+            if can_stay && pick > 0 { o.lost += 1 }
+            .Some(ready[pick])
+        }
+    }
+}
+
+/// Notes what the current thread says, and picks who runs next. `None` if every thread waits, or
+/// if none is left.
+priv fn Order.leave(mut o: Order, why: Reason) -> Option<u64> {
+    let who = o.current
+    match why {
+        .Passes => {}
+        .Rests => { let _ = o.resting.insert(who) }
+        .Blocks => { let _ = o.blocked.insert(who) }
+        .Frees => o.blocked.clear()
+        .Ends => o.alive.retain { i => i != who }
+    }
+    // A thread that waits has done nothing that another could wait for.
+    if why is .Passes || why is .Frees || why is .Ends { o.resting.clear() }
+    let next = o.pick(why is .Passes || why is .Frees)
+    if next is .Some(to) && to != who { o.turn_to(to) }
+    next
+}
+
+/// Far more than any round needs.
+priv const TURNS_MAX: u64 = 20_000_000
 
 pub const THREADS_MAX: u64 = 6
 
@@ -107,73 +229,121 @@ priv fn Gates.enter(g: Gates, who: u64) {
     }
 }
 
-/// The order of turns that `seed` decides.
-pub layer Turns.Seeded(seed: u64): Turns {
-    let order: std.sync.Shared<std.sync.Mutex<Order>> = Order.shared(seed)
+/// Nothing else would say which run it was.
+priv fn stop_run(name: str, what: str) needs { Alarm } {
+    Alarm.sound("$name: $what")
+    assert false
+}
+
+/// Ends the turn of the current thread, and waits for its next one unless it is done.
+///
+/// Stops the program if no thread can go on, or if they do so for ever. `name` says which run that
+/// was.
+priv fn leave(
+    order: std.sync.Shared<std.sync.Mutex<Order>>,
+    gates: std.sync.Shared<Gates>,
+    name: str,
+    why: Reason,
+)
+    needs { Alarm }
+{
+    let trouble: Option<str> = .None
+    let (from, to) = std.sync.Shared.with_mutex(order) { mut o =>
+        let from = o.current
+        // Outside a round there is nobody else.
+        if o.alive.len() == 0 { return (from, Option.Some(from)) }
+        let to = o.leave(why)
+        if to is .None && o.alive.len() > 0 {
+            let (locks, rests) = (o.blocked.len(), o.resting.len())
+            trouble = .Some("a deadlock: $locks threads wait for a lock, and $rests for others")
+        }
+        if o.turns > TURNS_MAX { trouble = .Some("the threads never end") }
+        (from, to)
+    }
+    if trouble is .Some(what) { stop_run(name, what) }
+    if to == .Some(from) { return }
+    gates.with { g =>
+        if to is .Some(next) { g.open(next) }
+        if why != .Ends { g.enter(from) }
+    }
+}
+
+/// Turns in the order that `habit` and `seed` decide. `name` is what to print if a round is stuck.
+pub layer Turns.By(habit: Habit, seed: u64, name: str): Turns needs { Alarm } {
+    let order: std.sync.Shared<std.sync.Mutex<Order>>  = Order.new(habit, seed)
     let gates: std.sync.Shared<Gates> = std.sync.Shared.new(Gates.closed())
 
     fn open(count: u64) {
         assert count <= THREADS_MAX
-        let first = std.sync.Shared.with_mutex(order) { mut o =>
-            o.alive = [i for i in 0..count]
-            o.held.clear()
-            o.choose()
-        }
+        let first = std.sync.Shared.with_mutex(order) { mut o => o.open(count) }
         gates.with { g => g.open(first) }
     }
     fn begin(who: u64) { gates.with { g => g.enter(who) } }
-    fn pass() {
-        let (from, to) = std.sync.Shared.with_mutex(order) { mut o =>
-            let from = o.current
-            if o.alive.len() == 0 || o.random.below(8) < o.stickiness {
-                (from, from)
-            } else {
-                (from, o.choose())
-            }
-        }
-        if from == to { return }
-        gates.with { g =>
-            g.open(to)
-            g.enter(from)
-        }
-    }
-    fn end() {
-        let next: Option<u64> = std.sync.Shared.with_mutex(order) { mut o =>
-            let who = o.current
-            o.alive.retain { i => i != who }
-            if o.alive.len() == 0 { .None } else { .Some(o.choose()) }
-        }
-        if next is .Some(to) { gates.with { g => g.open(to) } }
-    }
-    fn hold(who: u64, is_held: bool) {
-        std.sync.Shared.with_mutex(order) { mut o =>
-            assert who != o.current
-            if is_held { let _ = o.held.insert(who) } else { let _ = o.held.remove(who) }
-        }
-    }
+    fn pass() { leave(order, gates, name, .Passes) }
+    fn rest() { leave(order, gates, name, .Rests) }
+    fn block() { leave(order, gates, name, .Blocks) }
+    fn free() { leave(order, gates, name, .Frees) }
+    fn end() { leave(order, gates, name, .Ends) }
+    fn stop(what: str) { stop_run(name, what) }
     fn trace() -> (u64, u64) {
         std.sync.Shared.with_mutex(order) { mut o => (o.turns, o.sum) }
     }
+    fn choices() -> Vec<(u64, u64)> {
+        std.sync.Shared.with_mutex(order) { mut o => o.choices.clone() }
+    }
 }
 
-/// For one of two threads that share the lock of a store. Whenever this one gives its turn away
-/// while the lock is taken, it is this one that has it, so the `other` one must not run.
-///
-/// Give a turn away once more when the lock is free for good, or the other one never runs again.
-/// What the other one could do without the lock in the meantime is not tried.
-pub layer Turns.Beside(
-    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
-    other: u64,
-): Turns needs { Turns } {
-    fn open(count: u64) { Turns.open(count) }
-    fn begin(who: u64) { Turns.begin(who) }
-    fn pass() {
-        Turns.hold(other, lock.with { m => m.is_locked() })
+/// The lock of a store, for threads that take turns. Whoever asks for it while another has it
+/// waits, and all others go on.
+pub layer Turns.Lock: DiskLock needs { Turns } {
+    fn hold(
+        lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+        f: |mut Option<std.sys.IoError>| -> (),
+    ) {
         Turns.pass()
+        // Nobody else runs, so the answer stays right until the lock is taken.
+        while lock.with({ m => m.is_locked() }) { Turns.block() }
+        std.sync.Shared.with_mutex(lock) { mut failure =>
+            Turns.pass()
+            f(mut failure)
+            Turns.pass()
+        }
+        Turns.free()
     }
-    fn end() { Turns.end() }
-    fn hold(who: u64, is_held: bool) { Turns.hold(who, is_held) }
-    fn trace() -> (u64, u64) { Turns.trace() }
+}
+
+/// Whether `Turns.Owned` complains. Turn it off to see what the simulator finds without it.
+priv const IS_CHECKING_OWNER: bool = true
+
+/// Whether a call changes files.
+priv fn is_change(op: std.sim.SimOp) -> bool {
+    match op {
+        .Remove { .. } | .RemoveTree { .. } | .Rename { .. } | .CreateDir { .. } => true
+        .WriteFd { .. } | .WriteAt { .. } | .Sync { .. } | .SyncAs { .. } => true
+        .Open { how, .. } => !(how is .Read)
+        _ => false
+    }
+}
+
+/// The disk of a thread that shares a store: every change needs the store's `lock`.
+///
+/// Not for opening and closing a store, when no other thread has it.
+pub layer Turns.Owned(
+    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+): std.sim.Disk needs { std.sim.Disk, Turns } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let is_owner = lock.with { m => m.is_held_by_current_task() }
+        if IS_CHECKING_OWNER && !is_owner && is_change(op) {
+            Turns.stop("a thread changes files without the lock")
+        }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
 }
 
 /// Whether a real system would wait here until the lock is free.
@@ -181,18 +351,20 @@ priv fn is_waiting_lock(op: std.sim.SimOp) -> bool {
     if op is .Lock { how, .. } { how is .Exclusive } else { false }
 }
 
-/// The faulty disk, with a turn before each call.
+/// The faulty disk, with a turn before and after each call.
 pub layer Turns.Disk: std.sim.Disk needs { Nemesis, Turns } {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
         loop {
             Turns.pass()
-            return Nemesis.run(op) catch {
-                error => {
-                    // The disk cannot make a thread wait for a lock, so it says that it is taken.
-                    if is_waiting_lock(op) && error.kind is .WouldBlock { continue }
-                    fail error
-                }
+            let got = try { Nemesis.run(op)? }
+            // The disk cannot make a thread wait for a lock, so it says that it is taken.
+            if got is .Err(e) && e.kind is .WouldBlock && is_waiting_lock(op) {
+                Turns.rest()
+                continue
             }
+            // What a thread shares next, it may share only after others had a turn.
+            Turns.pass()
+            return got?
         }
     }
     fn crash(_seed: u64) { Nemesis.power_loss() }
@@ -211,8 +383,9 @@ priv fn take_turns(who: u64, seen: std.sync.Channel<u64>) needs { Turns } {
     }
 }
 
-priv fn order_of(seed: u64) -> Vec<u64> needs { std.tasks.Tasks } {
-    provide { Turns.Seeded(seed) } {
+priv fn order_of(seed: u64) -> Vec<u64> needs { Alarm, std.tasks.Tasks } {
+    let random = xf.Random { state: seed }
+    provide { Turns.By(random_habit(mut random), seed, "seed $seed") } {
         let seen: std.sync.Channel<u64> = std.sync.Channel.new(0)
         Turns.open(4)
         scope {
@@ -233,11 +406,80 @@ priv fn order_of(seed: u64) -> Vec<u64> needs { std.tasks.Tasks } {
 }
 
 test "threads take turns in the order that the seed decides" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
         let first = order_of(seed)
         assert first.len() == 200
         for _ in 0..5 { assert order_of(seed) == first }
         // Unless threads seldom give a turn away, two seeds hardly ever agree.
         assert order_of(seed + 1) != first
+    }
+}
+
+/// What two threads get when the first waits for a lock and then the second for the first, and
+/// what they get when the first is then free to go on.
+priv fn wait_both(habit: Habit) -> (bool, bool, bool) {
+    let order = Order.new(habit, 1)
+    defer std.sync.Shared.release_mutex(move order)
+    std.sync.Shared.with_mutex(order) { mut o =>
+        let first = o.open(2)
+        let has_other = o.leave(.Blocks) == .Some(1 - first)
+        let has_none = o.leave(.Rests) is .None
+        let is_freed = o.leave(.Frees) is .Some(_)
+        (has_other, has_none, is_freed)
+    }
+}
+
+test "a round in which every thread waits has nobody to go on" {
+    assert wait_both(.Sticky { stay: 4 }) == (true, true, true)
+    assert wait_both(.Ranked { odds: 4 }) == (true, true, true)
+    assert wait_both(.Scripted { picks: [], spare: 1 }) == (true, true, true)
+}
+
+/// Adds one in two steps, so that a thread between them would be forgotten.
+priv fn add_slowly(sum: std.sync.Shared<std.sync.Mutex<u64>>) needs { Turns } {
+    let before = std.sync.Shared.with_mutex(sum) { mut n => n }
+    Turns.pass()
+    std.sync.Shared.with_mutex(sum) { mut n => { n = before + 1 } }
+}
+
+/// Adds to `sum` with the lock, many times.
+priv fn add_locked(
+    who: u64,
+    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    sum: std.sync.Shared<std.sync.Mutex<u64>>,
+)
+    needs { DiskLock, Turns }
+{
+    Turns.begin(who)
+    defer Turns.end()
+    for _ in 0..20 { DiskLock.hold(lock) { mut _failure => add_slowly(sum) } }
+}
+
+test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
+        let lock = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(.None)
+        defer std.sync.Shared.release_mutex(move lock)
+        let sum = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move sum)
+        let turns_beside: u64 = 0
+        provide { Turns.By(.Sticky { stay: seed % 7 }, seed, "seed $seed"), Turns.Lock } {
+            Turns.open(3)
+            scope {
+                let a = fork { add_locked(0, lock, sum) }
+                errdefer std.tasks.Task.cancel(move a)
+                let b = fork { add_locked(1, lock, sum) }
+                errdefer std.tasks.Task.cancel(move b)
+                Turns.begin(2)
+                for _ in 0..100 {
+                    if lock.with({ m => m.is_locked() }) { turns_beside += 1 }
+                    Turns.pass()
+                }
+                Turns.end()
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+            }
+        }
+        assert std.sync.Shared.with_mutex(sum) { mut n => n } == 40
+        assert turns_beside > 0
     }
 }

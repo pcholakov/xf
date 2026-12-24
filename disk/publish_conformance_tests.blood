@@ -45,7 +45,7 @@ priv fn Publishing.new() -> Publishing
     fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
     let honest = Direction.new(FaultyDisk.new(1), [], .None, [])
-    provide { Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Director.Following(honest), Director.Disk, std.sys.SimFs, xf.Tail } {
         let s = Store.create(STORE_PATH, range_to(FIRST), xf.tiny(), xf.local())?
         defer Store.close(move s)
         s.apply(FIRST, first_batch())?
@@ -83,7 +83,7 @@ priv struct Told {
 }
 
 /// One life of the process: opens the store, and publishes the second root if it is not there.
-priv fn publish_once(mut t: Told) needs { std.sys.Fs, Director, xf.Operators } {
+priv fn publish_once(mut t: Told) needs { DiskLock, std.sys.Fs, Director, xf.Operators } {
     let before = t
     let log = LogRange {
         trimmed: if t.reported == 2 { SECOND } else { xf.Lsn { raw: 0 } },
@@ -175,7 +175,7 @@ pub fn published_by(
         faults += 1
     }
     let d = Direction.new(p.disk, p.files, .Some(p.old.clone()), [play_of(a) for a in script])
-    provide { Director.Following(d), Director.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Director.Following(d), Director.Disk, std.sys.SimFs, xf.Tail } {
         let t = Told { is_opening: false, reported: 1, serving: 1, log_end: 2 }
         // Each fault ends one life at most.
         for _ in 0..faults + 1 {

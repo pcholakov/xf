@@ -39,7 +39,7 @@ priv fn cycle_names() -> Vec<RootNames>
     fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
     let out: Vec<RootNames> = []
-    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = Store.create(STORE_PATH, CYCLE_LOG, cycle_config(), xf.local())?
         defer Store.close(move s)
         for i in 1..=BEFORE + AFTER {
@@ -160,7 +160,9 @@ priv fn Belief.follow(mut b: Belief, seen: Sight) {
 priv enum Misdeed { Nothing, PublishUnsynced, DeleteOnDefine }
 
 /// Publishes, or does what a misdeed does instead.
-priv fn publish_or_not(mut s: Store, misdeed: Misdeed) needs { std.sys.Fs } fails { Stopped } {
+priv fn publish_or_not(mut s: Store, misdeed: Misdeed)
+    needs { DiskLock, std.sys.Fs } fails { Stopped }
+{
     if misdeed is .PublishUnsynced {
         if s.engine.unpublished() is .Some(_) { s.engine.mark_published(s.root_defined()) }
     } else {
@@ -176,7 +178,7 @@ priv fn cycle_life(
     mut crashes: u8,
     mut r: xf.Random,
 ) -> Result<bool, str>
-    needs { std.sys.Fs, Nemesis, xf.Operators }
+    needs { DiskLock, std.sys.Fs, Nemesis, xf.Operators }
     fails { std.sys.IoError, StoreRefused, RecordRefused, Stopped, xf.Corrupt }
 {
     let s = Store.open(STORE_PATH, CYCLE_LOG, xf.local())?
@@ -221,7 +223,7 @@ priv fn follow_cycles(
     let r = xf.Random { state: seed }
     let b = Belief.new(rule)
     let crashes: u8 = 0
-    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         {
             let s = Store.create(STORE_PATH, CYCLE_LOG, cycle_config(), xf.local())?
             defer Store.close(move s)

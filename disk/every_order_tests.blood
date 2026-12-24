@@ -1,0 +1,253 @@
+/// A store and its helper around one publish, in every order that takes few forced changes of turn.
+///
+/// The simulator tries much more at once, but only some of the orders. This takes one moment of a
+/// store at which the most goes on, and leaves out no order below a bound:
+///
+/// - The helper publishes the root that waits, and then writes a table.
+/// - The store applies a record, publishes the same root, and deletes files that nothing needs. One
+///   of them has the name of the table that the helper writes.
+///
+/// Each order is tried without a fault, with a failure of each sync and of each deletion, and with
+/// the death of the process at each step. After it the power goes, and what the store called
+/// durable must be there.
+///
+/// A table is started, written and renamed with the lock. If any one of the three went without it,
+/// every order would still be right, and only `Turns.Owned` would object. Whoever deletes a file
+/// takes the lock and then looks whether the table is claimed. If it is not, the deletion is done
+/// before the helper gets the lock for the other steps. Without the lock for all three, some orders
+/// go wrong.
+namespace xf.disk
+
+/// How often the key gets another of its three values before the threads begin.
+priv const CYCLES: u64 = 3
+
+/// Writes the first or the next of three values, and defines a root with it. Another key stays as
+/// it is, so that only compaction can make a table with both. Each such table leaves with the next
+/// value, and comes back with the third.
+priv fn write_next(mut s: Store) needs { DiskLock, std.sys.Fs, xf.Operators }
+    fails { RecordRefused, Stopped }
+{
+    let next = xf.Lsn { raw: s.applied().raw + 1 }
+    // The names of the tables, which are hashes, decide which leftover goes first. With these
+    // values it is the one that comes back.
+    // Fits: below 6.
+    let value = (3 + next.raw % 3).to_u8()
+    let writes: Vec<xf.Write> = [.Put { key: xf.key_of(1), value: [value] }]
+    if next.raw == 1 { writes.push(.Put { key: xf.key_of(2), value: [value] }) }
+    s.apply(next, xf.Batch { writes, is_checkpoint: true })?
+}
+
+/// What the store does while the helper works. Returns whether it has stopped.
+priv fn go_on(mut s: Store) -> bool needs { DiskLock, std.sys.Fs, xf.Operators } {
+    let next = xf.Lsn { raw: s.applied().raw + 1 }
+    try {
+        s.apply(next, xf.Batch { writes: [], is_checkpoint: false })?
+        s.publish()?
+        false
+    } catch {
+        Stopped { .. } => true
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge => {
+            assert false // It is a small record, and the next one.
+            true
+        }
+    }
+}
+
+/// The helper's thread.
+priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
+    needs { DiskLock, std.sim.Disk, Turns, xf.Operators }
+{
+    Turns.begin(1)
+    defer Turns.end()
+    let got = lent.try_recv()
+    let .Ok(loan) = move got else { return }
+    let turn = loan.turn.share()
+    defer DiskTurn.release(move turn)
+    provide { Turns.Owned(turn.failure), std.sys.SimFs } { while !loan.advance(std.u64.MAX) {} }
+    hand_over(back, move loan)
+}
+
+/// Both threads, from a root that waits until the loan is back. Returns whether the store has
+/// stopped.
+priv fn work_beside(mut s: Store) -> bool
+    needs { DiskLock, std.sim.Disk, Turns, xf.Operators, std.tasks.Tasks }
+{
+    let turn = s.turn.share()
+    defer DiskTurn.release(move turn)
+    let lent: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move lent) { move x => x.drop_late() }
+    let back: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move back) { move x => x.drop_late() }
+    let next = s.lend()
+    if move next is .Some(loan) { hand_over(lent, move loan) }
+    let has_stopped = false
+    Turns.open(2)
+    scope {
+        let helper = fork { help_once(lent, back) }
+        errdefer std.tasks.Task.cancel(move helper)
+        Turns.begin(0)
+        provide { Turns.Owned(turn.failure), std.sys.SimFs } { has_stopped = go_on(mut s) }
+        Turns.end()
+        std.tasks.Task.join_ok(move helper)
+    }
+    let given = back.try_recv()
+    let .Ok(loan) = move given else { return has_stopped }
+    try { s.take_back(move loan)?; has_stopped } catch { Stopped { .. } => true }
+}
+
+/// What one order came to.
+priv struct Outcome {
+    priv choices: Vec<(u64, u64)>,
+    priv has_struck: bool,
+    /// Whether the helper wrote a table whose old file waited for deletion.
+    priv is_back: bool,
+    /// Empty if all is well.
+    priv wrong: str,
+}
+
+/// Runs both threads in the order of `picks`, with `fault` at the `nth` call that it can strike.
+priv fn run_order(picks: Vec<u64>, spare: u64, fault: Fault, nth: u64) -> Outcome
+    needs { Alarm, std.tasks.Tasks }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let name = "$fault $nth, picks $picks"
+    provide {
+        Nemesis.Fresh(1),
+        Turns.By(.Scripted { picks: picks.clone(), spare }, 0, name),
+        Turns.Lock,
+        Turns.Disk,
+        std.sys.SimFs,
+        xf.Tail,
+    } {
+        let out = Outcome { choices: [], has_struck: false, is_back: false, wrong: "" }
+        let durable = xf.Lsn { raw: 0 }
+        let highest = xf.Lsn { raw: 0 }
+        {
+            let s = wake(Caller.new())?
+            defer Store.close(move s)
+            for _ in 0..CYCLES {
+                write_next(mut s)?
+                s.publish()?
+            }
+            write_next(mut s)?
+            let old = s.leftovers.clone()
+            old.retain { id => !s.engine.is_held(id) }
+            Nemesis.inject(fault, nth)
+            let has_stopped = work_beside(mut s)
+            out.choices = Turns.choices()
+            out.has_struck = Nemesis.fired().len() > 0
+            for id in old { if s.engine.is_held(id) { out.is_back = true } }
+            if has_stopped && !out.has_struck { out.wrong = "$name: stopped without a cause" }
+            if out.has_struck && fault is .Halts { Nemesis.restart() }
+            if !has_stopped && !has_files(s)? { out.wrong = "$name: files are missing" }
+            durable = s.lsn_durable()
+            highest = s.applied()
+        }
+        Nemesis.calm()
+        Nemesis.power_loss()
+        let c = Caller.new()
+        c.log = LogRange { trimmed: durable, highest }
+        let s = wake(c) catch {
+            xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
+                out.wrong = "$name: the configuration was refused"
+                return out
+            }
+            std.sys.IoError { .. } => {
+                out.wrong = "$name: opening failed without a fault"
+                return out
+            }
+            why => {
+                out.wrong = "$name: what was durable is lost, $why"
+                return out
+            }
+        }
+        defer Store.close(move s)
+        if !has_files(s)? { out.wrong = "$name: tables of a durable root are missing" }
+        out
+    }
+}
+
+/// The first script after the one that made `choices`, or `None` if that was the last.
+priv fn next_picks(choices: Vec<(u64, u64)>) -> Option<Vec<u64>> {
+    let picks: Vec<u64> = [c.0 for c in choices]
+    while picks.len() > 0 {
+        let last = picks.len() - 1
+        if picks[last] + 1 < choices[last].1 {
+            picks[last] += 1
+            return .Some(picks)
+        }
+        picks.truncate(last)
+    }
+    .None
+}
+
+/// What all orders with one fault came to.
+priv struct Orders {
+    priv count: u64,
+    /// In how many the fault struck.
+    priv struck: u64,
+    /// In how many the helper wrote the table that the store was about to delete.
+    priv back: u64,
+    /// What the first that went wrong said, or nothing.
+    priv wrong: str,
+}
+
+priv fn try_orders(spare: u64, fault: Fault, nth: u64) -> Orders
+    needs { Alarm, std.tasks.Tasks }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let all = Orders { count: 0, struck: 0, back: 0, wrong: "" }
+    let picks: Vec<u64> = []
+    loop {
+        let one = run_order(picks, spare, fault, nth)?
+        all.count += 1
+        if one.has_struck { all.struck += 1 }
+        if one.is_back { all.back += 1 }
+        if one.wrong != "" {
+            all.wrong = one.wrong
+            return all
+        }
+        let .Some(next) = next_picks(one.choices) else { return all }
+        picks = next
+    }
+}
+
+/// More than there are steps, so that the fault never strikes.
+priv const NEVER: u64 = 1000
+
+test "a store and its helper are right in every order around one publish" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
+        let honest = try_orders(2, .SyncFails, NEVER)?
+        assert honest.wrong == ""
+        assert honest.count > 2000
+        assert honest.back == honest.count
+        let faults: Vec<(Fault, u64, u64)> = [
+            (.SyncFails, 2, 5), (.RemoveFails, 1, 3), (.Halts, 1, 15),
+        ]
+        for (fault, spare, least) in faults {
+            let points: u64 = 0
+            loop {
+                let all = try_orders(spare, fault, points + 1)?
+                assert all.wrong == ""
+                if all.struck == 0 { break }
+                points += 1
+            }
+            assert points >= least
+        }
+    }
+}
+
+test "scripts go through every order once" {
+    // Two choices, of which the first leaves three ways to go on and the second only one.
+    let seen: Vec<Vec<u64>> = []
+    let picks: Vec<u64> = []
+    loop {
+        seen.push(picks.clone())
+        let first = picks.get_cloned(0) ?? 0
+        let choices: Vec<(u64, u64)> = [(first, 2)]
+        if first == 0 { choices.push((picks.get_cloned(1) ?? 0, 3)) }
+        let .Some(next) = next_picks(choices) else { break }
+        picks = next
+    }
+    assert seen == [[], [0, 1], [0, 2], [1]]
+}

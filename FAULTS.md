@@ -42,6 +42,7 @@ breaks the rule, and the model catches it.
    covers for one that failed on the other thread. The thread that applies records learns of the
    failure when it next publishes, or takes the work back. Until then it only applies records in
    memory, which promises nothing (promise 1).
+   (Tests: the simulator stops at the first change of files without the lock.)
 3. **Seeing a root does not make it durable.** After a failed directory sync and a restart, the new
    manifest is still visible in the page cache, but may never have reached the disk. On open, write
    the manifest to a new temporary file, sync it, rename it and sync the directory. Only then report

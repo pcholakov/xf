@@ -60,7 +60,7 @@ priv struct Seen {
 }
 
 priv fn apply_all(dir: str) -> Seen
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators }
     fails {
         std.sys.IoError, xf.disk.StoreRefused, xf.ConfigError, xf.disk.RecordRefused,
         xf.disk.Stopped, xf.Corrupt,
@@ -109,7 +109,8 @@ priv fn apply_all(dir: str) -> Seen
 
 /// Runs the workload on standard input against a new store in `dir`, and prints what that took.
 pub fn measure(dir: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, xf.Operators }
+    fails { Failure }
 {
     try {
         let seen = apply_all(dir)?

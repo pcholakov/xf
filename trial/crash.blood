@@ -198,7 +198,7 @@ priv fn replay(
     exports: Option<str>,
     has_helper: bool,
 )
-    needs { std.sys.Fs, std.tasks.Tasks, xf.Operators }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators }
     fails {
         std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped,
         xf.disk.ExportRefused, xf.disk.ExportUnderway,
@@ -241,7 +241,7 @@ priv fn after_record(
     mut root: xf.Root,
     mut durable: xf.Lsn,
 )
-    needs { std.sys.Fs } fails { std.sys.IoError, xf.disk.Stopped }
+    needs { xf.disk.DiskLock, std.sys.Fs } fails { std.sys.IoError, xf.disk.Stopped }
 {
     // The same `apply` may have defined another root after this one.
     if s.root_published() != root { write_root(trace, s.root_published())? }
@@ -275,7 +275,7 @@ pub fn live(
     has_helper: bool,
     pipes: Option<str>,
 )
-    needs { std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
 {
     try {
         let trace = Trace {
@@ -364,7 +364,7 @@ pub fn import_each(from: str, trace: str, dir: str) -> u64
 /// called durable. Every pair in it is read. The newest export that was reported must be there, and
 /// is imported to `spare`. Then the store applies the rest, and must end like the other.
 pub fn check_loss(dir: str, trace: str, sound: str, records: u64, spare: str) -> str
-    needs { std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
 {
     let promises = read_trace(trace)?
     let expected = read_trace(sound)?

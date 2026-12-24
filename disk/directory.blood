@@ -270,15 +270,34 @@ pub fn DiskTurn.release(move t: DiskTurn) {
     std.sync.Shared.release_mutex(move newest)
 }
 
+/// How a thread waits for its turn. A service, so that a simulation can decide who gets it.
+pub shareable service DiskLock {
+    /// Runs `f` on what the lock guards, while this thread has it.
+    fn hold(
+        lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+        f: |mut Option<std.sys.IoError>| -> (),
+    )
+}
+
+/// Waits as the operating system lets it.
+pub layer DiskLock.Real: DiskLock {
+    fn hold(
+        lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+        f: |mut Option<std.sys.IoError>| -> (),
+    ) {
+        std.sync.Shared.with_mutex(lock, f)
+    }
+}
+
 /// Runs `f` while no other thread changes files. If `f` fails, so does every later call.
 pub fn take_turn(
     turn: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
     f: || -> std.Result<(), std.sys.IoError>,
 )
-    fails { std.sys.IoError }
+    needs { DiskLock } fails { std.sys.IoError }
 {
     let failed: Option<std.sys.IoError> = .None
-    std.sync.Shared.with_mutex(turn) { mut failure =>
+    DiskLock.hold(turn) { mut failure =>
         if failure is .None && f() is .Err(e) { failure = .Some(e) }
         failed = failure.clone()
     }
@@ -289,7 +308,7 @@ pub fn take_turn(
 pub layer SharedTables(
     dir: str,
     turn: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
-): xf.TableFiles needs { std.sys.Fs } {
+): xf.TableFiles needs { DiskLock, std.sys.Fs } {
     fn start() -> u64 fails { std.sys.IoError } {
         let file: u64 = 0
         provide { DirectoryTables(dir) } {
@@ -410,7 +429,7 @@ priv fn write_manifest_in(dir: str, manifest: xf.Manifest)
 
 /// Makes a root durable whose tables have their contents already, unless another thread has.
 pub fn publish_root(dir: str, turn: DiskTurn, root: xf.Root, manifest: xf.Manifest)
-    needs { std.sys.Fs } fails { std.sys.IoError }
+    needs { DiskLock, std.sys.Fs } fails { std.sys.IoError }
 {
     take_turn(turn.failure) { => try publish_in_turn(dir, turn, root, manifest) }?
 }

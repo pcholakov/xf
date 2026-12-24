@@ -192,7 +192,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 ///
 /// If work is lent out, ask `is_waiting` first.
 pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
-    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     s.notice_published()
@@ -207,7 +207,7 @@ pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
 
 /// Applies a record, unless it has to wait until a root is published. Returns whether it did.
 priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, batch: xf.Batch) -> bool
-    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
         provide { SharedTables(s.directory.path, s.turn.failure) } { s.engine.apply(lsn, batch)? }
@@ -233,7 +233,7 @@ pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
 /// Makes the newest defined root durable. Does nothing if it already is.
 ///
 /// Call it whenever a cycle has ended, to keep the pause out of a later `apply`.
-pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
+pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let .Some(manifest) = s.engine.unpublished() else { return }
     publish_root(s.directory.path, s.turn, s.engine.root_defined(), manifest) catch {
@@ -245,7 +245,7 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
 /// Lets go of the root before the defined one, if a `Loan` or `publish` has made that durable.
 ///
 /// `apply` and `publish` call this. Without records, call it to see how far `lsn_durable` has got.
-pub fn Store.notice_published(mut s: Store) needs { std.sys.Fs } {
+pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
     if s.engine.unpublished() is .None { return }
     let root = s.engine.root_defined()
     if s.turn.published() != .Some(root) { return }
@@ -257,7 +257,7 @@ pub fn Store.notice_published(mut s: Store) needs { std.sys.Fs } {
 
 /// Deletes a file that nothing needs, if there is one. Returns whether it is gone: a failure costs
 /// only space, so it does not stop the store, and is tried again later.
-priv fn Store.delete_leftover(mut s: Store) -> bool needs { std.sys.Fs } {
+priv fn Store.delete_leftover(mut s: Store) -> bool needs { DiskLock, std.sys.Fs } {
     let id = s.leftovers.pop() catch { std.NotFound => return false }
     let is_gone = true
     take_turn(s.turn.failure) { => {

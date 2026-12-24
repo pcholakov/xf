@@ -371,22 +371,24 @@ test "an unfinished copy is emptied, except for its lock and its mark" {
 }
 
 test "after a failure, no thread changes files" {
-    let turn = DiskTurn.new()
-    defer DiskTurn.release(move turn)
-    let other = turn.share()
-    defer DiskTurn.release(move other)
-    let full = std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "a" }
-    let calls: u64 = 0
-    take_turn(turn.failure) { => { calls += 1; .Ok(()) } }?
-    for _ in 0..3 {
-        let failed = try {
-            take_turn(other.failure) { => { calls += 1; .Err(full.clone()) } }?
-            false
-        } catch {
-            e => e == full
+    provide { DiskLock.Real } {
+        let turn = DiskTurn.new()
+        defer DiskTurn.release(move turn)
+        let other = turn.share()
+        defer DiskTurn.release(move other)
+        let full = std.sys.IoError { kind: .Other { code: std.os.ENOSPC }, path: "a" }
+        let calls: u64 = 0
+        take_turn(turn.failure) { => { calls += 1; .Ok(()) } }?
+        for _ in 0..3 {
+            let failed = try {
+                take_turn(other.failure) { => { calls += 1; .Err(full.clone()) } }?
+                false
+            } catch {
+                e => e == full
+            }
+            assert failed
+            assert calls == 2
         }
-        assert failed
-        assert calls == 2
     }
 }
 
@@ -399,7 +401,7 @@ test "a root counts as published only once it survives a power loss" {
     let (first, second) = (roots[0].manifest.clone(), roots[1].manifest.clone())
     let failures: u64 = 0
     for nth in 1..10u64 {
-        provide { Nemesis.Fresh(nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        provide { DiskLock.Real, Nemesis.Fresh(nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let d = Directory.create(STORE_DIR)?
             defer Directory.close(move d)
             write_root(d, roots[0])?

@@ -122,7 +122,7 @@ priv struct Board {
 priv const HELPERS: u64 = STORES + 2
 
 /// Every loan is back with its store when a life ends, unless the test has failed.
-priv fn Loan.drop_late(move l: Loan) {
+pub fn Loan.drop_late(move l: Loan) {
     let Loan { inner, turn, .. } = move l
     DiskTurn.release(move turn)
     inner.drop_late()
@@ -325,7 +325,7 @@ priv fn run_store(
     back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
     let (log, home) = std.sync.Shared.with_mutex(board) { mut b =>
         // Both stores have the same log.
@@ -396,7 +396,7 @@ priv fn run_store(
 }
 
 /// Whether the store takes a root or a record after all.
-priv fn takes_more(mut s: Store) -> bool needs { std.sys.Fs, xf.Operators } {
+priv fn takes_more(mut s: Store) -> bool needs { DiskLock, std.sys.Fs, xf.Operators } {
     let is_published = try { s.publish()?; true } catch { Stopped { .. } => false }
     let next = xf.Lsn { raw: s.applied().raw + 1 }
     let is_applied = try {
@@ -450,12 +450,12 @@ priv fn apply_log(
     back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
-    needs { Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, Nemesis, Turns, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     let turn = s.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Beside(turn.failure, HELPERS + who), Turns.Disk, std.sys.SimFs } {
+    provide { Turns.Owned(turn.failure), std.sys.SimFs } {
         let is_lent = false
         // The store cannot be closed without it.
         defer give_up_lent(mut s, is_lent, back)
@@ -465,28 +465,29 @@ priv fn apply_log(
 
 /// Waits for the loan that is out, if there is one, and drops it.
 priv fn give_up_lent(mut s: Store, is_lent: bool, back: std.sync.Channel<Loan>) needs { Turns } {
-    // At least once, since the helper may have been kept from its turns.
-    Turns.pass()
     while is_lent {
         match back.try_recv() {
             .Ok(loan) => {
                 s.give_up(move loan)
                 return
             }
-            .Err(_) => Turns.pass()
+            .Err(_) => Turns.rest()
         }
     }
 }
 
-/// Takes the loan back if it has come, and lends out what comes next.
+/// Takes the loan back if it has come, and lends out what comes next. Returns whether it did
+/// either.
 priv fn exchange(
     mut s: Store,
     mut is_lent: bool,
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
-) fails { Stopped } {
+) -> bool needs { Turns } fails { Stopped } {
+    let has_changed = false
     match back.try_recv() {
         .Ok(loan) => {
+            has_changed = true
             is_lent = false
             s.take_back(move loan)?
         }
@@ -494,21 +495,41 @@ priv fn exchange(
     }
     let next = s.lend()
     if move next is .Some(loan) {
+        has_changed = true
         is_lent = true
         hand_over(lent, move loan)
     }
+    has_changed
 }
 
-/// There is room, since a store has one loan at most.
-priv fn hand_over(to: std.sync.Channel<Loan>, move loan: Loan) {
+/// Exchanges loans until `is_enough`.
+priv fn exchange_until(
+    mut s: Store,
+    mut is_lent: bool,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
+    is_enough: |Store, bool| -> bool,
+)
+    needs { Turns } fails { Stopped }
+{
+    loop {
+        let has_changed = exchange(mut s, mut is_lent, lent, back)?
+        if is_enough(s, is_lent) { return }
+        if has_changed { Turns.pass() } else { Turns.rest() }
+    }
+}
+
+/// There is room, since a store has one loan at most. Wakes whoever waits for the loan.
+priv fn hand_over(to: std.sync.Channel<Loan>, move loan: Loan) needs { Turns } {
     let own = loan
     loop {
         match to.try_send(move own) {
-            .Ok(_) => return
+            .Ok(_) => break
             .Err(std.sync.SendError.Full { item }) => { own = item }
             .Err(std.sync.SendError.Closed { item }) => { own = item }
         }
     }
+    Turns.pass()
 }
 
 /// Applies the rest of the log, and does all else that a store does at moments of its own.
@@ -526,7 +547,7 @@ priv fn apply_lending(
     back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sys.Fs, Nemesis, Turns, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     let publish_odds = 1 + r.below(20)
@@ -537,11 +558,9 @@ priv fn apply_lending(
         if r.below(400) == 0 { return .Lost }
         Turns.pass()
         if is_lending {
-            exchange(mut s, mut is_lent, lent, back)?
-            while s.is_waiting(record.1) {
-                Turns.pass()
-                exchange(mut s, mut is_lent, lent, back)?
-            }
+            exchange_until(mut s, mut is_lent, lent, back) { s, _is_lent =>
+                !s.is_waiting(record.1)
+            }?
         }
         std.sync.Shared.with_mutex(board) { mut b =>
             b.begun[who] = record.0
@@ -555,7 +574,7 @@ priv fn apply_lending(
         // The caller may trim whatever is durable.
         std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
         if r.below(6) == 0 {
-            provide { DirectoryTables(s.directory.path) } {
+            provide { SharedTables(s.directory.path, s.turn.failure) } {
                 s.engine.compact_ahead(r.below(4000))?
             }
         }
@@ -565,10 +584,8 @@ priv fn apply_lending(
         }
         if r.below(4) == 0 { serve(s, readers, exports, mut r) }
     }
-    while is_lent {
-        Turns.pass()
-        exchange(mut s, mut is_lent, lent, back)?
-    }
+    Turns.pass()
+    if is_lent { exchange_until(mut s, mut is_lent, lent, back) { _s, is_lent => !is_lent }? }
     publish_noted(mut s, who, board)?
     std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
     expect(board, s.root_defined() == t.last, "the last root differs")
@@ -579,7 +596,7 @@ priv fn apply_lending(
 
 /// Publishes, and lets the others know while it does.
 priv fn publish_noted(mut s: Store, who: u64, board: std.sync.Shared<std.sync.Mutex<Board>>)
-    needs { std.sys.Fs } fails { Stopped }
+    needs { DiskLock, std.sys.Fs } fails { Stopped }
 {
     std.sync.Shared.with_mutex(board) { mut b => b.publishes[who] += 1 }
     defer std.sync.Shared.with_mutex(board) { mut b => b.publishes[who] += 1 }
@@ -609,7 +626,7 @@ priv fn keep_applying(
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
 )
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
     Turns.begin(who)
     defer Turns.end()
@@ -635,19 +652,21 @@ priv fn keep_helping(
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
 )
-    needs { Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, Turns, xf.Operators }
 {
     Turns.begin(HELPERS + store)
     defer Turns.end()
     let r = xf.Random { state: seed }
     // Every store waits for its loan before it is done.
     while is_busy(board) {
-        Turns.pass()
         let got = lent.try_recv()
-        let .Ok(loan) = move got else { continue }
+        let .Ok(loan) = move got else {
+            Turns.rest()
+            continue
+        }
         let turn = loan.turn.share()
         defer DiskTurn.release(move turn)
-        provide { Turns.Beside(turn.failure, store), Turns.Disk, std.sys.SimFs } {
+        provide { Turns.Owned(turn.failure), std.sys.SimFs } {
             work_on(mut loan, store, board, mut r)
         }
         hand_over(back, move loan)
@@ -661,7 +680,7 @@ priv fn work_on(
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     mut r: xf.Random,
 )
-    needs { std.sys.Fs, Turns, xf.Operators }
+    needs { DiskLock, std.sys.Fs, Turns, xf.Operators }
 {
     let is_done = false
     while !is_done {
@@ -714,10 +733,12 @@ priv fn keep_looking(
     defer Turns.end()
     let r = xf.Random { state: seed }
     while goes_on(board) && is_busy(board) {
-        Turns.pass()
         let store = r.below(STORES)
         let got = if store == 0 { readers_a.try_recv() } else { readers_b.try_recv() }
-        let .Ok(reader) = move got else { continue }
+        let .Ok(reader) = move got else {
+            Turns.rest()
+            continue
+        }
         defer Reader.release(move reader)
         for _ in 0..1 + r.below(6) {
             if !look_once(reader, store, t, board, mut r) { break }
@@ -844,8 +865,10 @@ priv fn keep_copying(
     Turns.begin(who)
     defer Turns.end()
     while goes_on(board) && is_busy(board) {
-        Turns.pass()
-        let .Ok(export) = exports.try_recv() else { continue }
+        let .Ok(export) = exports.try_recv() else {
+            Turns.rest()
+            continue
+        }
         defer Export.release(move export)
         for _ in 0..3u64 {
             if !copy_once(export, board) { break }
@@ -963,7 +986,7 @@ priv fn threaten(
 
 /// All threads from the start of the process to its end.
 priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r: xf.Random)
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
 {
     let readers_a: std.sync.Channel<Reader> = std.sync.Channel.new(2)
     defer std.sync.Channel.close_drain(move readers_a) { move x => Reader.release(move x) }
@@ -1015,7 +1038,7 @@ priv struct SimResult {
 
 /// One run, from an empty disk to two stores that have the whole log.
 priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
 {
     let board = Board.shared(is_lying)
     defer std.sync.Shared.release_mutex(move board)
@@ -1037,7 +1060,7 @@ priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
 
 /// The run that `seed` decides.
 priv fn run_of(seed: u64) -> SimResult
-    needs { std.tasks.Tasks }
+    needs { Alarm, std.tasks.Tasks }
     fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
     let r = xf.Random { state: seed }
@@ -1046,7 +1069,12 @@ priv fn run_of(seed: u64) -> SimResult
     let keys = xf.KEYS_ALL[r.below(6)]
     let log = xf.log_of(r.next(), keys, 20 + r.below(300))
     provide {
-        Nemesis.Fresh(r.next()), Turns.Seeded(r.next()), Turns.Disk, std.sys.SimFs, xf.Tail,
+        Nemesis.Fresh(r.next()),
+        Turns.By(random_habit(mut r), r.next(), "XF_SIMULATE=$seed:1"),
+        Turns.Lock,
+        Turns.Disk,
+        std.sys.SimFs,
+        xf.Tail,
     } {
         let t = Truth.new(config, log)?
         simulate(t, is_lying, mut r)
@@ -1054,7 +1082,7 @@ priv fn run_of(seed: u64) -> SimResult
 }
 
 /// What went wrong in the run of `seed`, with what replays it.
-priv fn verdict_of(seed: u64) -> Option<str> needs { std.tasks.Tasks } {
+priv fn verdict_of(seed: u64) -> Option<str> needs { Alarm, std.tasks.Tasks } {
     let got = run_of(seed) catch {
         std.sys.IoError { .. } | xf.ConfigError.TooSmall | xf.ConfigError.TooLarge => {
             return .Some("XF_SIMULATE=$seed:1: did not start")
@@ -1084,7 +1112,7 @@ priv fn seeds_of(seed: u64) -> Vec<u64>
 }
 
 test "simulation: whatever the order of turns, stores and their readers are right" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
         let verdicts = std.tasks.par_map_dynamic(seeds_of(seed)?, 1, { i => verdict_of(i) })
         for v in verdicts { if v is .Some(what) { std.sys.Stdio.eprintln(what) } }
         for v in verdicts { assert v is .None }
@@ -1092,7 +1120,7 @@ test "simulation: whatever the order of turns, stores and their readers are righ
 }
 
 test "simulation: a seed always decides the same run" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
         let first = run_of(seed)?
         let again = run_of(seed)?
         assert again.trace == first.trace
@@ -1101,7 +1129,7 @@ test "simulation: a seed always decides the same run" (seed: u64) {
 }
 
 test "simulation: the runs reach what they are for" (seed: u64) {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
         let all = SimCount.zero()
         for i in 0..40u64 { all.add(run_of(seed * 1000 + i)?.count) }
         assert all.reads > 1000
