@@ -292,6 +292,24 @@ ran in memory on the development machine, the mean of two runs each:
 - **Filters answer most lookups of absent keys.** The rest of a lookup, such as the search in the
   memtables, stays.
 
+### What EBS still costs
+
+The mean transaction of the long runs after compression, in microseconds. It has 32 records:
+
+| | NVMe | EBS |
+|---|---|---|
+| all of it | 1,480 | 2,860 |
+| scans | 560 | 1,550 |
+| lookups | 260 | 550 |
+| `commit`, with the waiting for the helper | 610 | 700 |
+| of that, `publish` | 2.6 | 16 |
+
+- **Reads are 93% of the difference,** and three quarters of that is scans. A scan reads one block
+  after another, from each level in turn.
+- **Several syncs at once would gain at most about 12% on EBS.** That is *estimated*: a record's
+  `apply` takes 21 µs and not 10 on average because of the waiting for the helper, and syncs are only
+  a part of what the helper does. At a pace that the store keeps up with, nothing waits for it.
+
 ## Exports
 
 From the trials of exports, on an EBS volume that others were using. They store what this comparison
@@ -346,8 +364,10 @@ In the order that these measurements suggest. The gains are *estimates*.
 4. **Compact and build tables on another thread.** A caller now can:
    [DESIGN.md](DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread) is what
    it gains. It still has to be measured with other partitions that use the CPUs.
-5. **Have several syncs under way at once.** On EBS this would hide most of what a sync costs. It
-   changes how a failed write is noticed: see question 7 in [DESIGN.md](DESIGN.md#open-questions).
+5. **Let the helper publish too.** `publish` takes 18 ms on EBS, on the thread that applies records.
+   At 1,000 records a second, each of the longest pauses there is one of these.
+6. **Have several syncs under way at once.** It would gain little now, and it changes how a failed
+   write is noticed: see [below](#what-ebs-still-costs).
 
 **Looked at and put off:**
 

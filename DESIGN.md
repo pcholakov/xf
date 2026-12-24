@@ -1144,4 +1144,6 @@ What it costs, or does not do:
 7. **Several syncs under way at once?** With a [loan](#lending-the-work-out), the store and its
    helper take turns at the disk. EBS could sync several files in the time of one. But then a sync
    could succeed while another has just failed, and rule 2 of [FAULTS.md](FAULTS.md) would need to
-   say which data that puts in doubt.
+   say which data that puts in doubt. The answer for now is no: it would gain
+   [12% at most](FINDINGS.md#what-ebs-still-costs). Letting the helper publish keeps the rule, and
+   takes the longest pauses on EBS off the thread that applies records.
