@@ -185,8 +185,11 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
 
 /// Lists of what the gate or the mutation runner lets through.
 priv fn is_list_of_exceptions(path: str) -> bool {
-    path.starts_with("gate/") && path.ends_with(".tsv")
+    path == EXCEPTIONS_PATH || path == SURVIVORS_PATH
 }
+
+/// Lists that only ever grow: the bugs that were found, and what each commit measured.
+priv fn is_record(path: str) -> bool { path == BUGS_PATH || path == "compare/ledger.tsv" }
 
 priv fn is_test_path(path: str) -> bool {
     path.ends_with("_tests.blood") || path.contains("/tests/") || path.ends_with("/tests.rs")
@@ -194,7 +197,7 @@ priv fn is_test_path(path: str) -> bool {
 
 /// Whether a line is an assertion or declares a test, in Blood or in Rust.
 priv fn is_check(c: Change) -> bool {
-    if c.path.starts_with("golden/") { return true }
+    if c.path.starts_with("golden/") || is_record(c.path) { return true }
     if !c.path.ends_with(".blood") && !c.path.ends_with(".rs") { return false }
     let code = lines_of(c.text)
     if code.is_empty() { return false }

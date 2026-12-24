@@ -1,0 +1,34 @@
+/// Bugs that a random test, a sweep of faults, LazyFS or a review found, each as the shortest run
+/// that shows it. The random tests may never come by the same way again, so these stay as they are.
+///
+/// `gate/bugs.tsv` lists every bug that was found, with its cause and the test that would catch it
+/// again. A bug that already has a short test of its own is only on that list.
+namespace xf.disk
+
+test "regression: a directory whose name was lost to a failed sync is made again" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        // The first sync is that of the directory above.
+        Nemesis.inject(.SyncFails, 1)
+        let made: Option<()> = try { Store.close(move wake(c)?) }
+        assert made is .None
+        Nemesis.restart()
+        Store.close(move wake(c)?)
+        Nemesis.power_loss()
+        Store.close(move Store.open(STORE_PATH, c.log, xf.local())?)
+    }
+}
+
+test "regression: a store that filled the disk opens when no space at all is left" {
+    let r = Reference.new(1, 160)?
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        Store.close(move wake(c)?)
+        Nemesis.limit(.Some(4000))
+        assert live(mut c, r) == .Full
+        assert c.log.trimmed.raw > 0
+        Nemesis.limit(.Some(0))
+        Nemesis.restart()
+        Store.close(move wake(c)?)
+    }
+}

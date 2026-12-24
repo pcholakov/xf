@@ -1,0 +1,18 @@
+# Every bug that was found after its commit: the commit that fixed it, what found it, the test that would catch it again, and the cause.
+707a1c7	sweep of faults	regression: a directory whose name was lost to a failed sync is made again	`create` reused a directory that it found, whose name had never reached the disk.
+55e31e8	not recorded	regression: a store that filled the disk opens when no space at all is left	Opening wrote the manifest before it deleted what had filled the disk.
+5ac7659	not recorded	the space that opening reserves survives a power loss	Opening did not sync the name of the reserve, so a power loss took the space with it.
+2570c24	not recorded	a failed sync by a neighbour never takes a directory that was made	Two processes that made names in one directory synced it without a lock, so a failure of one hid from the other.
+ff857d6	not recorded	a block that no builder makes is refused	Reading trusted that a block with a valid hash was made by the builder.
+ff857d6	not recorded	an index that a search could trip over is refused	The same for the index of a table.
+561da84	review	a configuration whose limits would overflow is refused	`validate` did not compute the limits of deep levels.
+561da84	review	a manifest that breaks a limit is refused	Decoding trusted a manifest with a valid hash, which then trapped.
+561da84	review	operators whose results outgrow their inputs break the laws	The budget of a flush did not allow for operands that grow when they are combined.
+561da84	review	records may be larger than the target size of a table	Cutting made one table for each record, so that what was held back piled up.
+2e13cfa	review	a record that follows a large one works ahead no more than allowed	Work before the switch to the second half of a cycle did not count.
+2e13cfa	review	memtables that snapshots kept are freed a part at a time	The end of a cycle freed all of them at once.
+2e13cfa	review	closing the store ends its snapshots, which then keep nothing	A snapshot that outlived its store kept the memtable.
+2e13cfa	review	compaction reads each input once, even a block that many parts need	Every part of a flush opened it again.
+2e13cfa	review	idle time can take all compaction off a checkpoint	`compact_ahead` added its argument to work that was done, which overflowed.
+3d3abd0	not recorded	a store that outgrows its levels goes on, with work that grows as slowly as it can	The budget was fixed, but the deepest level has no limit.
+a92058e	not recorded	a table that two depths share is copied once	The same writes in two cycles make one file with two places in the root.

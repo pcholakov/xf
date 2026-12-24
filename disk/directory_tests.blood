@@ -356,3 +356,16 @@ test "the same files work on a real file system" {
         assert seen_in(path, roots)? == .Second
     }
 }
+
+test "an unfinished copy is emptied, except for its lock and its mark" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        Directory.close(Directory.create_to_fill(STORE_DIR)?)
+        let table = table_name(xf.ContentId.of([1]))
+        for name in [table, FILE_NAME_NEW] { write_new("$STORE_DIR/$name", [1])? }
+        let d = Directory.create(STORE_DIR)?
+        defer Directory.close(move d)
+        let left = [ e.name.clone() for e in std.sys.Fs.list(STORE_DIR)? ]
+        assert left == [LOCK_NAME, UNFINISHED_NAME]
+        assert is_locked_out(STORE_DIR)?
+    }
+}

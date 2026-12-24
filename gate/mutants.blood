@@ -1,0 +1,236 @@
+/// Small bugs to plant in a file, one at a time, to see whether a test notices each of them.
+///
+/// `mutate.sh` plants them and runs the tests. Every change is one that a tired programmer could
+/// make: a bound that is off by one, a condition turned around, a call that was forgotten.
+namespace xf.gate
+
+/// A way to change one line.
+@derive(Eq)
+pub struct Mutant {
+    pub path: str,
+    /// Counted from 1.
+    pub line: u64,
+    /// The function that the line belongs to.
+    pub item: str,
+    /// The line without its indentation, before and after. It is deleted if nothing is left.
+    pub old: str,
+    pub new: str,
+}
+
+/// The same change under a name that lasts while lines are added elsewhere.
+pub fn Mutant.key(m: Mutant) -> str { "${m.path}\t${m.item}\t${m.old}\t${m.new}" }
+
+/// Each piece of code that is replaced, with what takes its place.
+priv const SWAPS: [(str, str); 10] = [
+    (" < ", " <= "),
+    (" <= ", " < "),
+    (" > ", " >= "),
+    (" >= ", " > "),
+    (" == ", " != "),
+    (" != ", " == "),
+    (" && ", " || "),
+    (" || ", " && "),
+    (" + 1", ""),
+    (" - 1", ""),
+]
+
+/// Starts of lines that are not a call whose result nobody uses.
+priv const NOT_CALLS: [str; 16] = [
+    "let ", "return", "fail ", "if ", "for ", "while ", "match ", "defer ", "errdefer ", "provide ",
+    "}", "loop ", ".", "fn ", "pub ", "priv ",
+]
+
+/// The files that hold data, or decide where it goes.
+pub const MUTATED: [str; 6] = [
+    "disk/directory.blood", "disk/store.blood", "disk/export.blood",
+    "plan.blood", "manifest.blood", "snapshot.blood",
+]
+
+/// All mutants of a file's functions, in the order of its lines.
+pub fn mutants_of(s: Source) -> Vec<Mutant> {
+    let out: Vec<Mutant> = []
+    for item in s.items {
+        if item.kind != .Function { continue }
+        // A function on one line has its body there.
+        let first = if item.open == item.end { item.open } else { item.open + 1 }
+        let last = if item.open == item.end { item.end + 1 } else { item.end }
+        for at in first..last {
+            let line = s.lines[at]
+            let old = line.text.trim()
+            for new in changes_of(line) {
+                out.push(Mutant {
+                    path: s.path.clone(),
+                    line: at + 1,
+                    item: item.name.clone(),
+                    old: old.clone(),
+                    new: new.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// What a line can become.
+priv fn changes_of(line: Line) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_call(line.code) || line.code.starts_with("assert ") && is_balanced(line.code) {
+        out.push("")
+    }
+    // An assertion that is a little too strict or too loose says nothing about the tests.
+    if is_assertion(line.code) { return out }
+    let text = line.text.trim()
+    // The body of a loop or a condition that fits on its line.
+    let open = text.rfind(" { ") ?? text.len()
+    if text.ends_with(" }") && open + 3 < text.len() - 2 {
+        let body = text[open + 3..text.len() - 2].clone()
+        if is_call(line_of(body).code) { out.push("${text[0..open]} {}") }
+    }
+    let bytes = std.bytes.of_str(text)
+    let end_of_code = text.len() - std.num.min(line.comment.trim().len(), text.len())
+    let at: u64 = 0
+    while at < end_of_code {
+        for swap in SWAPS {
+            if !std.text.matches_at(text, at, swap.0) { continue }
+            let end = at + swap.0.len()
+            // ` + 1` is not a part of ` + 16`.
+            let is_number = swap.1.is_empty()
+            if is_number && end < bytes.len() && is_name_byte(bytes[end]) { continue }
+            out.push("${text[0..at]}${swap.1}${text[end..text.len()]}")
+        }
+        if is_negation(bytes, at) { out.push("${text[0..at]}${text[at + 1..text.len()]}") }
+        at = literal_end(bytes, at)
+    }
+    out
+}
+
+/// Whether there is a `!` before a name or a parenthesis at `at`.
+priv fn is_negation(bytes: Vec<u8>, at: u64) -> bool {
+    if bytes[at] != '!' || at + 1 >= bytes.len() { return false }
+    is_name_byte(bytes[at + 1]) || bytes[at + 1] == '('
+}
+
+/// Whether the line is a call, and nothing else.
+priv fn is_call(code: str) -> bool {
+    if !code.ends_with(")") && !code.ends_with(")?") { return false }
+    for start in NOT_CALLS { if code.starts_with(start) { return false } }
+    !code.contains(" = ") && !code.contains("= ") && !code.contains(" => ") && is_balanced(code)
+}
+
+/// Whether every bracket that the line opens is closed on it, and no other one is.
+priv fn is_balanced(code: str) -> bool {
+    let depth: u64 = 0
+    for b in std.bytes.of_str(code) {
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        if b == ')' || b == ']' || b == '}' {
+            if depth == 0 { return false }
+            depth -= 1
+        }
+    }
+    depth == 0
+}
+
+/// The text of a file with the mutant in it.
+pub fn Mutant.plant(m: Mutant, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for line in text.lines() {
+        at += 1
+        if at != m.line {
+            out.push("$line\n")
+        } else if !m.new.is_empty() {
+            out.push("${line[0..line.len() - line.trim_start().len()]}${m.new}\n")
+        }
+    }
+    out
+}
+
+/// How the tests took a mutant.
+@derive(Eq, Copy)
+pub enum Verdict {
+    /// A test failed.
+    Caught,
+    /// All tests passed.
+    Survived,
+    /// It does not compile.
+    Invalid,
+}
+
+/// The findings for the mutants that ran, and a count of each verdict.
+pub struct MutationReport {
+    pub caught: u64,
+    pub survived: u64,
+    pub invalid: u64,
+    pub findings: Vec<Finding>,
+}
+
+/// The list of mutants that may survive, from the root of the repository. Each line has the path,
+/// the function, the line before and after, and a reason, with tabs between them.
+pub const SURVIVORS_PATH: str = "gate/survivors.tsv"
+
+priv fn survivor_finding(m: Mutant, what: str) -> Finding {
+    let change = if m.new.is_empty() { "deleting `${m.old}`" } else { "`${m.old}` as `${m.new}`" }
+    Finding {
+        rule: "mutant",
+        path: m.path.clone(),
+        line: m.line,
+        item: m.item.clone(),
+        what: "$change $what",
+    }
+}
+
+/// Compares what survived with the list of what may. A mutant on the list that a test catches is an
+/// error too, so that the list only holds what is needed. Entries of mutants that did not run are
+/// left alone, unless the code that they change is gone.
+pub fn check_survivors(
+    all: Vec<Mutant>,
+    verdicts: Vec<(u64, Verdict)>,
+    list: str,
+) -> MutationReport {
+    let report = MutationReport { caught: 0, survived: 0, invalid: 0, findings: [] }
+    let allowed: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let row_number: u64 = 0
+    for row in list.lines() {
+        row_number += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        if parts.len() != 5 || parts[4].trim().is_empty() {
+            let what = "not a path, a function, a line before and after, and a reason"
+            report.findings.push(list_finding(row_number, what))
+            continue
+        }
+        allowed.insert("${parts[0]}\t${parts[1]}\t${parts[2]}\t${parts[3]}", row_number)
+    }
+    let known: Set<str> = Set.new()
+    for m in all { known.insert(m.key()) }
+    for entry in allowed.entries_cloned() {
+        if known.contains(entry.0) { continue }
+        report.findings.push(list_finding(entry.1, "no line of the code is like this any more"))
+    }
+    // The same line can be twice in a function. Both have to be caught, or be allowed to survive.
+    let survived: Set<str> = Set.new()
+    for v in verdicts { if v.1 == .Survived { survived.insert(all[v.0].key()) } }
+    for v in verdicts {
+        let m = all[v.0]
+        let is_allowed = allowed.get_cloned(m.key()) is .Some(_)
+        match v.1 {
+            .Invalid => report.invalid += 1
+            .Survived => {
+                report.survived += 1
+                if !is_allowed { report.findings.push(survivor_finding(m, "fails no test")) }
+            }
+            .Caught => {
+                report.caught += 1
+                if is_allowed && !survived.contains(m.key()) {
+                    let what = "is caught now, so take it off the list"
+                    report.findings.push(survivor_finding(m, what))
+                }
+            }
+        }
+    }
+    report
+}
+
+priv fn list_finding(line: u64, what: str) -> Finding {
+    Finding { rule: "survivors", path: SURVIVORS_PATH, line, item: "", what: what.clone() }
+}

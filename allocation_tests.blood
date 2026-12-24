@@ -1,0 +1,72 @@
+/// Paths that run for every entry, and must not allocate once their buffers have grown.
+///
+/// Each function with a budget traps when it allocates more than that. A path gets one here when it
+/// is optimized, so that no later change brings its copies back unseen.
+namespace xf
+
+priv const ENTRIES: u64 = 200
+
+priv fn entry_keys() -> Vec<Vec<u8>> { [key_of(i) for i in 0..ENTRIES] }
+
+@budget(max_heap_allocs: 0)
+priv fn write_block(mut b: BlockBuilder, keys: Vec<Vec<u8>>, body: [u8]) -> u64 {
+    for key in keys { b.push(key, .Value, body) }
+    let bytes = b.end_block().len()
+    b.take_finished()
+    bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn walk(b: Block, mut p: BlockPosition) -> u64 {
+    let bytes: u64 = 0
+    while !p.is_end() {
+        bytes += p.key().len() + b.body(p).len()
+        b.advance(mut p)
+    }
+    bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_through(mut l: EntryList, b: Block, mut p: BlockPosition) -> u64 {
+    while !p.is_end() {
+        l.push(p.key(), p.kind(), b.body(p))
+        b.advance(mut p)
+    }
+    let count = l.len()
+    l.clear()
+    count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn search(l: EntryList, keys: Vec<Vec<u8>>) -> u64 {
+    let sum: u64 = 0
+    for key in keys { sum += l.seek_after(0, key) }
+    sum
+}
+
+test "blocks are written without allocating, once the first has made room" {
+    let keys = entry_keys()
+    let body = [7u8; 30]
+    let b = BlockBuilder.new()
+    for key in keys { b.push(key, .Value, body) }
+    let _ = b.end_block()
+    b.take_finished()
+    // A builder takes keys in order only, so the next block has later ones.
+    let later: Vec<Vec<u8>> = [key_of(ENTRIES + i) for i in 0..ENTRIES]
+    assert write_block(mut b, later, body) > ENTRIES * body.len()
+}
+
+test "blocks are walked, and entries copied and found, without allocating" {
+    let keys = entry_keys()
+    let builder = BlockBuilder.new()
+    for key in keys { builder.push(key, .Value, [1, 2, 3]) }
+    let b = Block.check(bytes_copy(builder.end_block()))?
+    let p = b.seek(keys[0])
+    assert walk(b, mut p) == ENTRIES * (keys[0].len() + 3)
+    let l = EntryList.new()
+    for key in keys { l.push(key, .Value, [1, 2, 3]) }
+    assert search(l, keys) == ENTRIES * (ENTRIES + 1) / 2
+    l.clear()
+    let again = b.seek(keys[0])
+    assert copy_through(mut l, b, mut again) == ENTRIES
+}

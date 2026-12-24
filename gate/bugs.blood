@@ -1,0 +1,26 @@
+/// The bugs that were found, each with the test that would catch it again.
+namespace xf.gate
+
+/// The list's file, from the root of the repository. Each line has the commit that fixed the bug,
+/// what found it, the title of the test, and the cause, with tabs between them.
+pub const BUGS_PATH: str = "gate/bugs.tsv"
+
+/// Reports lines that do not say all of that, and tests that are not there.
+pub fn check_bugs(list: str, tests: Set<str>, mut out: Vec<Finding>) {
+    let line: u64 = 0
+    for row in list.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        let is_whole = parts.len() == 4 && !parts[3].trim().is_empty()
+        let what = if !is_whole {
+            "not a commit, what found it, a test and a cause"
+        } else if !tests.contains(parts[2]) {
+            "there is no such test"
+        } else {
+            continue
+        }
+        let item = if is_whole { parts[2].clone() } else { "" }
+        out.push(Finding { rule: "bugs", path: BUGS_PATH, line, item, what: what.clone() })
+    }
+}

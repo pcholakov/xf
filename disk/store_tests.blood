@@ -354,6 +354,13 @@ test "creating a store never replaces one or hides a loss" {
         write_new(STORE_PATH, [1])?
         assert creation_refusal(c) == .Some(.Exists)
         std.sys.Fs.remove(STORE_PATH)?
+        // Nothing is made for a configuration that no store can have.
+        let bad = xf.Config { levels: 0, ..xf.tiny() }
+        let made: Option<()> = try {
+            Store.close(move Store.create(STORE_PATH, c.log, bad, xf.local())?)
+        }
+        assert made is .None
+        assert !std.sys.Fs.exists(STORE_PATH)?
         let created = wake(c)?
         Store.close(move created)
         assert creation_refusal(c) == .Some(.Exists)

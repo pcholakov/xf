@@ -986,10 +986,10 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 |---|---|---|
 | A gate before each commit | **Done:** `gate/run.sh`. One command checks the rules that [TOOLCHAIN.md](TOOLCHAIN.md#enforcement) leaves to review. | rules that drift |
 | Mutation testing | A program plants bugs in the modules that hold data. Each is caught, or is on a list with a reason. | tests that pass whatever the code does |
-| Pinned regressions, and a check for weakened tests | Each bug that was found stays as a test with its seed. **Done, in the gate:** a change that removes a test or an assertion says so. | a test edited until it passes |
+| Pinned regressions, and a check for weakened tests | **Done, in the gate:** each bug that was found is in `gate/bugs.tsv` with the test that would catch it again, and a change that removes a test or an assertion says so. | a test edited until it passes |
 | Stores of each format version, kept in the repository | **Done:** `disk/golden_tests.blood`. Each opens with the pinned root and reads. A change to stored bytes fails without a new version. | a format that changes by accident |
 | A record of benchmarks | Each entry names its commit, and counts what does not depend on the machine's mood: instructions, system calls and bytes, for each log record. | slow decline, hidden by noisy timings |
-| Allocation budgets | Each hot path gets a test with a budget when it is optimized. | copies that come back |
+| Allocation budgets | **Started:** `allocation_tests.blood`. Each hot path gets a test with a budget when it is optimized. | copies that come back |
 
 Three limits. A conformance check covers the traces it ran, not all of them. The proof covers a
 model of the budget, not the Blood code. And replaying a block device needs a machine on which we

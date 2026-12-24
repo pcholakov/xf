@@ -149,6 +149,9 @@ test "a check that goes away or gets weaker needs a reason" {
         diff_of("a_tests.blood", "-const FAULTS_MAX: u8 = 3\n+const FAULTS_MAX: u8 = 2"),
         diff_of("a_tests.blood", "-    for i in 0..1_000 {\n+    for i in 0..100 {"),
         diff_of("gate/exceptions.tsv", "+docs\ta.blood\tf\tBecause."),
+        diff_of("gate/survivors.tsv", "+a.blood\tf\ta()\t\tBecause."),
+        diff_of("gate/bugs.tsv", "-abc\treview\ta test\tBecause."),
+        diff_of("compare/ledger.tsv", "-1\tabc\t5\n+1\tabc\t4"),
         // Two that are the same, of which one stays.
         diff_of("a.blood", "-assert a\n-assert a\n+assert a"),
     ]
@@ -172,6 +175,7 @@ test "a check that goes away or gets weaker needs a reason" {
         diff_of("a_tests.blood", "-let a: u64 = b\n+let a: u32 = b"),
         diff_of("a.md", "-assert a"),
         diff_of("gate/exceptions.tsv", "-docs\ta.blood\tf\tBecause."),
+        diff_of("gate/bugs.tsv", "+abc\treview\ta test\tBecause."),
     ]
     kept.push("diff --git $files\nBinary files /dev/null and b/golden/1/manifest differ\n")
     for diff in kept { assert broken_by(WHY, diff) == [] }
@@ -203,4 +207,57 @@ test "lints of ours count, and those of other packages do not" {
     check_lints(report, mut found)?
     assert found.len() == 2
     assert found[0].line == 7
+}
+
+test "a bug that was found names a test that is there" {
+    let tests: Set<str> = Set.new()
+    tests.insert("it works")
+    let found: Vec<Finding> = []
+    let good = "# Comment.\nabc\treview\tit works\tA bound was off by one.\n"
+    check_bugs(good, tests, mut found)
+    assert found.is_empty()
+    check_bugs("${good}abc\treview\tit is gone\tWhy.\nabc\treview\tit works\t \n", tests, mut found)
+    assert [ f.line for f in found ] == [3, 4]
+}
+
+/// What the mutants of a function with this body make of its lines, with `-` for a deletion.
+priv fn mutated(body: str) -> Vec<str> {
+    let s = Source.of("a.blood", "priv fn f() {\n$body\n}\n")
+    [ if m.new.is_empty() { "-" } else { m.new.clone() } for m in mutants_of(s) ]
+}
+
+test "mutants change bounds, conditions and calls, and nothing else" {
+    assert mutated("    if a < b + 1 { return }") == [
+        "if a <= b + 1 { return }", "if a < b { return }",
+    ]
+    assert mutated("    if !a && b != \" < \" { c.d()? } // a < b") == [
+        "if a && b != \" < \" { c.d()? } // a < b",
+        "if !a || b != \" < \" { c.d()? } // a < b",
+        "if !a && b == \" < \" { c.d()? } // a < b",
+    ]
+    assert mutated("    for a in b { sync(a)? }") == ["for a in b {}"]
+    assert mutated("    sync(a)?") == ["-"]
+    assert mutated("    assert a < b") == ["-"]
+    for body in ["    let a = b(c)", "    return b(c)", "    a(b,", "    x + 16", "    // a(b)"] {
+        assert mutated(body) == []
+    }
+    assert mutants_of(Source.of("a.blood", "test \"a < b\" {\n    a(b)\n}\n")).is_empty()
+    let one_line = Source.of("a.blood", "\npriv fn f() -> bool { a == b }\n")
+    let m = mutants_of(one_line)[0]
+    assert m.plant("\npriv fn f() -> bool { a == b }\nrest\n") ==
+        "\npriv fn f() -> bool { a != b }\nrest\n"
+}
+
+test "a mutant that survives has to be on the list, and nothing else may be" {
+    let s = Source.of("a.blood", "priv fn f() {\n    a()\n    b()\n    c()\n}\n")
+    let all = mutants_of(s)
+    let list = "a.blood\tf\ta()\t\tBecause.\na.blood\tf\tb()\t\tBecause.\n"
+    let verdicts: Vec<(u64, Verdict)> = [(0, .Survived), (1, .Survived), (2, .Caught)]
+    let good = check_survivors(all, verdicts, list)
+    assert good.findings.is_empty()
+    assert good.survived == 2
+    let bad = check_survivors(all, [(0, .Caught), (1, .Survived), (2, .Survived)], list)
+    assert [ f.line for f in bad.findings ] == [2, 4]
+    let stale = check_survivors(all, [], "$list\na.blood\tg\tx()\t\tBecause.\na.blood\tf\n")
+    assert stale.findings.len() == 2
 }

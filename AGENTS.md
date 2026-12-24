@@ -57,5 +57,7 @@ On a machine that others measure on too, run every benchmark, and any large buil
   `gate/exceptions.tsv` with a reason. If it is wrong everywhere, change the gate.
 - If a commit removes or changes an assertion or a test, lowers a number in a test, or adds an
   exception, say why on a line of its message that starts with `Checks: `.
+- When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one, to
+  `regressions_tests.blood` of its package. Then add a line to `gate/bugs.tsv`.
 - Report a check as passing only if you ran it.
 - Record design decisions in the repository, not only in a conversation.

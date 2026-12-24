@@ -56,7 +56,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Explicit wrapping | `wrapping_*` or `@overflow(wrap)`. Plain arithmetic traps, in release builds too. |
 | Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
 | Compile-time checks | A `const` whose initializer asserts. Only `blood build` evaluates it, and only if it is used. |
-| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`. |
+| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`, in `allocation_tests.blood`. It traps when the budget is exceeded. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
 | Unreachable code | We found no expression in Blood 0.0.19 that never returns. Write `assert false`, then the simplest exit that type-checks, such as `return .None`. Never recurse to satisfy the checker. In tests, let the failure out with `?`. |
@@ -105,6 +105,20 @@ changed, for lower numbers in tests, and for new exceptions. It wants a line in 
 starts with `Checks: `. It compares lines, so a new name in an assertion counts too, and a test that
 was weakened in some other way does not.
 
+**Bugs that were found** are listed in [`gate/bugs.tsv`](gate/bugs.tsv): the commit that fixed each
+one, what found it, its cause, and the test that would catch it again. The gate fails if that test is
+gone. Bugs without a short test of their own get one in `regressions_tests.blood` of their package.
+
+### Mutation testing
+
+`gate/mutate.sh` plants small bugs in the modules that hold data, one at a time, and runs all tests
+on each. It turns `<` into `<=`, `==` into `!=` and `&&` into `||`, drops `+ 1`, `- 1` and `!`, and
+deletes calls and assertions. A bug that no test notices needs a test, or a line in
+[`gate/survivors.tsv`](gate/survivors.tsv) that says why it cannot matter.
+
+It takes about an hour, so it is not part of the gate. Run it after a change to one of those modules,
+with the module's name to try only its bugs.
+
 ### Enforced now, or deferred
 
 Every rule in STYLE.md applies now, except these and the places that `gate/exceptions.tsv` names.
@@ -113,7 +127,7 @@ Breaking any other rule needs a fix, not an entry here.
 | deferred rule | today | applies from |
 |---|---|---|
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
-| Tests check for allocation on hot paths | none do | the same: the change that optimizes a path adds its budget |
+| Tests check for allocation on hot paths | `allocation_tests.blood` covers the paths that were optimized: writing, walking and searching blocks, and copying entries | the same: the change that optimizes a path adds its budget |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
 
 ## Golden stores

@@ -1,0 +1,73 @@
+/// What a plan decides about key ranges, compared with looking at every key. The keys are few, so
+/// that ranges often touch at one key. Random stores rarely do that.
+namespace xf
+
+priv const KEYS_MAX: u8 = 12
+
+/// A table with a value for its first key and one for its last.
+priv fn spanning(first: u8, last: u8) -> TableInfo {
+    TableInfo {
+        id: ContentId.of([first, last]),
+        entry_bytes: 40,
+        entries: 2,
+        deletes: 0,
+        operands: 0,
+        file_bytes: 100,
+        tail_bytes: 50,
+        key_first: [first],
+        key_last: [last],
+    }
+}
+
+/// A sorted run whose tables do not overlap. Some have a single key.
+priv fn some_run(mut r: Random) -> Vec<TableInfo> {
+    let out: Vec<TableInfo> = []
+    let at = r.below(4).to_u8() // Fits: below 4.
+    while at < KEYS_MAX {
+        let last = at + r.below(3).to_u8() // Fits: below 3.
+        out.push(spanning(at, last))
+        at = last + 1 + r.below(3).to_u8() // Fits: below 3.
+    }
+    out
+}
+
+priv fn spans(t: TableInfo, key: u8) -> bool { t.key_first[0] <= key && key <= t.key_last[0] }
+
+priv fn shares_key(a: TableInfo, b: TableInfo) -> bool {
+    for key in 0..2 * KEYS_MAX { if spans(a, key) && spans(b, key) { return true } }
+    false
+}
+
+test "a range is at the bottom only if no deeper table shares a key with it" (seed: u64) {
+    let r = Random { state: seed }
+    for _ in 0..200 {
+        let levels: Vec<Vec<TableInfo>> = [some_run(mut r), some_run(mut r), some_run(mut r)]
+        let set = TableSet { flush: [], levels }
+        let first = r.below(KEYS_MAX.to_u64()).to_u8() // Fits: below KEYS_MAX.
+        let range = spanning(first, first + r.below(3).to_u8()) // Fits: below 3.
+        for level in 1..4u8 {
+            let is_free = true
+            for deeper in level + 1..4u8 {
+                for t in set.level(deeper) { if shares_key(t, range) { is_free = false } }
+            }
+            assert is_bottom(set, level, range.key_first, range.key_last) == is_free
+        }
+    }
+}
+
+test "a table overlaps exactly those that share a key with it" (seed: u64) {
+    let r = Random { state: seed }
+    for _ in 0..200 {
+        let sources = some_run(mut r)
+        let targets = some_run(mut r)
+        let overlaps = overlaps_of(sources, targets)
+        assert overlaps.len() == sources.len()
+        for i in 0..sources.len() {
+            let o = overlaps[i]
+            assert o.bytes == 40 * (o.high - o.low)
+            for j in 0..targets.len() {
+                assert shares_key(sources[i], targets[j]) == (o.low <= j && j < o.high)
+            }
+        }
+    }
+}
