@@ -102,3 +102,21 @@ test "a last token that gives a match a length is refused" {
         }
     }
 }
+
+/// The format wants no match that begins within the last twelve bytes.
+test "the last place where a match can begin is used, and none after it" {
+    // Four bytes repeat, so a match can begin at the fifth.
+    for bytes in 12..20u64 {
+        let input: Vec<u8> = [(i % 4).to_u8() for i in 0..bytes] // Fits: below 4.
+        let packed: Vec<u8> = []
+        let c = Compressor.new()
+        c.add(input, mut packed)
+        assert decompressed(packed, bytes)? == input
+        assert (packed.len() < bytes) == (bytes > 16)
+    }
+}
+
+/// Other compressors may end so. This one never does.
+test "a match may fill the output, if an empty token follows" {
+    assert decompressed([16, 7, 1, 0, 0], 5)? == [7u8, 7, 7, 7, 7]
+}

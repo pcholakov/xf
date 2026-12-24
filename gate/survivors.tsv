@@ -22,3 +22,28 @@ loan.blood	Store.take_back	assert s.lent == Lent.Flush		An assertion about the c
 loan.blood	Store.take_back	assert s.lent == Lent.Compaction		An assertion about the caller, or about the engine. No test can see a trap.
 loan.blood	Store.take_back	assert s.job.half == job.half		An assertion about the caller, or about the engine. No test can see a trap.
 loan.blood	Store.is_waiting	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
+table.blood	TableBuilder.finish	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
+table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }	if tail.len() != info.tail_bytes || tail.len() <= FOOTER_BYTES { fail Corrupt.BadFormat }	With nothing before the footer, the index cannot be shorter than what is there, which the next check wants.
+table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.
+table.blood	Table.of_tail	if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }	if footer.u32()? != TABLE_MAGIC || index_bytes > filter_end { fail Corrupt.BadFormat }	The filter would be empty, and a table with an entry has a longer one.
+block.blood	BlockBuilder.push	assert b.is_new || is_key_before(b.key_last, key)		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.check_packed	if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	if b.unpacked.cap() <= bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	Makes room again when there is just enough. The bytes are the same.
+block.blood	BlockBuilder.check_packed	assert is_read		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.check_packed	assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.end_block	assert b.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.end_block	assert b.bytes_len() <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.end_block	b.check_packed()		Reads back what was just compressed, and fails only if the compressor has a bug.
+block.blood	BlockBuilder.finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockBuilder.take_finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
+block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
+block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
+block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
+block.blood	Block.enter	assert false // `check` has read this entry.		An assertion about the caller, or about the engine. No test can see a trap.
+block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
+compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+compress.blood	decompress	assert out.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
+filter.blood	group_start	assert groups > 0		An assertion about the caller, or about the engine. No test can see a trap.
+filter.blood	group_start	assert groups <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
+filter.blood	filter_add	assert hashes.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.

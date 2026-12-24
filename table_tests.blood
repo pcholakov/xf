@@ -320,3 +320,42 @@ test "a block finds exactly the keys that it holds" (seed: u64) {
         }
     }
 }
+
+test "a tail is refused if the manifest gives it another length" {
+    let built = build_table([Entry { key: [1], kind: .Value, body: [2] }], 100)
+    let info = built.table.info.clone()
+    let tail = built.bytes[built.bytes.len() - info.tail_bytes..built.bytes.len()]
+    assert Table.of_tail(tail, info)?.blocks == built.table.blocks
+    // The blocks would still fill the file up to the tail.
+    info.tail_bytes += 1
+    info.file_bytes += 1
+    assert try { let _ = Table.of_tail(tail, info)?; false } catch {
+        Corrupt.BadFormat => true
+        Corrupt.BadHash | Corrupt.Missing => false
+    }
+}
+
+/// Whether to compress is part of the format, so its limit is too.
+test "a block is stored compressed if that saves an eighth, and no less" {
+    let r = Random { state: 1 }
+    let random: Vec<u8> = [r.below(256).to_u8() for _ in 0..400] // Fits: below 256.
+    let has_exact = false
+    // Every zero more makes the block one byte longer, and hardly changes what it compresses to.
+    for zeros in 0..200u64 {
+        let body = random.clone()
+        for _ in 0..zeros { body.push(0) }
+        let builder = BlockBuilder.new()
+        builder.push([1], .Value, body)
+        let stored = bytes_copy(builder.end_block())
+        let end = stored.len() - 4
+        let bytes_len = std.bytes.load_u32_le(stored, end).to_u64()
+        let unpacked = Block.unpack(stored.clone())?
+        let packed: Vec<u8> = []
+        let c = Compressor.new()
+        c.add(unpacked.bytes, mut packed)
+        let limit = bytes_len - bytes_len / 8 // Rounds up.
+        assert (end < bytes_len) == (packed.len() <= limit)
+        if packed.len() == limit { has_exact = true }
+    }
+    assert has_exact
+}
