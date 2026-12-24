@@ -67,8 +67,8 @@ needs a rule for the group:
   the memory of running jobs, indexes and caches.
 - **An end of the cycle that is not a checkpoint.** A store that fills its own cycle writes its
   memtable over the first sixteenth of the next one. A checkpoint record writes it at once, and
-  today that is the only way to end the cycles of several stores at the same record. So every store would
-  write its flush table within one record, and that pause grows with the number of stores. See
+  today that is the only way to end the cycles of several stores at the same record. So every store
+  would write its flush table within one record, and that pause grows with the number of stores. See
   [Ending a cycle together](#ending-a-cycle-together).
 - **Publishing and deleting.** A store publishes its root and then deletes old tables. If the group
   is not published yet, a crash in between leaves a group that names missing files. So the stores'
