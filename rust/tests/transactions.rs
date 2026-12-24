@@ -5,160 +5,22 @@
     reason = "a test fails by panicking"
 )]
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::{env, fs, process};
+mod common;
 
-use xf::{
-    Config, Error, LocalOptions, LogRange, Operators, Output, Stop, Store, Transaction, Write,
-};
+use std::sync::atomic::Ordering;
+
+use common::{CONFIG, Change, Dir, Model, RECORD_BYTES_MAX, Random, Tail};
+use xf::{Error, LocalOptions, LogRange, Stop, Store, Transaction, Write};
 
 const OPTIONS: LocalOptions = LocalOptions {
     snapshot_disk_bytes_max: u64::MAX,
     snapshot_memory_bytes_max: u64::MAX,
     cache_bytes_max: 65_536,
 };
-const RECORD_BYTES_MAX: usize = 2048;
 
-/// Small, so that a few thousand records go through many compactions.
-const CONFIG: Config = Config {
-    memtable_bytes_max: 8192,
-    cycle_records_max: 128,
-    record_bytes_max: RECORD_BYTES_MAX as u64,
-    table_bytes_target: 4096,
-    block_bytes_target: 512,
-    level_1_bytes_max: 32_768,
-    level_growth: 4,
-    levels: 4,
-};
-
-/// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values, which
-/// merges with an empty operand make. Once armed, it panics.
-#[derive(Clone, Default)]
-struct Tail(Arc<AtomicBool>);
-
-fn tail_of(older: &[u8], newer: &[u8]) -> Vec<u8> {
-    let joined = [older, newer].concat();
-    joined[joined.len().saturating_sub(12)..].to_vec()
-}
-
-impl Operators for Tail {
-    fn id(&self) -> u64 {
-        1
-    }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
-        assert!(!self.0.load(Ordering::SeqCst), "armed");
-        out.extend_from_slice(&tail_of(value.unwrap_or_default(), operand));
-    }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
-        out.extend_from_slice(&tail_of(older, newer));
-    }
-    fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
-        !value.is_empty()
-    }
-}
-
-/// A directory that is deleted at the end.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = env::temp_dir().join(format!("xf-transactions-{}-{name}", process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        Dir(dir)
-    }
-    fn create(&self, operators: &Tail) -> Store {
-        let path = self.0.join("store");
-        Store::create(
-            &path,
-            LogRange::default(),
-            CONFIG,
-            OPTIONS,
-            operators.clone(),
-        )
-        .unwrap()
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// SplitMix64.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: u64) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        (z ^ (z >> 31)) % limit
-    }
-    fn bytes(&mut self, limit: u64) -> Vec<u8> {
-        (0..self.below(limit))
-            .map(|_| self.below(256) as u8)
-            .collect()
-    }
-    /// Few keys, so that writes meet. Some are the start of others.
-    fn key(&mut self) -> Vec<u8> {
-        let key = format!("{:03}", self.below(300)).into_bytes();
-        key[..key.len() - usize::from(self.below(8) == 0)].to_vec()
-    }
-}
-
-type Model = BTreeMap<Vec<u8>, Vec<u8>>;
-
-#[derive(Clone)]
-enum Change {
-    Put(Vec<u8>, Vec<u8>),
-    Delete(Vec<u8>),
-    Merge(Vec<u8>, Vec<u8>),
-}
-
-impl Change {
-    fn random(random: &mut Random) -> Change {
-        let key = random.key();
-        match random.below(10) {
-            0..3 => Change::Put(key, random.bytes(60)),
-            3..5 => Change::Delete(key),
-            _ => Change::Merge(key, random.bytes(8)),
-        }
-    }
-    fn write(&self) -> Write<'_> {
-        match self {
-            Change::Put(key, value) => Write::Put { key, value },
-            Change::Delete(key) => Write::Delete { key },
-            Change::Merge(key, operand) => Write::Merge { key, operand },
-        }
-    }
-    fn add_to(&self, transaction: &mut Transaction) {
-        match self {
-            Change::Put(key, value) => transaction.put(key, value),
-            Change::Delete(key) => transaction.delete(key),
-            Change::Merge(key, operand) => transaction.merge(key, operand),
-        }
-    }
-    fn update(&self, model: &mut Model) {
-        let (key, value) = match self {
-            Change::Put(key, value) => (key, value.clone()),
-            Change::Delete(key) => (key, Vec::new()),
-            Change::Merge(key, operand) => {
-                let old = model.get(key).map_or(&[][..], Vec::as_slice);
-                (key, tail_of(old, operand))
-            }
-        };
-        // `Tail` rejects empty values.
-        if value.is_empty() {
-            model.remove(key);
-        } else {
-            model.insert(key.clone(), value);
-        }
-    }
+fn create(dir: &Dir, operators: &Tail) -> Store {
+    let (path, log) = (dir.0.join("store"), LogRange::default());
+    Store::create(&path, log, CONFIG, OPTIONS, operators.clone()).unwrap()
 }
 
 fn check(transaction: &mut Transaction, model: &Model, random: &mut Random) {
@@ -194,7 +56,7 @@ fn check(transaction: &mut Transaction, model: &Model, random: &mut Random) {
 /// A second store gets the same records without transactions, and must define the same roots.
 fn run(seed: u64, records_max: u64) {
     let dirs = ["one", "other"].map(|name| Dir::new(&format!("{name}-{seed}-{records_max}")));
-    let [mut store, mut other] = dirs.each_ref().map(|dir| dir.create(&Tail::default()));
+    let [mut store, mut other] = dirs.each_ref().map(|dir| create(dir, &Tail::default()));
     // What is in the log depends on this one alone.
     let mut log = Random(seed);
     let mut random = Random(seed ^ records_max << 32);
@@ -264,7 +126,7 @@ fn reads_agree_with_a_model_and_grouping_does_not_change_roots() {
 #[test]
 fn a_record_is_refused_before_later_ones_can_read_it() {
     let dir = Dir::new("refused");
-    let mut store = dir.create(&Tail::default());
+    let mut store = create(&dir, &Tail::default());
     let mut transaction = store.begin().unwrap();
     transaction.put(b"a", b"kept");
     assert_eq!(transaction.end_record(0, false), Err(Error::OutOfOrder));
@@ -296,7 +158,7 @@ fn a_record_is_refused_before_later_ones_can_read_it() {
 #[test]
 fn a_transaction_does_not_commit_over_records_that_it_did_not_see() {
     let dir = Dir::new("outdated");
-    let mut store = dir.create(&Tail::default());
+    let mut store = create(&dir, &Tail::default());
     let [mut first, mut second] = [store.begin().unwrap(), store.begin().unwrap()];
     first.put(b"a", b"first");
     first.end_record(1, false).unwrap();
@@ -316,7 +178,7 @@ fn a_transaction_does_not_commit_over_records_that_it_did_not_see() {
 fn an_operator_that_panics_in_a_transaction_stops_the_store() {
     let dir = Dir::new("panic");
     let operators = Tail::default();
-    let mut store = dir.create(&operators);
+    let mut store = create(&dir, &operators);
     let mut transaction = store.begin().unwrap();
     transaction.put(b"a", b"1");
     transaction.merge(b"b", b"2");
@@ -338,7 +200,7 @@ fn a_scan_has_no_current_pair_after_it_failed() {
     for closes in [true, false] {
         let dir = Dir::new(&format!("current-{closes}"));
         let operators = Tail::default();
-        let mut store = dir.create(&operators);
+        let mut store = create(&dir, &operators);
         for n in 0..KEYS {
             let (key, value) = (&key(n), &[n as u8; 30]);
             store
