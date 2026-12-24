@@ -1,0 +1,47 @@
+/// What a memtable promises about how much it does at once. What it returns is checked through the
+/// store, which gives the same answers however long a step takes.
+namespace xf
+
+test "a memtable is read and freed in steps of the size that was asked for" {
+    let m = Memtable.new()
+    let keys: u64 = 1999
+    // Sweeps over all keys, in an order that is not sorted.
+    for i in 0..keys {
+        let entry = Entry { key: key_of(i * 619 % keys), kind: .Value, body: [1] }
+        m.write(Lsn { raw: i + 1 }, entry)
+    }
+    assert m.fences.len() > keys / 128
+    assert m.fences.len() < keys / 32
+    for i in 1..m.fences.len() { assert is_key_before(m.fences[i - 1], m.fences[i]) }
+
+    let (last, size) = (Lsn { raw: keys }, m.bytes() / keys)
+    let next: Option<Vec<u8>> = .Some([])
+    let seen: u64 = 0
+    while next is .Some(from) {
+        let out = EntryList.new()
+        next = m.chunk(last, from, .None, 3 * size, mut out).rest
+        assert out.len() == std.num.min(keys - seen, 3)
+        for i in 0..out.len() { assert std.bytes.eq(out.key(i), key_of(seen + i)) }
+        seen += out.len()
+    }
+    assert seen == keys
+    let next: Option<Vec<u8>> = .Some(key_of(keys))
+    while next is .Some(to) && seen > 0 {
+        let out = EntryList.new()
+        next = m.chunk_back(last, [], to, 3 * size, mut out)
+        assert out.len() == std.num.min(seen, 3)
+        for i in 0..out.len() { assert std.bytes.eq(out.key(i), key_of(seen - 1 - i)) }
+        seen -= out.len()
+    }
+    assert seen == 0
+
+    // One key with many writes is freed in parts too.
+    let m = Memtable.new()
+    for i in 0..10u64 {
+        m.write(Lsn { raw: i + 1 }, Entry { key: [1], kind: .Operand, body: [1] })
+    }
+    assert m.shrink(3) == 0
+    assert m.find([1], Lsn { raw: 10 }).len() == 7
+    assert m.shrink(7) == 0
+    assert m.is_empty()
+}

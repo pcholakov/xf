@@ -481,6 +481,27 @@ test "a snapshot that may keep nothing lasts until the store moves on" {
     }
 }
 
+test "a snapshot may keep exactly as much as the limits allow" {
+    provide { MemoryTables, Tail } {
+        let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
+        for spare in [0u64, 1] {
+            // It keeps a memtable, and no table: there is none yet.
+            let options = LocalOptions {
+                snapshot_memory_bytes_max: write.bytes() - 1 + spare,
+                ..local_brief()
+            }
+            let s = Store.create(tiny(), options)?
+            defer Store.close(move s)
+            apply(mut s, Lsn { raw: 1 }, write)?
+            let snapshot = s.snapshot()
+            defer Snapshot.release(move snapshot)
+            apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: true })?
+            publish(mut s)
+            assert is_too_old(snapshot)? == (spare == 0)
+        }
+    }
+}
+
 test "memtables that snapshots kept are freed a part at a time" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?
