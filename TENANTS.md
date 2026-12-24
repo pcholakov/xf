@@ -1,8 +1,9 @@
 # Tenants and large values: proposal
 
-Status: proposal, not built. [DESIGN.md](DESIGN.md) is the design note, and its milestones say when
-each part comes. What it says about other systems was read in their code and documents on
-2026-12-24. Two reviewers read earlier versions, and this one answers them.
+Status: proposal. Only [a common cycle](#ending-a-cycle-together) is built, as a prototype.
+[DESIGN.md](DESIGN.md) is the design note, and its milestones say when each part comes. What it says
+about other systems was read in their code and documents on 2026-12-24. Two reviewers read earlier
+versions, and this one answers them.
 
 ## What we want
 
@@ -105,9 +106,8 @@ The end of a cycle is `apply` and `publish` in all stores, on average. Nothing e
   that load.
 
 So 60 tenants in a partition look affordable without the single tree, on the condition that the
-group sets the pace for all of its stores. That condition is a design, and *not measured*. We also
-have not measured 200 tenants with larger tables, and a group on EBS, where a sync costs much
-more.
+group sets the pace for all of its stores. It now
+does so in a prototype: see [Ending a cycle together](#ending-a-cycle-together).
 
 ### What the engine lacks
 
@@ -135,12 +135,13 @@ needs a rule for the group:
 
 ### Ending a cycle together
 
-Status: a design to decide on. Nothing of it is built. If stores only end their cycles side by side,
-that takes 317 ms with 60 tenants, and 4 ms in one store: see
-[What a group costs](#what-a-group-costs). There are three causes: compaction that was left over, a
-flush for each store at once, and a manifest for each store at once.
+Status: decided on 2026-12-24, and built as a prototype. [What it costs](#what-it-costs) has the
+measurements, and [what the prototype lacks](#what-the-prototype-lacks) the rest. If stores only end
+their cycles side by side, that takes 317 ms with 60 tenants, and 4 ms in one store: see [What a
+group costs](#what-a-group-costs). There are three causes: compaction that was left over, a flush
+for each store at once, and a manifest for each store at once.
 
-**Proposal: the group has the cycle, and a store only has tables.** One count decides when the cycle
+**The group has the cycle, and a store only has tables.** One count decides when the cycle
 ends and how far it is. All work of all stores stands in one queue, which each record moves on.
 
 1. **Count.** The group adds up the bytes of each record's writes, over all stores, and counts each
@@ -164,6 +165,56 @@ A record that ends the cycle then has nothing left to compact and nothing to flu
 record still does everything at once, for all stores, so Restate should need it only when a log goes
 quiet. **A store is at rest** if it got no writes in the last cycle and has no flush table. It then
 has no jobs, and keeps its root.
+
+#### What it costs
+
+Measured on 2026-12-24, with the prototype on top of `334912d`, which compresses blocks and has
+filters. The load and the disks are those of [What a group costs](#what-a-group-costs), so figures
+from the two sections do not compare. Each is from one run, on one thread. All runs of a load end
+with the same contents. The output is in [`compare/results/334912d`](compare/results/334912d).
+
+| 400,000 records as fast as they go | NVMe: records a second | longest wait | EBS: records a second | longest wait | written |
+|---|---|---|---|---|---|
+| one store | 16,545 | 5.7 ms | 8,539 | 25 ms | 1,451 MiB |
+| 60 tenants, each store with its own pace | | | 6,073 | 2,033 ms | 1,135 MiB |
+| **60 tenants, one cycle** | 16,073 | 6.7 ms | 6,603 | 23 ms | 1,200 MiB |
+| one store, and one tenant gets 80% of the requests | 16,831 | 6.9 ms | 8,825 | 32 ms | 1,398 MiB |
+| **60 tenants, one cycle, and one gets 80%** | 19,253 | 6.2 ms | 7,759 | 21 ms | 824 MiB |
+| one store in a group, tables of 2 MiB | 14,639 | 6.8 ms | | | 1,398 MiB |
+| 200 tenants, one cycle | 10,671 | 9.3 ms | | | 2,208 MiB |
+| 1,000 tenants, one cycle | 3,515 | 25 ms | | | 9,114 MiB |
+
+| NVMe, 1,000 records a second | longest wait | written |
+|---|---|---|
+| one store | 6.0 ms | 355 MiB |
+| **60 tenants, one cycle** | 6.3 ms | 177 MiB |
+| one store, and one tenant gets 80% of the requests | 8.1 ms | 353 MiB |
+| **60 tenants, one cycle, and one gets 80%** | 6.6 ms | 181 MiB |
+| 200 tenants, one cycle | 9.8 ms | 428 MiB |
+| 1,000 tenants, one cycle | 44 ms | 2,167 MiB |
+
+- **On NVMe, 60 tenants cost almost nothing.** They run at 97% of the speed of one store, and a
+  record waits about as long. A tenant that gets busy does no harm.
+- **On EBS, the waits are as short, but the load runs at 77% of the speed of one store,** or 88%
+  with the busy tenant. Smaller tables need four times the syncs, and one store with tables of 2 MiB
+  needs as many as 60 tenants. So it is probably the size of the tables and not their number of
+  owners. That run is still to come on EBS, and so is the steady load.
+- **1,000 tenants in one partition are too many.** Each flush of a few KiB rewrites a table of 2
+  MiB, so the group writes six times as much as one store. 1,000 tenants in a cluster of 24
+  partitions are about 40 in each.
+- **The stores have to share a cache.** The busy tenant first had only the part of it that its old
+  share gave it. In a rough run on another machine, its reads then took five times as long.
+
+#### What the prototype lacks
+
+- Stores cannot be created, adopted, split or dropped once the group exists.
+- No budget of the group for goals: each store has its own. See [Keeping the work of a cycle
+  bounded](#keeping-the-work-of-a-cycle-bounded).
+- Work cannot be lent to a second thread, so the group publishes and compacts on the thread that
+  applies.
+- Opening a group does not compare it with the range of the log, and a group that opens on a full
+  disk is not tested.
+- A store that is alone is not yet a group of one. Both kinds of code exist.
 
 #### Why it is the same on every replica
 
@@ -197,7 +248,7 @@ goal is what it is now.
 With 8 MiB, a small store rewrites too much for each flush. The size is part of a store's
 configuration, so a log record can raise it for a tenant that grows very large.
 
-What this writes is *estimated and not measured*, with
+The table was made before the prototype, with
 [`compare/group_model.py`](compare/group_model.py). For the four cases that were measured, the model
 gives 1.2 to 1.9 times what was really written, and puts them in the same order:
 
@@ -246,9 +297,8 @@ first.
 - **Tenants share the pace.** A record from a quiet tenant also works for a busy one. Limits for
   each tenant belong before the log, and the group's count of bytes for each store says whom to
   limit.
-- **The flush is still one file and one sync for each store.** They now have a sixteenth of a cycle,
-  about 2,300 records of the measured load. Publishing 61 manifests one by one took 83 ms on this
-  NVMe disk, and as many small flush tables may take about as long. On EBS or with 200 stores, they
+- **The flush is still one file and one sync for each store.** They have a sixteenth of a cycle,
+  about 2,300 records of the measured load. With many more stores, or on EBS, they
   may need a larger part of the cycle, or a second thread. The fraction is a constant that every
   replica has to share.
 - **A checkpoint record** is as slow as today's end of a cycle, unless the work was done early.
