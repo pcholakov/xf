@@ -156,7 +156,7 @@ pub fn Store.open(
 {
     if manifest.operators_id != Operators.id() { fail WrongOperators {} }
     let tables: Map<ContentId, Table> = Map.new()
-    for info in manifest.tables.all() { tables.insert(info.id, Table.open(info)?) }
+    for info in manifest.tables.files() { tables.insert(info.id, Table.open(info)?) }
     Store.start(options, manifest, tables)?
 }
 

@@ -50,6 +50,15 @@ pub fn TableSet.all(s: TableSet) -> Vec<TableInfo> {
     out
 }
 
+/// The same with each file named once. Two depths share a file if the same writes came again: the
+/// flush table can then equal a table in a level.
+pub fn TableSet.files(s: TableSet) -> Vec<TableInfo> {
+    let seen: Set<ContentId> = Set.new()
+    let out: Vec<TableInfo> = []
+    for t in s.all() { if seen.insert(t.id) { out.push(t.clone()) } }
+    out
+}
+
 pub fn tables_bytes(tables: [TableInfo]) -> u64 {
     let total: u64 = 0
     for t in tables { total += t.entry_bytes }

@@ -151,6 +151,27 @@ test "an export keeps its tables while the store goes on, and only until it is r
     }
 }
 
+test "a table that two depths share is copied once" {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        let s = wake(c)?
+        defer Store.close(move s)
+        overwrite(mut s, [1, 1, 1, 1, 1])?
+        let ids = s.engine.manifest_published().tables.ids()
+        let files: Set<xf.ContentId> = Set.new()
+        for id in ids { files.insert(id) }
+        assert files.len() < ids.len()
+        let (root, count) = export_to(s, EXPORT_PATH)?
+        assert count.tables_copied == files.len()
+        assert export_to(s, EXPORT_PATH)?.1.tables_kept == files.len()
+        Nemesis.power_loss()
+        let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: root.lsn }
+        let copy = Store.import(EXPORT_PATH, root, COPY_PATH, log, xf.local())?
+        defer Store.close(move copy)
+        assert copy.get(xf.key_of(1))? == .Some([1])
+    }
+}
+
 test "closing the store ends its export" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?

@@ -85,7 +85,7 @@ pub fn Export.copy_to(e: Export, to: str) -> ExportCount
     let vouched = target.newest_tables()?
     let count = ExportCount { tables_copied: 0, bytes_copied: 0, tables_kept: 0, bytes_kept: 0 }
     let manifest = e.hold.manifest()
-    for info in manifest.tables.all() {
+    for info in manifest.tables.files() {
         if vouched.contains(info.id) {
             count.tables_kept += 1
             count.bytes_kept += info.file_bytes
@@ -176,7 +176,7 @@ priv fn Directory.newest_tables(d: Directory) -> Set<xf.ContentId>
         }
         e => fail e
     }
-    for info in manifest.tables.all() {
+    for info in manifest.tables.files() {
         if table_len(d.path, info.id)? != .Some(info.file_bytes) {
             fail ExportRefused.TargetDamaged
         }
@@ -262,7 +262,7 @@ pub fn Store.import(
     }
     errdefer Directory.close(move directory)
     let engine = try {
-        for info in manifest.tables.all() {
+        for info in manifest.tables.files() {
             let file = read_table(from, info)?
             provide { DirectoryTables(path) } { xf.TableFiles.write(info.id, file)? }
         }
