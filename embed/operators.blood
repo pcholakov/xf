@@ -29,6 +29,10 @@ priv shareable extern service Host {
     fn keep(context: u64, key: [u8], value: [u8]) -> i32 = "xf_host_keep"
     /// Tells the host where `bytes` are, instead of copying them. `lent` is what it passed for
     /// that.
+    ///
+    /// The bytes must stay there after this returns, until the host's next call on the same number.
+    /// Their owner moves back into its box before that. So it must be a `Vec` or another type that
+    /// keeps its bytes on the heap: moving a `str` moves up to 23 bytes along with it.
     fn lend(lent: u64, bytes: [u8]) = "xf_host_lend"
 }
 

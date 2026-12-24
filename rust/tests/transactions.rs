@@ -330,6 +330,49 @@ fn an_operator_that_panics_in_a_transaction_stops_the_store() {
     assert_eq!(store.publish(), Err(stopped));
 }
 
+/// The store closes, or an operator panics, when a scan needs its second batch.
+#[test]
+fn a_scan_has_no_current_pair_after_it_failed() {
+    const KEYS: u64 = 500;
+    let key = |n: u64| format!("{n:03}").into_bytes();
+    for closes in [true, false] {
+        let dir = Dir::new(&format!("current-{closes}"));
+        let operators = Tail::default();
+        let mut store = dir.create(&operators);
+        for n in 0..KEYS {
+            let (key, value) = (&key(n), &[n as u8; 30]);
+            store
+                .apply(n + 1, &[Write::Put { key, value }], false)
+                .unwrap();
+        }
+        // One that is merged, after more than the first batch.
+        let mut transaction = store.begin().unwrap();
+        transaction.merge(&key(300), b"x");
+        let mut scan = transaction.scan(b"", b"a").unwrap();
+        let mut held = Some(store);
+        let error = (0..)
+            .find_map(|n| {
+                if n == 1 && closes {
+                    held = None;
+                }
+                operators.0.store(!closes, Ordering::SeqCst);
+                let found = scan.next().map(|pair| pair.is_some());
+                assert_ne!(found, Ok(false), "the scan must fail");
+                found.err()
+            })
+            .unwrap();
+        assert_eq!(scan.current(), None);
+        if closes {
+            assert_eq!(error, Error::SnapshotTooOld);
+        } else {
+            assert_eq!(
+                error,
+                Error::Stopped(Stop::OperatorPanicked("armed".into()))
+            );
+        }
+    }
+}
+
 /// As `PartitionStoreTransaction` must be in Restate.
 #[test]
 fn a_transaction_can_move_and_be_shared_between_threads() {

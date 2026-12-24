@@ -391,7 +391,8 @@ impl Drop for Store {
         }
         if !ffi::close(&self.shared, self.raw) {
             // The store can now be opened again. Its files are as after a crash, and nobody else
-            // writes them: that takes `&mut Store`.
+            // writes them: that takes `&mut Store`. An `Export` may still read them, but says that
+            // the store has stopped, whatever it finds.
             // SAFETY: `lock` is open, since only `ffi::close` closes it, and nothing uses it now.
             drop(unsafe { OwnedFd::from_raw_fd(self.lock) });
         }

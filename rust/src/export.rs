@@ -32,6 +32,12 @@ pub struct ExportCount {
 ///
 /// Its tables stay on the store's disk until this is dropped or the store is closed, even if the
 /// store has long replaced them. So drop it soon.
+///
+/// If the store stops with [`Stop::OperatorPanicked`](crate::Stop) or
+/// [`Stop::Trapped`](crate::Stop), so does this. A copy that is under way on another thread goes on
+/// for a while, even if the directory is opened again meanwhile and tables that it needs are
+/// deleted. Then it fails with [`Error::Stopped`] in any case. What it leaves in its target is
+/// either a whole export or none, because it checks every byte and writes the root last.
 pub struct Export {
     raw: u64,
     root: Root,

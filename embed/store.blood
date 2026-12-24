@@ -8,7 +8,10 @@
 ///
 /// Every function returns a status. A trap returns `TRAPPED`, which nothing else does, and
 /// `blood_last_trap_msg` then describes it to the same thread. What the call worked on is lost: its
-/// number stays `BUSY`, and its memory, files and lock stay taken until the process ends.
+/// number stays `BUSY`, and its memory and files stay taken until the process ends. So does the
+/// lock of a store, unless the host closes the descriptor that `xf_create`, `xf_open` or
+/// `xf_import` gave it. It may do that once it has stopped using the store, and can then open the
+/// directory again.
 namespace xf.embed
 
 /// The call trapped. See the top of this file.
@@ -672,6 +675,7 @@ pub fn c_snapshot_get(
             }
             if move found is .Some(value) {
                 held.value = value
+                // SAFETY: `held` moves below, but the bytes of a `Vec` are on the heap and stay.
                 Host.lend(lent, held.value)
                 OK
             } else {
@@ -776,6 +780,7 @@ pub fn c_scan_next(
         }
     }
     held.pairs = pairs
+    // SAFETY: as in `c_snapshot_get`.
     if status == OK { provide { Host } { Host.lend(lent, held.pairs) } }
     std.hot.box_restore(move lease, move held)
     status

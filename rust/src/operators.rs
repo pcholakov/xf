@@ -37,8 +37,9 @@ impl<'a> Output<'a> {
     /// Adds `bytes` at the end.
     #[inline]
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
-        let end = self.len + bytes.len();
-        // What does not fit is only counted, so that the store sees it.
+        // What does not fit is only counted, so that the store sees it. If the count wrapped, a
+        // result that is too long could pass for a short one.
+        let end = self.len.saturating_add(bytes.len());
         if let Some(to) = self.room.get_mut(self.len..end) {
             to.copy_from_slice(bytes);
         }
@@ -65,5 +66,22 @@ impl<'a> Output<'a> {
     /// Whether nothing was written.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Output;
+
+    /// It would take an operator 2^64 bytes to get here, so the test begins just before.
+    #[test]
+    fn a_result_that_is_far_too_long_stays_too_long() {
+        let mut room = [0; 4];
+        let mut out = Output::new(&mut room);
+        out.len = usize::MAX;
+        out.extend_from_slice(b"ab");
+        out.push(b'c');
+        assert_eq!(out.len(), usize::MAX);
+        assert_eq!(out.as_mut_slice(), [0; 4]);
     }
 }

@@ -419,6 +419,34 @@ fn a_value_of_any_size_is_looked_up_once() {
     }
 }
 
+/// The store lends a value before it moves what owns the value: see `Host.lend` in
+/// `embed/operators.blood`. A version of Blood that keeps short ones inside of their owner breaks
+/// that.
+#[test]
+fn the_shortest_values_stay_where_they_were_lent() {
+    let dir = Dir::new("shortest");
+    let mut store =
+        Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Append::default()).unwrap();
+    for n in 1..=32 {
+        let put = Change::Put(vec![n], vec![n; usize::from(n)]);
+        write(&mut store, n.into(), &[put]).unwrap();
+    }
+    let [mut snapshot, mut other] = [store.snapshot().unwrap(), store.snapshot().unwrap()];
+    for n in 1..=32 {
+        let (key, value) = ([n], vec![n; usize::from(n)]);
+        let mut scan = snapshot.scan(&key, &[n + 1]).unwrap();
+        let pair = scan.next().unwrap();
+        let found = snapshot.get(&key).unwrap();
+        // This uses the same stack, and memory of the same sizes.
+        for m in 1..=32 {
+            other.get(&[m]).unwrap();
+            other.last(&[m], &[m + 1]).unwrap();
+        }
+        assert_eq!(found, Some(&value[..]));
+        assert_eq!(pair, Some((&key[..], &value[..])));
+    }
+}
+
 #[test]
 fn any_thread_takes_snapshots_between_records() {
     const LSN_MAX: u64 = 6000;
@@ -633,6 +661,57 @@ fn a_failure_while_writing_stops_the_store() {
             assert_stopped(old.get(b"key").unwrap_err(), operand);
         });
     }
+}
+
+/// An operator panics and the store is opened again while another thread copies exports of it. The
+/// new store may delete tables that a copy needs. That must not look like damage, nor leave an
+/// export that cannot be imported.
+#[test]
+fn an_export_stops_with_its_store_and_leaves_whole_copies() {
+    let dir = Dir::new("export-reopened");
+    let path = dir.store();
+    in_time(move || {
+        let (mut store, last) = store_with(&dir, &Tail::default(), PANIC);
+        store.publish().unwrap();
+        let mut export = store.export().unwrap();
+        let root = export.root();
+        let to = dir.0.join("exports");
+        std::fs::create_dir(&to).unwrap();
+        let (copied, first) = mpsc::channel();
+        let target = to.clone();
+        let copying = thread::spawn(move || {
+            (0..)
+                .find_map(|n| {
+                    let result = export.copy_to(&target.join(format!("{n}")));
+                    let _ = copied.send(());
+                    result.err().map(|error| (n, error))
+                })
+                .unwrap()
+        });
+        first.recv().unwrap();
+        let failed = (last + 1..last + 2000)
+            .find_map(|lsn| write(&mut store, lsn, &record_with(lsn, PANIC)).err())
+            .unwrap();
+        assert_stopped(failed, PANIC);
+        drop(store);
+        let log = LogRange {
+            trimmed: 0,
+            highest: u64::MAX,
+        };
+        drop(Store::open(&path, log, OPTIONS, Tail::default()).unwrap());
+        let (copies, error) = copying.join().unwrap();
+        assert_stopped(error, PANIC);
+        for n in 0..=copies {
+            let from = to.join(format!("{n}"));
+            // The last one may have been cut short, or done just before the panic.
+            let listed = exports_in(&from).unwrap_or_default();
+            assert!(listed == [root] || n == copies);
+            for root in listed {
+                let into = dir.0.join(format!("imported-{n}"));
+                Store::import(&from, root, &into, log, OPTIONS, Tail::default()).unwrap();
+            }
+        }
+    });
 }
 
 /// A reader meets the operator while others read and write. Nobody hangs, and all are told.

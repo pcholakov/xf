@@ -329,6 +329,8 @@ impl TransactionScan<'_> {
     /// nothing was skipped.
     #[allow(clippy::should_implement_trait)] // An iterator could not lend what it returns.
     pub fn next(&mut self) -> Result<Option<PairRef<'_>>, Error> {
+        // The place of the last pair means nothing once `fill` has run, even if this fails later.
+        self.current = Current::None;
         loop {
             let stored = if self.stored.fill()? {
                 Some(self.stored.peek())
@@ -336,10 +338,7 @@ impl TransactionScan<'_> {
                 None
             };
             let order = match (stored, self.written.peek()) {
-                (None, None) => {
-                    self.current = Current::None;
-                    return Ok(None);
-                }
+                (None, None) => return Ok(None),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (Some((stored, _)), Some((written, _))) => stored.cmp(written),
@@ -366,7 +365,7 @@ impl TransactionScan<'_> {
         }
     }
 
-    /// The pair that `next` returned last.
+    /// The pair that `next` returned last. `None` if it failed.
     pub fn current(&self) -> Option<PairRef<'_>> {
         match &self.current {
             Current::None => None,
