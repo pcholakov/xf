@@ -1,0 +1,920 @@
+/// Two stores, their readers and their exports on one faulty disk, in an order that a seed decides.
+///
+/// Both stores get the same log, but have different local options, publish at different records,
+/// work ahead by different amounts and are opened again at different times. Whatever happens:
+///
+/// - Both define the roots that an undisturbed store defines.
+/// - A read sees exactly the records up to some LSN. That LSN was applied when the snapshot was
+///   taken, neither earlier nor later.
+/// - What was called durable is there after a crash, and an export that was reported can be
+///   imported.
+/// - A failure is reported for what it is: nothing is called damaged unless the disk damages it.
+///
+/// `trial/simulate.sh` runs as many seeds as there is time for.
+namespace xf.disk
+
+priv const STORES: u64 = 2
+priv const EXPORTS_PATH: str = "/exports"
+
+/// What a log means: every version of every key, and the root at the end of every cycle.
+priv struct Truth {
+    priv config: xf.Config,
+    priv log: Vec<(xf.Lsn, xf.Batch)>,
+    priv roots: std.BTreeMap<xf.Lsn, xf.Root>,
+    priv last: xf.Root,
+    /// Oldest first. `None` where the key was deleted.
+    priv versions: std.BTreeMap<Vec<u8>, Vec<(xf.Lsn, Option<Vec<u8>>)>>,
+}
+
+priv fn key_of_write(w: xf.Write) -> Vec<u8> {
+    match w {
+        .Put { key, .. } => key.clone()
+        .Delete { key } => key.clone()
+        .Merge { key, .. } => key.clone()
+    }
+}
+
+priv fn Truth.new(config: xf.Config, move log: Vec<(xf.Lsn, xf.Batch)>) -> Truth
+    needs { xf.Operators } fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
+{
+    let model = xf.Reference { values: std.BTreeMap.new() }
+    let versions: std.BTreeMap<Vec<u8>, Vec<(xf.Lsn, Option<Vec<u8>>)>> = std.BTreeMap.new()
+    let roots: std.BTreeMap<xf.Lsn, xf.Root> = std.BTreeMap.new()
+    provide { xf.MemoryTables } {
+        let s = xf.Store.create(config, xf.local())?
+        defer xf.Store.close(move s)
+        roots.insert(s.root_defined().lsn, s.root_defined())
+        for record in log {
+            xf.apply(mut s, record.0, record.1)?
+            // One call can define two roots. The first of them is then the published one.
+            roots.insert(s.root_published().lsn, s.root_published())
+            roots.insert(s.root_defined().lsn, s.root_defined())
+            model.apply(record.1)
+            for w in record.1.writes {
+                let key = key_of_write(w)
+                let all = versions.remove(key) ?? []
+                all.push((record.0, model.values.get_cloned(key)))
+                versions.insert(key, all)
+            }
+        }
+        Truth { config, log, roots, last: s.root_defined(), versions }
+    }
+}
+
+/// The newest of `versions` that a reader at `lsn` sees.
+priv fn version_at(versions: Vec<(xf.Lsn, Option<Vec<u8>>)>, lsn: xf.Lsn) -> Option<Vec<u8>> {
+    let found: Option<Vec<u8>> = .None
+    for version in versions {
+        if version.0 > lsn { break }
+        found = version.1.clone()
+    }
+    found
+}
+
+priv fn Truth.get(t: Truth, key: Vec<u8>, lsn: xf.Lsn) -> Option<Vec<u8>> {
+    if t.versions.get_view(key) is .Some(all) { version_at(all, lsn) } else { .None }
+}
+
+/// What a scan of `from..to` returns at `lsn`.
+priv fn Truth.scan(
+    t: Truth,
+    from: Vec<u8>,
+    to: Vec<u8>,
+    lsn: xf.Lsn,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for key in t.versions.keys_cloned() {
+        if key < from || key >= to { continue }
+        if t.get(key, lsn) is .Some(value) { out.push((key.clone(), value)) }
+    }
+    out
+}
+
+/// What the threads of a run know about each other. They touch it only in their turn.
+priv struct Board {
+    /// The last record that was handed to each store.
+    priv begun: Vec<xf.Lsn>,
+    /// The last record that each store applied.
+    priv applied: Vec<xf.Lsn>,
+    /// Whether snapshots of each store may keep as much as they like.
+    priv is_patient: Vec<bool>,
+    priv logs: Vec<LogRange>,
+    priv homes: Vec<Home>,
+    /// The stores that still lack records in this life.
+    priv writing: u64,
+    /// The exports that `copy_to` reported.
+    priv exports: Vec<xf.Root>,
+    /// The first thing that went wrong.
+    priv wrong: Option<str>,
+    /// Whether the disk may lie, so that damage and lost files are no surprise.
+    priv is_lying: bool,
+    /// Whether the disk may be full in this life.
+    priv is_limited: bool,
+    /// How many faults had struck when this life began.
+    priv fired_before: u64,
+    priv count: SimCount,
+}
+
+/// Where a store lives now. It moves when it begins again.
+priv struct Home {
+    priv path: str,
+    /// The export that it is made from, if it is not made empty.
+    priv from: Option<xf.Root>,
+}
+
+/// How often the interesting things happened, to show that a run was worth it.
+@derive(Copy, Eq, Show)
+priv struct SimCount {
+    priv reads: u64,
+    /// Snapshots that were taken in the middle of a call of `apply`.
+    priv amid: u64,
+    priv expired: u64,
+    priv exports: u64,
+    priv imports: u64,
+    priv failures: u64,
+    priv opens: u64,
+    priv damaged: u64,
+}
+
+priv fn SimCount.zero() -> SimCount {
+    SimCount {
+        reads: 0,
+        amid: 0,
+        expired: 0,
+        exports: 0,
+        imports: 0,
+        failures: 0,
+        opens: 0,
+        damaged: 0,
+    }
+}
+
+priv fn SimCount.add(mut c: SimCount, more: SimCount) {
+    c.reads += more.reads
+    c.amid += more.amid
+    c.expired += more.expired
+    c.exports += more.exports
+    c.imports += more.imports
+    c.failures += more.failures
+    c.opens += more.opens
+    c.damaged += more.damaged
+}
+
+priv fn Board.shared(is_lying: bool) -> std.sync.Shared<std.sync.Mutex<Board>> {
+    let zero = xf.Lsn { raw: 0 }
+    let log = LogRange { trimmed: zero, highest: zero }
+    std.sync.Shared.new_mutex<Board>(Board {
+        begun: [zero, zero],
+        applied: [zero, zero],
+        is_patient: [true, true],
+        logs: [log, log],
+        homes: [Home { path: "/a", from: .None }, Home { path: "/b", from: .None }],
+        writing: 0,
+        exports: [],
+        wrong: .None,
+        is_lying,
+        is_limited: false,
+        fired_before: 0,
+        count: SimCount.zero(),
+    })
+}
+
+/// Notes the first thing that went wrong. Everyone stops soon after.
+priv fn blame(board: std.sync.Shared<std.sync.Mutex<Board>>, what: str) {
+    std.sync.Shared.with_mutex(board) { mut b =>
+        if b.wrong is .None { b.wrong = .Some(what.clone()) }
+    }
+}
+
+/// Blames unless `is_right`.
+priv fn expect(board: std.sync.Shared<std.sync.Mutex<Board>>, is_right: bool, what: str) {
+    if !is_right { blame(board, what) }
+}
+
+/// The faults that struck in this life.
+priv fn struck(board: std.sync.Shared<std.sync.Mutex<Board>>) -> Vec<Fault> needs { Nemesis } {
+    let before = std.sync.Shared.with_mutex(board) { mut b => b.fired_before }
+    let all = Nemesis.fired()
+    [all[i] for i in before..all.len()]
+}
+
+/// A failure of the disk is right only if something made the disk fail.
+priv fn meet_io(board: std.sync.Shared<std.sync.Mutex<Board>>, who: str) needs { Nemesis } {
+    let has_cause = struck(board).len() > 0
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.count.failures += 1
+        if !has_cause && !b.is_limited && b.wrong is .None {
+            b.wrong = .Some("$who: a failure without a fault")
+        }
+    }
+}
+
+/// Damage is right only if the disk does damage.
+priv fn meet_damage(board: std.sync.Shared<std.sync.Mutex<Board>>, who: str) {
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.count.damaged += 1
+        if !b.is_lying && b.wrong is .None { b.wrong = .Some("$who: damage without a cause") }
+    }
+}
+
+/// Whether this life goes on: the process is alive, and nothing went wrong.
+priv fn goes_on(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Nemesis } {
+    if struck(board).contains(.Halts) { return false }
+    std.sync.Shared.with_mutex(board) { mut b => b.wrong is .None }
+}
+
+/// Whether a store still lacks records in this life.
+priv fn is_busy(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool {
+    std.sync.Shared.with_mutex(board) { mut b => b.writing > 0 }
+}
+
+priv fn offer_reader(to: std.sync.Channel<Reader>, move reader: Reader) {
+    match to.try_send(move reader) {
+        .Ok(_) => {}
+        .Err(std.sync.SendError.Full { item }) => Reader.release(move item)
+        .Err(std.sync.SendError.Closed { item }) => Reader.release(move item)
+    }
+}
+
+/// Offers a reader of the store, and sometimes an export, to the threads that use them.
+priv fn serve(
+    s: Store,
+    readers: std.sync.Channel<Reader>,
+    exports: std.sync.Channel<Export>,
+    mut r: xf.Random,
+) {
+    offer_reader(readers, s.reader())
+    if r.below(4) > 0 { return }
+    let export = s.export() catch { ExportUnderway {} => return }
+    match exports.try_send(move export) {
+        .Ok(_) => {}
+        .Err(std.sync.SendError.Full { item }) => Export.release(move item)
+        .Err(std.sync.SendError.Closed { item }) => Export.release(move item)
+    }
+}
+
+/// How a store comes to an end within one life.
+@derive(Copy, Eq)
+priv enum Session {
+    /// It has the whole log, and all of it is durable.
+    Finished,
+    /// Open it again.
+    Closed,
+    /// Begin again with another one.
+    Lost,
+}
+
+priv fn random_options(mut r: xf.Random) -> (xf.LocalOptions, bool) {
+    let is_patient = r.below(2) == 0
+    let options = if is_patient { xf.local() } else { xf.local_brief() }
+    options.cache_bytes_max = if r.below(2) == 0 { 0 } else { 1 + r.below(4000) }
+    (options, is_patient)
+}
+
+/// Opens the store, or makes it if that did not finish yet.
+priv fn open_or_make(
+    home: Home,
+    log: LogRange,
+    config: xf.Config,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    Store.open(home.path, log, options) catch {
+        StoreRefused.NoManifest => {
+            if home.from is .Some(root) {
+                Store.import(EXPORTS_PATH, root, home.path, log, options)?
+            } else {
+                Store.create(home.path, log, config, options)?
+            }
+        }
+        e => fail e
+    }
+}
+
+/// Opens the store of thread `who`, checks what it came back with, and applies records.
+priv fn run_store(
+    who: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    readers: std.sync.Channel<Reader>,
+    exports: std.sync.Channel<Export>,
+    mut r: xf.Random,
+) -> Session
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+{
+    let (log, home) = std.sync.Shared.with_mutex(board) { mut b =>
+        // Both stores have the same log.
+        let highest = std.num.max(b.logs[0].highest, b.logs[1].highest)
+        (LogRange { trimmed: b.logs[who].trimmed, highest }, b.homes[who].clone())
+    }
+    let (options, is_patient) = random_options(mut r)
+    let s = open_or_make(home, log, t.config, options) catch {
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
+            blame(board, "the configuration was refused")
+            return .Closed
+        }
+        StoreRefused.Locked => {
+            blame(board, "the directory was taken")
+            return .Closed
+        }
+        StoreRefused.WrongOperators => {
+            blame(board, "the operators were refused")
+            return .Closed
+        }
+        StoreRefused.NoManifest | StoreRefused.LogTrimmed | StoreRefused.LogBehind => {
+            meet_damage(board, "open: not a store of this log")
+            return .Lost
+        }
+        StoreRefused.Corrupt | StoreRefused.Exists => {
+            meet_damage(board, "open")
+            return .Lost
+        }
+        std.sys.IoError { .. } => {
+            meet_io(board, "open")
+            // Someone makes room, if that is what it lacks.
+            Nemesis.limit(.None)
+            return .Closed
+        }
+    }
+    defer Store.close(move s)
+    let at = s.applied()
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.count.opens += 1
+        b.begun[who] = at
+        b.applied[who] = at
+        b.is_patient[who] = is_patient
+    }
+    expect(board, at >= log.trimmed, "a store came back without what was durable")
+    expect(board, at == s.lsn_durable(), "a store came back ahead of its root")
+    check_root(s, t, board)
+    let has_stopped = false
+    let end = try { apply_log(mut s, who, t, board, readers, exports, mut r)? } catch {
+        Stopped { cause } => {
+            has_stopped = true
+            meet_stop(board, cause)
+        }
+        std.sys.IoError { .. } => {
+            meet_io(board, "store")
+            .Closed
+        }
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+            meet_damage(board, "store")
+            .Lost
+        }
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge => {
+            blame(board, "a record was refused")
+            .Closed
+        }
+    }
+    if has_stopped { expect(board, !takes_more(mut s), "a store that had stopped went on") }
+    end
+}
+
+/// Whether the store takes a root or a record after all.
+priv fn takes_more(mut s: Store) -> bool needs { std.sys.Fs, xf.Operators } {
+    let is_published = try { s.publish()?; true } catch { Stopped { .. } => false }
+    let next = xf.Lsn { raw: s.applied().raw + 1 }
+    let is_applied = try {
+        s.apply(next, xf.Batch { writes: [], is_checkpoint: false })?
+        true
+    } catch {
+        Stopped { .. } => false
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge => true
+    }
+    is_published || is_applied
+}
+
+priv fn meet_stop(
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    cause: StopCause,
+) -> Session
+    needs { Nemesis }
+{
+    match cause {
+        .Damaged { .. } => {
+            meet_damage(board, "a store stopped")
+            .Lost
+        }
+        .DiskFull => {
+            meet_io(board, "full")
+            // Someone makes room.
+            Nemesis.limit(.None)
+            .Closed
+        }
+        .Failed { .. } => {
+            meet_io(board, "a store stopped")
+            .Closed
+        }
+    }
+}
+
+priv fn check_root(s: Store, t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>) {
+    let root = s.root_defined()
+    expect(board, t.roots.get_cloned(root.lsn) == .Some(root), "a root differs")
+}
+
+/// Applies the rest of the log, and does all else that a store does at moments of its own.
+priv fn apply_log(
+    mut s: Store,
+    who: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    readers: std.sync.Channel<Reader>,
+    exports: std.sync.Channel<Export>,
+    mut r: xf.Random,
+) -> Session
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
+{
+    let publish_odds = 1 + r.below(20)
+    for record in t.log {
+        if record.0 <= s.applied() { continue }
+        if !goes_on(board) || r.below(100) == 0 { return .Closed }
+        if r.below(400) == 0 { return .Lost }
+        Turns.pass()
+        std.sync.Shared.with_mutex(board) { mut b =>
+            b.begun[who] = record.0
+            // Durable in the log before it is applied.
+            b.logs[who].highest = std.num.max(b.logs[who].highest, record.0)
+        }
+        s.apply(record.0, record.1)?
+        std.sync.Shared.with_mutex(board) { mut b => b.applied[who] = record.0 }
+        check_root(s, t, board)
+        if r.below(publish_odds) == 0 { s.publish()? }
+        // The caller may trim whatever is durable.
+        std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
+        if r.below(6) == 0 {
+            provide { DirectoryTables(s.directory.path) } {
+                s.engine.compact_ahead(r.below(4000))?
+            }
+        }
+        if r.below(4) == 0 {
+            let key = random_key(t, mut r)
+            expect(board, s.get(key)? == t.get(key, record.0), "a store reads wrong")
+        }
+        if r.below(4) == 0 { serve(s, readers, exports, mut r) }
+    }
+    s.publish()?
+    std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
+    expect(board, s.root_defined() == t.last, "the last root differs")
+    expect(board, s.lsn_durable() == t.last.lsn, "the last root is not durable")
+    expect(board, has_files(s)?, "files are missing")
+    .Finished
+}
+
+/// Whether every table that is held has its file.
+priv fn has_files(s: Store) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for id in s.engine.held().items() {
+        if table_len(s.directory.path, id)? is .None { return false }
+    }
+    true
+}
+
+/// More lives of one store than any run has faults and random ends.
+priv const SESSIONS_MAX: u64 = 100
+
+/// The thread of one store: opens it as often as it takes to apply the whole log.
+priv fn keep_applying(
+    who: u64,
+    seed: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    readers: std.sync.Channel<Reader>,
+    exports: std.sync.Channel<Export>,
+)
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+{
+    Turns.begin(who)
+    defer Turns.end()
+    let r = xf.Random { state: seed }
+    let is_done = false
+    for _ in 0..SESSIONS_MAX {
+        if is_done || !goes_on(board) { break }
+        match run_store(who, t, board, readers, exports, mut r) {
+            .Finished => { is_done = true }
+            .Closed => {}
+            .Lost => start_over(who, board, mut r)
+        }
+    }
+    expect(board, is_done || !goes_on(board), "a store never finished")
+    std.sync.Shared.with_mutex(board) { mut b => b.writing -= 1 }
+}
+
+/// Leaves a store behind and begins another one, empty or from an export. The log still has
+/// everything.
+priv fn start_over(who: u64, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r: xf.Random) {
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.logs[who].trimmed = xf.Lsn { raw: 0 }
+        let from: Option<xf.Root> = if b.exports.len() == 0 || r.below(4) == 0 {
+            .None
+        } else {
+            .Some(b.exports[r.below(b.exports.len())])
+        }
+        b.homes[who] = Home { path: "${b.homes[who].path}x", from }
+    }
+}
+
+/// Mostly a key that was written at some time.
+priv fn random_key(t: Truth, mut r: xf.Random) -> Vec<u8> {
+    let keys = t.versions.keys_cloned()
+    if keys.len() == 0 || r.below(8) == 0 { return xf.key_of(r.below(xf.KEY_SPACE)) }
+    keys[r.below(keys.len())].clone()
+}
+
+/// The thread of a reader: takes snapshots of either store and compares what they return.
+priv fn keep_looking(
+    who: u64,
+    seed: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    readers_a: std.sync.Channel<Reader>,
+    readers_b: std.sync.Channel<Reader>,
+)
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+{
+    Turns.begin(who)
+    defer Turns.end()
+    let r = xf.Random { state: seed }
+    while goes_on(board) && is_busy(board) {
+        Turns.pass()
+        let store = r.below(STORES)
+        let got = if store == 0 { readers_a.try_recv() } else { readers_b.try_recv() }
+        let .Ok(reader) = move got else { continue }
+        defer Reader.release(move reader)
+        for _ in 0..1 + r.below(6) {
+            if !look_once(reader, store, t, board, mut r) { break }
+            Turns.pass()
+        }
+    }
+}
+
+/// Takes one snapshot, checks its place in the log, and reads it for a while. Returns whether the
+/// store is still open.
+priv fn look_once(
+    reader: Reader,
+    store: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    mut r: xf.Random,
+) -> bool
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+{
+    let s = reader.snapshot() catch { xf.StoreClosed {} => return false }
+    defer Snapshot.release(move s)
+    let lsn = s.lsn()
+    std.sync.Shared.with_mutex(board) { mut b =>
+        // Nobody else had a turn since the snapshot was taken, so these are still what they were.
+        let is_in_place = lsn == b.applied[store] || lsn == b.begun[store]
+        if !is_in_place && b.wrong is .None { b.wrong = .Some("a snapshot is out of its place") }
+        if b.applied[store] != b.begun[store] { b.count.amid += 1 }
+    }
+    for _ in 0..1 + r.below(5) {
+        let is_served = try {
+            if r.below(2) == 0 {
+                let key = random_key(t, mut r)
+                expect(board, s.get(key)? == t.get(key, lsn), "a snapshot reads wrong")
+            } else {
+                look_along(s, t, board, mut r)?
+            }
+            true
+        } catch {
+            xf.SnapshotTooOld {} => {
+                meet_expiry(reader, store, board)
+                false
+            }
+            std.sys.IoError { .. } => {
+                meet_io(board, "snapshot")
+                true
+            }
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+                meet_damage(board, "snapshot")
+                true
+            }
+        }
+        std.sync.Shared.with_mutex(board) { mut b => b.count.reads += 1 }
+        if !is_served { break }
+        Turns.pass()
+    }
+    true
+}
+
+/// A snapshot expires only if its store was closed, or lets snapshots keep little.
+priv fn meet_expiry(reader: Reader, store: u64, board: std.sync.Shared<std.sync.Mutex<Board>>) {
+    let is_open = try { Snapshot.release(move reader.snapshot()?); true } catch {
+        xf.StoreClosed {} => false
+    }
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.count.expired += 1
+        if is_open && b.is_patient[store] && b.wrong is .None {
+            b.wrong = .Some("a snapshot expired early")
+        }
+    }
+}
+
+/// Compares one scan with the truth, a batch at a time, and tries again what the disk refused.
+priv fn look_along(
+    s: Snapshot,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    mut r: xf.Random,
+)
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
+    fails { xf.SnapshotTooOld, xf.Corrupt }
+{
+    let a = random_key(t, mut r)
+    let b = random_key(t, mut r)
+    let (from, to) = if a < b { (a, b) } else { (b, a) }
+    let is_forward = r.below(2) == 0
+    let scan = if is_forward { s.scan(from, to)? } else { s.scan_back(from, to)? }
+    defer Scan.close(move scan)
+    let expected = t.scan(from, to, s.lsn())
+    if !is_forward { expected.reverse() }
+    let at: u64 = 0
+    // Every batch but the last has a pair, and few calls fail.
+    for _ in 0..expected.len() + 20 {
+        // Sometimes gives up half way.
+        if r.below(40) == 0 { return }
+        let batch = scan.next(r.below(300)) catch {
+            std.sys.IoError { .. } => {
+                meet_io(board, "scan")
+                if !goes_on(board) { return }
+                continue
+            }
+            e => fail e
+        }
+        if batch.len() == 0 {
+            expect(board, at == expected.len(), "a scan ended early")
+            return
+        }
+        for pair in batch {
+            expect(board, expected.get_cloned(at) == .Some(pair.clone()), "a scan reads wrong")
+            at += 1
+        }
+        Turns.pass()
+    }
+    blame(board, "a scan has no end")
+}
+
+/// The thread that copies exports of both stores to one directory.
+priv fn keep_copying(
+    who: u64,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    exports: std.sync.Channel<Export>,
+)
+    needs { std.sys.Fs, Nemesis, Turns }
+{
+    Turns.begin(who)
+    defer Turns.end()
+    while goes_on(board) && is_busy(board) {
+        Turns.pass()
+        let .Ok(export) = exports.try_recv() else { continue }
+        defer Export.release(move export)
+        for _ in 0..3u64 {
+            if !copy_once(export, board) { break }
+        }
+    }
+}
+
+/// Copies one export. Returns whether to try again.
+priv fn copy_once(
+    export: Export,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+) -> bool
+    needs { std.sys.Fs, Nemesis }
+{
+    try {
+        let _ = export.copy_to(EXPORTS_PATH)?
+        std.sync.Shared.with_mutex(board) { mut b =>
+            b.count.exports += 1
+            if !b.exports.contains(export.root()) { b.exports.push(export.root()) }
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => {
+            meet_io(board, "export")
+            true
+        }
+        ExportRefused.StoreClosed => false
+        ExportRefused.TargetDamaged | xf.Corrupt.Missing | xf.Corrupt.BadHash => {
+            meet_damage(board, "export")
+            false
+        }
+        xf.Corrupt.BadFormat => {
+            meet_damage(board, "export")
+            false
+        }
+        ExportRefused.Locked | ExportRefused.Taken => {
+            blame(board, "an export was refused")
+            false
+        }
+    }
+}
+
+/// Imports some of the exports that were reported, and compares all that they hold.
+priv fn check_exports(
+    life: u64,
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    mut r: xf.Random,
+)
+    needs { std.sys.Fs, xf.Operators }
+{
+    let (exports, highest) = std.sync.Shared.with_mutex(board) { mut b =>
+        (b.exports.clone(), std.num.max(b.logs[0].highest, b.logs[1].highest))
+    }
+    if exports.len() == 0 { return }
+    let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest }
+    for i in [r.below(exports.len()), exports.len() - 1] {
+        let root = exports[i]
+        let path = "/copy$life-$i-${r.below(1_000_000)}"
+        try {
+            let copy = Store.import(EXPORTS_PATH, root, path, log, xf.local())?
+            defer Store.close(move copy)
+            let s = copy.snapshot()
+            defer Snapshot.release(move s)
+            let scan = s.scan([], [255, 255, 255, 255, 255])?
+            defer Scan.close(move scan)
+            let all = scan.next(std.u64.MAX)?
+            expect(board, copy.root_defined() == root, "an import has another root")
+            let expected = t.scan([], [255, 255, 255, 255, 255], root.lsn)
+            expect(board, all == expected, "an import reads wrong")
+            std.sync.Shared.with_mutex(board) { mut b => b.count.imports += 1 }
+        } catch {
+            std.sys.IoError { .. } => blame(board, "an import failed")
+            xf.SnapshotTooOld {} => blame(board, "a snapshot of an import expired")
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+                meet_damage(board, "import")
+            }
+            why => meet_damage(board, "import refused with $why")
+        }
+        std.sys.Fs.remove_tree(path) catch {
+            std.sys.IoError { .. } => blame(board, "an import cannot be removed")
+        }
+    }
+}
+
+priv const LIES: [Fault; 5] = [.SyncLies, .SyncMisplaced, .ReadStale, .ReadMisplaced, .BitFlips]
+
+/// Decides which faults strike in the next life.
+priv fn threaten(
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    is_lying: bool,
+    mut r: xf.Random,
+)
+    needs { Nemesis }
+{
+    for _ in 0..r.below(8) {
+        let fault = if is_lying && r.below(4) > 0 { LIES[r.below(5)] } else { HONEST[r.below(6)] }
+        let reach: u64 = match fault.point() {
+            .Remove => 40
+            .Sync => 100
+            .Read => 200
+            _ => 800
+        }
+        Nemesis.inject(fault, 1 + r.below(reach))
+    }
+    let is_limited = r.below(8) == 0
+    if is_limited { Nemesis.limit(.Some(r.below(20_000))) }
+    std.sync.Shared.with_mutex(board) { mut b => b.is_limited = is_limited }
+}
+
+/// All threads from the start of the process to its end.
+priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r: xf.Random)
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
+{
+    let readers_a: std.sync.Channel<Reader> = std.sync.Channel.new(2)
+    defer std.sync.Channel.close_drain(move readers_a) { move x => Reader.release(move x) }
+    let readers_b: std.sync.Channel<Reader> = std.sync.Channel.new(2)
+    defer std.sync.Channel.close_drain(move readers_b) { move x => Reader.release(move x) }
+    let exports: std.sync.Channel<Export> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move exports) { move x => Export.release(move x) }
+    let before = Nemesis.fired().len()
+    std.sync.Shared.with_mutex(board) { mut b =>
+        b.writing = STORES
+        b.fired_before = before
+    }
+    let seeds: Vec<u64> = [r.next() for _ in 0..THREADS_MAX]
+    Turns.open(THREADS_MAX)
+    scope {
+        let a = fork { keep_applying(0, seeds[0], t, board, readers_a, exports) }
+        errdefer std.tasks.Task.cancel(move a)
+        let b = fork { keep_applying(1, seeds[1], t, board, readers_b, exports) }
+        errdefer std.tasks.Task.cancel(move b)
+        let c = fork { keep_looking(2, seeds[2], t, board, readers_a, readers_b) }
+        errdefer std.tasks.Task.cancel(move c)
+        keep_copying(3, board, exports)
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+    }
+}
+
+/// What a run came to.
+priv struct SimResult {
+    priv wrong: Option<str>,
+    priv count: SimCount,
+    priv trace: (u64, u64),
+}
+
+/// One run, from an empty disk to two stores that have the whole log.
+priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
+    needs { std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
+{
+    let board = Board.shared(is_lying)
+    defer std.sync.Shared.release_mutex(move board)
+    let lives = 1 + r.below(4)
+    for life in 0..lives {
+        // Nothing fails in the last one, so it must finish.
+        if life + 1 < lives { threaten(board, is_lying, mut r) }
+        live_once(t, board, mut r)
+        Nemesis.calm()
+        Nemesis.limit(.None)
+        std.sync.Shared.with_mutex(board) { mut b => b.is_limited = false }
+        if r.below(2) == 0 { Nemesis.restart() } else { Nemesis.power_loss() }
+        check_exports(life, t, board, mut r)
+    }
+    std.sync.Shared.with_mutex(board) { mut b =>
+        SimResult { wrong: b.wrong.clone(), count: b.count, trace: Turns.trace() }
+    }
+}
+
+/// The run that `seed` decides.
+priv fn run_of(seed: u64) -> SimResult
+    needs { std.tasks.Tasks }
+    fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
+{
+    let r = xf.Random { state: seed }
+    let is_lying = r.below(4) == 0
+    let config = xf.random_config(mut r)
+    let keys = xf.KEYS_ALL[r.below(6)]
+    let log = xf.log_of(r.next(), keys, 20 + r.below(300))
+    provide {
+        Nemesis.Fresh(r.next()), Turns.Seeded(r.next()), Turns.Disk, std.sys.SimFs, xf.Tail,
+    } {
+        let t = Truth.new(config, log)?
+        simulate(t, is_lying, mut r)
+    }
+}
+
+/// What went wrong in the run of `seed`, with what replays it.
+priv fn verdict_of(seed: u64) -> Option<str> needs { std.tasks.Tasks } {
+    let got = run_of(seed) catch {
+        std.sys.IoError { .. } | xf.ConfigError.TooSmall | xf.ConfigError.TooLarge => {
+            return .Some("XF_SIMULATE=$seed:1: did not start")
+        }
+        xf.ConfigError.TooFewLevels | xf.ApplyError.OutOfOrder | xf.ApplyError.RootWaiting => {
+            return .Some("XF_SIMULATE=$seed:1: did not start")
+        }
+        xf.ApplyError.RecordTooLarge | xf.Corrupt.Missing | xf.Corrupt.BadHash => {
+            return .Some("XF_SIMULATE=$seed:1: did not start")
+        }
+        xf.Corrupt.BadFormat => return .Some("XF_SIMULATE=$seed:1: did not start")
+    }
+    let .Some(what) = got.wrong else { return .None }
+    .Some("XF_SIMULATE=$seed:1: $what, ${got.count}")
+}
+
+/// The seeds to run, from `XF_SIMULATE=START:COUNT`, or a few that follow from the test's own.
+priv fn seeds_of(seed: u64) -> Vec<u64>
+    needs { std.sys.Env } fails { std.Malformed, std.Overflow }
+{
+    let .Some(range) = std.sys.Env.var("XF_SIMULATE") else {
+        return [seed * 1000 + i for i in 0..10u64]
+    }
+    let parts = range.split(":")
+    let start = std.num.parse_u64(parts[0])?
+    [seed * 1_000_000_000 + start + i for i in 0..std.num.parse_u64(parts[1])?]
+}
+
+test "simulation: whatever the order of turns, stores and their readers are right" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let verdicts = std.tasks.par_map_dynamic(seeds_of(seed)?, 1, { i => verdict_of(i) })
+        for v in verdicts { if v is .Some(what) { std.sys.Stdio.eprintln(what) } }
+        for v in verdicts { assert v is .None }
+    }
+}
+
+test "simulation: a seed always decides the same run" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = run_of(seed)?
+        let again = run_of(seed)?
+        assert again.trace == first.trace
+        assert again.count == first.count
+    }
+}
+
+test "simulation: the runs reach what they are for" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = SimCount.zero()
+        for i in 0..40u64 { all.add(run_of(seed * 1000 + i)?.count) }
+        assert all.reads > 1000
+        assert all.amid > 100
+        assert all.expired > 40
+        assert all.exports > 40
+        assert all.imports > 40
+        assert all.failures > 20
+        assert all.opens > 200
+        assert all.damaged > 1
+    }
+}

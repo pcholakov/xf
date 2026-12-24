@@ -2,7 +2,7 @@
 namespace xf
 
 /// A random configuration, small enough for a short log to fill it.
-priv fn random_config(mut r: Random) -> Config {
+pub fn random_config(mut r: Random) -> Config {
     let memtable = 200 + r.below(3000)
     let table = 32 + r.below(2000)
     Config {

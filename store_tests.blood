@@ -6,7 +6,8 @@ namespace xf
 /// The specification of the store: a sorted map, with every write applied at once.
 pub struct Reference { pub values: std.BTreeMap<Vec<u8>, Vec<u8>> }
 
-priv fn Reference.apply(mut m: Reference, batch: Batch) needs { Operators } {
+/// Applies one record.
+pub fn Reference.apply(mut m: Reference, batch: Batch) needs { Operators } {
     for w in batch.writes {
         match w {
             .Put { key, value } => m.set(key, value.clone())

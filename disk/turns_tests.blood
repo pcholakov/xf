@@ -1,0 +1,201 @@
+/// Threads that take turns in an order that a seed decides, so that a run can be repeated.
+///
+/// Exactly one thread runs at a time: the one whose turn it is. It gives its turn away before each
+/// call to the disk, and wherever it calls `Turns.pass`. All that threads share is touched between
+/// two such points, so the order of turns is the only thing that chance could change.
+///
+/// A thread that waited for anything but its turn would stop the run for good. So code that holds a
+/// lock while it uses the disk makes a simulation hang.
+namespace xf.disk
+
+/// Decides whose turn it is.
+pub shareable service Turns {
+    /// Begins a round for `count` threads. The first turn is for one of them, not for the caller.
+    fn open(count: u64)
+    /// Waits for the first turn of thread `who`. Each thread calls this before anything else.
+    fn begin(who: u64)
+    /// Gives the turn to any thread, maybe to the caller again. Does nothing outside a round.
+    fn pass()
+    /// The thread is done, and takes no more turns.
+    fn end()
+    /// How many turns there were, and a sum over their order.
+    fn trace() -> (u64, u64)
+}
+
+priv struct Order {
+    priv random: xf.Random,
+    /// The threads that are not done.
+    priv alive: Vec<u64>,
+    priv current: u64,
+    /// The odds, out of 8, that a thread keeps its turn.
+    priv stickiness: u64,
+    priv turns: u64,
+    priv sum: u64,
+}
+
+/// Picks who runs next.
+priv fn Order.choose(mut o: Order) -> u64 {
+    o.current = o.alive[o.random.below(o.alive.len())]
+    o.turns += 1
+    // Wraps: only a fingerprint.
+    o.sum = o.sum.wrapping_mul(1_000_003).wrapping_add(o.current + 1)
+    o.current
+}
+
+priv fn Order.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<Order>> {
+    std.sync.Shared.new_mutex<Order>(Order {
+        random: xf.Random { state: seed },
+        alive: [],
+        current: 0,
+        stickiness: seed % 8,
+        turns: 0,
+        sum: 0,
+    })
+}
+
+pub const THREADS_MAX: u64 = 4
+
+/// One for each thread, open while it has its turn.
+priv struct Gates {
+    priv a: std.sync.Semaphore,
+    priv b: std.sync.Semaphore,
+    priv c: std.sync.Semaphore,
+    priv d: std.sync.Semaphore,
+}
+
+priv fn Gates.closed() -> Gates {
+    Gates {
+        a: std.sync.Semaphore.new(0),
+        b: std.sync.Semaphore.new(0),
+        c: std.sync.Semaphore.new(0),
+        d: std.sync.Semaphore.new(0),
+    }
+}
+
+/// Gives thread `who` its turn.
+priv fn Gates.open(g: Gates, who: u64) {
+    match who {
+        0 => g.a.release(1)
+        1 => g.b.release(1)
+        2 => g.c.release(1)
+        _ => g.d.release(1)
+    }
+}
+
+/// Waits until thread `who` has its turn.
+priv fn Gates.enter(g: Gates, who: u64) {
+    match who {
+        0 => g.a.acquire(1)
+        1 => g.b.acquire(1)
+        2 => g.c.acquire(1)
+        _ => g.d.acquire(1)
+    }
+}
+
+/// The order of turns that `seed` decides.
+pub layer Turns.Seeded(seed: u64): Turns {
+    let order: std.sync.Shared<std.sync.Mutex<Order>> = Order.shared(seed)
+    let gates: std.sync.Shared<Gates> = std.sync.Shared.new(Gates.closed())
+
+    fn open(count: u64) {
+        assert count <= THREADS_MAX
+        let first = std.sync.Shared.with_mutex(order) { mut o =>
+            o.alive = [i for i in 0..count]
+            o.choose()
+        }
+        gates.with { g => g.open(first) }
+    }
+    fn begin(who: u64) { gates.with { g => g.enter(who) } }
+    fn pass() {
+        let (from, to) = std.sync.Shared.with_mutex(order) { mut o =>
+            let from = o.current
+            if o.alive.len() == 0 || o.random.below(8) < o.stickiness {
+                (from, from)
+            } else {
+                (from, o.choose())
+            }
+        }
+        if from == to { return }
+        gates.with { g =>
+            g.open(to)
+            g.enter(from)
+        }
+    }
+    fn end() {
+        let next: Option<u64> = std.sync.Shared.with_mutex(order) { mut o =>
+            let who = o.current
+            o.alive.retain { i => i != who }
+            if o.alive.len() == 0 { .None } else { .Some(o.choose()) }
+        }
+        if next is .Some(to) { gates.with { g => g.open(to) } }
+    }
+    fn trace() -> (u64, u64) {
+        std.sync.Shared.with_mutex(order) { mut o => (o.turns, o.sum) }
+    }
+}
+
+/// Whether a real system would wait here until the lock is free.
+priv fn is_waiting_lock(op: std.sim.SimOp) -> bool {
+    if op is .Lock { how, .. } { how is .Exclusive } else { false }
+}
+
+/// The faulty disk, with a turn before each call.
+pub layer Turns.Disk: std.sim.Disk needs { Nemesis, Turns } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        loop {
+            Turns.pass()
+            return Nemesis.run(op) catch {
+                error => {
+                    // The disk cannot make a thread wait for a lock, so it says that it is taken.
+                    if is_waiting_lock(op) && error.kind is .WouldBlock { continue }
+                    fail error
+                }
+            }
+        }
+    }
+    fn crash(_seed: u64) { Nemesis.power_loss() }
+    fn crash_from(mut _t: std.Tape) { Nemesis.power_loss() }
+    // Faults come from `Nemesis.inject` only.
+    fn faults(_f: std.sim.SimFsFaults) { assert false }
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) { assert false }
+}
+
+priv fn take_turns(who: u64, seen: std.sync.Channel<u64>) needs { Turns } {
+    Turns.begin(who)
+    defer Turns.end()
+    for _ in 0..50 {
+        let _ = seen.try_send(who)
+        Turns.pass()
+    }
+}
+
+priv fn order_of(seed: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    provide { Turns.Seeded(seed) } {
+        let seen: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        Turns.open(4)
+        scope {
+            let a = fork { take_turns(0, seen) }
+            errdefer std.tasks.Task.cancel(move a)
+            let b = fork { take_turns(1, seen) }
+            errdefer std.tasks.Task.cancel(move b)
+            let c = fork { take_turns(2, seen) }
+            errdefer std.tasks.Task.cancel(move c)
+            take_turns(3, seen)
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        std.sync.Channel.close(seen)
+        std.sync.Channel.into_vec(move seen)
+    }
+}
+
+test "threads take turns in the order that the seed decides" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let first = order_of(seed)
+        assert first.len() == 200
+        for _ in 0..5 { assert order_of(seed) == first }
+        // Unless threads seldom give a turn away, two seeds hardly ever agree.
+        assert order_of(seed + 1) != first
+    }
+}

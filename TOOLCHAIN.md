@@ -42,6 +42,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
 | Conformance between model and code | `pkg/verify`: `conform`, `refine` and `linearizable` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz`, which is guided by coverage: `trial/fuzz.sh` |
+| Simulation | `disk/simulation_tests.blood`: threads that take turns in an order that a seed decides, on a disk with faults; `trial/simulate.sh` for many seeds |
 | Example tests | `blood test`; golden stores for disk formats, see [below](#golden-stores) |
 
 ## The rules in Blood

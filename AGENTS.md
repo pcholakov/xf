@@ -46,7 +46,9 @@ On a machine that others measure on too, run every benchmark, and any large buil
 `trial/bench-lock`, so that one runs at a time. The file says how.
 
 `trial/fuzz.sh` fuzzes everything that decodes bytes, guided by coverage. `trial/boundary.sh` calls
-the C interface with anything, with a sanitizer in the store. Both run for as long as you say.
+the C interface with anything, with a sanitizer in the store. `trial/simulate.sh` runs two stores,
+their readers and their exports on a faulty disk, in orders that seeds decide. Each runs for as long
+as you say.
 
 ## Rules for agents
 
