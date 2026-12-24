@@ -90,6 +90,170 @@ test "a block that passes its check reads the same in every direction" (
     assert is_at(block, block.seek_before(probe), entries, before)
 }
 
+/// Writes a length as a token and the bytes after it have it. Returns the token's part.
+priv fn push_drawn_length(mut out: Vec<u8>, length: u64) -> u64 {
+    if length < 15 { return length }
+    let rest = length - 15
+    for _ in 0..rest / 255 { out.push(255) } // Rounds down: the last byte has the remainder.
+    out.push((rest % 255).to_u8()) // Fits: below 255.
+    15
+}
+
+/// A length that is mostly short, and otherwise near where it takes another byte, or long.
+priv fn drawn_length(mut t: std.Tape) -> u64 {
+    match t.pick(8) {
+        0 => 13 + t.pick(5)
+        1 => 268 + t.pick(5)
+        2 => t.pick(2000)
+        _ => t.pick(6)
+    }
+}
+
+/// Sequences as a compressor could write them, and how many bytes they stand for. Some distances
+/// reach back too far.
+priv fn drawn_packed(mut t: std.Tape) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    let bytes: u64 = 0
+    for _ in 0..t.pick(6) {
+        let literals = drawn_length(mut t)
+        let more = drawn_length(mut t)
+        let lengths: Vec<u8> = []
+        let high = push_drawn_length(mut lengths, literals)
+        let after: Vec<u8> = []
+        let low = push_drawn_length(mut after, more)
+        out.push((16 * high + low).to_u8()) // Fits: 15 and 15 make 255.
+        out.push_bytes(lengths)
+        for i in 0..literals { out.push((i % 251).to_u8()) } // Fits: below 251.
+        bytes += literals
+        let distance = if t.pick(8) == 7 { t.pick(65_536) } else { 1 + t.pick(bytes + 1) }
+        out.push_u16_le(distance.to_u16()) // Fits: `bytes` is below 6 * 4004.
+        out.push_bytes(after)
+        bytes += 4 + more
+    }
+    let last = t.bytes(14)
+    out.push((16 * last.len()).to_u8()) // Fits: at most 16 * 14.
+    out.push_bytes(last)
+    (out, bytes + last.len())
+}
+
+/// Reads a length one byte at a time, as LZ4's description of the format says.
+priv fn slow_length(packed: [u8], mut at: u64, token: u64) -> Option<u64> {
+    let length = token
+    let is_more = token == 15
+    while is_more {
+        if at == packed.len() { return .None }
+        length += packed[at].to_u64()
+        is_more = packed[at] == 255
+        at += 1
+    }
+    .Some(length)
+}
+
+/// What `packed` stands for, by the shortest code that follows LZ4's description of the format.
+/// `None` if it is not in that format or stands for more than `bytes_max`.
+priv fn slow_decompressed(packed: [u8], bytes_max: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < packed.len() {
+        let token = packed[at].to_u64()
+        at += 1
+        let .Some(literals) = slow_length(packed, mut at, token / 16) else { return .None }
+        for _ in 0..literals {
+            if at == packed.len() || out.len() == bytes_max { return .None }
+            out.push(packed[at])
+            at += 1
+        }
+        if at == packed.len() { return .Some(out) }
+        if at + 2 > packed.len() { return .None }
+        let distance = packed[at].to_u64() + 256 * packed[at + 1].to_u64()
+        at += 2
+        let .Some(more) = slow_length(packed, mut at, token % 16) else { return .None }
+        if distance == 0 || distance > out.len() { return .None }
+        for _ in 0..more + 4 {
+            if out.len() == bytes_max { return .None }
+            out.push(out[out.len() - distance])
+        }
+    }
+    .None // It ends where a sequence should start.
+}
+
+test "compressed bytes give what the format says, at the size asked for" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let (packed, usual) = drawn_packed(mut t)
+    harm(mut t, mut packed)
+    let bytes = match t.pick(8) {
+        0 => usual + 1
+        1 => usual.saturating_sub(1)
+        2 => t.pick(5000)
+        _ => usual
+    }
+    let expected = slow_decompressed(packed, bytes)
+    let is_expected = if expected is .Some(e) { e.len() == bytes } else { false }
+    let read: Option<Vec<u8>> = try { .Some(decompressed(packed, bytes)?) } catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => .None
+    }
+    assert (read is .Some(_)) == is_expected
+    assert !is_expected || read == expected
+}
+
+/// What a reader makes of a block's bytes, if it accepts them.
+priv fn unpacked(packed: Vec<u8>) -> Option<Block> {
+    try { .Some(Block.unpack(packed.clone())?) } catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => .None
+    }
+}
+
+test "a packed block is accepted only if its bytes, unpacked, pass the check" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let plain = drawn_block(mut t)
+    let packed: Vec<u8> = []
+    let is_compressed = t.bool()
+    if is_compressed {
+        let c = Compressor.new()
+        c.add(plain, mut packed)
+    } else {
+        packed.push_bytes(plain)
+    }
+    let size = if t.pick(4) == 3 { drawn_number(mut t, plain.len()) } else { plain.len() }
+    packed.push_u32_le((size & 0xffff_ffff).to_u32()) // Fits: masked.
+    harm(mut t, mut packed)
+    let block = unpacked(packed)
+    // Worked out again from the bytes, since the harm may have changed the size too.
+    let expected: Option<Vec<u8>> = .None
+    if packed.len() >= 4 {
+        let end = packed.len() - 4
+        let stated = std.bytes.load_u32_le(packed, end).to_u64()
+        let whole: Option<Vec<u8>> = if stated == end {
+            .Some(bytes_copy(packed[0..end]))
+        } else {
+            slow_decompressed(packed[0..end], stated)
+        }
+        if whole is .Some(w) && w.len() == stated { expected = .Some(w.clone()) }
+    }
+    let checked: Option<Block> = if expected is .Some(e) {
+        try { .Some(Block.check(e.clone())?) } catch {
+            Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => .None
+        }
+    } else {
+        .None
+    }
+    assert (block is .Some(_)) == (checked is .Some(_))
+    if block is .Some(b) && expected is .Some(e) { assert b.bytes_len() == e.len() }
+}
+
+test "a filter passes every hash that it was made from" (seed: u64, mut t: std.Tape) {
+    let hashes: Vec<u64> = []
+    for _ in 0..1 + t.pick(120) { hashes.push(drawn_number(mut t, std.u64.MAX - t.pick(9))) }
+    let filter: Vec<u8> = []
+    filter_add(hashes, mut filter)
+    assert filter.len() == filter_bytes(hashes.len())
+    for hash in hashes { assert filter_may_have(filter, hash) }
+}
+
 test "the tail of a table is accepted only as it would be written" (seed: u64, mut t: std.Tape) {
     let tail: Vec<u8> = []
     let end: u64 = 0

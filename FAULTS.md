@@ -171,6 +171,7 @@ import finds.
 | An export is damaged, or a file of it is missing | `import` refuses with `Corrupt`; `copy_to` refuses if it notices | rules 14 and 15 |
 | Data nobody reads goes bad | detected by an export that copies it; otherwise not yet | a background check is later work |
 | Memory errors, or a bug in the kernel, Blood or BLAKE3 | not covered | comparing root hashes between replicas catches some |
+| A table's filter that is wrong when it is hashed, from a memory error or a bug | not covered: a lookup may say that a key is absent | tests that every key passes; compressed blocks are read back when they are made, but a filter is not; comparing root hashes between replicas catches a memory error, not a bug that they share |
 | Someone edits the files on purpose | not covered | |
 
 ### Known gaps

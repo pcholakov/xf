@@ -3,8 +3,8 @@
 #
 #   trial/fuzz.sh 900 [/tmp/xf-fuzz]
 #
-# Each test in a `fuzz_tests.blood` gets that many seconds, and they run at once. A failure prints a
-# token, and `blood test DIRECTORY --replay TOKEN` runs that case again.
+# Each test in a `fuzz_tests.blood` that takes a seed gets that many seconds, and they run at once.
+# A failure prints a token, and `blood test DIRECTORY --replay TOKEN` runs that case again.
 set -euo pipefail
 seconds=$1 logs=${2:-/tmp/xf-fuzz}
 cd "$(dirname "$0")/.."
@@ -12,11 +12,11 @@ mkdir -p "$logs"
 
 runs=() names=()
 while IFS=: read -r file line; do
-    name=$(sed -E 's/^test "(.*)" \(.*/\1/' <<< "$line")
+    name=$(sed -E 's/^test "([^"]*)".*/\1/' <<< "$line")
     log=$logs/${name//[^a-z]/_}.log
     blood test "$(dirname "$file")" --fuzz "${seconds}s" -k "$name" > "$log" 2>&1 &
     runs+=($!) names+=("$log")
-done < <(grep -H '^test ' ./fuzz_tests.blood ./*/fuzz_tests.blood)
+done < <(grep -HE '^test ".*" \(' ./fuzz_tests.blood ./*/fuzz_tests.blood)
 [ ${#runs[@]} -gt 0 ] || { echo "no fuzz tests"; exit 1; }
 
 failed=0
