@@ -101,11 +101,38 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
 }
 
 /// The most bytes `level` holds at the end of a cycle. Level 1 is the newest. The deepest level has
-/// no limit, and what this returns for it is not one.
+/// no limit. What this returns for it is what the store is planned for: see `Config.grown_for`.
 pub fn Config.level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
     let limit = c.level_1_bytes_max
     for _ in 1..level { limit = limit * c.level_growth }
     limit
+}
+
+/// The configuration to plan with, for a store whose deepest level holds `bytes`. Every other limit
+/// follows from it.
+///
+/// It is `c` itself while the levels have room for that much. After that, the growth factor is the
+/// smallest one that gives them room. So each level stays in proportion to the next, and what a job
+/// may read still suffices for what a level has to shed, whatever the keys are.
+pub fn Config.grown_for(c: Config, bytes: u64) -> Config {
+    if c.has_room(c.level_growth, bytes) { return c }
+    let grown = c
+    // Bisects: `low` is too small, and `high` is not.
+    let low = c.level_growth
+    let high = bytes / c.level_1_bytes_max + 1
+    while high - low > 1 {
+        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
+        if c.has_room(middle, bytes) { high = middle } else { low = middle }
+    }
+    grown.level_growth = high
+    grown
+}
+
+/// Whether the deepest level would be planned to hold `bytes` with another growth factor.
+priv fn Config.has_room(c: Config, growth: u64, bytes: u64) -> bool {
+    let planned = c.level_1_bytes_max
+    for _ in 1..c.levels { planned = planned.saturating_mul(growth) }
+    planned >= bytes
 }
 
 /// The most tables `level` holds at the end of a cycle, so that small tables cannot pile up.
@@ -129,16 +156,19 @@ pub fn Config.shed_bytes_max(c: Config) -> u64 {
 ///
 /// Every byte shed may rewrite `level_growth` bytes below it, and more where table edges do not
 /// line up.
-pub fn Config.level_work_max(c: Config) -> u64 { c.shed_bytes_max() * (c.level_growth + 6) }
+pub fn Config.level_work_max(c: Config) -> u64 {
+    c.shed_bytes_max().saturating_mul(c.level_growth + 6)
+}
 
 /// The most input bytes the job that merges a flush into level 1 may read.
 pub fn Config.flush_work_max(c: Config) -> u64 {
     c.memtable_bytes_max + c.record_bytes_max + c.level_1_bytes_max
 }
 
-/// The compaction budget: no cycle reads more input than this, whatever the keys are.
+/// The compaction budget: no cycle reads more input than this, whatever the keys are. For a store
+/// that has outgrown its levels, take that of `Config.grown_for`.
 pub fn Config.cycle_work_max(c: Config) -> u64 {
-    c.flush_work_max() + (c.levels.to_u64() - 1) * c.level_work_max()
+    c.flush_work_max().saturating_add((c.levels.to_u64() - 1).saturating_mul(c.level_work_max()))
 }
 
 /// The most input bytes one record may merge before they are due, except that it finishes the

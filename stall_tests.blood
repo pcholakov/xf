@@ -48,6 +48,7 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
     let s = Store.create(c, local()) catch { _ => { assert false; return worst } }
     defer Store.close(move s)
     let last = s.root_defined()
+    let growth_before = c.level_growth
     for i in 0..count {
         let bytes: u64 = 0
         let writes: Vec<Write> = []
@@ -65,6 +66,12 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         let is_checkpoint = checkpoint_one_in > 0 && r.below(checkpoint_one_in) == 0
         let batch = Batch { writes, is_checkpoint }
         apply(mut s, Lsn { raw: i + 1 }, batch) catch { _ => assert false }
+        // Most of these stores outgrow their levels. What one is planned with changes slowly, and the
+        // set from which the cycle began can have been the larger one.
+        let set = s.tables_visible()
+        let now = set.grown(c)
+        let growth = now.level_growth
+        now.level_growth = std.num.max(growth, growth_before)
 
         // A checkpoint record finishes the cycle at once, so only the cycle's bound applies to it.
         if !is_checkpoint {
@@ -75,22 +82,22 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
             // cycle, unless it works ahead. Each half may overshoot by the two entries it merges
             // last.
             let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
-            let due = 2 * share * c.cycle_work_max() / PROGRESS_FULL
+            let due = 2 * share * now.cycle_work_max() / PROGRESS_FULL
             let allowed = std.num.max(due, c.record_ahead_max()) + 4 * entry_max
             assert s.work().record <= allowed
             worst.record_work = std.num.max(worst.record_work, s.work().record * 1000 / allowed)
         }
         if s.root_defined() == last { continue }
         last = s.root_defined()
+        growth_before = growth
         worst.cycles += 1
-        assert s.work().cycle_last <= c.cycle_work_max()
-        let used = s.work().cycle_last * 1000 / c.cycle_work_max()
+        assert s.work().cycle_last <= now.cycle_work_max()
+        let used = s.work().cycle_last * 1000 / now.cycle_work_max()
         worst.cycle_work = std.num.max(worst.cycle_work, used)
-        let set = s.tables_visible()
         for level in 1..c.levels + 1 {
             let bytes_held = tables_bytes(set.level(level))
             if bytes_held > 0 { worst.depth = std.num.max(worst.depth, level.to_u64()) }
-            let limit = c.level_bytes_max(level)
+            let limit = now.level_bytes_max(level)
             if level < c.levels && bytes_held > limit {
                 worst.excess = std.num.max(worst.excess, bytes_held - limit)
             }
@@ -110,6 +117,57 @@ test "work and backlog stay bounded for every key order" (seed: u64) {
             assert steady.depth == 4
             let _ = extremes_of(seed, keys, 6000, 15)
             let _ = extremes_of(seed, keys, 3000, 2)
+        }
+    }
+}
+
+/// Keys of a store that ends up far larger than `few_levels` is meant for.
+priv const OUTGROWN_KEYS: u64 = 2000
+
+/// A configuration for a few KiB.
+priv fn few_levels(levels: u8) -> Config {
+    let c = tiny()
+    c.levels = levels
+    c
+}
+
+test "a store that outgrows its levels goes on, with work that grows as slowly as it can" (
+    seed: u64,
+) {
+    provide { MemoryTables, Tail } {
+        for levels in [2u8, 3] {
+            let c = few_levels(levels)
+            let r = Random { state: seed }
+            let s = Store.create(c, local())?
+            defer Store.close(move s)
+            let last = s.root_defined()
+            let growth_before = c.level_growth
+            for i in 0..2 * OUTGROWN_KEYS {
+                // Every key once, so that the store is large soon, and then any.
+                let is_new = i < OUTGROWN_KEYS
+                let at = if is_new { i * 1999 % OUTGROWN_KEYS } else { r.below(OUTGROWN_KEYS) }
+                let value = Vec.zeroed_u8(30 + r.below(30))
+                value[0] = (i % 256).to_u8() // Fits: % 256.
+                let write: Write = .Put { key: key_of(at), value }
+                apply(mut s, Lsn { raw: i + 1 }, Batch { writes: [write], is_checkpoint: false })?
+                if s.root_defined() == last { continue }
+                last = s.root_defined()
+                let set = s.tables_visible()
+                let now = set.grown(c)
+                // The set from which the cycle began can have been the larger one.
+                let growth = now.level_growth
+                now.level_growth = std.num.max(growth, growth_before)
+                growth_before = growth
+                assert s.work().cycle_last <= now.cycle_work_max()
+                for level in 1..levels {
+                    let limit = now.level_bytes_max(level) + now.shed_bytes_max()
+                    assert tables_bytes(set.level(level)) <= limit
+                }
+            }
+            assert tables_bytes(s.tables_visible().level(levels)) > 5 * c.level_bytes_max(levels)
+            let again = Store.open(s.manifest_published(), local())?
+            defer Store.close(move again)
+            assert again.root_defined() == s.root_published()
         }
     }
 }

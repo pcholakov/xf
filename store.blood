@@ -239,7 +239,7 @@ pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     assert !s.is_compacting
     assert Operators.id() == s.defined.manifest.operators_id
     s.is_compacting = true
-    s.compact(0, PROGRESS_FULL, s.work.total + std.num.min(bytes, s.config.cycle_work_max()))?
+    s.compact(0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
     s.is_compacting = false
 }
 
@@ -354,7 +354,7 @@ priv fn Store.end_cycle(mut s: Store)
     s.work.cycle = 0
     s.drop_unused()
     s.job = Job.new(.First, plan(s.config, .First, s.visible, shares))
-    assert s.job.work <= s.config.cycle_work_max()
+    assert s.job.work <= s.visible.grown(s.config).cycle_work_max()
 }
 
 /// Expires snapshots that keep too much, then drops every table and memtable that nothing needs.

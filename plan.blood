@@ -30,9 +30,10 @@ pub struct Part {
 pub fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
     let parts: Vec<Part> = []
     if half is .First { plan_flush(mut parts, c, set, shares) }
+    let grown = set.grown(c)
     let level: u8 = if half is .First { 2 } else { 1 }
     while level < c.levels {
-        plan_level(mut parts, c, set, level)
+        plan_level(mut parts, grown, set, level)
         level += 2
     }
     parts

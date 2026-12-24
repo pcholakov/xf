@@ -35,6 +35,7 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
             let other = Store.create(c, options)?
             defer Store.close(move other)
             let last = s.root_defined()
+            let growth_before = c.level_growth
             for record in log {
                 apply(mut s, record.0, record.1)?
                 if r.below(3) == 0 { other.compact_ahead(r.below(5000))? }
@@ -50,10 +51,15 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
                 assert s.root_defined() == other.root_defined()
                 if s.root_defined() == last { continue }
                 last = s.root_defined()
-                assert s.work().cycle_last <= c.cycle_work_max()
+                // The set from which the cycle began can have been the larger one.
+                let now = s.tables_visible().grown(c)
+                let growth = now.level_growth
+                now.level_growth = std.num.max(growth, growth_before)
+                growth_before = growth
+                assert s.work().cycle_last <= now.cycle_work_max()
                 for level in 1..c.levels {
                     let held = tables_bytes(s.tables_visible().level(level))
-                    assert held <= c.level_bytes_max(level) + c.shed_bytes_max()
+                    assert held <= now.level_bytes_max(level) + c.shed_bytes_max()
                 }
             }
             assert_same_reads(s, reference_of(log))?
@@ -142,6 +148,26 @@ test "a level should hold its share of the deepest one's bytes" {
     let held = 900 * mib
     let goal = level_bytes_goal(c, set_of([0, held, 8 * mib, 0, 0]), 2)
     assert goal == held - c.shed_bytes_max()
+}
+
+test "a store that has outgrown its levels is planned with the smallest growth that fits" {
+    let c = Config.small_partition()
+    let gib: u64 = 1 << 30
+    assert c.grown_for(0).level_growth == 8
+    assert c.grown_for(512 * gib).level_growth == 8
+    assert c.grown_for(512 * gib + 1).level_growth == 9
+    assert c.grown_for(10_000 * gib / 8).level_growth == 10 // 10^4 times 128 MiB.
+    assert c.grown_for(10_000 * gib / 8 + 1).level_growth == 11
+    // The levels above follow, and so does the budget.
+    let grown = c.grown_for(10_000 * gib / 8)
+    assert grown.level_bytes_max(4) == 125 * gib
+    assert grown.level_work_max() == c.shed_bytes_max() * 16
+    // Nothing overflows, whatever is held.
+    c.levels = 2
+    c.level_1_bytes_max = 32
+    let most = c.grown_for(std.u64.MAX)
+    assert most.level_growth == 1 << 59
+    assert most.cycle_work_max() > 0
 }
 
 test "ratios compare exactly where their products pass 2^64" {

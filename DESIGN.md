@@ -179,6 +179,11 @@ both a source and a target in the same half, so the jobs in a half are independe
   share gets there over several cycles, each of which aims to move `Config.shed_bytes_max` out of
   it.
 - **Budget:** one job stops choosing tables before it would exceed `Config.level_work_max`.
+- **A store that outgrows its levels** is planned with a larger growth factor: the smallest one that
+  gives the deepest level room for what it holds (`Config.grown_for`). The limits of the levels
+  between, their shares and the budget follow from it. So the deepest level stays in proportion to
+  the one above, and the argument under [Pacing](#pacing) holds at any size. The manifest keeps the
+  configured factor, and the larger one is worked out from the tables each time.
 - **Move without rewriting** when a table overlaps nothing below. A table moving to the bottom must
   also hold no deletes and no operands, because those are resolved there.
 
@@ -709,11 +714,13 @@ Preset `Config.small_partition()`:
   part at a time while the active one fills. Those that snapshots kept wait their turn to be freed
   in the same way. The block cache adds 64 MiB in the preset. Table
   indexes and snapshots add to this.
-- **Size.** The deepest level has no limit, but it must not grow to many times its planned size. One
-  table of the level above it may then overlap more than a cycle's budget, so that nothing moves
-  down and the levels above fill up. Once level 1 cannot get back within its limit, `open` would
-  refuse the next root, so the record that would define it traps. The last published root stays
-  good. See [Open questions](#open-questions).
+- **Size.** The deepest level has no limit. A store past its planned size writes more for each byte
+  it receives, and more slowly than it grows: at ten times the preset's size, the growth factor is
+  15 instead of 8, and a cycle's budget is 1.5 times as large.
+  *Considered instead:* dividing a wide table into jobs that fit a fixed budget. No job would then
+  be too large, but a level would still receive more than such a budget can move on. Before either,
+  the deepest level could become so large that nothing moved into it. The levels above filled up,
+  and the store stopped for good, on every replica at the same record.
 - **Replay.** At most the current cycle and one unpublished root: 64 MiB of writes.
 - **Manifest.** About 200 bytes per table. A 100 GiB store has about 12,800 tables and a 2.6 MB
   manifest, or about 0.08 bytes per byte received in a full cycle. A cycle that ends early still
@@ -974,7 +981,4 @@ What it costs, or does not do:
    deletes. Reconsider if a migration then takes too long.
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
-6. **A store that outgrows its levels.** It stops for good, since replay reaches the same record.
-   Should it instead divide a wide table into jobs that fit the budget, or let the budget grow with
-   the deepest level? Either changes which roots a store reaches.
-7. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.
+6. **Manifest size.** Splitting it into pieces named by content would let unchanged parts be reused.
