@@ -88,7 +88,7 @@ pub fn Table.place(t: Table, block: u64) -> BlockPlace {
 }
 
 /// The one block that may hold `key`: the last whose lower bound is at or before it.
-pub fn Table.block_for(t: Table, key: Vec<u8>) -> u64 {
+pub fn Table.block_for(t: Table, key: [u8]) -> u64 {
     // The first block's bound is empty, so it is at or before any key.
     loop (low: u64 = 0, high: u64 = t.blocks.len()) {
         if high - low == 1 { break low }

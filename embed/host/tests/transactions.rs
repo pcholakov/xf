@@ -12,8 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, process};
 
 use xf_host::{
-    Config, Error, LocalOptions, LogRange, OUT_OF_ORDER, Operators, RECORD_TOO_LARGE, Stop, Store,
-    Transaction, Write,
+    Config, Error, LocalOptions, LogRange, Operators, Output, Stop, Store, Transaction, Write,
 };
 
 const OPTIONS: LocalOptions = LocalOptions {
@@ -49,12 +48,12 @@ impl Operators for Tail {
     fn id(&self) -> u64 {
         1
     }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
         assert!(!self.0.load(Ordering::SeqCst), "armed");
-        tail_of(value.unwrap_or_default(), operand)
+        out.extend_from_slice(&tail_of(value.unwrap_or_default(), operand));
     }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
-        tail_of(older, newer)
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(&tail_of(older, newer));
     }
     fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
         !value.is_empty()
@@ -162,10 +161,12 @@ impl Change {
     }
 }
 
-fn check(transaction: &Transaction, model: &Model, random: &mut Random) {
+fn check(transaction: &mut Transaction, model: &Model, random: &mut Random) {
     let key = random.key();
     let found = transaction.get(&key).unwrap();
-    assert_eq!(found.as_deref(), model.get(&key).map(Vec::as_slice));
+    let expected = model.get(&key).map(Vec::as_slice);
+    assert_eq!(found.as_deref(), expected);
+    assert_eq!(transaction.get_ref(&key).unwrap(), expected);
 
     if random.below(4) == 0 {
         let (from, to) = match random.below(3) {
@@ -223,16 +224,16 @@ fn run(seed: u64, records_max: u64) {
                 }
                 change.add_to(&mut transaction);
                 change.update(&mut model);
-                check(&transaction, &model, &mut random);
+                check(&mut transaction, &model, &mut random);
             }
             transaction.end_record(lsn, is_checkpoint).unwrap();
-            check(&transaction, &model, &mut random);
+            check(&mut transaction, &model, &mut random);
             records.push((lsn, changes, is_checkpoint));
         }
         if random.below(10) == 0 {
             // Give it up, and make the same writes again without looking.
             transaction = store.begin().unwrap();
-            check(&transaction, &before, &mut random);
+            check(&mut transaction, &before, &mut random);
             for (lsn, changes, is_checkpoint) in &records {
                 changes.iter().for_each(|c| c.add_to(&mut transaction));
                 transaction.end_record(*lsn, *is_checkpoint).unwrap();
@@ -246,8 +247,8 @@ fn run(seed: u64, records_max: u64) {
         let (a, b) = (store.progress().unwrap(), other.progress().unwrap());
         assert_eq!((a.applied, a.root_lsn, a.root), (lsn, b.root_lsn, b.root));
     }
-    let transaction = store.begin().unwrap();
-    (0..500).for_each(|_| check(&transaction, &model, &mut random));
+    let mut transaction = store.begin().unwrap();
+    (0..500).for_each(|_| check(&mut transaction, &model, &mut random));
     assert!(store.progress().unwrap().root_lsn > 5000);
 }
 
@@ -266,15 +267,9 @@ fn a_record_is_refused_before_later_ones_can_read_it() {
     let mut store = dir.create(&Tail::default());
     let mut transaction = store.begin().unwrap();
     transaction.put(b"a", b"kept");
-    assert_eq!(
-        transaction.end_record(0, false),
-        Err(Error::Refused(OUT_OF_ORDER))
-    );
+    assert_eq!(transaction.end_record(0, false), Err(Error::OutOfOrder));
     transaction.end_record(1, false).unwrap();
-    assert_eq!(
-        transaction.end_record(1, false),
-        Err(Error::Refused(OUT_OF_ORDER))
-    );
+    assert_eq!(transaction.end_record(1, false), Err(Error::OutOfOrder));
 
     // The largest record that the store takes, and one with a byte more.
     let header = 9;
@@ -283,10 +278,7 @@ fn a_record_is_refused_before_later_ones_can_read_it() {
     transaction.put(b"b", &largest);
     transaction.end_record(2, false).unwrap();
     transaction.put(b"b", &too_large);
-    assert_eq!(
-        transaction.end_record(3, false),
-        Err(Error::Refused(RECORD_TOO_LARGE))
-    );
+    assert_eq!(transaction.end_record(3, false), Err(Error::RecordTooLarge));
     let found = transaction.get(b"b").unwrap();
     assert_eq!(found.as_deref(), Some(&largest[..]));
     transaction.end_record(3, false).unwrap();
@@ -297,10 +289,7 @@ fn a_record_is_refused_before_later_ones_can_read_it() {
         key: b"b",
         value: &too_large,
     };
-    assert_eq!(
-        store.apply(4, &[write], false),
-        Err(Error::Refused(RECORD_TOO_LARGE))
-    );
+    assert_eq!(store.apply(4, &[write], false), Err(Error::RecordTooLarge));
     assert_eq!(store.progress().unwrap().applied, 3);
 }
 

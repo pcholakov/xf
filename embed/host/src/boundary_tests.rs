@@ -20,17 +20,12 @@ use std::thread;
 use std::time::Duration;
 
 use super::*;
-use crate::Operators;
+use crate::{Operators, Output};
 
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 const BUSY: i32 = -1;
 const INVALID: i32 = -2;
-const CONFIG_REFUSED: i32 = -5;
-const OUT_OF_ORDER: i32 = -12;
-const RECORD_TOO_LARGE: i32 = -13;
-const SNAPSHOT_TOO_OLD: i32 = -15;
-const STORE_CLOSED: i32 = -18;
 
 /// SplitMix64.
 struct Random(u64);
@@ -66,14 +61,15 @@ struct Fickle {
 }
 
 impl Fickle {
-    fn join(&self, older: &[u8], newer: &[u8]) -> Vec<u8> {
+    fn join(&self, older: &[u8], newer: &[u8], out: &mut Output<'_>) {
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         if self.fails_every > 0 && call.is_multiple_of(self.fails_every) {
             assert!(call.is_multiple_of(2), "the operator met its fate");
-            return vec![0; older.len() + newer.len() + 1];
+            out.extend_from_slice(&vec![0; older.len() + newer.len() + 1]);
+            return;
         }
         let joined = [older, newer].concat();
-        joined[joined.len().saturating_sub(24)..].to_vec()
+        out.extend_from_slice(&joined[joined.len().saturating_sub(24)..]);
     }
 }
 
@@ -81,11 +77,11 @@ impl Operators for Fickle {
     fn id(&self) -> u64 {
         1
     }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
-        self.join(value.unwrap_or_default(), operand)
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        self.join(value.unwrap_or_default(), operand, out);
     }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
-        self.join(older, newer)
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        self.join(older, newer, out);
     }
     fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
         !value.is_empty()
@@ -118,6 +114,8 @@ struct World {
     numbers: Mutex<Vec<u64>>,
     lsn: AtomicU64,
     is_closed: AtomicBool,
+    /// Where exports go.
+    exports: PathBuf,
 }
 
 /// The numbers of earlier stores that stopped for good. They stay valid, so made-up numbers must
@@ -210,12 +208,12 @@ fn filled(
 }
 
 /// One call's answer, and the refusals that it may be.
-type Answer = (Result<i32, Error>, &'static [i32]);
+type Answer = (Result<i32, Error>, &'static [Error]);
 
 /// One call of any kind, on any number.
 fn step(w: &World, r: &mut Random) -> Answer {
     let number = w.number(r);
-    match r.below(20) {
+    match r.below(23) {
         0..7 => apply_anything(w, r, number),
         // SAFETY: takes no pointers.
         7 => (call(&w.shared, || unsafe { xf_publish(number) }), &[]),
@@ -224,6 +222,7 @@ fn step(w: &World, r: &mut Random) -> Answer {
         13 | 14 => get_anything(w, r, number),
         15 => scan_anything(w, r, number),
         16 | 17 => next_anywhere(w, r, number),
+        18..21 => export_anything(w, r, number),
         _ => give_back(w, r, number),
     }
 }
@@ -241,10 +240,10 @@ fn apply_anything(w: &World, r: &mut Random, number: u64) -> Answer {
         xf_apply(number, context, lsn, at, len, is_checkpoint)
     });
     if !is_encoded(&writes) {
-        let is_refused = matches!(result, Err(Error::Refused(INVALID) | Error::Stopped(_)));
+        let is_refused = matches!(result, Err(Error::Unexpected(INVALID) | Error::Stopped(_)));
         assert!(is_refused, "{result:?} for {writes:?}");
     }
-    (result, &[OUT_OF_ORDER, RECORD_TOO_LARGE])
+    (result, &[Error::OutOfOrder, Error::RecordTooLarge])
 }
 
 fn progress_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
@@ -282,27 +281,22 @@ fn take(w: &World, r: &mut Random, number: u64) -> Answer {
     if result.is_ok() {
         w.add(made);
     }
-    (result, if kind < 2 { &[] } else { &[STORE_CLOSED] })
+    (result, if kind < 2 { &[] } else { &[Error::StoreClosed] })
 }
 
 fn get_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     let (key, in_memory) = (r.key(), (r.below(4) == 0).into());
     let context = context_of(&w.shared);
-    // SAFETY: the pointers cover `key` and `out`, and `context` belongs to `shared`.
-    let result = filled(&w.shared, r, |out, len| unsafe {
-        let (at, room) = (out.as_mut_ptr(), out.len());
-        xf_snapshot_get(
-            number,
-            context,
-            key.as_ptr(),
-            key.len(),
-            in_memory,
-            at,
-            room,
-            len,
-        )
+    // Another thread may use the same snapshot, so nothing here may read what was lent.
+    let mut lent = Lent::EMPTY;
+    // SAFETY: the pointer covers `key`, `lent` outlives the call, and `context` belongs to
+    // `shared`.
+    let result = call(&w.shared, || unsafe {
+        let (at, len) = (key.as_ptr(), key.len());
+        xf_snapshot_get(number, context, at, len, in_memory, lent.address())
     });
-    (result, &[SNAPSHOT_TOO_OLD])
+    assert!(result == Ok(OK) || lent.len() == 0, "lent without a value");
+    (result, &[Error::SnapshotTooOld])
 }
 
 fn scan_anything(w: &World, r: &mut Random, number: u64) -> Answer {
@@ -324,7 +318,7 @@ fn scan_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     if result.is_ok() {
         w.add(made);
     }
-    (result, &[SNAPSHOT_TOO_OLD])
+    (result, &[Error::SnapshotTooOld])
 }
 
 fn next_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
@@ -335,17 +329,61 @@ fn next_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
     };
     let in_memory = (r.below(4) == 0).into();
     let context = context_of(&w.shared);
-    // SAFETY: the pointer covers `out`, and `context` belongs to `shared`.
-    let result = filled(&w.shared, r, |out, len| unsafe {
-        let (at, room) = (out.as_mut_ptr(), out.len());
-        xf_scan_next(number, context, bytes_max, in_memory, at, room, len)
+    let mut lent = Lent::EMPTY;
+    // SAFETY: `lent` outlives the call, and `context` belongs to `shared`.
+    let result = call(&w.shared, || unsafe {
+        xf_scan_next(number, context, bytes_max, in_memory, lent.address())
     });
-    (result, &[SNAPSHOT_TOO_OLD])
+    // As above, nothing may read them.
+    assert_eq!(result == Ok(OK), lent.len() > 0, "{result:?}");
+    (result, &[Error::SnapshotTooOld])
+}
+
+/// Begins an export, asks about one, makes one, or lists those that were made.
+fn export_anything(w: &World, r: &mut Random, number: u64) -> Answer {
+    let to = w.exports.to_str().unwrap().as_bytes();
+    match r.below(8) {
+        0..3 => {
+            let mut made = 0;
+            // SAFETY: the pointer goes to `made`.
+            let result = call(&w.shared, || unsafe { xf_export(number, &mut made) });
+            if result.is_ok() {
+                w.add(made);
+            }
+            (result, &[Error::ExportUnderway])
+        }
+        3 | 4 => {
+            let (mut lsn, mut id) = (0, [0; 32]);
+            let len = if r.below(8) == 0 { 31 } else { 32 };
+            // SAFETY: the pointers go to separate variables, and `len` is within `id`.
+            let result = call(&w.shared, || unsafe {
+                xf_export_root(number, &mut lsn, id.as_mut_ptr(), len)
+            });
+            (result, &[])
+        }
+        5 | 6 => {
+            let mut count = [0; 4];
+            // SAFETY: the pointers cover `to` and `count`.
+            let result = call(&w.shared, || unsafe {
+                xf_export_copy_to(number, to.as_ptr(), to.len(), count.as_mut_ptr(), 4)
+            });
+            // Another thread may be writing one to the same directory, and close the store.
+            (result, &[Error::Locked, Error::StoreClosed])
+        }
+        _ => {
+            // SAFETY: the pointers cover `to`, `out` and `len`.
+            let result = filled(&w.shared, r, |out, len| unsafe {
+                let (at, room) = (out.as_mut_ptr(), out.len());
+                xf_exports_in(to.as_ptr(), to.len(), at, room, len)
+            });
+            (result, &[Error::Io])
+        }
+    }
 }
 
 fn give_back(w: &World, r: &mut Random, number: u64) -> Answer {
     let is_store = number == w.numbers.lock().unwrap()[0];
-    let kind = r.below(if is_store { 40 } else { 4 });
+    let kind = r.below(if is_store { 40 } else { 5 });
     // SAFETY: takes no pointers.
     let result = call(&w.shared, || unsafe {
         match kind {
@@ -356,6 +394,7 @@ fn give_back(w: &World, r: &mut Random, number: u64) -> Answer {
             }
             1 => xf_reader_release(number),
             2 => xf_scan_close(number),
+            3 => xf_export_release(number),
             _ => xf_snapshot_release(number),
         }
     });
@@ -369,10 +408,7 @@ fn work(w: &World, seed: u64, may_stop: bool) {
         match result {
             Ok(status) => assert!([OK, NONE, TOO_SMALL].contains(&status), "{status}"),
             Err(Error::WouldBlock) => {}
-            Err(Error::Refused(status)) => {
-                let is_known = [BUSY, INVALID].contains(&status) || refusals.contains(&status);
-                assert!(is_known, "{status}");
-            }
+            Err(Error::Unexpected(BUSY | INVALID)) => {}
             Err(Error::Stopped(stop)) if may_stop => {
                 assert!(
                     matches!(stop, Stop::OperatorPanicked(_) | Stop::Trapped(_)),
@@ -380,7 +416,7 @@ fn work(w: &World, seed: u64, may_stop: bool) {
                 );
                 return;
             }
-            Err(error) => panic!("{error:?}"),
+            Err(error) => assert!(refusals.contains(&error), "{error:?}"),
         }
     }
 }
@@ -420,6 +456,7 @@ fn run(seed: u64) {
         numbers: Mutex::new(vec![store]),
         lsn: AtomicU64::new(1),
         is_closed: AtomicBool::new(false),
+        exports: dir.join("exports"),
     });
     thread::scope(|s| {
         for thread in 0..THREADS {
@@ -434,6 +471,7 @@ fn run(seed: u64) {
         scan_close(shared, number);
         snapshot_release(shared, number);
         reader_release(shared, number);
+        export_release(shared, number);
         close(shared, number);
     }
     if shared.stop.get().is_some() {
@@ -503,6 +541,6 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
             cache_bytes_max: 0,
         };
         let refused = create(&shared, &path, LogRange::default(), config, options);
-        assert_eq!(refused, Err(Error::Refused(CONFIG_REFUSED)), "{config:?}");
+        assert_eq!(refused, Err(Error::BadConfig), "{config:?}");
     }
 }

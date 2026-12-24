@@ -4,8 +4,8 @@ namespace xf.embed
 /// What the host defines. Each function gets the `context` that the store was made with.
 ///
 /// `apply` and `combine` write their result to `out`, which has room for the longest one that
-/// `xf.Operators` allows, and its length to `len`. All but `id` return `HOST_FAILED` if they could
-/// not finish. The host must not unwind out of any of them.
+/// `xf.Operators` allows, and its length to `len`. They, `id` and `keep` may
+/// fail: all but `id` then return `HOST_FAILED`. The host must not unwind out of any of them.
 priv shareable extern service Host {
     fn id(context: u64) -> u64 = "xf_host_id"
     fn apply(
@@ -27,6 +27,9 @@ priv shareable extern service Host {
     ) -> i32 = "xf_host_combine"
     /// Returns 1 to keep the value and 0 to reject it.
     fn keep(context: u64, key: [u8], value: [u8]) -> i32 = "xf_host_keep"
+    /// Tells the host where `bytes` are, instead of copying them. `lent` is what it passed for
+    /// that.
+    fn lend(lent: u64, bytes: [u8]) = "xf_host_lend"
 }
 
 priv const HOST_FAILED: i32 = -1

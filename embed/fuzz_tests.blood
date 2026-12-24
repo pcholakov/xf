@@ -5,23 +5,19 @@ priv fn push_part(mut out: Vec<u8>, part: Vec<u8>) {
     out.push_u32_le(part.len().to_u32()) // Fits: the test makes short ones.
 }
 
-/// The bytes of a batch, as the host writes them.
-priv fn encoded(batch: xf.Batch) -> Vec<u8> {
+/// The bytes of a record, as the host writes them.
+priv fn encoded(record: xf.Record) -> Vec<u8> {
     let out: Vec<u8> = []
-    for write in batch.writes {
-        let kind: u8 = 0
-        let key: Vec<u8> = []
-        let body: Vec<u8> = []
-        match write {
-            .Put { key: k, value } => { key = k.clone(); body = value.clone() }
-            .Delete { key: k } => { kind = 1; key = k.clone() }
-            .Merge { key: k, operand } => { kind = 2; key = k.clone(); body = operand.clone() }
-        }
-        out.push_byte(kind)
-        push_part(mut out, key)
-        push_part(mut out, body)
-        out.push_bytes(key)
-        out.push_bytes(body)
+    for entry in record.entries() {
+        out.push_byte(match entry.kind {
+            .Value => 0
+            .Delete => 1
+            .Operand => 2
+        })
+        push_part(mut out, entry.key)
+        push_part(mut out, entry.body)
+        out.push_bytes(entry.key)
+        out.push_bytes(entry.body)
     }
     out
 }
@@ -46,10 +42,10 @@ test "a batch is accepted only as the host would write it" (seed: u64, mut t: st
             bytes[at] = t.pick(256).to_u8() // Fits: below 256.
         }
     }
-    let batch = batch_of(bytes, false) catch {
+    let record = record_of(bytes, false) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return
     }
-    assert encoded(batch) == bytes
+    assert encoded(record) == bytes
 }
 
 test "a delete that comes with a body is refused" {
@@ -57,6 +53,6 @@ test "a delete that comes with a body is refused" {
     bytes.push_u32_le(1)
     bytes.push_u32_le(1)
     bytes.push_bytes([7u8, 8])
-    let refused = try batch_of(bytes, false)
+    let refused = try record_of(bytes, false)
     assert refused is .Err(xf.Corrupt.BadFormat)
 }

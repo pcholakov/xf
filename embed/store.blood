@@ -80,15 +80,29 @@ pub const STORE_CLOSED: i32 = -18
 /// The record needs work that is lent out: see `xf_lend`. Nothing was applied.
 @export("XF_WAITING")
 pub const WAITING: i32 = -19
+/// The directory for exports holds a store, or files that are not an export's.
+@export("XF_TAKEN")
+pub const TAKEN: i32 = -20
+/// The newest export in the directory is damaged. Use another directory.
+@export("XF_TARGET_DAMAGED")
+pub const TARGET_DAMAGED: i32 = -21
+/// An earlier export of this store is not released yet.
+@export("XF_EXPORT_UNDERWAY")
+pub const EXPORT_UNDERWAY: i32 = -22
 
-/// A snapshot, and the last key read from it with its value, if the host had no room for that yet.
-priv linear struct HostSnapshot {
-    priv snapshot: xf.disk.Snapshot,
-    priv waiting: Option<(Vec<u8>, Vec<u8>)>,
-}
+/// A snapshot, and the value that was read last. That is lent to the host until the next call.
+priv linear struct HostSnapshot { priv snapshot: xf.disk.Snapshot, priv value: Vec<u8> }
 
-/// A scan, and a batch that the host has had no room for yet.
-priv linear struct HostScan { priv scan: xf.disk.Scan, priv waiting: Vec<u8> }
+/// A scan, and its last batch, which is lent in the same way.
+priv linear struct HostScan { priv scan: xf.disk.Scan, priv pairs: Vec<u8> }
+
+/// What tells the kinds of numbers apart. Each takes a hash to make, so that is done only once.
+priv const STORE: std.hot.BoxKey<xf.disk.Store> = std.hot.box_key<xf.disk.Store>()
+priv const LOAN: std.hot.BoxKey<xf.disk.Loan> = std.hot.box_key<xf.disk.Loan>()
+priv const READER: std.hot.BoxKey<xf.disk.Reader> = std.hot.box_key<xf.disk.Reader>()
+priv const SNAPSHOT: std.hot.BoxKey<HostSnapshot> = std.hot.box_key<HostSnapshot>()
+priv const SCAN: std.hot.BoxKey<HostScan> = std.hot.box_key<HostScan>()
+priv const EXPORT: std.hot.BoxKey<xf.disk.Export> = std.hot.box_key<xf.disk.Export>()
 
 priv fn log_range(trimmed: u64, highest: u64) -> xf.disk.LogRange {
     xf.disk.LogRange { trimmed: xf.Lsn { raw: trimmed }, highest: xf.Lsn { raw: highest } }
@@ -110,12 +124,46 @@ priv fn config_of(fields: [u64]) -> xf.Config {
     }
 }
 
-/// Creates a store if there is a `config`, and opens one if not. After a call that trapped, the
-/// host has to close `lock` in place of `xf_close`: see `xf.disk.Store.lock_raw`.
+/// Writes `config` as `config_of` reads it.
+priv fn put_config(config: xf.Config, mut fields: [u64]) {
+    assert fields.len == 8
+    fields[0] = config.memtable_bytes_max
+    fields[1] = config.cycle_records_max
+    fields[2] = config.record_bytes_max
+    fields[3] = config.table_bytes_target
+    fields[4] = config.block_bytes_target
+    fields[5] = config.level_1_bytes_max
+    fields[6] = config.level_growth
+    fields[7] = config.levels.to_u64()
+}
+
+/// The fields of `xf.Config.small_partition` and of `xf.LocalOptions.small_partition`, in order.
+@export("xf_small_partition")
+pub fn c_small_partition(mut config: [u64], mut options: [u64]) -> i32 {
+    if config.len != 8 { return INVALID }
+    if options.len != 3 { return INVALID }
+    put_config(xf.Config.small_partition(), mut config)
+    let local = xf.LocalOptions.small_partition()
+    options[0] = local.snapshot_disk_bytes_max
+    options[1] = local.snapshot_memory_bytes_max
+    options[2] = local.cache_bytes_max
+    OK
+}
+
+/// Where a store comes from.
+priv enum Origin {
+    New { config: xf.Config },
+    Directory,
+    /// The export of `root` in the directory `from`.
+    Export { from: str, root: xf.Root },
+}
+
+/// Makes or opens the store in `path`. After a call that trapped, the host has to close `lock` in
+/// place of `xf_close`: see `xf.disk.Store.lock_raw`.
 priv fn start(
     path: [u8],
     log: xf.disk.LogRange,
-    config: Option<xf.Config>,
+    origin: Origin,
     options: xf.LocalOptions,
     mut store: u64,
     mut lock: i32,
@@ -124,10 +172,10 @@ priv fn start(
 {
     let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
     let started: xf.disk.Store = try {
-        if config is .Some(c) {
-            xf.disk.Store.create(name, log, c, options)?
-        } else {
-            xf.disk.Store.open(name, log, options)?
+        match origin {
+            .New { config } => xf.disk.Store.create(name, log, config, options)?
+            .Directory => xf.disk.Store.open(name, log, options)?
+            .Export { from, root } => xf.disk.Store.import(from, root, name, log, options)?
         }
     } catch {
         xf.disk.StoreRefused.Locked => return LOCKED
@@ -143,7 +191,7 @@ priv fn start(
         xf.ConfigError.TooFewLevels => return CONFIG
     }
     lock = started.lock_raw()
-    match std.hot.try_box_new_shared<xf.disk.Store>(move started) {
+    match std.hot.try_box_new_shared_with_key<xf.disk.Store>(move started, STORE) {
         .Ok(raw) => {
             store = raw
             OK
@@ -180,7 +228,7 @@ pub fn c_create(
     }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
-        start(path, log, .Some(config_of(config)), options, mut store, mut lock)
+        start(path, log, .New { config: config_of(config) }, options, mut store, mut lock)
     }
 }
 
@@ -204,66 +252,106 @@ pub fn c_open(
     }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
-        start(path, log, .None, options, mut store, mut lock)
+        start(path, log, .Directory, options, mut store, mut lock)
+    }
+}
+
+/// Makes a store in `path` from the export of a root in the directory `from`. `root_id` has the 32
+/// bytes that name it. The outputs are those of `xf_create`.
+@export("xf_import")
+pub fn c_import(
+    from: [u8],
+    root_lsn: u64,
+    root_id: [u8],
+    path: [u8],
+    trimmed: u64,
+    highest: u64,
+    snapshot_disk_bytes_max: u64,
+    snapshot_memory_bytes_max: u64,
+    cache_bytes_max: u64,
+    context: u64,
+    mut store: u64,
+    mut lock: i32,
+) -> i32 {
+    if root_id.len != 32 { return INVALID }
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32u64 { raw[i] = root_id[i] }
+    let root = xf.Root { id: xf.ContentId { raw }, lsn: xf.Lsn { raw: root_lsn } }
+    let name = std.text.from_utf8_slice(from) catch { std.Malformed { .. } => return INVALID }
+    let options = xf.LocalOptions {
+        snapshot_disk_bytes_max,
+        snapshot_memory_bytes_max,
+        cache_bytes_max,
+    }
+    let log = log_range(trimmed, highest)
+    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        start(path, log, .Export { from: name, root }, options, mut store, mut lock)
     }
 }
 
 /// Closes a store. Its snapshots and scans expire, but still have to be released.
 @export("xf_close")
 pub fn c_close(store: u64) -> i32 {
-    let held = match std.hot.try_box_into_inner<xf.disk.Store>(store) {
-        .Some(s) => move s
-        .None => return INVALID
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
+    std.hot.box_retire(move lease)
     provide { std.sys.SystemFs } { xf.disk.Store.close(move held) }
     OK
 }
 
-/// Reads the writes of a record as `host/src/xf.rs` lays them out.
-priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrupt } {
-    let reader = xf.ByteReader.new(bytes)
-    let writes: Vec<xf.Write> = []
-    while !reader.is_done() {
-        let kind = reader.u8()?
-        let key_len = reader.u32()?.to_u64()
-        let body_len = reader.u32()?.to_u64()
-        let key = reader.bytes(key_len)?
-        let body = reader.bytes(body_len)?
-        if kind == 1 && body_len > 0 { fail xf.Corrupt.BadFormat }
-        writes.push(match kind {
-            0 => .Put { key, value: body }
-            1 => .Delete { key }
-            2 => .Merge { key, operand: body }
+/// Reads the writes of a record as `encode` in `host/src/ffi.rs` lays them out.
+priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corrupt } {
+    let record = xf.Record.new(is_checkpoint)
+    let at: u64 = 0
+    // Bounded: every pass reads at least nine bytes.
+    while at < bytes.len {
+        let key_start = at + 9
+        if key_start > bytes.len { fail xf.Corrupt.BadFormat }
+        let kind: xf.EntryKind = match bytes[at] {
+            0 => .Value
+            1 => .Delete
+            2 => .Operand
             _ => fail xf.Corrupt.BadFormat
-        })
+        }
+        let body_start = key_start + std.bytes.load_u32_le(bytes, at + 1).to_u64()
+        let end = body_start + std.bytes.load_u32_le(bytes, at + 5).to_u64()
+        if end > bytes.len { fail xf.Corrupt.BadFormat }
+        if kind is .Delete && end > body_start { fail xf.Corrupt.BadFormat }
+        record.push(bytes[key_start..body_start], kind, bytes[body_start..end])
+        at = end
     }
-    xf.Batch { writes, is_checkpoint }
+    record
 }
 
-/// Applies the record at `lsn`, whose writes are laid out as `batch_of` reads them. Returns
+/// Applies the record at `lsn`, whose writes are laid out as `record_of` reads them. Returns
 /// `WAITING` if it needs a loan back first, or more of it done.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
-    let batch = batch_of(writes, is_checkpoint != 0) catch {
+    let record = record_of(writes, is_checkpoint != 0) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
     }
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
-    if held.is_waiting(batch) {
-        std.hot.box_put<xf.disk.Store>(store, move held)
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
+    if held.is_record_waiting(record) {
+        std.hot.box_restore(move lease, move held)
         return WAITING
     }
     let status = provide { xf.disk.DiskLock.Real, std.sys.SystemFs, Host, HostOperators(context) } {
-        try { held.apply(xf.Lsn { raw: lsn }, batch)?; OK } catch {
+        try { held.apply_record(xf.Lsn { raw: lsn }, mut record)?; OK } catch {
             xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
             xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
             xf.disk.Stopped { .. } => STOPPED
         }
     }
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     status
 }
 
@@ -271,15 +359,16 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
 /// now, or if some is lent already. The store must get the loan back before it is closed.
 @export("xf_lend")
 pub fn c_lend(store: u64, mut loan: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let next = held.lend()
     let status = NONE
     if move next is .Some(own) {
-        match std.hot.try_box_new_shared<xf.disk.Loan>(move own) {
+        match std.hot.try_box_new_shared_with_key<xf.disk.Loan>(move own, LOAN) {
             .Ok(raw) => {
                 loan = raw
                 status = OK
@@ -290,7 +379,7 @@ pub fn c_lend(store: u64, mut loan: u64) -> i32 {
             }
         }
     }
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     status
 }
 
@@ -298,15 +387,16 @@ pub fn c_lend(store: u64, mut loan: u64) -> i32 {
 /// says whether it failed.
 @export("xf_loan_advance")
 pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Loan>(loan) {
-        .Claimed(l) => move l
+    let ticket = match std.hot.try_box_ticket<xf.disk.Loan>(loan, LOAN) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Loan>(move ticket)
     let is_over = provide {
         xf.disk.DiskLock.Real, std.sys.SystemFs, Host, HostOperators(context),
     } { held.advance(bytes) }
-    std.hot.box_put<xf.disk.Loan>(loan, move held)
+    std.hot.box_restore(move lease, move held)
     if is_over { NONE } else { OK }
 }
 
@@ -314,11 +404,12 @@ pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
 /// it, and the store can only be closed.
 @export("xf_take_back")
 pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let status = match std.hot.try_box_into_inner<xf.disk.Loan>(loan) {
         .Some(own) => if is_over == 0 {
             held.give_up(move own)
@@ -328,22 +419,23 @@ pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
         }
         .None => INVALID
     }
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     status
 }
 
 /// Makes the last root that was defined durable, if it is not yet.
 @export("xf_publish")
 pub fn c_publish(store: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let status = provide { xf.disk.DiskLock.Real, std.sys.SystemFs } {
         try { held.publish()?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
     }
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     status
 }
 
@@ -351,13 +443,14 @@ pub fn c_publish(store: u64) -> i32 {
 /// people. `NONE` if the store has not stopped.
 @export("xf_stop_cause")
 pub fn c_stop_cause(store: u64, mut kind: u32, mut out: [u8], mut len: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let cause = held.stop_cause()
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     let text = match cause {
         .None => return NONE
         .Some(.DiskFull) => {
@@ -414,51 +507,54 @@ pub fn c_progress(
     mut root: [u8],
 ) -> i32 {
     if root.len != 32 { return INVALID }
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     provide { xf.disk.DiskLock.Real, std.sys.SystemFs } { held.notice_published() }
     applied = held.applied().raw
     durable = held.lsn_durable().raw
     let defined = held.root_defined()
     root_lsn = defined.lsn.raw
     for i in 0..32u64 { root[i] = defined.id.raw[i] }
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     OK
 }
 
 /// The most that a record may write: `Config.record_bytes_max`.
 @export("xf_record_bytes_max")
 pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     bytes = held.config().record_bytes_max
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     OK
 }
 
 /// Takes a snapshot after the last applied record, whose LSN goes to `lsn`.
 @export("xf_snapshot")
 pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let taken = held.snapshot()
-    std.hot.box_put<xf.disk.Store>(store, move held)
+    std.hot.box_restore(move lease, move held)
     lsn = taken.lsn().raw
     box_snapshot(move taken, mut snapshot)
 }
 
 priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
-    let boxed = HostSnapshot { snapshot: move taken, waiting: .None }
-    match std.hot.try_box_new_shared<HostSnapshot>(move boxed) {
+    let boxed = HostSnapshot { snapshot: move taken, value: [] }
+    match std.hot.try_box_new_shared_with_key<HostSnapshot>(move boxed, SNAPSHOT) {
         .Ok(raw) => {
             snapshot = raw
             OK
@@ -475,14 +571,15 @@ priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
 /// use it.
 @export("xf_reader")
 pub fn c_reader(store: u64, mut reader: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
     let made = held.reader()
-    std.hot.box_put<xf.disk.Store>(store, move held)
-    match std.hot.try_box_new_shared<xf.disk.Reader>(move made) {
+    std.hot.box_restore(move lease, move held)
+    match std.hot.try_box_new_shared_with_key<xf.disk.Reader>(move made, READER) {
         .Ok(raw) => {
             reader = raw
             OK
@@ -497,10 +594,13 @@ pub fn c_reader(store: u64, mut reader: u64) -> i32 {
 /// Gives a reader back.
 @export("xf_reader_release")
 pub fn c_reader_release(reader: u64) -> i32 {
-    let held = match std.hot.try_box_into_inner<xf.disk.Reader>(reader) {
-        .Some(r) => move r
-        .None => return INVALID
+    let ticket = match std.hot.try_box_ticket<xf.disk.Reader>(reader, READER) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Reader>(move ticket)
+    std.hot.box_retire(move lease)
     xf.disk.Reader.release(move held)
     OK
 }
@@ -508,13 +608,14 @@ pub fn c_reader_release(reader: u64) -> i32 {
 /// The same as `xf_snapshot`, on any thread.
 @export("xf_reader_snapshot")
 pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
-    let held = match std.hot.try_box_claim<xf.disk.Reader>(reader) {
-        .Claimed(r) => move r
+    let ticket = match std.hot.try_box_ticket<xf.disk.Reader>(reader, READER) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<xf.disk.Reader>(move ticket)
     let result = try held.snapshot()
-    std.hot.box_put<xf.disk.Reader>(reader, move held)
+    std.hot.box_restore(move lease, move held)
     let taken = match move result {
         .Ok(s) => move s
         .Err(_) => return STORE_CLOSED
@@ -526,26 +627,16 @@ pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
 /// Gives a snapshot back. Its scans go on.
 @export("xf_snapshot_release")
 pub fn c_snapshot_release(snapshot: u64) -> i32 {
-    let held = match std.hot.try_box_into_inner<HostSnapshot>(snapshot) {
-        .Some(s) => move s
-        .None => return INVALID
+    let ticket = match std.hot.try_box_ticket<HostSnapshot>(snapshot, SNAPSHOT) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<HostSnapshot>(move ticket)
+    std.hot.box_retire(move lease)
     let HostSnapshot { snapshot: inner, .. } = move held
     xf.disk.Snapshot.release(move inner)
     OK
-}
-
-/// The value of `key`. The second call for a value that did not fit does not look it up again.
-priv fn HostSnapshot.find(
-    mut s: HostSnapshot,
-    key: Vec<u8>,
-    is_in_memory: bool,
-) -> Option<Vec<u8>>
-    needs { std.sys.Fs, xf.Operators }
-    fails { xf.SnapshotTooOld, std.sys.IoError, xf.disk.WouldBlock, xf.Corrupt }
-{
-    if std.mem.take(mut s.waiting) is .Some(pair) && pair.0 == key { return .Some(pair.1) }
-    if is_in_memory { s.snapshot.get_in_memory(key)? } else { s.snapshot.get(key)? }
 }
 
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
@@ -556,6 +647,7 @@ priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     OK
 }
 
+/// Lends the value of `key` to the host with `Host.lend`, until the next call on the same snapshot.
 /// With `in_memory` set, returns `WOULD_BLOCK` instead of reading a file.
 @export("xf_snapshot_get")
 pub fn c_snapshot_get(
@@ -563,20 +655,25 @@ pub fn c_snapshot_get(
     context: u64,
     key: [u8],
     in_memory: u32,
-    mut out: [u8],
-    mut len: u64,
+    lent: u64,
 ) -> i32 {
-    let held = match std.hot.try_box_claim<HostSnapshot>(snapshot) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<HostSnapshot>(snapshot, SNAPSHOT) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<HostSnapshot>(move ticket)
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try {
-            if held.find(key.to_vec(), in_memory != 0)? is .Some(found) {
-                let given = give(found, mut out, mut len)
-                if given == TOO_SMALL { held.waiting = .Some((key.to_vec(), found)) }
-                given
+            let found = if in_memory != 0 {
+                held.snapshot.get_in_memory(key)?
+            } else {
+                held.snapshot.get(key)?
+            }
+            if move found is .Some(value) {
+                held.value = value
+                Host.lend(lent, held.value)
+                OK
             } else {
                 NONE
             }
@@ -587,7 +684,7 @@ pub fn c_snapshot_get(
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
         }
     }
-    std.hot.box_put<HostSnapshot>(snapshot, move held)
+    std.hot.box_restore(move lease, move held)
     status
 }
 
@@ -601,24 +698,26 @@ pub fn c_scan(
     is_backward: u32,
     mut scan: u64,
 ) -> i32 {
-    let held = match std.hot.try_box_claim<HostSnapshot>(snapshot) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<HostSnapshot>(snapshot, SNAPSHOT) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<HostSnapshot>(move ticket)
     let started = try {
         if is_backward != 0 {
-            held.snapshot.scan_back(from.to_vec(), to.to_vec())?
+            held.snapshot.scan_back(xf.bytes_copy(from), xf.bytes_copy(to))?
         } else {
-            held.snapshot.scan(from.to_vec(), to.to_vec())?
+            held.snapshot.scan(xf.bytes_copy(from), xf.bytes_copy(to))?
         }
     }
-    std.hot.box_put<HostSnapshot>(snapshot, move held)
+    std.hot.box_restore(move lease, move held)
     let inner = match move started {
         .Ok(s) => move s
         .Err(_) => return SNAPSHOT_TOO_OLD
     }
-    match std.hot.try_box_new_shared<HostScan>(HostScan { scan: move inner, waiting: [] }) {
+    let made = HostScan { scan: move inner, pairs: [] }
+    match std.hot.try_box_new_shared_with_key<HostScan>(move made, SCAN) {
         .Ok(raw) => {
             scan = raw
             OK
@@ -631,38 +730,44 @@ pub fn c_scan(
     }
 }
 
-/// The next pairs: about `bytes_max` bytes, as `host/src/xf.rs` reads them. `NONE` at the end.
-/// With `in_memory` set, returns `WOULD_BLOCK` instead of reading a file.
+/// Adds a pair as `Batch` in `host/src/scan.rs` reads it.
+priv fn push_pair(mut out: Vec<u8>, key: [u8], value: [u8]) {
+    assert key.len < 4_294_967_296 // A record is smaller.
+    assert value.len < 4_294_967_296 // As above.
+    out.push_u64_le(value.len << 32 | key.len) // In one call, as this runs for every pair.
+    out.push_bytes(key)
+    out.push_bytes(value)
+}
+
+/// Lends the next pairs to the host with `Host.lend`, about `bytes_max` bytes of them, until the
+/// next call on the same scan. `NONE` at the end. With `in_memory` set, returns `WOULD_BLOCK`
+/// instead of reading a file.
 @export("xf_scan_next")
 pub fn c_scan_next(
     scan: u64,
     context: u64,
     bytes_max: u64,
     in_memory: u32,
-    mut out: [u8],
-    mut len: u64,
+    lent: u64,
 ) -> i32 {
-    let held = match std.hot.try_box_claim<HostScan>(scan) {
-        .Claimed(s) => move s
+    let ticket = match std.hot.try_box_ticket<HostScan>(scan, SCAN) {
+        .Claimed(t) => move t
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<HostScan>(move ticket)
+    let pairs = std.mem.take(mut held.pairs)
+    pairs.clear()
     let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
         try {
-            if held.waiting.is_empty() {
-                let pairs = if in_memory != 0 {
-                    held.scan.next_in_memory(bytes_max)?
-                } else {
-                    held.scan.next(bytes_max)?
-                }
-                for pair in pairs {
-                    held.waiting.push_u32_le(pair.0.len().to_u32()) // Fits: a record is smaller.
-                    held.waiting.push_u32_le(pair.1.len().to_u32()) // Fits: a record is smaller.
-                    held.waiting.push_bytes(pair.0)
-                    held.waiting.push_bytes(pair.1)
-                }
+            let count = if in_memory != 0 {
+                held.scan.visit_in_memory(bytes_max) { key, value =>
+                    push_pair(mut pairs, key, value)
+                }?
+            } else {
+                held.scan.visit(bytes_max) { key, value => push_pair(mut pairs, key, value) }?
             }
-            if held.waiting.is_empty() { NONE } else { give(held.waiting, mut out, mut len) }
+            if count > 0 { OK } else { NONE }
         } catch {
             xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
             std.sys.IoError { .. } => IO
@@ -670,19 +775,130 @@ pub fn c_scan_next(
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
         }
     }
-    if status == OK { held.waiting.clear() }
-    std.hot.box_put<HostScan>(scan, move held)
+    held.pairs = pairs
+    if status == OK { provide { Host } { Host.lend(lent, held.pairs) } }
+    std.hot.box_restore(move lease, move held)
     status
 }
 
 /// Gives a scan back, before or after its end.
 @export("xf_scan_close")
 pub fn c_scan_close(scan: u64) -> i32 {
-    let held = match std.hot.try_box_into_inner<HostScan>(scan) {
-        .Some(s) => move s
-        .None => return INVALID
+    let ticket = match std.hot.try_box_ticket<HostScan>(scan, SCAN) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
     }
+    let (lease, held) = std.hot.box_open<HostScan>(move ticket)
+    std.hot.box_retire(move lease)
     let HostScan { scan: inner, .. } = move held
     xf.disk.Scan.close(move inner)
     OK
+}
+
+/// Begins an export of the published root. The host has to release it.
+@export("xf_export")
+pub fn c_export(store: u64, mut made: u64) -> i32 {
+    let ticket = match std.hot.try_box_ticket<xf.disk.Store>(store, STORE) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, held) = std.hot.box_open<xf.disk.Store>(move ticket)
+    let begun = try held.export()
+    std.hot.box_restore(move lease, move held)
+    let own = match move begun {
+        .Ok(e) => move e
+        .Err(_) => return EXPORT_UNDERWAY
+    }
+    match std.hot.try_box_new_shared_with_key<xf.disk.Export>(move own, EXPORT) {
+        .Ok(raw) => {
+            made = raw
+            OK
+        }
+        .Err(extra) => {
+            xf.disk.Export.release(move extra)
+            TOO_MANY
+        }
+    }
+}
+
+/// The root that is exported: its LSN, and the 32 bytes that name it.
+@export("xf_export_root")
+pub fn c_export_root(made: u64, mut lsn: u64, mut id: [u8]) -> i32 {
+    if id.len != 32 { return INVALID }
+    let ticket = match std.hot.try_box_ticket<xf.disk.Export>(made, EXPORT) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, held) = std.hot.box_open<xf.disk.Export>(move ticket)
+    let root = held.root()
+    std.hot.box_restore(move lease, move held)
+    lsn = root.lsn.raw
+    for i in 0..32u64 { id[i] = root.id.raw[i] }
+    OK
+}
+
+/// Copies the root to the directory `to`. On `OK` it is durable, and `count` has the fields of
+/// `xf.disk.ExportCount` in order.
+@export("xf_export_copy_to")
+pub fn c_export_copy_to(made: u64, to: [u8], mut count: [u64]) -> i32 {
+    if count.len != 4 { return INVALID }
+    let name = std.text.from_utf8_slice(to) catch { std.Malformed { .. } => return INVALID }
+    let ticket = match std.hot.try_box_ticket<xf.disk.Export>(made, EXPORT) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, held) = std.hot.box_open<xf.disk.Export>(move ticket)
+    let status = provide { std.sys.SystemFs } {
+        try {
+            let done = held.copy_to(name)?
+            count[0] = done.tables_copied
+            count[1] = done.bytes_copied
+            count[2] = done.tables_kept
+            count[3] = done.bytes_kept
+            OK
+        } catch {
+            std.sys.IoError { .. } => IO
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
+            xf.disk.ExportRefused.Locked => LOCKED
+            xf.disk.ExportRefused.Taken => TAKEN
+            xf.disk.ExportRefused.TargetDamaged => TARGET_DAMAGED
+            xf.disk.ExportRefused.StoreClosed => STORE_CLOSED
+        }
+    }
+    std.hot.box_restore(move lease, move held)
+    status
+}
+
+/// Gives an export back, finished or not, so that the store can delete the tables of its root.
+@export("xf_export_release")
+pub fn c_export_release(made: u64) -> i32 {
+    let ticket = match std.hot.try_box_ticket<xf.disk.Export>(made, EXPORT) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, held) = std.hot.box_open<xf.disk.Export>(move ticket)
+    std.hot.box_retire(move lease)
+    xf.disk.Export.release(move held)
+    OK
+}
+
+/// The exports in a directory, oldest first: for each, its LSN in eight bytes, little-endian, and
+/// the 32 bytes that name its root.
+@export("xf_exports_in")
+pub fn c_exports_in(path: [u8], mut out: [u8], mut len: u64) -> i32 {
+    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
+    provide { std.sys.SystemFs } {
+        let roots = xf.disk.exports_in(name) catch { std.sys.IoError { .. } => return IO }
+        let bytes: Vec<u8> = []
+        for root in roots {
+            bytes.push_u64_le(root.lsn.raw)
+            bytes.push_bytes(root.id.raw)
+        }
+        give(bytes, mut out, mut len)
+    }
 }

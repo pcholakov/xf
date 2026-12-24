@@ -11,10 +11,9 @@ use std::collections::btree_map;
 use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::vec;
 
-use crate::ffi;
-use crate::{Error, OUT_OF_ORDER, Pair, RECORD_TOO_LARGE, Scan, Shared, Snapshot, Store, Write};
+use crate::operators::Output;
+use crate::{BUFFER_KEPT_BYTES, Error, PairRef, Scan, Shared, Snapshot, Store, Write, ffi};
 
 /// Writes that are not in the store yet, over the state of the store when the transaction began.
 ///
@@ -26,6 +25,8 @@ pub struct Transaction {
     shared: Arc<Shared>,
     record_bytes_max: u64,
     buffer: Buffer,
+    /// What `get_ref` returned last, if it had to be made.
+    merged: Vec<u8>,
 }
 
 /// A place in the writes of one record: see [`Transaction::roll_back_to`].
@@ -38,18 +39,24 @@ pub struct SavePoint {
 pub struct TransactionScan<'a> {
     transaction: &'a Transaction,
     stored: Scan,
-    /// Read from `stored`, and not used yet.
-    batch: vec::IntoIter<Pair>,
-    batch_bytes: u64,
-    is_stored_over: bool,
     written: Peekable<btree_map::Range<'a, Box<[u8]>, u32>>,
-    current: Option<PairCow<'a>>,
+    current: Current<'a>,
 }
 
-/// A key and its value, for as long as the scan stays where it is.
-pub type PairRef<'a> = (&'a [u8], &'a [u8]);
+/// Where the pair is that a `TransactionScan` returned last.
+enum Current<'a> {
+    None,
+    /// In `stored`, at this place.
+    Stored(usize),
+    Written(&'a [u8], Cow<'a, [u8]>),
+}
 
-type PairCow<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+/// What a key's writes start from: the newest that is not a merge, or what the snapshot has.
+enum Base<'a> {
+    Value(&'a [u8]),
+    Nothing,
+    Stored,
+}
 
 /// The writes of a transaction. A [`Store`] keeps an empty one, for the memory.
 #[derive(Default)]
@@ -87,14 +94,6 @@ struct Record {
     writes_end: usize,
 }
 
-/// A buffer that grew beyond this is not kept.
-const BUFFER_KEPT_BYTES: usize = 1 << 20;
-
-/// Many scans stop at their first pair, so the first batch is small, and each one is twice as large
-/// as the one before.
-const BATCH_BYTES_FIRST: u64 = 4 << 10;
-const BATCH_BYTES_MAX: u64 = 64 << 10;
-
 impl Transaction {
     pub(crate) fn new(snapshot: Snapshot, record_bytes_max: u64, buffer: Buffer) -> Transaction {
         assert!(buffer.is_empty());
@@ -103,6 +102,7 @@ impl Transaction {
             snapshot: Mutex::new(snapshot),
             record_bytes_max,
             buffer,
+            merged: Vec::new(),
         }
     }
 
@@ -124,19 +124,20 @@ impl Transaction {
     /// Ends the record at `lsn`. The writes since the last call are its writes. It may have none,
     /// but each record of the log must be ended, since the store counts them.
     ///
-    /// - `RECORD_TOO_LARGE`: the record writes more than `Config.record_bytes_max`. Its writes are
-    ///   gone, and it is not ended. Every replica refuses it, so end it again without writes.
-    /// - `OUT_OF_ORDER`: `lsn` is not above that of the last record. Nothing has changed.
+    /// - [`Error::RecordTooLarge`]: the record writes more than `Config::record_bytes_max`. Its
+    ///   writes are gone, and it is not ended. Every replica refuses it, so end it again without
+    ///   writes.
+    /// - [`Error::OutOfOrder`]: `lsn` is not above that of the last record. Nothing has changed.
     pub fn end_record(&mut self, lsn: u64, is_checkpoint: bool) -> Result<(), Error> {
         if lsn <= self.lsn() {
-            return Err(Error::Refused(OUT_OF_ORDER));
+            return Err(Error::OutOfOrder);
         }
         let (encoded_start, writes_start) = self.buffer.record_start();
         // The encoding adds as much to each write as the store counts for an entry's header.
         let bytes = self.buffer.encoded.len() - encoded_start;
         if bytes as u64 > self.record_bytes_max {
             self.buffer.truncate(writes_start);
-            return Err(Error::Refused(RECORD_TOO_LARGE));
+            return Err(Error::RecordTooLarge);
         }
         self.buffer.ended.push(Record {
             lsn,
@@ -181,13 +182,40 @@ impl Transaction {
         self.buffer.truncate(point.writes);
     }
 
-    /// The value of `key` with the writes of this transaction.
+    /// The value of `key` with the writes of this transaction. Copies a value that is not in these
+    /// writes, because other threads may read at the same time. [`Transaction::get_ref`] does not.
     pub fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error> {
-        let stored = || self.snapshot().get(key);
-        match self.buffer.newest.get(key) {
-            Some(newest) => self.read(key, *newest, stored),
-            None => Ok(stored()?.map(Cow::Owned)),
+        let Some(newest) = self.buffer.newest.get(key) else {
+            return Ok(self.snapshot().get(key)?.map(|v| Cow::Owned(v.to_vec())));
+        };
+        match self.buffer.history(*newest) {
+            (Base::Stored, operands) => {
+                let mut snapshot = self.snapshot();
+                let merged = self.shared.merge(key, snapshot.get(key)?, &operands)?;
+                Ok(merged.map(Cow::Owned))
+            }
+            (base, operands) => self.shared.resolve(key, &base, &operands),
         }
+    }
+
+    /// The same as `get`, but lends the value until the next call instead of copying it.
+    pub fn get_ref(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
+        let snapshot = self.snapshot.get_mut();
+        let snapshot = snapshot.unwrap_or_else(PoisonError::into_inner);
+        let Some(newest) = self.buffer.newest.get(key) else {
+            return snapshot.get(key);
+        };
+        let merged = match self.buffer.history(*newest) {
+            (Base::Stored, operands) => self.shared.merge(key, snapshot.get(key)?, &operands)?,
+            (base, operands) => match self.shared.resolve(key, &base, &operands)? {
+                Some(Cow::Borrowed(value)) => return Ok(Some(value)),
+                other => other.map(Cow::into_owned),
+            },
+        };
+        Ok(merged.map(|value| {
+            self.merged = value;
+            &self.merged[..]
+        }))
     }
 
     /// The keys in `from..to`, starting before the first pair.
@@ -197,11 +225,8 @@ impl Transaction {
         Ok(TransactionScan {
             transaction: self,
             stored: self.snapshot().scan(from, to)?,
-            batch: Vec::new().into_iter(),
-            batch_bytes: BATCH_BYTES_FIRST,
-            is_stored_over: false,
             written: self.buffer.newest.range::<[u8], _>(range).peekable(),
-            current: None,
+            current: Current::None,
         })
     }
 
@@ -252,38 +277,50 @@ impl Transaction {
         // A panic cannot leave a snapshot half changed: the store has the state.
         self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    /// What `key` reads as, given its newest write and how to get what the snapshot has for it.
-    fn read(
+impl Shared {
+    /// What `key` reads as after `operands`, the newest first, on top of what the snapshot has.
+    fn merge(
         &self,
         key: &[u8],
-        newest: u32,
-        stored: impl FnOnce() -> Result<Option<Vec<u8>>, Error>,
-    ) -> Result<Option<Cow<'_, [u8]>>, Error> {
-        let mut operands = Vec::new();
-        let mut next = Some(newest);
-        let mut value = loop {
-            let Some(position) = next else {
-                break stored()?.map(Cow::Owned);
-            };
-            let write = &self.buffer.writes[position as usize];
-            let body = self.buffer.body(write);
-            match write.kind {
-                Kind::Put => break Some(Cow::Borrowed(body)),
-                Kind::Delete => break None,
-                Kind::Merge => operands.push(body),
-            }
-            next = write.previous;
-        };
-        self.shared.operate(|operators| {
-            for operand in operands.into_iter().rev() {
-                let bytes_max = value.as_ref().map_or(0, |v| v.len()) + operand.len();
-                let merged = operators.apply(key, value.as_deref(), operand);
-                assert!(merged.len() <= bytes_max, "a result outgrew its inputs");
-                value = Some(Cow::Owned(merged));
+        stored: Option<&[u8]>,
+        operands: &[&[u8]],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        assert!(!operands.is_empty(), "there is nothing to merge");
+        self.operate(|operators| {
+            let mut value: Option<Vec<u8>> = None;
+            for operand in operands.iter().rev() {
+                let older = value.as_deref().or(stored);
+                let mut result = vec![0; older.map_or(0, <[u8]>::len) + operand.len()];
+                let mut out = Output::new(&mut result);
+                operators.apply(key, older, operand, &mut out);
+                let len = out.len();
+                assert!(len <= result.len(), "a result outgrew its inputs");
+                result.truncate(len);
+                value = Some(result);
             }
             value.filter(|value| operators.keep(key, value))
         })
+    }
+
+    /// The same for writes that do not go back to the snapshot.
+    fn resolve<'a>(
+        &self,
+        key: &[u8],
+        base: &Base<'a>,
+        operands: &[&[u8]],
+    ) -> Result<Option<Cow<'a, [u8]>>, Error> {
+        let value = match *base {
+            Base::Value(value) => Some(value),
+            Base::Nothing => None,
+            Base::Stored => unreachable!("the caller has looked in the snapshot"),
+        };
+        if !operands.is_empty() {
+            return Ok(self.merge(key, value, operands)?.map(Cow::Owned));
+        }
+        // Also asked for a delete, because it fails if the store has stopped.
+        self.operate(|operators| value.filter(|v| operators.keep(key, v)).map(Cow::Borrowed))
     }
 }
 
@@ -293,35 +330,37 @@ impl TransactionScan<'_> {
     #[allow(clippy::should_implement_trait)] // An iterator could not lend what it returns.
     pub fn next(&mut self) -> Result<Option<PairRef<'_>>, Error> {
         loop {
-            if self.batch.len() == 0 && !self.is_stored_over {
-                let batch = self.stored.next_batch(self.batch_bytes)?;
-                self.batch_bytes = (self.batch_bytes * 2).min(BATCH_BYTES_MAX);
-                self.is_stored_over = batch.is_empty();
-                self.batch = batch.into_iter();
-            }
-            let order = match (self.batch.as_slice().first(), self.written.peek()) {
+            let stored = if self.stored.fill()? {
+                Some(self.stored.peek())
+            } else {
+                None
+            };
+            let order = match (stored, self.written.peek()) {
                 (None, None) => {
-                    self.current = None;
+                    self.current = Current::None;
                     return Ok(None);
                 }
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
-                (Some((stored, _)), Some((written, _))) => stored.as_slice().cmp(written),
-            };
-            let stored = if order.is_le() {
-                self.batch.next()
-            } else {
-                None
+                (Some((stored, _)), Some((written, _))) => stored.cmp(written),
             };
             if order.is_lt() {
-                self.current = stored.map(|(key, value)| (Cow::Owned(key), Cow::Owned(value)));
+                self.current = Current::Stored(self.stored.advance());
                 return Ok(self.current());
             }
             let (key, newest) = self.written.next().expect("it was there above");
-            let stored = || Ok(stored.map(|(_, value)| value));
+            let stored = order.is_eq().then(|| self.stored.advance());
             // It can only fail for good, so it does not matter that the pair is gone.
-            if let Some(value) = self.transaction.read(key, *newest, stored)? {
-                self.current = Some((Cow::Borrowed(key), value));
+            let shared = &self.transaction.shared;
+            let value = match self.transaction.buffer.history(*newest) {
+                (Base::Stored, operands) => {
+                    let stored = stored.map(|at| self.stored.pair_at(at).1);
+                    shared.merge(key, stored, &operands)?.map(Cow::Owned)
+                }
+                (base, operands) => shared.resolve(key, &base, &operands)?,
+            };
+            if let Some(value) = value {
+                self.current = Current::Written(key, value);
                 return Ok(self.current());
             }
         }
@@ -329,7 +368,11 @@ impl TransactionScan<'_> {
 
     /// The pair that `next` returned last.
     pub fn current(&self) -> Option<PairRef<'_>> {
-        self.current.as_ref().map(|(key, value)| (&**key, &**value))
+        match &self.current {
+            Current::None => None,
+            Current::Stored(at) => Some(self.stored.pair_at(*at)),
+            Current::Written(key, value) => Some((key, value)),
+        }
     }
 }
 
@@ -373,6 +416,24 @@ impl Buffer {
             previous,
             end: self.encoded.len(),
         });
+    }
+
+    /// The writes to a key that decide what it reads as, given its newest one: the operands, newest
+    /// first, and what they apply to.
+    fn history(&self, newest: u32) -> (Base<'_>, Vec<&[u8]>) {
+        let mut operands = Vec::new();
+        let mut next = Some(newest);
+        while let Some(position) = next {
+            let write = &self.writes[position as usize];
+            let body = self.body(write);
+            match write.kind {
+                Kind::Put => return (Base::Value(body), operands),
+                Kind::Delete => return (Base::Nothing, operands),
+                Kind::Merge => operands.push(body),
+            }
+            next = write.previous;
+        }
+        (Base::Stored, operands)
     }
 
     fn body(&self, write: &Written) -> &[u8] {

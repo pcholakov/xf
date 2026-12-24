@@ -184,8 +184,8 @@ impl Engine for Group {
     }
 
     fn get(&mut self, key: &[u8], seen: &mut Digest) -> Result<(), Failure> {
-        match self.transaction()?.get(key).map_err(failure)? {
-            Some(value) => seen.value(&value),
+        match self.transaction()?.get_ref(key).map_err(failure)? {
+            Some(value) => seen.value(value),
             None => seen.nothing(),
         }
         Ok(())

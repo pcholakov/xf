@@ -25,7 +25,6 @@ belong to the tenant.
 
 **What `xf` still lacks for this:**
 
-- **Exports from Rust.** The binding cannot call them yet.
 - **Limits for many small stores.** With `Config.small_partition`, a store can hold up to two
   memtables of 32 MiB and a cache of 64 MiB. With 1,000 partitions, a node may have hundreds of
   stores. Smaller limits help a lot: 60 stores with limits that fit their data [needed 45 MiB

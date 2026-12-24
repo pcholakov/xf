@@ -141,7 +141,7 @@ pub fn ReadHandle.block(h: ReadHandle, place: BlockPlace) -> Block
 
 /// The entry for `key` in a block, if it has one. The same as looking in `ReadHandle.block`, but
 /// copies only the entry.
-pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: Vec<u8>) -> Option<Entry>
+pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> Option<Entry>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let id = place.block.id
@@ -394,7 +394,7 @@ pub struct Lookup {
 pub fn ReadState.find(
     s: ReadState,
     point: ReadPoint,
-    key: Vec<u8>,
+    key: [u8],
 ) -> Lookup needs { Operators } {
     let blocks: Vec<BlockPlace> = []
     let found: Option<Entry> = .None
@@ -415,7 +415,7 @@ pub fn ReadState.find(
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
         let at = run_seek(run, key)
-        if at == run.len() || key < run[at].key_first { continue }
+        if at == run.len() || is_key_before(key, run[at].key_first) { continue }
         let .Some(table) = s.tables.get_view(run[at].id) else {
             assert false
             continue

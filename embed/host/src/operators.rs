@@ -1,0 +1,69 @@
+//! What the caller's operators look like, and where they put their results.
+
+/// The merge operators and the compaction filter. The laws are in `entry.blood`:
+///
+/// - `apply(apply(v, a), b) == apply(v, combine(a, b))`, and `combine` is associative.
+/// - If `keep` rejects `v`, then `apply(v, a) == apply(none, a)`.
+/// - No result is longer than the value and operand it was made from together.
+///
+/// Every replica must get the same bytes, so a result may depend on nothing but the arguments. The
+/// compiler does not check that.
+pub trait Operators: Send + Sync + 'static {
+    /// Changes with anything that the other functions return.
+    fn id(&self) -> u64;
+    /// Writes the value after merging `operand` into `value`, which is `None` for an absent key.
+    fn apply(&self, key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>);
+    /// Writes one operand with the effect of `older` followed by `newer`.
+    fn combine(&self, key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>);
+    /// Whether the value stays. One that does not reads as absent.
+    fn keep(&self, key: &[u8], value: &[u8]) -> bool;
+}
+
+/// Where an operator writes its result. This is the store's own memory, so nothing is copied after.
+///
+/// It has room for as many bytes as the two inputs have together. The store stops if a result is
+/// longer.
+pub struct Output<'a> {
+    room: &'a mut [u8],
+    /// What was written. More than the room if it did not fit.
+    len: usize,
+}
+
+impl<'a> Output<'a> {
+    pub(crate) fn new(room: &'a mut [u8]) -> Output<'a> {
+        Output { room, len: 0 }
+    }
+
+    /// Adds `bytes` at the end.
+    #[inline]
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let end = self.len + bytes.len();
+        // What does not fit is only counted, so that the store sees it.
+        if let Some(to) = self.room.get_mut(self.len..end) {
+            to.copy_from_slice(bytes);
+        }
+        self.len = end;
+    }
+
+    /// Adds one byte at the end.
+    #[inline]
+    pub fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    /// The bytes written so far, or as many as there is room for.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        let len = self.len.min(self.room.len());
+        &mut self.room[..len]
+    }
+
+    /// How many bytes were written.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether nothing was written.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}

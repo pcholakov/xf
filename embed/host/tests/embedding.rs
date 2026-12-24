@@ -15,8 +15,8 @@ use std::thread;
 use std::time::Duration;
 
 use xf_host::{
-    Config, Error, LocalOptions, LogRange, Operators, Progress, SNAPSHOT_TOO_OLD, STORE_CLOSED,
-    Snapshot, Stop, Store, Write,
+    Config, Error, ExportCount, LocalOptions, LogRange, Operators, Output, Progress, Root,
+    Snapshot, Stop, Store, Write, exports_in,
 };
 
 const KEYS: u64 = 400;
@@ -62,15 +62,16 @@ fn tail_of(older: &[u8], newer: &[u8]) -> Vec<u8> {
 }
 
 impl Tail {
-    fn merge(&self, older: &[u8], newer: &[u8]) -> Vec<u8> {
+    fn merge(&self, older: &[u8], newer: &[u8], out: &mut Output<'_>) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         if self.armed.load(Ordering::SeqCst) {
             assert!(newer != PANIC, "the operator met its fate");
             if newer == OVERGROW {
-                return vec![0; older.len() + newer.len() + 1];
+                out.extend_from_slice(&vec![0; older.len() + newer.len() + 1]);
+                return;
             }
         }
-        tail_of(older, newer)
+        out.extend_from_slice(&tail_of(older, newer));
     }
 }
 
@@ -78,11 +79,11 @@ impl Operators for Tail {
     fn id(&self) -> u64 {
         1
     }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
-        self.merge(value.unwrap_or_default(), operand)
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        self.merge(value.unwrap_or_default(), operand, out);
     }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
-        self.merge(older, newer)
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        self.merge(older, newer, out);
     }
     fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
         !value.is_empty()
@@ -202,17 +203,23 @@ fn scanned(snapshot: &mut Snapshot, bytes_max: u64) -> Result<Model, Error> {
             return Ok(all);
         }
         for (key, value) in pairs {
-            assert!(all.last_key_value().is_none_or(|(last, _)| *last < key));
-            all.insert(key, value);
+            let last = all.last_key_value();
+            assert!(last.is_none_or(|(last, _)| last.as_slice() < key));
+            all.insert(key.to_vec(), value.to_vec());
         }
     }
+}
+
+fn slices<'a>((key, value): (&'a Vec<u8>, &'a Vec<u8>)) -> (&'a [u8], &'a [u8]) {
+    (key, value)
 }
 
 /// Reads a snapshot in every way, and returns how many reads that took.
 fn check(snapshot: &mut Snapshot, model: &Model, random: &mut Random) -> u64 {
     for _ in 0..50 {
         let key = key_of(random.below(KEYS + 10));
-        assert_eq!(snapshot.get(&key).unwrap().as_ref(), model.get(&key));
+        let expected = model.get(&key).map(Vec::as_slice);
+        assert_eq!(snapshot.get(&key).unwrap(), expected);
     }
     let bytes_max = 1 + random.below(20_000);
     assert_eq!(scanned(snapshot, bytes_max).unwrap(), *model);
@@ -221,18 +228,31 @@ fn check(snapshot: &mut Snapshot, model: &Model, random: &mut Random) -> u64 {
     let mut expected = model.range(from.clone()..to.clone()).rev();
     let mut scan = snapshot.scan_back(&from, &to).unwrap();
     loop {
-        let pairs = match scan.next_batch_in_memory(bytes_max) {
-            Err(Error::WouldBlock) => scan.next_batch(bytes_max).unwrap(),
-            pairs => pairs.unwrap(),
+        let is_blocked = match scan.next_batch_in_memory(bytes_max) {
+            Err(Error::WouldBlock) => true,
+            pairs => {
+                let pairs = pairs.unwrap();
+                if pairs.is_empty() {
+                    break;
+                }
+                // The same pairs again, as a copy of a batch starts where it was copied.
+                assert!(pairs.eq(pairs));
+                for pair in pairs {
+                    assert_eq!(Some(pair), expected.next().map(slices));
+                }
+                false
+            }
         };
-        if pairs.is_empty() {
-            break;
-        }
-        for (key, value) in &pairs {
-            assert_eq!(expected.next(), Some((key, value)));
+        // One at a time, and then the rest of the batch that this began.
+        if is_blocked {
+            assert_eq!(scan.next().unwrap(), expected.next().map(slices));
+            for pair in scan.next_batch(bytes_max).unwrap() {
+                assert_eq!(Some(pair), expected.next().map(slices));
+            }
         }
     }
     assert_eq!(expected.next(), None);
+    assert_eq!(scan.next().unwrap(), None);
     let last = snapshot.last(&from, &to).unwrap();
     let expected = model.range(from..to).next_back();
     assert_eq!(last.as_ref().map(|(k, v)| (k, v)), expected);
@@ -337,12 +357,14 @@ impl Operators for Append {
     fn id(&self) -> u64 {
         2
     }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
         self.0.fetch_add(1, Ordering::Relaxed);
-        [value.unwrap_or_default(), operand].concat()
+        out.extend_from_slice(value.unwrap_or_default());
+        out.extend_from_slice(operand);
     }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
-        [older, newer].concat()
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(older);
+        out.extend_from_slice(newer);
     }
     fn keep(&self, _key: &[u8], _value: &[u8]) -> bool {
         true
@@ -431,9 +453,73 @@ fn any_thread_takes_snapshots_between_records() {
     let mut snapshot = shared.snapshot().unwrap();
     drop(store);
     let too_old = snapshot.get(b"key").unwrap_err();
-    assert_eq!(too_old, Error::Refused(SNAPSHOT_TOO_OLD));
+    assert_eq!(too_old, Error::SnapshotTooOld);
     let closed = shared.snapshot().err();
-    assert_eq!(closed, Some(Error::Refused(STORE_CLOSED)));
+    assert_eq!(closed, Some(Error::StoreClosed));
+}
+
+/// While the store goes on, another one is made from its export, and gets to the same root.
+#[test]
+fn an_export_makes_the_same_store_elsewhere() {
+    const END: u64 = 6000;
+    let (dir, other) = (Dir::new("exporter"), Dir::new("importer"));
+    let to = other.0.join("exports");
+    let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+    let mut model = Model::new();
+    let mut roots = Vec::new();
+    for (from, to_lsn) in [(1, 2000), (2001, 4000)] {
+        run(&mut store, &mut model, from..=to_lsn);
+        store.publish().unwrap();
+        let mut export = store.export().unwrap();
+        assert_eq!(store.export().err(), Some(Error::ExportUnderway));
+        let Progress { root_lsn, root, .. } = store.progress().unwrap();
+        assert_eq!((export.root().lsn, export.root().id), (root_lsn, root));
+        roots.push(export.root());
+        // Compaction replaces the tables meanwhile, and the export still has them.
+        let count = thread::scope(|scope| {
+            let copying = scope.spawn(|| export.copy_to(&to).unwrap());
+            run(&mut store, &mut model, to_lsn + 1..=to_lsn);
+            copying.join().unwrap()
+        });
+        assert!(count.tables_copied > 0);
+        let again = export.copy_to(&to).unwrap();
+        let expected = ExportCount {
+            tables_kept: count.tables_copied + count.tables_kept,
+            bytes_kept: count.bytes_copied + count.bytes_kept,
+            ..ExportCount::default()
+        };
+        assert_eq!(again, expected);
+    }
+    run(&mut store, &mut model, 4001..=END);
+    assert_eq!(exports_in(&to).unwrap(), roots);
+
+    let log = LogRange {
+        trimmed: 0,
+        highest: END,
+    };
+    let import = |root, path: &Path| Store::import(&to, root, path, log, OPTIONS, Tail::default());
+    let unknown = Root {
+        id: [7; 32],
+        ..roots[1]
+    };
+    let path = other.store();
+    assert_eq!(import(unknown, &path).err(), Some(Error::NoManifest));
+    let mut imported = import(roots[1], &path).unwrap();
+    assert_eq!(imported.progress().unwrap().durable, roots[1].lsn);
+    for lsn in roots[1].lsn + 1..=END {
+        write(&mut imported, lsn, &record(lsn)).unwrap();
+    }
+    store.publish().unwrap();
+    imported.publish().unwrap();
+    assert_eq!(imported.progress(), store.progress());
+    check(&mut imported.snapshot().unwrap(), &model, &mut Random(7));
+
+    // Once the store is closed, nothing keeps the tables of an export.
+    let mut late = store.export().unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir.store()).unwrap();
+    let nowhere = other.0.join("late");
+    assert_eq!(late.copy_to(&nowhere), Err(Error::StoreClosed));
 }
 
 /// A store with `operand` merged into one key, on top of enough records to have tables.

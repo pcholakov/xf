@@ -1,0 +1,135 @@
+/// What single calls cost, to compare with the same calls from Rust: see `cost.sh`.
+///
+/// `embed/host/examples/cost.rs` does exactly the same through the crate. Change both together.
+namespace xf.trial
+
+priv const COST_KEYS: u64 = 20_000
+priv const COST_BATCH_BYTES: u64 = 65_536
+/// Merges of the one key that `merge` reads.
+priv const COST_OPERANDS: u64 = 64
+
+/// Merging replaces the value, so that nearly nothing but the call itself is measured.
+pub layer Replace: xf.Operators {
+    fn id() -> u64 { 7 }
+    fn apply(_key: [u8], _value: Option<[u8]>, operand: [u8]) -> Vec<u8> { xf.bytes_copy(operand) }
+    fn combine(_key: [u8], _older: [u8], newer: [u8]) -> Vec<u8> { xf.bytes_copy(newer) }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+/// Sixteen bytes that sort like `i`.
+priv fn cost_key(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(16)
+    out.push_u64_be(7)
+    out.push_u64_be(i)
+    out
+}
+
+priv fn cost_put(i: u64) -> xf.Write {
+    let value: Vec<u8> = Vec.with_capacity_u8(104)
+    for _ in 0..13u64 { value.push_u64_le(i) }
+    .Put { key: cost_key(i), value }
+}
+
+priv fn cost_apply(mut s: xf.disk.Store, move writes: Vec<xf.Write>, is_checkpoint: bool)
+    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators } fails { Failure }
+{
+    let lsn = xf.Lsn { raw: s.applied().raw + 1 }
+    s.apply(lsn, xf.Batch { writes, is_checkpoint }) catch {
+        xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
+            fail Failure { what: "refused" }
+        }
+        xf.disk.Stopped { .. } => fail Failure { what: "stopped" }
+    }
+}
+
+/// Every key once, all in tables, and then the same number of others in the memtable.
+priv fn cost_fill(mut s: xf.disk.Store)
+    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators } fails { Failure }
+{
+    for half in 0..2u64 {
+        for i in 0..COST_KEYS / 100 {
+            let start = half * COST_KEYS + 100 * i
+            let is_last = half == 0 && i + 1 == COST_KEYS / 100
+            cost_apply(mut s, [cost_put(start + j) for j in 0..100u64], is_last)?
+        }
+    }
+    let one = cost_key(2 * COST_KEYS)
+    cost_apply(mut s, [cost_put(2 * COST_KEYS)], false)?
+    for _ in 0..COST_OPERANDS {
+        cost_apply(mut s, [.Merge { key: one.clone(), operand: cost_key(1) }], false)?
+    }
+}
+
+priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
+    needs { std.sys.Fs, xf.Operators }
+    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    let scan = s.scan(cost_key(from), cost_key(to))?
+    defer xf.disk.Scan.close(move scan)
+    let sum: u64 = 0
+    loop {
+        let bytes = scan.visit(COST_BATCH_BYTES) { key, value =>
+            sum += key.len() + value.len() + value[0].to_u64()
+        }?
+        if bytes == 0 { return sum }
+    }
+}
+
+priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
+    needs { std.sys.Fs, xf.Operators }
+    fails { Failure, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    let sum: u64 = 0
+    // Every block is in memory after this.
+    sum += cost_scan(s, 0, COST_KEYS)?
+    let first = match what {
+        "table" => 0
+        "memtable" => COST_KEYS
+        "merge" => 2 * COST_KEYS
+        "scan" => {
+            for _ in 0..count { sum += cost_scan(s, 0, COST_KEYS)? }
+            return sum
+        }
+        "none" => return sum
+        _ => fail Failure { what: "no such call: $what" }
+    }
+    let keys = if what == "merge" { 1 } else { COST_KEYS }
+    for i in 0..count {
+        let key = cost_key(first + i * 7919 % keys)
+        if s.get(key)? is .Some(value) { sum += value.len() + value[0].to_u64() }
+    }
+    sum
+}
+
+/// Makes a store in `dir`, and then does one kind of call `count` times.
+pub fn cost(dir: str, what: str, count: u64)
+    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    provide { Replace } {
+        let none = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
+        let (config, options) = (xf.Config.small_partition(), xf.LocalOptions.small_partition())
+        let store = xf.disk.Store.create(dir, none, config, options) catch {
+            _ => fail Failure { what: "cannot make a store in $dir" }
+        }
+        defer xf.disk.Store.close(move store)
+        cost_fill(mut store)?
+        let snapshot = store.snapshot()
+        defer xf.disk.Snapshot.release(move snapshot)
+        let start = std.perf.now_ns()
+        let allocations = std.perf.heap_allocs()
+        let sum: u64 = 0
+        if what == "apply" {
+            for i in 0..count {
+                let first = COST_KEYS + 4 * i % COST_KEYS
+                cost_apply(mut store, [cost_put(first + j) for j in 0..4u64], false)?
+            }
+        } else {
+            sum = cost_read(snapshot, what, count) catch {
+                Failure { what: w } => fail Failure { what: w }
+                _ => fail Failure { what: "a read failed" }
+            }
+        }
+        let ns = std.perf.now_ns() - start
+        say("$ns ${std.perf.heap_allocs() - allocations} $sum")
+    }
+}

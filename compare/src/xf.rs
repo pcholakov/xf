@@ -4,7 +4,7 @@ use std::mem::take;
 use std::path::Path;
 use std::time::Instant;
 
-use xf_host::{Config, Error, LocalOptions, LogRange, Operators, Store, Transaction};
+use xf_host::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::gauge;
@@ -31,11 +31,11 @@ impl Operators for Gauges {
     fn id(&self) -> u64 {
         1
     }
-    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
-        gauge::sum(value.unwrap_or_default(), operand)
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(&gauge::sum(value.unwrap_or_default(), operand));
     }
-    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8> {
-        gauge::sum(older, newer)
+    fn combine(&self, _key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(&gauge::sum(older, newer));
     }
     fn keep(&self, key: &[u8], value: &[u8]) -> bool {
         gauge::keep(key, value)
@@ -111,8 +111,8 @@ impl Engine for Xf {
     }
 
     fn get(&mut self, key: &[u8], seen: &mut Digest) -> Result<(), Failure> {
-        match self.transaction().get(key).map_err(failure)? {
-            Some(value) => seen.value(&value),
+        match self.transaction().get_ref(key).map_err(failure)? {
+            Some(value) => seen.value(value),
             None => seen.nothing(),
         }
         Ok(())

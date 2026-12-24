@@ -1,8 +1,8 @@
 # Transfusion (`xf`): design note
 
 Status: draft for review. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
-engine (M1), its files (M2) and exports to a directory are built. So is a Rust binding for trials,
-with transactions. Object storage is not built.
+engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
+binding](#from-rust), with transactions. Object storage is not built.
 
 ## Summary
 
@@ -539,13 +539,15 @@ pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed }
 pub fn Reader.share(r: Reader) -> Reader
 pub fn Reader.release(move r: Reader)
 pub fn Snapshot.share(s: Snapshot) -> Snapshot
-pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
 pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
     fails { SnapshotTooOld }
 pub fn Snapshot.scan_back(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
     fails { SnapshotTooOld }
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
+    fails { SnapshotTooOld }
+pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     fails { SnapshotTooOld }
 pub fn Scan.close(move s: Scan)
 pub fn Snapshot.release(move s: Snapshot)
@@ -555,7 +557,7 @@ pub fn Store.close(move s: Store)
 In `xf.disk`:
 
 ```blood
-pub fn Snapshot.get_in_memory(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Snapshot.get_in_memory(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     fails { SnapshotTooOld, WouldBlock }
 pub fn Scan.next_in_memory(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     fails { SnapshotTooOld, WouldBlock }
@@ -625,7 +627,8 @@ One thread applies records. Any number of others read, each through its own `Sna
   or missing table.
 - **A scan returns batches,** so the caller chooses how much memory they take. A batch holds at
   least one pair, even if that pair alone is larger than `bytes_max`. An empty batch means that the
-  scan is over. Besides the batch, a scan holds one block for each level.
+  scan is over. Besides the batch, a scan holds one block for each level. `visit` lends the same
+  pairs to a function instead, so a pair that needs no merge is not copied at all.
 - **`scan_back` goes from the last key to the first.** So its first pair is the last one in the
   range, and there is no other call for that.
 - **`get_in_memory` and `next_in_memory` never use the disk.** They answer from the memtable and
@@ -684,6 +687,7 @@ records.
 fn Store::begin(&mut self) -> Result<Transaction, Error>
 fn Transaction::put(&mut self, key, value)               // and delete, merge
 fn Transaction::get(&self, key) -> Result<Option<Cow<[u8]>>, Error>
+fn Transaction::get_ref(&mut self, key) -> Result<Option<&[u8]>, Error>
 fn Transaction::scan(&self, from, to) -> Result<TransactionScan, Error>
 fn Transaction::save_point(&self) -> SavePoint
 fn Transaction::roll_back_to(&mut self, SavePoint)
@@ -694,6 +698,8 @@ fn Transaction::commit(self, &mut Store) -> Result<(), Error>
 - **A transaction is a snapshot and the writes on top.** Reads merge the two, with the operators of
   the store. It owns its snapshot, so a caller cannot read its writes over the wrong state. The
   snapshot can expire like any other.
+- **`get_ref` lends what the store lent,** as a snapshot does. `get` copies it once, because threads
+  that share the transaction may read at the same time.
 - **Each write belongs to a record,** and `commit` applies the records one at a time. Replicas may put
   different records into one transaction, so applying it as a whole would give them different roots.
 - **A record that is too large is refused when it ends,** not when it is applied. By then, later
@@ -733,6 +739,50 @@ Reads take as long as with the eager map. What still separates them from RocksDB
 What Restate's transactions use at `c9ec13e60` is all here: point reads, scans forward, one save
 point at a time. Its backward scans, the last key of a range, and reads that must not wait for the
 disk all happen outside transactions, on the store or a snapshot.
+
+### From Rust
+
+The crate `xf` is a Rust program's way to a store: `Store`, `Snapshot`, `Scan`, `Transaction`,
+`Export` and the trait `Operators`. Under it is a C interface (`embed/`). A call through it should
+cost what the same call costs inside Blood, so:
+
+- **Reads lend.** `Snapshot::get` returns `&[u8]` in the store's own memory. `Scan` gets many pairs
+  in one call and goes through them without another. The borrow ends at the next call on the same
+  snapshot or scan, and Rust's compiler enforces that. Neither copies nor allocates in Rust.
+- **Operators write into the store's memory.** They get an `Output` with as much room as a result may
+  take. The store fills it with zeros first, so an operator never sees other bytes.
+- **Writes are encoded once,** into a buffer that the store keeps, and read from there in place.
+- **Failures stay on their side.** A panic never crosses into Blood, and a trap never into Rust: each
+  becomes `Error::Stopped`.
+
+*Measured* with `trial/cost.sh`, which makes the same calls from Blood and from Rust: instructions,
+and nanoseconds as the best of seven runs on the devbox, with everything in memory. "Before" is the
+binding that copied each result into a buffer of the caller. The numbers in Blood are today's, too.
+
+| call | in Blood | from Rust before | from Rust | ns in Blood | before | now |
+|---|---|---|---|---|---|---|
+| get, from a table | 9,143 | 15,824 | 9,547 | 655 | 976 | 674 |
+| get, from the memtable | 3,689 | 10,269 | 4,186 | 362 | 649 | 387 |
+| get that merges 64 operands | 54,554 | 95,218 | 75,345 | 1,870 | 3,634 | 2,814 |
+| scan of 20,000 pairs, for each | 1,314 | 3,399 | 1,584 | 62 | 147 | 70 |
+| apply a record with 4 puts | 28,588 | 37,368 | 35,261 | 1,617 | 2,240 | 1,771 |
+
+What is left:
+
+- **Entering the store takes about 500 instructions,** or 20 to 45 ns: it checks the number that
+  stands for the snapshot, and prepares to catch a trap with `setjmp`.
+- **A scanned pair is copied once,** into the batch. Lending it from its block would save about 10 ns,
+  but the scan would have to keep every block of a batch.
+- **A call to an operator adds about 330 instructions,** or 15 ns, for the zeros and for catching a
+  panic.
+- **`apply` moves the store out of its slot and back,** which is about 2 KiB each way.
+
+*Considered instead:* letting the compilers inline across the two languages. A function that calls
+`setjmp` cannot be inlined, and every call into Blood needs one, or a trap would end the process.
+
+*Considered instead:* leaving out the zeros, or the check of the number. Each saves a few
+nanoseconds. But an operator could then read memory that nobody wrote, and a mistake in the crate
+could damage a store instead of being refused.
 
 ### Merge operators and filters
 
@@ -998,7 +1048,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | done: Restate can use it, with the changes listed there |
 | **M3** | A run beside RocksDB in Restate's partition store: every write goes to both, and reads are compared | On a real workload, the reads of the state machine agree. They still agree after a restart and a replay. The log shows which reads were not compared. | next |
 | **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
-| **M5** | Move a partition, and so a tenant that has one of its own, to another cluster: exports from Rust, and limits for many small stores. See [TENANTS.md](TENANTS.md) | A partition is exported while it runs, stops at a record, and goes on in another cluster from the same root. Only the last export and the import make it wait, and we know for how long. A crash at any step leaves one owner. A process with 1,000 mostly quiet stores stays within a memory limit that we set first. | started: exports and imports exist, but not for Rust |
+| **M5** | Move a partition, and so a tenant that has one of its own, to another cluster: exports from Rust, and limits for many small stores. See [TENANTS.md](TENANTS.md) | A partition is exported while it runs, stops at a record, and goes on in another cluster from the same root. Only the last export and the import make it wait, and we know for how long. A crash at any step leaves one owner. A process with 1,000 mostly quiet stores stays within a memory limit that we set first. | started: exports and imports work, from Rust too |
 | **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas store each table once. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
 
 **Why this order.** M3 needs nothing from the later ones, and tells us whether `xf` is right for
@@ -1092,8 +1142,6 @@ repository on that day.
 | Scans that jump to a key, and reads of many keys at once | Restate does both. Today each jump is a new scan, and each key a call. | they show up in a profile of M3 |
 | One memory budget for all partitions of a process | Each store has its own cache and limits: see [TENANTS.md](TENANTS.md#one-partition-for-each-tenant). M5 needs a part of this. | a node with many partitions wastes memory on quiet ones |
 
-Exports from Rust are part of M5.
-
 **Experiments**
 
 | idea | why | worth it if |
@@ -1175,7 +1223,7 @@ What it costs, or does not do:
   traps each time.
 - **A panic can only be caught if the host unwinds.** Restate's builds do.
 - **The build needs `blood` and `clang`.**
-- **Not measured:** what a call to an operator across the two languages costs.
+- **A call across the two languages costs little,** as [From Rust](#from-rust) shows.
 
 ## Open questions
 

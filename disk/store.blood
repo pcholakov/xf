@@ -194,11 +194,19 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
 pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
+    let record = batch.record()
+    s.apply_record(lsn, mut record)?
+}
+
+/// The same as `apply`. Takes the writes out of `record`, unless this fails with `RecordRefused`.
+pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     s.notice_published()
-    if !s.apply_once(lsn, batch)? {
+    if !s.apply_once(lsn, mut record)? {
         s.publish()?
-        let is_applied = s.apply_once(lsn, batch)?
+        let is_applied = s.apply_once(lsn, mut record)?
         assert is_applied // No root waits after `publish`.
     }
     // Rather later than while another thread syncs a file.
@@ -206,11 +214,13 @@ pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
 }
 
 /// Applies a record, unless it has to wait until a root is published. Returns whether it did.
-priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, batch: xf.Batch) -> bool
+priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
-        provide { SharedTables(s.directory.path, s.turn.failure) } { s.engine.apply(lsn, batch)? }
+        provide { SharedTables(s.directory.path, s.turn.failure) } {
+            s.engine.apply_record(lsn, mut record)?
+        }
         true
     } catch {
         xf.ApplyError.RootWaiting => false
@@ -347,7 +357,7 @@ pub fn Snapshot.release(move s: Snapshot) {
 }
 
 /// The value of `key`, or `None`. It may read files.
-pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.dir) } { s.inner.get(key)? }
@@ -373,7 +383,7 @@ priv layer MemoryOnly: xf.TableFiles {
 
 /// The same as `get`, if that takes no file: only memtables and cached blocks. It may still wait
 /// for a lock, which nobody holds while using the disk.
-pub fn Snapshot.get_in_memory(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Snapshot.get_in_memory(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
 {
     provide { MemoryOnly } {
@@ -414,6 +424,26 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     provide { DirectoryTables(s.dir) } { s.inner.next(bytes_max)? }
+}
+
+/// See `xf.Scan.visit`. It may read files.
+pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
+    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    provide { DirectoryTables(s.dir) } { s.inner.visit(bytes_max, f)? }
+}
+
+/// The same as `visit`, as far as that takes no file: see `Snapshot.get_in_memory`. After
+/// `WouldBlock` the scan is where it was, and `visit` goes on from there.
+pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
+    needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
+{
+    provide { MemoryOnly } {
+        s.inner.visit(bytes_max, f) catch {
+            std.sys.IoError { .. } => fail WouldBlock {}
+            e => fail e
+        }
+    }
 }
 
 /// The same as `next`, as far as that takes no file: see `Snapshot.get_in_memory`. After

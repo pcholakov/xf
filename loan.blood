@@ -136,8 +136,17 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
 /// If the thread that has the loan is too slow, someone has to wait for it. This spreads that over
 /// the records, so that not all of it comes before the one that needs the loan back.
 pub fn Store.is_waiting(s: Store, batch: Batch) -> bool {
-    let progress = s.progress_after(batch.bytes())
-    if s.needs_loan(progress, batch.is_checkpoint || progress == PROGRESS_FULL) { return true }
+    s.is_waiting_for(batch.bytes(), batch.is_checkpoint)
+}
+
+/// The same for a record that `Record.push` made.
+pub fn Store.is_record_waiting(s: Store, record: Record) -> bool {
+    s.is_waiting_for(record.bytes, record.is_checkpoint)
+}
+
+priv fn Store.is_waiting_for(s: Store, bytes: u64, is_checkpoint: bool) -> bool {
+    let progress = s.progress_after(bytes)
+    if s.needs_loan(progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
     if s.lent == Lent.Nothing { return false }
     let due = s.lent_due(progress)
     let done = std.u64.MAX

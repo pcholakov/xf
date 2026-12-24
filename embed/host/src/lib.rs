@@ -8,8 +8,12 @@
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
 //! go on. Once it is dropped, this process can open its directory again.
 
+mod error;
+mod export;
 mod ffi;
 mod helper;
+mod operators;
+mod scan;
 mod transaction;
 
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
@@ -17,67 +21,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+pub use error::{Error, Stop};
+pub use export::{Export, ExportCount, Root, exports_in};
 use ffi::Wait;
 use helper::Helper;
-pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
-
-/// The merge operators and the compaction filter. The laws are in `entry.blood`.
-///
-/// Every replica must get the same bytes, so a result may depend on nothing but the arguments. The
-/// compiler does not check that.
-pub trait Operators: Send + Sync + 'static {
-    /// Changes with anything that the other functions return.
-    fn id(&self) -> u64;
-    /// No longer than `value` and `operand` together. The store stops if it is.
-    fn apply(&self, key: &[u8], value: Option<&[u8]>, operand: &[u8]) -> Vec<u8>;
-    /// No longer than `older` and `newer` together. The store stops if it is.
-    fn combine(&self, key: &[u8], older: &[u8], newer: &[u8]) -> Vec<u8>;
-    /// Whether the value stays. One that does not reads as absent.
-    fn keep(&self, key: &[u8], value: &[u8]) -> bool;
-}
-
-/// Why a store stopped. Drop it, open it again and replay from its root. Never skip a record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Stop {
-    /// An operator panicked, with this message.
-    OperatorPanicked(String),
-    /// An assertion or another check in the store failed. If several threads met it at once, this
-    /// may describe what the others saw of it.
-    Trapped(String),
-    /// The disk is full. Reads go on. Make room before replaying, or it stops in the same place.
-    DiskFull,
-    /// The disk did not do what it was asked, and what reached it is unknown. Reads go on.
-    DiskFailed(String),
-    /// A table is damaged or missing. Opening the store again does not help: it needs a copy of its
-    /// root from another machine.
-    Damaged(String),
-}
-
-/// Why a call failed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Error {
-    /// The store takes no more records. After a panic or a trap, it does not answer reads either.
-    Stopped(Stop),
-    /// Any other refusal: one of the negative `XF_` statuses in `store.blood`.
-    Refused(i32),
-    /// The store has applied records since the [`Transaction`] began. The store goes on.
-    Outdated,
-    /// A read that must not wait for the disk would have to. Nothing was lost: the same read may
-    /// be tried again with the call that waits.
-    WouldBlock,
-}
-
-/// The `Error::Refused` for an LSN that is not above the last one.
-pub const OUT_OF_ORDER: i32 = -12;
-/// The `Error::Refused` for a record that writes more than `Config.record_bytes_max`. Every replica
-/// refuses it. Apply one without writes at its LSN instead.
-pub const RECORD_TOO_LARGE: i32 = -13;
-
-/// The `Error::Refused` for a read of a snapshot that kept more than `LocalOptions` allows, or
-/// whose store is closed.
-pub const SNAPSHOT_TOO_OLD: i32 = -15;
-/// The `Error::Refused` for a [`Reader`] whose store is closed.
-pub const STORE_CLOSED: i32 = -18;
+pub use operators::{Operators, Output};
+pub use scan::{Batch, PairRef, Scan};
+pub use transaction::{SavePoint, Transaction, TransactionScan};
 
 /// Positions in the caller's log: see `LogRange` in `disk/store.blood`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -88,31 +38,59 @@ pub struct LogRange {
     pub highest: u64,
 }
 
-/// `xf.Config`. The fields are explained there.
-#[allow(missing_docs, reason = "documented in `config.blood`")]
-#[derive(Clone, Copy, Debug)]
+/// Everything that decides which bytes are stored. Every replica must use the same values. They are
+/// fixed when a store is created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
+    /// A cycle ends once its records have written this many bytes.
     pub memtable_bytes_max: u64,
+    /// A cycle ends once it has this many records.
     pub cycle_records_max: u64,
+    /// The most bytes that one record may write.
     pub record_bytes_max: u64,
+    /// The size at which compaction cuts its output.
     pub table_bytes_target: u64,
+    /// A block ends once it has this many bytes. A read fetches and checks one block at a time.
     pub block_bytes_target: u64,
+    /// The most bytes that level 1 holds at the end of a cycle.
     pub level_1_bytes_max: u64,
+    /// Each level may hold this many times more than the one above it.
     pub level_growth: u64,
+    /// How many levels there are. The deepest has no limit, so the others must be sized for the
+    /// data.
     pub levels: u64,
 }
 
-/// `xf.LocalOptions`. The fields are explained there.
-#[allow(missing_docs, reason = "documented in `config.blood`")]
-#[derive(Clone, Copy, Debug)]
+/// Settings of one machine. They never change which bytes are stored, so replicas may differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LocalOptions {
+    /// The most that all snapshots together may keep on disk, and nothing else needs. The oldest
+    /// ones expire when a cycle ends with more.
     pub snapshot_disk_bytes_max: u64,
+    /// The same for memory.
     pub snapshot_memory_bytes_max: u64,
+    /// The memory for blocks that reads may need again. Zero keeps none.
     pub cache_bytes_max: u64,
+}
+
+impl Config {
+    /// For partitions of up to roughly 600 GiB, with a memtable of 32 MiB.
+    pub fn small_partition() -> Config {
+        ffi::small_partition().0
+    }
+}
+
+impl LocalOptions {
+    /// What goes with [`Config::small_partition`]: 32 GiB on disk and 256 MiB of memory for all
+    /// snapshots, and 64 MiB of cache.
+    pub fn small_partition() -> LocalOptions {
+        ffi::small_partition().1
+    }
 }
 
 /// One change to a key: see `xf.Write`.
 #[allow(missing_docs, reason = "the names say it all")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Write<'a> {
     Put { key: &'a [u8], value: &'a [u8] },
     Delete { key: &'a [u8] },
@@ -149,6 +127,8 @@ pub struct Store {
     record_bytes_max: u64,
     /// For the next transaction.
     spare: transaction::Buffer,
+    /// For the next record that `apply` gets. Empty, and kept for its memory.
+    encoded: Vec<u8>,
     helper: Option<Helper>,
 }
 
@@ -157,7 +137,6 @@ pub struct Snapshot {
     raw: u64,
     lsn: u64,
     shared: Arc<Shared>,
-    buffer: Vec<u8>,
 }
 
 /// Takes snapshots of a store from any thread, while another one applies records. It can outlive
@@ -175,12 +154,8 @@ struct HostReader {
 /// A key and its value.
 pub type Pair = (Vec<u8>, Vec<u8>);
 
-/// Goes through a range of keys in batches. It holds its own share of the snapshot.
-pub struct Scan {
-    raw: u64,
-    shared: Arc<Shared>,
-    buffer: Vec<u8>,
-}
+/// A buffer that grew beyond this is not kept.
+const BUFFER_KEPT_BYTES: usize = 1 << 20;
 
 impl Store {
     /// Makes a new store in `path`, whose parent must exist and be durable.
@@ -208,6 +183,27 @@ impl Store {
         Store::new(raw, lock, shared)
     }
 
+    /// Makes a store in `path` from the export of `root` in the directory `from`: see
+    /// [`Store::export`]. Then replay the records after [`Progress::durable`].
+    ///
+    /// Every byte is checked against `root`. So if that comes from a trusted source, such as
+    /// another replica, the export need not be trusted. `path` is as for [`Store::create`].
+    ///
+    /// After a failure or a crash, call [`Store::open`]. If that finds no manifest, call this
+    /// again.
+    pub fn import(
+        from: &Path,
+        root: Root,
+        path: &Path,
+        log: LogRange,
+        options: LocalOptions,
+        operators: impl Operators,
+    ) -> Result<Store, Error> {
+        let shared = Shared::new(operators);
+        let (raw, lock) = ffi::import(&shared, from, root, path, log, options)?;
+        Store::new(raw, lock, shared)
+    }
+
     fn new(raw: u64, lock: RawFd, shared: Arc<Shared>) -> Result<Store, Error> {
         let mut store = Store {
             raw,
@@ -215,6 +211,7 @@ impl Store {
             shared,
             record_bytes_max: 0,
             spare: transaction::Buffer::default(),
+            encoded: Vec::new(),
             helper: None,
         };
         store.record_bytes_max = ffi::record_bytes_max(&store.shared, raw)?;
@@ -223,11 +220,16 @@ impl Store {
 
     /// Applies the record at `lsn`, and does a share of compaction. The record is not durable yet.
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
-        let mut encoded = Vec::new();
+        let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {
             ffi::encode(write, &mut encoded);
         }
-        self.apply_encoded(lsn, &encoded, is_checkpoint)
+        let result = self.apply_encoded(lsn, &encoded, is_checkpoint);
+        if encoded.capacity() <= BUFFER_KEPT_BYTES {
+            encoded.clear();
+            self.encoded = encoded;
+        }
+        result
     }
 
     fn apply_encoded(&mut self, lsn: u64, writes: &[u8], is_checkpoint: bool) -> Result<(), Error> {
@@ -276,6 +278,13 @@ impl Store {
         Ok(Snapshot::new(taken, &self.shared))
     }
 
+    /// Begins an export of the published root, from which another process can make the same store
+    /// with [`Store::import`]. Copies nothing yet, so it returns at once. It works after the disk
+    /// has stopped the store, too. There can be one export of a store at a time.
+    pub fn export(&mut self) -> Result<Export, Error> {
+        Export::new(ffi::export(&self.shared, self.raw)?, &self.shared)
+    }
+
     /// Takes snapshots on other threads.
     pub fn reader(&mut self) -> Result<Reader, Error> {
         let raw = ffi::reader(&self.shared, self.raw)?;
@@ -302,7 +311,6 @@ impl Snapshot {
             raw,
             lsn,
             shared: shared.clone(),
-            buffer: Vec::new(),
         }
     }
 
@@ -312,13 +320,22 @@ impl Snapshot {
     }
 
     /// The value of `key`, if there is one. It may read files.
-    pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        ffi::snapshot_get(&self.shared, self.raw, key, Wait::ForDisk, &mut self.buffer)
+    ///
+    /// The store lends the value until the next call, so this copies nothing.
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
+        self.get_with(key, Wait::ForDisk)
     }
 
     /// The same as `get`, but fails with [`Error::WouldBlock`] instead of reading a file.
-    pub fn get_in_memory(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
-        ffi::snapshot_get(&self.shared, self.raw, key, Wait::Never, &mut self.buffer)
+    pub fn get_in_memory(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
+        self.get_with(key, Wait::Never)
+    }
+
+    fn get_with(&mut self, key: &[u8], wait: Wait) -> Result<Option<&[u8]>, Error> {
+        let lent = ffi::snapshot_get(&self.shared, self.raw, key, wait)?;
+        // SAFETY: only `ffi::snapshot_get` and `ffi::snapshot_release` for this snapshot take the
+        // bytes back. Both need `&mut self`, which the result borrows from.
+        Ok(lent.map(|value| unsafe { value.bytes() }))
     }
 
     /// The keys in `from..to`, from the first to the last.
@@ -334,31 +351,14 @@ impl Snapshot {
     /// The last key in `from..to`, and its value.
     pub fn last(&mut self, from: &[u8], to: &[u8]) -> Result<Option<Pair>, Error> {
         // A batch has at least one pair, unless there is none.
-        Ok(self.scan_back(from, to)?.next_batch(0)?.into_iter().next())
+        let mut scan = self.scan_back(from, to)?;
+        let last = scan.next_batch(0)?.next();
+        Ok(last.map(|(key, value)| (key.to_vec(), value.to_vec())))
     }
 
     fn scan_towards(&mut self, from: &[u8], to: &[u8], is_backward: bool) -> Result<Scan, Error> {
         let raw = ffi::scan(&self.shared, self.raw, from, to, is_backward)?;
-        Ok(Scan {
-            raw,
-            shared: self.shared.clone(),
-            buffer: Vec::new(),
-        })
-    }
-}
-
-impl Scan {
-    /// The next pairs, about `bytes_max` bytes of them, or none at the end.
-    pub fn next_batch(&mut self, bytes_max: u64) -> Result<Vec<Pair>, Error> {
-        let buffer = &mut self.buffer;
-        ffi::scan_next(&self.shared, self.raw, bytes_max, Wait::ForDisk, buffer)
-    }
-
-    /// The same as `next_batch`, but fails with [`Error::WouldBlock`] instead of reading a file.
-    /// The scan then stays where it was, so `next_batch` goes on from there.
-    pub fn next_batch_in_memory(&mut self, bytes_max: u64) -> Result<Vec<Pair>, Error> {
-        let buffer = &mut self.buffer;
-        ffi::scan_next(&self.shared, self.raw, bytes_max, Wait::Never, buffer)
+        Ok(Scan::new(raw, self.shared.clone()))
     }
 }
 
@@ -386,12 +386,6 @@ impl Drop for HostReader {
 impl Drop for Snapshot {
     fn drop(&mut self) {
         ffi::snapshot_release(&self.shared, self.raw);
-    }
-}
-
-impl Drop for Scan {
-    fn drop(&mut self) {
-        ffi::scan_close(&self.shared, self.raw);
     }
 }
 

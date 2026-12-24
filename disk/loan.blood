@@ -74,3 +74,8 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
 /// Whether `batch` should wait, either until the loan is back or until more of it is done. Only the
 /// first is a must.
 pub fn Store.is_waiting(s: Store, batch: xf.Batch) -> bool { s.engine.is_waiting(batch) }
+
+/// The same for an `xf.Record`.
+pub fn Store.is_record_waiting(s: Store, record: xf.Record) -> bool {
+    s.engine.is_record_waiting(record)
+}

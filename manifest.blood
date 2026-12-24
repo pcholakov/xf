@@ -30,7 +30,7 @@ pub fn TableSet.run(s: TableSet, depth: u64) -> [TableInfo] {
 }
 
 /// The index of the first table that ends at or after `key`.
-pub fn run_seek(run: [TableInfo], key: Vec<u8>) -> u64 {
+pub fn run_seek(run: [TableInfo], key: [u8]) -> u64 {
     loop (low: u64 = 0, high: u64 = run.len()) {
         if low == high { break low }
         let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.

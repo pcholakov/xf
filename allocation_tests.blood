@@ -60,6 +60,17 @@ priv fn ask(filter: [u8], hashes: [u64]) -> u64 {
     passed
 }
 
+/// A few for each block, and none for a pair: there are 2,000.
+@budget(max_heap_allocs: 100)
+priv fn visit_all(mut s: Scan) -> u64
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let bytes: u64 = 0
+    let pairs = s.visit(1_000_000) { key, value => bytes += key.len() + value.len() }?
+    assert pairs == 2000
+    bytes
+}
+
 /// Only the key of the position that it returns takes memory: one allocation, or more if it grows.
 @budget(max_heap_allocs: 1)
 priv fn seek_once(b: Block, key: [u8]) -> BlockPosition { b.seek(key) }
@@ -119,4 +130,22 @@ test "a filter is asked without allocating, and a search in a block allocates on
     for key in keys { builder.push(key, .Value, [1, 2, 3]) }
     let b = Block.unpack(bytes_copy(builder.end_block()))?
     for key in keys { assert seek_once(b, key).key() == key }
+}
+
+test "a scan lends the pairs of a table without allocating for each" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(Config.small_partition(), local())?
+        defer Store.close(move s)
+        let value = [7u8; 30].to_vec()
+        let writes: Vec<Write> = [.Put { key: key_of(i), value: value.clone() } for i in 0..2000u64]
+        apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: true })?
+        // The table is visible once the next record has made it.
+        apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: false })?
+        assert s.tables_visible().files().len() > 0
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let scan = snapshot.scan(key_of(0), key_of(2000))?
+        defer Scan.close(move scan)
+        assert visit_all(mut scan)? == 2000 * (key_of(0).len() + 30)
+    }
 }

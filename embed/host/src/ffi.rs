@@ -5,7 +5,10 @@ use std::os::fd::RawFd;
 use std::path::Path;
 use std::slice;
 
-use crate::{Config, Error, LocalOptions, LogRange, Progress, Shared, Stop, Write};
+use crate::operators::Output;
+use crate::{
+    Config, Error, ExportCount, LocalOptions, LogRange, Progress, Root, Shared, Stop, Write,
+};
 
 #[cfg(test)]
 #[path = "boundary_tests.rs"]
@@ -16,7 +19,6 @@ const OK: i32 = 1;
 const NONE: i32 = 2;
 const TOO_SMALL: i32 = 3;
 const STOPPED: i32 = -14;
-const WOULD_BLOCK: i32 = -17;
 const WAITING: i32 = -19;
 const STOP_DISK_FULL: u32 = 0;
 const STOP_FAILED: u32 = 1;
@@ -91,9 +93,7 @@ unsafe extern "C" {
         key: *const u8,
         key_len: usize,
         in_memory: u32,
-        out: *mut u8,
-        out_len: usize,
-        len: *mut u64,
+        lent: u64,
     ) -> i32;
     fn xf_scan(
         snapshot: u64,
@@ -104,16 +104,48 @@ unsafe extern "C" {
         is_backward: u32,
         scan: *mut u64,
     ) -> i32;
-    fn xf_scan_next(
-        scan: u64,
+    fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, in_memory: u32, lent: u64) -> i32;
+    fn xf_scan_close(scan: u64) -> i32;
+    fn xf_small_partition(
+        config: *mut u64,
+        config_len: usize,
+        options: *mut u64,
+        options_len: usize,
+    ) -> i32;
+    fn xf_import(
+        from: *const u8,
+        from_len: usize,
+        root_lsn: u64,
+        root_id: *const u8,
+        root_id_len: usize,
+        path: *const u8,
+        path_len: usize,
+        trimmed: u64,
+        highest: u64,
+        snapshot_disk_bytes_max: u64,
+        snapshot_memory_bytes_max: u64,
+        cache_bytes_max: u64,
         context: u64,
-        bytes_max: u64,
-        in_memory: u32,
+        store: *mut u64,
+        lock: *mut i32,
+    ) -> i32;
+    fn xf_export(store: u64, export: *mut u64) -> i32;
+    fn xf_export_root(export: u64, lsn: *mut u64, id: *mut u8, id_len: usize) -> i32;
+    fn xf_export_copy_to(
+        export: u64,
+        to: *const u8,
+        to_len: usize,
+        count: *mut u64,
+        count_len: usize,
+    ) -> i32;
+    fn xf_export_release(export: u64) -> i32;
+    fn xf_exports_in(
+        path: *const u8,
+        path_len: usize,
         out: *mut u8,
         out_len: usize,
         len: *mut u64,
     ) -> i32;
-    fn xf_scan_close(scan: u64) -> i32;
     fn blood_last_trap_msg() -> *const c_char;
 }
 
@@ -130,6 +162,45 @@ impl Wait {
     }
 }
 
+/// Bytes that belong to Blood. It says which with `xf_host_lend`, and takes them back in the next
+/// call on the same snapshot or scan.
+#[derive(Debug)]
+pub struct Lent {
+    at: *const u8,
+    len: usize,
+}
+
+// SAFETY: it is only an address. Whoever reads from it answers for that.
+unsafe impl Send for Lent {}
+// SAFETY: as above.
+unsafe impl Sync for Lent {}
+
+impl Lent {
+    pub const EMPTY: Lent = Lent {
+        at: std::ptr::null(),
+        len: 0,
+    };
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// # Safety
+    ///
+    /// Blood must not have taken the bytes back, nor do so while the result is used.
+    #[inline]
+    pub unsafe fn bytes<'a>(&self) -> &'a [u8] {
+        // SAFETY: Blood lent these, and the caller says that it still does.
+        unsafe { bytes(self.at, self.len) }
+    }
+
+    /// What Blood passes back to `xf_host_lend`.
+    fn address(&mut self) -> u64 {
+        std::ptr::from_mut(self) as u64
+    }
+}
+
 fn context_of(shared: &Shared) -> u64 {
     std::ptr::from_ref(shared) as u64
 }
@@ -137,26 +208,91 @@ fn context_of(shared: &Shared) -> u64 {
 /// Makes one call, unless the store has stopped. Stops it if the call traps.
 ///
 /// Returns the positive statuses. Every other function here goes through this one.
+#[inline]
 fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
     if let Some(stop) = shared.stop.get() {
         return Err(Error::Stopped(stop.clone()));
     }
     let status = f();
+    // An operator may have panicked, here or on another thread.
+    if status > 0 && shared.stop.get().is_none() {
+        return Ok(status);
+    }
+    Err(failure(shared, status))
+}
+
+/// Why a call failed.
+#[cold]
+fn failure(shared: &Shared, status: i32) -> Error {
     if let Some(stop) = shared.stop.get() {
-        // An operator panicked, here or on another thread.
-        return Err(Error::Stopped(stop.clone()));
+        return Error::Stopped(stop.clone());
     }
+    if status == TRAPPED {
+        let trap = Stop::Trapped(trap_message());
+        return Error::Stopped(shared.stop.get_or_init(|| trap).clone());
+    }
+    error_of(status)
+}
+
+/// What the last trap on this thread was.
+fn trap_message() -> String {
+    // SAFETY: the message belongs to this thread, and stays until its next call.
+    let message = unsafe { CStr::from_ptr(blood_last_trap_msg()) };
+    message.to_string_lossy().into_owned()
+}
+
+/// What the negative statuses in `store.blood` mean.
+fn error_of(status: i32) -> Error {
     match status {
-        TRAPPED => {
-            // SAFETY: the message belongs to this thread, and stays until its next call.
-            let message = unsafe { CStr::from_ptr(blood_last_trap_msg()) };
-            let trap = Stop::Trapped(message.to_string_lossy().into_owned());
-            Err(Error::Stopped(shared.stop.get_or_init(|| trap).clone()))
-        }
-        WOULD_BLOCK => Err(Error::WouldBlock),
-        status if status > 0 => Ok(status),
-        status => Err(Error::Refused(status)),
+        -3 => Error::Io,
+        -4 => Error::Corrupt,
+        -5 => Error::BadConfig,
+        -6 => Error::Locked,
+        -7 => Error::NoManifest,
+        -8 => Error::Exists,
+        -9 => Error::LogTrimmed,
+        -10 => Error::LogBehind,
+        -11 => Error::WrongOperators,
+        -12 => Error::OutOfOrder,
+        -13 => Error::RecordTooLarge,
+        -15 => Error::SnapshotTooOld,
+        -16 => Error::TooMany,
+        -17 => Error::WouldBlock,
+        -18 => Error::StoreClosed,
+        -20 => Error::ExportTaken,
+        -21 => Error::ExportDamaged,
+        -22 => Error::ExportUnderway,
+        other => Error::Unexpected(other),
     }
+}
+
+/// The bytes of a path, which Blood wants in UTF-8.
+fn path_bytes(path: &Path) -> Result<&[u8], Error> {
+    path.to_str().map(str::as_bytes).ok_or(Error::BadPath)
+}
+
+/// `Config::small_partition` and `LocalOptions::small_partition`.
+pub fn small_partition() -> (Config, LocalOptions) {
+    let (mut c, mut o) = ([0; 8], [0; 3]);
+    // SAFETY: the pointers cover the two arrays.
+    let status = unsafe { xf_small_partition(c.as_mut_ptr(), c.len(), o.as_mut_ptr(), o.len()) };
+    assert_eq!(status, OK, "it only copies constants");
+    let config = Config {
+        memtable_bytes_max: c[0],
+        cycle_records_max: c[1],
+        record_bytes_max: c[2],
+        table_bytes_target: c[3],
+        block_bytes_target: c[4],
+        level_1_bytes_max: c[5],
+        level_growth: c[6],
+        levels: c[7],
+    };
+    let options = LocalOptions {
+        snapshot_disk_bytes_max: o[0],
+        snapshot_memory_bytes_max: o[1],
+        cache_bytes_max: o[2],
+    };
+    (config, options)
 }
 
 pub fn create(
@@ -166,7 +302,7 @@ pub fn create(
     c: Config,
     options: LocalOptions,
 ) -> Result<(u64, RawFd), Error> {
-    let path = path.as_os_str().as_encoded_bytes();
+    let path = path_bytes(path)?;
     let config = [
         c.memtable_bytes_max,
         c.cycle_records_max,
@@ -204,7 +340,7 @@ pub fn open(
     log: LogRange,
     options: LocalOptions,
 ) -> Result<(u64, RawFd), Error> {
-    let path = path.as_os_str().as_encoded_bytes();
+    let path = path_bytes(path)?;
     let (mut store, mut lock) = (0, -1);
     // SAFETY: as in `create`.
     call(shared, || unsafe {
@@ -222,6 +358,116 @@ pub fn open(
         )
     })?;
     Ok((store, lock))
+}
+
+pub fn import(
+    shared: &Shared,
+    from: &Path,
+    root: Root,
+    path: &Path,
+    log: LogRange,
+    options: LocalOptions,
+) -> Result<(u64, RawFd), Error> {
+    let (from, path) = (path_bytes(from)?, path_bytes(path)?);
+    let (mut store, mut lock) = (0, -1);
+    // SAFETY: as in `create`.
+    call(shared, || unsafe {
+        xf_import(
+            from.as_ptr(),
+            from.len(),
+            root.lsn,
+            root.id.as_ptr(),
+            root.id.len(),
+            path.as_ptr(),
+            path.len(),
+            log.trimmed,
+            log.highest,
+            options.snapshot_disk_bytes_max,
+            options.snapshot_memory_bytes_max,
+            options.cache_bytes_max,
+            context_of(shared),
+            &mut store,
+            &mut lock,
+        )
+    })?;
+    Ok((store, lock))
+}
+
+/// Begins an export of the published root.
+pub fn export(shared: &Shared, store: u64) -> Result<u64, Error> {
+    let mut raw = 0;
+    // SAFETY: the pointer goes to `raw`.
+    call(shared, || unsafe { xf_export(store, &mut raw) })?;
+    Ok(raw)
+}
+
+pub fn export_root(shared: &Shared, export: u64) -> Result<Root, Error> {
+    let (mut lsn, mut id) = (0, [0; 32]);
+    // SAFETY: the pointers go to separate variables.
+    call(shared, || unsafe {
+        xf_export_root(export, &mut lsn, id.as_mut_ptr(), id.len())
+    })?;
+    Ok(Root { lsn, id })
+}
+
+pub fn export_copy_to(shared: &Shared, export: u64, to: &Path) -> Result<ExportCount, Error> {
+    let to = path_bytes(to)?;
+    let mut count = [0; 4];
+    // SAFETY: the pointers cover `to` and `count`.
+    call(shared, || unsafe {
+        let (at, len) = (count.as_mut_ptr(), count.len());
+        xf_export_copy_to(export, to.as_ptr(), to.len(), at, len)
+    })?;
+    let [tables_copied, bytes_copied, tables_kept, bytes_kept] = count;
+    Ok(ExportCount {
+        tables_copied,
+        bytes_copied,
+        tables_kept,
+        bytes_kept,
+    })
+}
+
+pub fn export_release(shared: &Shared, export: u64) {
+    // SAFETY: takes no pointers.
+    let _ = call(shared, || unsafe { xf_export_release(export) });
+}
+
+/// Belongs to no store, so a trap stops nothing. It is only told.
+pub fn exports_in(path: &Path) -> Result<Vec<Root>, Error> {
+    const ROOT_BYTES: usize = 40;
+    let path = path_bytes(path)?;
+    let mut out = vec![0; 16 * ROOT_BYTES];
+    loop {
+        let mut len = 0;
+        // SAFETY: the pointers cover `path`, `out` and `len`.
+        let status = unsafe {
+            let (at, room) = (out.as_mut_ptr(), out.len());
+            xf_exports_in(path.as_ptr(), path.len(), at, room, &mut len)
+        };
+        let len = usize::try_from(len).expect("64 bits");
+        match status {
+            OK => out.truncate(len),
+            // Another process may add exports in between, so this can happen more than once.
+            TOO_SMALL => {
+                out.resize(len, 0);
+                continue;
+            }
+            TRAPPED => return Err(Error::Stopped(Stop::Trapped(trap_message()))),
+            status => return Err(error_of(status)),
+        }
+        let (roots, rest) = out.as_chunks::<ROOT_BYTES>();
+        assert!(rest.is_empty(), "store.blood wrote whole roots");
+        return Ok(roots.iter().map(root_of).collect());
+    }
+}
+
+/// Reads a root as `xf_exports_in` writes it.
+fn root_of(bytes: &[u8; 40]) -> Root {
+    let (lsn, id) = bytes.split_first_chunk().expect("it has 40 bytes");
+    Root {
+        lsn: u64::from_le_bytes(*lsn),
+        id: id.try_into().expect("32 of the 40 bytes are left"),
+    }
 }
 
 /// Returns whether the store was closed. One that has stopped for good is not, because a lock in it
@@ -304,7 +550,7 @@ pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
 
 /// Whether `error` says that a record needs work that is lent out.
 pub fn is_waiting(error: &Error) -> bool {
-    *error == Error::Refused(WAITING)
+    *error == Error::Unexpected(WAITING)
 }
 
 /// Lends out the store's next work, if there is any and none is lent already.
@@ -336,7 +582,7 @@ pub fn take_back(shared: &Shared, store: u64, loan: u64, is_over: bool) -> Resul
 
 /// Finds out why the store takes no more records, if that is what `error` says.
 fn explained(shared: &Shared, store: u64, error: Error) -> Error {
-    if error != Error::Refused(STOPPED) {
+    if error != Error::Unexpected(STOPPED) {
         return error;
     }
     let mut kind = 0;
@@ -411,29 +657,21 @@ pub fn reader_snapshot(shared: &Shared, reader: u64) -> Result<(u64, u64), Error
     Ok((raw, lsn))
 }
 
+/// The value of `key`, which Blood lends until the next call on this snapshot.
 pub fn snapshot_get(
     shared: &Shared,
     snapshot: u64,
     key: &[u8],
     wait: Wait,
-    buffer: &mut Vec<u8>,
-) -> Result<Option<Vec<u8>>, Error> {
-    buffer.resize(buffer.capacity().max(4096), 0);
-    // SAFETY: `out` is writable for the length passed, and nothing else refers to it.
-    let status = fill(shared, buffer, |out, len| unsafe {
-        let (at, room) = (out.as_mut_ptr(), out.len());
-        xf_snapshot_get(
-            snapshot,
-            context_of(shared),
-            key.as_ptr(),
-            key.len(),
-            wait.in_memory(),
-            at,
-            room,
-            len,
-        )
+) -> Result<Option<Lent>, Error> {
+    let (context, in_memory) = (context_of(shared), wait.in_memory());
+    let mut lent = Lent::EMPTY;
+    // SAFETY: the pointer covers `key`, and `lent` lives until the call returns.
+    let status = call(shared, || unsafe {
+        let (at, len) = (key.as_ptr(), key.len());
+        xf_snapshot_get(snapshot, context, at, len, in_memory, lent.address())
     })?;
-    Ok((status != NONE).then(|| buffer.clone()))
+    Ok((status != NONE).then_some(lent))
 }
 
 /// Makes a call that writes to a buffer, a second time if the buffer was too small. The engine
@@ -482,42 +720,16 @@ pub fn scan(
     Ok(raw)
 }
 
-pub fn scan_next(
-    shared: &Shared,
-    scan: u64,
-    bytes_max: u64,
-    wait: Wait,
-    buffer: &mut Vec<u8>,
-) -> Result<Vec<crate::Pair>, Error> {
-    buffer.resize(buffer.capacity().max(4096), 0);
-    // SAFETY: as in `snapshot_get`.
-    let status = fill(shared, buffer, |out, len| unsafe {
-        let (at, room) = (out.as_mut_ptr(), out.len());
-        let context = context_of(shared);
-        xf_scan_next(scan, context, bytes_max, wait.in_memory(), at, room, len)
+/// The next pairs as `push_pair` in `store.blood` writes them, or nothing at the end. Blood lends
+/// them until the next call on this scan.
+pub fn scan_next(shared: &Shared, scan: u64, bytes_max: u64, wait: Wait) -> Result<Lent, Error> {
+    let (context, in_memory) = (context_of(shared), wait.in_memory());
+    let mut lent = Lent::EMPTY;
+    // SAFETY: `lent` lives until the call returns.
+    call(shared, || unsafe {
+        xf_scan_next(scan, context, bytes_max, in_memory, lent.address())
     })?;
-    if status == NONE {
-        return Ok(Vec::new());
-    }
-    let mut pairs = Vec::new();
-    let mut rest = buffer.as_slice();
-    while !rest.is_empty() {
-        let key_len = take_len(&mut rest);
-        let value_len = take_len(&mut rest);
-        let (key, after) = rest.split_at(key_len);
-        let (value, after) = after.split_at(value_len);
-        pairs.push((key.to_vec(), value.to_vec()));
-        rest = after;
-    }
-    Ok(pairs)
-}
-
-fn take_len(rest: &mut &[u8]) -> usize {
-    let (len, after) = rest
-        .split_first_chunk::<4>()
-        .expect("store.blood wrote whole pairs");
-    *rest = after;
-    u32::from_le_bytes(*len) as usize // Fits: `usize` has 64 bits here.
+    Ok(lent)
 }
 
 /// Runs an operator. A panic must not unwind into Blood, so it stops the store here, and the
@@ -535,6 +747,7 @@ unsafe fn operate<R>(context: u64, failed: R, f: impl FnOnce(&Shared) -> R) -> R
 /// # Safety
 ///
 /// `at` is readable for `len` bytes, or `len` is zero.
+#[inline]
 unsafe fn bytes<'a>(at: *const u8, len: usize) -> &'a [u8] {
     if len == 0 {
         &[]
@@ -544,20 +757,45 @@ unsafe fn bytes<'a>(at: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
-/// Copies what fits, but reports the whole length, so that Blood refuses a result that is too long.
+/// Runs an operator that writes its result to `out`. Reports the whole length also if that did not
+/// fit, so that Blood refuses it.
 ///
 /// # Safety
 ///
-/// `out` is writable for `room` bytes, or `room` is zero, and `len` is writable.
-unsafe fn give(result: &[u8], out: *mut u8, room: usize, len: *mut u64) -> i32 {
-    // SAFETY: the count is within both. `result` is Rust's own, so the two do not overlap.
+/// As for `operate`. `out` is writable for `room` bytes, or `room` is zero, and `len` is writable.
+/// Nothing else refers to them.
+unsafe fn write_result(
+    context: u64,
+    (out, room): (*mut u8, usize),
+    len: *mut u64,
+    f: impl FnOnce(&Shared, &mut Output<'_>),
+) -> i32 {
+    let room = if room == 0 {
+        &mut []
+    } else {
+        // SAFETY: the caller's promise. Blood has filled it with zeros.
+        unsafe { slice::from_raw_parts_mut(out, room) }
+    };
+    // SAFETY: the caller's promise.
     unsafe {
-        if room > 0 {
-            std::ptr::copy_nonoverlapping(result.as_ptr(), out, result.len().min(room));
-        }
-        *len = result.len() as u64;
+        operate(context, HOST_FAILED, |shared| {
+            let mut out = Output::new(room);
+            f(shared, &mut out);
+            *len = out.len() as u64;
+            HOST_OK
+        })
     }
-    HOST_OK
+}
+
+/// Takes note of bytes that Blood lends.
+///
+/// # Safety
+///
+/// `lent` came from `Lent::address`, for a call that has not returned.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn xf_host_lend(lent: u64, at: *const u8, len: usize) {
+    // SAFETY: the caller of `Lent::address` holds it until its call returns.
+    unsafe { *(lent as *mut Lent) = Lent { at, len } }
 }
 
 #[unsafe(no_mangle)]
@@ -583,11 +821,11 @@ unsafe extern "C" fn xf_host_apply(
 ) -> i32 {
     // SAFETY: Blood passes live slices, and `out` and `len` that nothing else refers to.
     unsafe {
-        operate(context, HOST_FAILED, |s| {
+        write_result(context, (out, out_len), len, |s, out| {
             let value = (has_value != 0).then(|| bytes(value, value_len));
             let key = bytes(key, key_len);
-            let result = s.operators.apply(key, value, bytes(operand, operand_len));
-            give(&result, out, out_len, len)
+            s.operators
+                .apply(key, value, bytes(operand, operand_len), out);
         })
     }
 }
@@ -608,10 +846,9 @@ unsafe extern "C" fn xf_host_combine(
 ) -> i32 {
     // SAFETY: as in `xf_host_apply`.
     unsafe {
-        operate(context, HOST_FAILED, |s| {
+        write_result(context, (out, out_len), len, |s, out| {
             let (older, newer) = (bytes(older, older_len), bytes(newer, newer_len));
-            let result = s.operators.combine(bytes(key, key_len), older, newer);
-            give(&result, out, out_len, len)
+            s.operators.combine(bytes(key, key_len), older, newer, out);
         })
     }
 }

@@ -327,8 +327,8 @@ details:
 - **It survives crashes.** In 180 lives of a store with 68 kills on LazyFS, all 893 exports that
   were reported as done survived.
 - **Unfinished:** an interrupted export or import starts over, damage inside a file of an export
-  shows only on import, one machine at a time can export to a directory, and Rust cannot call it
-  yet. [FAULTS.md](FAULTS.md#exports) has the remaining gaps in crash safety.
+  shows only on import, and one machine at a time can export to a directory.
+  [FAULTS.md](FAULTS.md#exports) has the remaining gaps in crash safety.
 
 ## What the design costs
 

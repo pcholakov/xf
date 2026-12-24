@@ -71,7 +71,7 @@ priv fn Snapshot.check_age(s: Snapshot) fails { SnapshotTooOld } {
 }
 
 /// The value of `key`.
-pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
+pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     let pin = s.pin
@@ -94,7 +94,7 @@ pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
 pub fn Lookup.finish(
     l: Lookup,
     state: ReadHandle,
-    key: Vec<u8>,
+    key: [u8],
 ) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
@@ -198,25 +198,49 @@ pub fn Scan.close(move s: Scan) {
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
-    s.snapshot.check_age()?
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let _ = s.visit(bytes_max) { key, value => out.push((bytes_copy(key), bytes_copy(value))) }?
+    out
+}
+
+/// The same as `next`, but lends each pair to `f` instead of copying it. Returns how many there
+/// were. Zero means that the scan is over.
+///
+/// After an `IoError`, call again: `f` got nothing.
+pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    s.snapshot.check_age()?
+    let pairs: u64 = 0
     let bytes: u64 = 0
-    while out.len() == 0 || bytes < bytes_max {
+    while pairs == 0 || bytes < bytes_max {
         s.load(bytes_max) catch {
             e => {
                 // What was read so far is right. The next call meets the failure again.
-                if out.len() > 0 { return out }
+                if pairs > 0 { return pairs }
                 s.snapshot.check_age()?
                 fail e
             }
         }
-        let .Some(entry) = s.merge_next() else { break }
-        if entry_resolve(move entry) is .Some(pair) {
+        let .Some(source) = s.first_source() else { break }
+        if s.source_kind(source) is .Operand {
+            let .Some(entry) = s.merge_next(source) else { break }
+            let .Some(pair) = entry_resolve(move entry) else { continue }
+            f(pair.key, pair.body)
+            pairs += 1
             bytes += pair.key.len() + pair.body.len()
-            out.push((pair.key, pair.body))
+            continue
         }
+        // Nothing older counts, so the pair is lent from where it is.
+        let is_value = s.source_kind(source) is .Value
+        if is_value && Operators.keep(s.source_key(source), s.source_body(source)) {
+            f(s.source_key(source), s.source_body(source))
+            pairs += 1
+            bytes += s.source_key(source).len() + s.source_body(source).len()
+        }
+        s.skip_key(source)
     }
-    out
+    pairs
 }
 
 /// Copies the next entries of a memtable, unless some are left. After a failure the snapshot has
@@ -277,36 +301,83 @@ priv fn Scan.is_past_end(s: Scan, key: [u8]) -> bool {
     }
 }
 
-/// Takes the next key from every source that has it. `load` must have succeeded.
-priv fn Scan.merge_next(mut s: Scan) -> Option<Entry> needs { Operators } {
-    let key: Option<Vec<u8>> = .None
-    for m in s.memtables {
-        if m.batch.len() == 0 { continue }
-        if key is .Some(first) && !s.is_first(m.batch.key(0), first) { continue }
-        key = .Some(bytes_copy(m.batch.key(0)))
+/// Whether a source has no more entries in the range. `load` must have succeeded.
+///
+/// The sources are the memtables and then the runs, so newer ones come first.
+priv fn Scan.is_source_over(s: Scan, source: u64) -> bool {
+    if source < s.memtables.len() { return s.memtables[source].batch.len() == 0 }
+    let run = source - s.memtables.len()
+    s.runs[run].is_end() || s.is_past_end(s.runs[run].key())
+}
+
+/// The next key of a source that is not over. The same goes for the calls below.
+priv fn Scan.source_key(s: Scan, source: u64) -> [u8] {
+    if source < s.memtables.len() { return s.memtables[source].batch.key(0) }
+    s.runs[source - s.memtables.len()].key()
+}
+
+priv fn Scan.source_kind(s: Scan, source: u64) -> EntryKind {
+    if source < s.memtables.len() { return s.memtables[source].batch.kind(0) }
+    s.runs[source - s.memtables.len()].kind()
+}
+
+priv fn Scan.source_body(s: Scan, source: u64) -> [u8] {
+    if source < s.memtables.len() { return s.memtables[source].batch.body(0) }
+    s.runs[source - s.memtables.len()].body()
+}
+
+priv fn Scan.skip_source(mut s: Scan, source: u64) {
+    if source < s.memtables.len() {
+        s.memtables[source].batch.drop_front(1)
+    } else {
+        s.runs[source - s.memtables.len()].skip()
     }
-    for r in s.runs {
-        if r.is_end() || s.is_past_end(r.key()) { continue }
-        if key is .Some(first) && !s.is_first(r.key(), first) { continue }
-        key = .Some(bytes_copy(r.key()))
-    }
-    let .Some(next) = key else { return .None }
-    let found: Option<Entry> = .None
-    for i in 0..s.memtables.len() {
-        let batch_len = s.memtables[i].batch.len()
-        if batch_len == 0 || !std.bytes.eq(s.memtables[i].batch.key(0), next) { continue }
-        found = merge_older(move found, s.memtables[i].batch.entry(0))
-        s.memtables[i].batch.drop_front(1)
-    }
-    for i in 0..s.runs.len() {
-        if s.runs[i].is_end() || !std.bytes.eq(s.runs[i].key(), next) { continue }
-        if found is .Some(newer) && !(newer.kind is .Operand) {
-            s.runs[i].skip() // Nothing older counts.
+}
+
+/// The newest source that has the scan's next key. `None` if all are over.
+priv fn Scan.first_source(s: Scan) -> Option<u64> {
+    let first: Option<u64> = .None
+    for source in 0..s.memtables.len() + s.runs.len() {
+        if s.is_source_over(source) { continue }
+        if first is .Some(best) && !s.is_first(s.source_key(source), s.source_key(best)) {
             continue
         }
-        found = merge_older(move found, s.runs[i].take())
+        first = .Some(source)
     }
+    first
+}
+
+/// Passes over the next key of `first` in every source that has it. No newer source does.
+priv fn Scan.skip_key(mut s: Scan, first: u64) {
+    assert first < s.memtables.len() + s.runs.len()
+    for source in first + 1..s.memtables.len() + s.runs.len() {
+        if s.is_source_over(source) { continue }
+        if std.bytes.eq(s.source_key(source), s.source_key(first)) { s.skip_source(source) }
+    }
+    s.skip_source(first)
+}
+
+/// Combines what every source has for the next key of `first`, and passes over it.
+priv fn Scan.merge_next(mut s: Scan, first: u64) -> Option<Entry> needs { Operators } {
+    assert s.source_kind(first) is .Operand // Anything else is lent, not merged.
+    let found: Option<Entry> = .None
+    for source in first..s.memtables.len() + s.runs.len() {
+        if s.is_source_over(source) { continue }
+        if !std.bytes.eq(s.source_key(source), s.source_key(first)) { continue }
+        found = merge_older(move found, s.source_entry(source))
+        if found is .Some(newer) && !(newer.kind is .Operand) { break } // Nothing older counts.
+    }
+    s.skip_key(first)
     found
+}
+
+/// A copy of a source's next entry.
+priv fn Scan.source_entry(s: Scan, source: u64) -> Entry {
+    Entry {
+        key: bytes_copy(s.source_key(source)),
+        kind: s.source_kind(source),
+        body: bytes_copy(s.source_body(source)),
+    }
 }
 
 /// What `newer` and an older entry for the same key come to.

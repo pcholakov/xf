@@ -95,7 +95,7 @@ priv fn deciding(versions: Vec<Version>, lsn: Lsn) -> (u64, u64) {
 
 /// Combines a key's versions at or below `lsn`.
 priv fn collapse(
-    key: Vec<u8>,
+    key: [u8],
     versions: Vec<Version>,
     lsn: Lsn,
 ) -> Option<Entry> needs { Operators } {
@@ -103,7 +103,7 @@ priv fn collapse(
     let result: Option<Entry> = .None
     for i in first..end {
         let next = Entry {
-            key: key.clone(),
+            key: bytes_copy(key),
             kind: versions[i].kind,
             body: versions[i].body.clone(),
         }
@@ -116,8 +116,8 @@ priv fn collapse(
 }
 
 /// The single entry that stands for every write to `key` at or below `lsn`.
-pub fn Memtable.find(m: Memtable, key: Vec<u8>, lsn: Lsn) -> Option<Entry> needs { Operators } {
-    let wanted = MemtableKey { raw: key.clone() }
+pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Option<Entry> needs { Operators } {
+    let wanted = MemtableKey { raw: bytes_copy(key) }
     let .Some(versions) = m.versions.get_view(wanted) else { return .None }
     collapse(key, versions, lsn)
 }
