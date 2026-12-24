@@ -35,7 +35,6 @@ block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packe
 block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
 block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
 block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
-block.blood	Block.enter	assert false // `check` has read this entry.		An assertion about the caller, or about the engine. No test can see a trap.
 block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
 compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
 compress.blood	decompress	assert out.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
