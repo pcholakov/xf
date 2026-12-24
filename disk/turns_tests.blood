@@ -30,6 +30,11 @@ pub shareable service Turns {
     fn free()
     /// The thread is done, and takes no more turns.
     fn end()
+    /// A change to the files in `dir` failed. No thread may make another one there.
+    fn give_up(dir: str)
+    fn has_given_up(dir: str) -> bool
+    /// A store is about to be opened in `dir`.
+    fn use_again(dir: str)
     /// Ends the program, and prints `what` with the name of the run.
     fn stop(what: str)
     /// How many turns there were, and a sum over their order.
@@ -272,6 +277,8 @@ priv fn leave(
 pub layer Turns.By(habit: Habit, seed: u64, name: str): Turns needs { Alarm } {
     let order: std.sync.Shared<std.sync.Mutex<Order>>  = Order.new(habit, seed)
     let gates: std.sync.Shared<Gates> = std.sync.Shared.new(Gates.closed())
+    let given_up: std.sync.Shared<std.sync.Mutex<Set<str>>> =
+        std.sync.Shared.new_mutex<Set<str>>(Set.new())
 
     fn open(count: u64) {
         assert count <= THREADS_MAX
@@ -284,6 +291,15 @@ pub layer Turns.By(habit: Habit, seed: u64, name: str): Turns needs { Alarm } {
     fn block() { leave(order, gates, name, .Blocks) }
     fn free() { leave(order, gates, name, .Frees) }
     fn end() { leave(order, gates, name, .Ends) }
+    fn give_up(dir: str) {
+        std.sync.Shared.with_mutex(given_up) { mut dirs => { let _ = dirs.insert(dir.clone()) } }
+    }
+    fn has_given_up(dir: str) -> bool {
+        std.sync.Shared.with_mutex(given_up) { mut dirs => dirs.contains(dir) }
+    }
+    fn use_again(dir: str) {
+        std.sync.Shared.with_mutex(given_up) { mut dirs => { let _ = dirs.remove(dir) } }
+    }
     fn stop(what: str) { stop_run(name, what) }
     fn trace() -> (u64, u64) {
         std.sync.Shared.with_mutex(order) { mut o => (o.turns, o.sum) }
@@ -325,18 +341,28 @@ priv fn is_change(op: std.sim.SimOp) -> bool {
     }
 }
 
-/// The disk of a thread that shares a store: every change needs the store's `lock`.
+/// The disk of a thread that shares the store in `dir`. Every change needs the store's `lock`, and
+/// after one that failed there must be no other, whichever thread made it (rule 2 of FAULTS.md).
+/// Only a failed deletion stops nothing.
 ///
 /// Not for opening and closing a store, when no other thread has it.
 pub layer Turns.Owned(
     lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    dir: str,
 ): std.sim.Disk needs { std.sim.Disk, Turns } {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
         let is_owner = lock.with { m => m.is_held_by_current_task() }
         if IS_CHECKING_OWNER && !is_owner && is_change(op) {
             Turns.stop("a thread changes files without the lock")
         }
-        std.sim.Disk.run(op)?
+        if !is_change(op) { return std.sim.Disk.run(op)? }
+        if Turns.has_given_up(dir) { Turns.stop("a thread changes files after a failure") }
+        std.sim.Disk.run(op) catch {
+            e => {
+                if !(op is .Remove { .. }) { Turns.give_up(dir) }
+                fail e
+            }
+        }
     }
     fn crash(seed: u64) { std.sim.Disk.crash(seed) }
     fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }

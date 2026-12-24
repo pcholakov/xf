@@ -194,8 +194,8 @@ priv fn live_on(mut c: Caller, r: Reference) -> LifeEnd
 }
 
 /// The faults that an honest disk can have.
-priv const HONEST: [Fault; 6] = [
-    .SyncFails, .WriteFails, .WriteShort, .RemoveFails, .ReadFails, .Halts,
+priv const HONEST: [Fault; 7] = [
+    .SyncFails, .WriteFails, .WriteShort, .NameFails, .RemoveFails, .ReadFails, .Halts,
 ]
 
 /// How often `fault` struck a store when it was injected at one step after another.
@@ -245,7 +245,7 @@ test "many honest faults end in the same roots" (seed: u64) {
         } {
             let c = Caller.new()
             c.is_lending = random.below(2) == 0
-            for _ in 0..6 { Nemesis.inject(HONEST[random.below(6)], 1 + random.below(150)) }
+            for _ in 0..6 { Nemesis.inject(HONEST[random.below(7)], 1 + random.below(150)) }
             assert live_on(mut c, r) == .Finished
             Nemesis.power_loss()
             assert live_on(mut c, r) == .Finished

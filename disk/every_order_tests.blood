@@ -7,15 +7,15 @@
 /// - The store applies a record, publishes the same root, and deletes files that nothing needs. One
 ///   of them has the name of the table that the helper writes.
 ///
-/// Each order is tried without a fault, with a failure of each sync and of each deletion, and with
-/// the death of the process at each step. After it the power goes, and what the store called
-/// durable must be there.
+/// Each order is tried without a fault, with a failure of each sync, of each new name and of each
+/// deletion, and with the death of the process at each step. After it the power goes, and what the
+/// store called durable must be there.
 ///
-/// A table is started, written and renamed with the lock. If any one of the three went without it,
-/// every order would still be right, and only `Turns.Owned` would object. Whoever deletes a file
-/// takes the lock and then looks whether the table is claimed. If it is not, the deletion is done
-/// before the helper gets the lock for the other steps. Without the lock for all three, some orders
-/// go wrong.
+/// A table is started, written and renamed with the lock. Without a failure, any one of the three
+/// could go without it: whoever deletes a file takes the lock and then looks whether the table is
+/// claimed, and is done before the helper gets the lock for the other steps. But the lock also
+/// tells each thread of the other's failure. Without it for any one step, some order changes files
+/// after a failure, and `Turns.Owned` stops there.
 namespace xf.disk
 
 /// How often the key gets another of its three values before the threads begin.
@@ -63,7 +63,9 @@ priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
     let .Ok(loan) = move got else { return }
     let turn = loan.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Owned(turn.failure), std.sys.SimFs } { while !loan.advance(std.u64.MAX) {} }
+    provide { Turns.Owned(turn.failure, loan.dir.clone()), std.sys.SimFs } {
+        while !loan.advance(std.u64.MAX) {}
+    }
     hand_over(back, move loan)
 }
 
@@ -86,7 +88,9 @@ priv fn work_beside(mut s: Store) -> bool
         let helper = fork { help_once(lent, back) }
         errdefer std.tasks.Task.cancel(move helper)
         Turns.begin(0)
-        provide { Turns.Owned(turn.failure), std.sys.SimFs } { has_stopped = go_on(mut s) }
+        provide { Turns.Owned(turn.failure, s.directory.path.clone()), std.sys.SimFs } {
+            has_stopped = go_on(mut s)
+        }
         Turns.end()
         std.tasks.Task.join_ok(move helper)
     }
@@ -222,7 +226,7 @@ test "a store and its helper are right in every order around one publish" {
         assert honest.count > 2000
         assert honest.back == honest.count
         let faults: Vec<(Fault, u64, u64)> = [
-            (.SyncFails, 2, 5), (.RemoveFails, 1, 3), (.Halts, 1, 15),
+            (.SyncFails, 2, 5), (.NameFails, 1, 5), (.RemoveFails, 1, 3), (.Halts, 1, 15),
         ]
         for (fault, spare, least) in faults {
             let points: u64 = 0

@@ -333,6 +333,7 @@ priv fn run_store(
         (LogRange { trimmed: b.logs[who].trimmed, highest }, b.homes[who].clone())
     }
     let (options, is_patient) = random_options(mut r)
+    Turns.use_again(home.path)
     let s = open_or_make(home, log, t.config, options) catch {
         xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
             blame(board, "the configuration was refused")
@@ -455,7 +456,7 @@ priv fn apply_log(
 {
     let turn = s.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Owned(turn.failure), std.sys.SimFs } {
+    provide { Turns.Owned(turn.failure, s.directory.path.clone()), std.sys.SimFs } {
         let is_lent = false
         // The store cannot be closed without it.
         defer give_up_lent(mut s, is_lent, back)
@@ -666,7 +667,7 @@ priv fn keep_helping(
         }
         let turn = loan.turn.share()
         defer DiskTurn.release(move turn)
-        provide { Turns.Owned(turn.failure), std.sys.SimFs } {
+        provide { Turns.Owned(turn.failure, loan.dir.clone()), std.sys.SimFs } {
             work_on(mut loan, store, board, mut r)
         }
         hand_over(back, move loan)
@@ -970,10 +971,10 @@ priv fn threaten(
     needs { Nemesis }
 {
     for _ in 0..r.below(8) {
-        let fault = if is_lying && r.below(4) > 0 { LIES[r.below(5)] } else { HONEST[r.below(6)] }
+        let fault = if is_lying && r.below(4) > 0 { LIES[r.below(5)] } else { HONEST[r.below(7)] }
         let reach: u64 = match fault.point() {
             .Remove => 40
-            .Sync => 100
+            .Sync | .Name => 100
             .Read => 200
             _ => 800
         }

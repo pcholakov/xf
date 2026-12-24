@@ -37,6 +37,8 @@ pub enum Fault {
     WriteFails,
     /// Half of the bytes are written, then the call fails.
     WriteShort,
+    /// Making or renaming a file or directory fails, and changes nothing.
+    NameFails,
     /// The call fails, but the file may be gone all the same.
     RemoveFails,
     ReadFails,
@@ -61,6 +63,7 @@ pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced,
 pub enum FaultPoint {
     Sync,
     Write,
+    Name,
     /// Removing one file. Removing a tree does not count.
     Remove,
     Read,
@@ -73,6 +76,7 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
     match f {
         .SyncFails | .SyncLies | .SyncMisplaced | .NeighbourSyncFails => .Sync
         .WriteFails | .WriteShort => .Write
+        .NameFails => .Name
         .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
         .Halts => .Step
@@ -274,6 +278,7 @@ priv fn FaultyDisk.create(mut d: FaultyDisk, path: str, is_dir: bool) -> u64
     if d.names.contains(path) { fail std.sys.io(std.sys.IoKind.Exists, path) }
     if !d.is_dir(parent_of(path)) { fail std.sys.io(std.sys.IoKind.NotFound, path) }
     d.step(path)?
+    if d.strike(.Name) is .Some(_) { fail eio(path) }
     let file = d.files.len()
     d.files.push(DiskFile { is_dir, cached: [], on_disk: [], dirty: Set.new(), former: .None })
     d.names.insert(path.clone(), file)
@@ -504,6 +509,7 @@ priv fn FaultyDisk.rename(mut d: FaultyDisk, from: str, to: str) fails { std.sys
     }
     if d.is_dir(to) { fail std.sys.io(std.sys.IoKind.IsDir, to) }
     d.step(from)?
+    if d.strike(.Name) is .Some(_) { fail eio(from) }
     if d.names.get_cloned(to) is .Some(replaced) {
         d.files[file].former = .Some(d.files[replaced].cached.clone())
     }
