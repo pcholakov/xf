@@ -44,6 +44,8 @@ impl Operators for Gauges {
 
 pub struct Xf {
     store: Store,
+    /// Whether another thread makes its tables and publishes its roots.
+    has_helper: bool,
     transaction: Option<Transaction>,
     lsn: u64,
     root_lsn: u64,
@@ -73,6 +75,7 @@ impl Xf {
         }
         Ok(Xf {
             store,
+            has_helper,
             transaction: None,
             lsn: 0,
             root_lsn: 0,
@@ -155,9 +158,11 @@ impl Engine for Xf {
             } else {
                 self.root_lsn = root_lsn;
                 self.endings.add(took);
-                let publishing = Instant::now();
-                store.publish()?;
-                self.publishes.add(publishing.elapsed());
+                if !self.has_helper {
+                    let publishing = Instant::now();
+                    store.publish()?;
+                    self.publishes.add(publishing.elapsed());
+                }
             }
             applying = Instant::now();
             Ok(())

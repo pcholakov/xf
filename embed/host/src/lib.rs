@@ -243,8 +243,8 @@ impl Store {
         }
     }
 
-    /// Starts a thread that does the store's compaction and makes its tables from now on. `apply`
-    /// then only waits for it if it falls behind. This never changes a root.
+    /// Starts a thread that does the store's compaction, makes its tables and publishes its roots
+    /// from now on. `apply` then only waits for it if it falls behind. This never changes a root.
     pub fn start_helper(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
             self.helper = Some(Helper::start(&self.shared)?);
@@ -259,7 +259,8 @@ impl Store {
         Ok(Transaction::new(snapshot, self.record_bytes_max, buffer))
     }
 
-    /// Makes the newest defined root durable, if it is not yet.
+    /// Makes the newest defined root durable, if it is not yet. With a helper that happens by
+    /// itself, soon after a record is applied, and [`Store::progress`] says when it has.
     pub fn publish(&mut self) -> Result<(), Error> {
         ffi::publish(&self.shared, self.raw)
     }

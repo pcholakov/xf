@@ -26,7 +26,7 @@ pub fn Helper.advance(mut h: Helper, mut s: Store, bytes: u64)
 /// Asks for work, unless there is some.
 priv fn Helper.borrow(mut h: Helper, mut s: Store) {
     if h.loan.len_linear() > 0 { return }
-    let lent = s.lend()
+    let lent = s.lend(h.loans % 3 == 0)
     if move lent is .Some(loan) {
         h.loan.push_linear(move loan)
         h.loans += 1

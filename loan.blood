@@ -65,10 +65,11 @@ priv fn Loan.report(l: Loan) {
     l.state.with { mut s => { s.lent_done = if is_done { std.u64.MAX } else { done } } }
 }
 
-/// Lends out the work that comes next. `None` if there is none now, or if some is lent already.
+/// Lends out the work that comes next. `None` if some is lent already, or if there is none now. In
+/// that case `is_wanted` gets a loan that is done, except between a cycle's end and its root.
 ///
 /// Until it is back, `is_waiting` says which records cannot be applied. All else goes on.
-pub fn Store.lend(mut s: Store) -> Option<Loan> {
+pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
     assert !s.is_compacting
     if s.lent != Lent.Nothing { return .None }
     if s.flush is .Some(flush) {
@@ -81,7 +82,7 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
         return .Some(s.loan(.Flush(own), work_before))
     }
     if s.job.half is .First && s.job.is_done() { s.start_second() }
-    if s.job.is_done() { return .None }
+    if s.job.is_done() && !is_wanted { return .None }
     s.lent = .Compaction
     s.lent_work = s.job.work
     let half = s.job.half

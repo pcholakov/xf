@@ -389,3 +389,46 @@ test "after a failure, no thread changes files" {
         assert calls == 2
     }
 }
+
+priv fn root_of(manifest: xf.Manifest) -> xf.Root {
+    xf.Root { id: xf.ContentId.of(manifest.encode()), lsn: manifest.lsn }
+}
+
+test "a root counts as published only once it survives a power loss" {
+    let roots = two_roots()
+    let (first, second) = (roots[0].manifest.clone(), roots[1].manifest.clone())
+    let failures: u64 = 0
+    for nth in 1..10u64 {
+        provide { Nemesis.Fresh(nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let d = Directory.create(STORE_DIR)?
+            defer Directory.close(move d)
+            write_root(d, roots[0])?
+            provide { DirectoryTables(d.path) } {
+                for table in roots[1].tables { xf.table_write(table.0.id, table.1)? }
+            }
+            let turn = DiskTurn.new()
+            defer DiskTurn.release(move turn)
+            Nemesis.inject(.SyncFails, nth)
+            let is_published = try {
+                publish_root(d.path, turn, root_of(second), second)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            Nemesis.calm()
+            if is_published {
+                assert turn.published() == .Some(root_of(second))
+                // A thread that comes late with an older root changes nothing.
+                publish_root(d.path, turn, root_of(first), first)?
+                assert turn.published() == .Some(root_of(second))
+                Nemesis.power_loss()
+                assert seen_in(STORE_DIR, roots)? == .Second
+            } else {
+                failures += 1
+                assert turn.published() is .None
+            }
+        }
+    }
+    // The names of the tables, the manifest, the reserve and the manifest's name.
+    assert failures == 4
+}

@@ -267,6 +267,8 @@ A caller can have the tables made on another thread. `Store.lend` hands out what
 memtable on its way into tables, or one half of a cycle's compaction. `Loan.advance` does some of it,
 on any thread, and `Store.take_back` returns it.
 
+- **It also publishes the root that waits,** before anything else, so that the caller does not have
+  to call `publish` and wait for its syncs. The store notices when it applies the next record.
 - **It cannot change a root.** What a loan writes depends only on what it began with, and becomes
   visible at a fixed record. If it is not back by then, `is_waiting` says that this record has to
   wait. Records, reads and publishing go on meanwhile, and a replica without a second thread gets
@@ -278,7 +280,8 @@ on any thread, and `Store.take_back` returns it.
 - **A store that has lent work no longer works ahead by itself.** It does what is due if the caller
   stops lending. The helper is as far ahead as it can be, so a checkpoint finds less left to do.
 - **The two threads take turns at the disk,** which keeps [FAULTS.md](FAULTS.md#rules) rule 2 true
-  as it stands. So a `publish` can wait for one sync of the helper.
+  as it stands. So a caller that does call `publish` can wait for one sync of the helper. Files that
+  nothing needs are deleted while the helper is not syncing.
 - **A table that a loan makes is claimed before it has its name,** because an older table with the
   same contents may be about to be deleted.
 
@@ -885,7 +888,8 @@ preset is measured against.
   - **Memory** peaked at 258 MiB, which includes the program's own list of times. **Disk** use peaked
     at 6,324 MiB, for a store of 5,975 MiB at the end.
   - **Decision:** `publish` stays a call that the caller makes, without a thread of its own. It is
-    not what makes a checkpoint slow. Even without a disk it takes 15 ms.
+    not what makes a checkpoint slow. Even without a disk it takes 15 ms. Since then a
+    [loan](#lending-the-work-out) does it too, for callers that have a thread for that.
 - **The byte bound is far above them.** *Calculated* from `config.blood`, a cycle of the preset may
   read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record may have to
   do all of it at once: about 14 seconds, *estimated* from the 300 MB/s that the run without a disk
@@ -1145,5 +1149,4 @@ What it costs, or does not do:
    helper take turns at the disk. EBS could sync several files in the time of one. But then a sync
    could succeed while another has just failed, and rule 2 of [FAULTS.md](FAULTS.md) would need to
    say which data that puts in doubt. The answer for now is no: it would gain
-   [12% at most](FINDINGS.md#what-ebs-still-costs). Letting the helper publish keeps the rule, and
-   takes the longest pauses on EBS off the thread that applies records.
+   [12% at most](FINDINGS.md#what-ebs-still-costs).

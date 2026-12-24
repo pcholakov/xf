@@ -195,12 +195,14 @@ pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
     needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
+    s.notice_published()
     if !s.apply_once(lsn, batch)? {
         s.publish()?
         let is_applied = s.apply_once(lsn, batch)?
         assert is_applied // No root waits after `publish`.
     }
-    let _ = s.delete_leftover()
+    // Rather later than while another thread syncs a file.
+    if s.turn.is_free() { let _ = s.delete_leftover() }
 }
 
 /// Applies a record, unless it has to wait until a root is published. Returns whether it did.
@@ -234,16 +236,20 @@ pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
 pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let .Some(manifest) = s.engine.unpublished() else { return }
-    try {
-        // The files have their contents already. Their names come before the manifest (rule 1).
-        take_turn(s.turn.failure) { => try {
-            s.directory.sync_tables()?
-            s.directory.write_manifest(manifest)?
-        } }?
-    } catch {
+    publish_root(s.directory.path, s.turn, s.engine.root_defined(), manifest) catch {
         error => fail s.stop(StopCause.of(error))
     }
-    s.engine.mark_published(s.engine.root_defined())
+    s.notice_published()
+}
+
+/// Lets go of the root before the defined one, if a `Loan` or `publish` has made that durable.
+///
+/// `apply` and `publish` call this. Without records, call it to see how far `lsn_durable` has got.
+pub fn Store.notice_published(mut s: Store) needs { std.sys.Fs } {
+    if s.engine.unpublished() is .None { return }
+    let root = s.engine.root_defined()
+    if s.turn.published() != .Some(root) { return }
+    s.engine.mark_published(root)
     // Files must not build up, however few records a cycle has.
     while s.delete_leftover() {}
     s.leftovers = s.directory.leftovers(s.engine.held()) catch { std.sys.IoError { .. } => [] }

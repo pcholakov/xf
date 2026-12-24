@@ -417,6 +417,7 @@ pub fn c_progress(
         .Busy => return BUSY
         .Invalid => return INVALID
     }
+    provide { std.sys.SystemFs } { held.notice_published() }
     applied = held.applied().raw
     durable = held.lsn_durable().raw
     let defined = held.root_defined()

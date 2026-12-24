@@ -350,6 +350,29 @@ impl Operators for Append {
 }
 
 #[test]
+fn a_helper_publishes_without_being_asked() {
+    let roots = in_time(|| {
+        let dir = Dir::new("publishes");
+        let mut store =
+            Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+        store.start_helper().unwrap();
+        let (mut roots, mut last) = (0, 0);
+        for lsn in 1..=5000 {
+            write(&mut store, lsn, &record(lsn)).unwrap();
+            let root = store.progress().unwrap().root_lsn;
+            // The record after the one that defined a root lends it out. Then only time passes.
+            while last != 0 && store.progress().unwrap().durable < last {
+                thread::yield_now();
+            }
+            last = if root > last { root } else { 0 };
+            roots += u64::from(last != 0);
+        }
+        roots
+    });
+    assert!(roots > 1);
+}
+
+#[test]
 fn a_value_of_any_size_is_looked_up_once() {
     let dir = Dir::new("sizes");
     let applied = Append::default();

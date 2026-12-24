@@ -3,11 +3,16 @@
 /// It keeps the rules in FAULTS.md, because `DiskTurn` lets one thread at a time change files, and
 /// none after a failure. A failure of a loan stops the store when it publishes, or when the loan
 /// comes back, whichever is first. Until then the store only applies records, in memory.
+///
+/// A loan also publishes the root that waits for it, so that no record waits for those syncs. The
+/// store notices that when it next applies a record.
 namespace xf.disk
 
 /// An `xf.Loan` with the place of its files. The store must get it back before it is closed.
 pub linear struct Loan {
     priv inner: xf.Loan,
+    /// What to publish before anything else.
+    priv waiting: Option<(xf.Root, xf.Manifest)>,
     priv dir: str,
     priv turn: DiskTurn,
     priv failure: Option<StopCause>,
@@ -17,17 +22,28 @@ pub linear struct Loan {
 /// the store has stopped. Call it before each record, so that the store has little to do itself.
 pub fn Store.lend(mut s: Store) -> Option<Loan> {
     if s.stopped is .Some(_) { return .None }
-    let .Some(inner) = s.engine.lend() else { return .None }
+    // `apply` may not have noticed yet what the last loan published.
+    let root = s.engine.root_defined()
+    let waiting: Option<(xf.Root, xf.Manifest)> = .None
+    if s.turn.published() != .Some(root) && s.engine.unpublished() is .Some(manifest) {
+        waiting = .Some((root, manifest))
+    }
+    let .Some(inner) = s.engine.lend(waiting is .Some(_)) else { return .None }
     let dir = s.directory.path.clone()
-    .Some(Loan { inner, dir, turn: s.turn.share(), failure: .None })
+    .Some(Loan { inner, waiting, dir, turn: s.turn.share(), failure: .None })
 }
 
 /// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether that was the last
-/// of it, or it has met a failure. Either way, give it back.
+/// of it, or it has met a failure. Either way, give it back. Publishing a root takes a call of its
+/// own, whatever `bytes` is.
 pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { std.sys.Fs, xf.Operators } {
     if l.failure is .Some(_) { return true }
     try {
-        provide { SharedTables(l.dir, l.turn.failure) } { l.inner.advance(bytes)? }
+        if std.mem.take(mut l.waiting) is .Some(next) {
+            publish_root(l.dir, l.turn, next.0, next.1)?
+        } else if !l.inner.is_done() {
+            provide { SharedTables(l.dir, l.turn.failure) } { l.inner.advance(bytes)? }
+        }
     } catch {
         xf.Corrupt.Missing => { l.failure = .Some(.Damaged { how: .Missing }) }
         xf.Corrupt.BadHash => { l.failure = .Some(.Damaged { how: .BadHash }) }

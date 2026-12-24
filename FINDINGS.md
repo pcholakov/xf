@@ -208,8 +208,10 @@ From when a record arrives until it is committed, in milliseconds. The runs with
 | EBS, 4,000 a second | 436 / 1,577 / 1,611 / 1,624 | 1.6 / 470 / 553 / 553 |
 
 - **It is 28% faster on NVMe and 32% on EBS,** for the same CPU time and the same contents.
-- **`publish` still syncs on the thread that applies records,** for 18 to 19 ms on EBS. That is most
-  of what is left of the slowest records there.
+- **`publish` still synced on the thread that applies records,** for 18 to 19 ms on EBS. That is most
+  of what is left of the slowest records there. The helper has since taken that over too. On the
+  development machine, which has an EBS disk and other work to do, the slowest transaction at 1,000
+  records a second then took 3.0 and 2.3 ms in two runs. In the runs before, it took 11 and 22 ms.
 - **While the store was filled, a transaction took up to 0.6 seconds on NVMe and 2.4 on EBS,** and
   one took 0.28 seconds on EBS after that. The thread was behind, and one record waited for all that
   was left. That waiting has since been spread over many records. It is not measured again on disks.
@@ -364,9 +366,7 @@ In the order that these measurements suggest. The gains are *estimates*.
 4. **Compact and build tables on another thread.** A caller now can:
    [DESIGN.md](DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread) is what
    it gains. It still has to be measured with other partitions that use the CPUs.
-5. **Let the helper publish too.** `publish` takes 18 ms on EBS, on the thread that applies records.
-   At 1,000 records a second, each of the longest pauses there is one of these.
-6. **Have several syncs under way at once.** It would gain little now, and it changes how a failed
+5. **Have several syncs under way at once.** It would gain little now, and it changes how a failed
    write is noticed: see [below](#what-ebs-still-costs).
 
 **Looked at and put off:**
