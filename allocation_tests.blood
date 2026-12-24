@@ -11,7 +11,8 @@ priv fn entry_keys() -> Vec<Vec<u8>> { [key_of(i) for i in 0..ENTRIES] }
 @budget(max_heap_allocs: 0)
 priv fn write_block(mut b: BlockBuilder, keys: Vec<Vec<u8>>, body: [u8]) -> u64 {
     for key in keys { b.push(key, .Value, body) }
-    let bytes = b.end_block().len()
+    let bytes = b.bytes_len()
+    let _ = b.end_block()
     b.take_finished()
     bytes
 }
@@ -60,7 +61,7 @@ test "blocks are walked, and entries copied and found, without allocating" {
     let keys = entry_keys()
     let builder = BlockBuilder.new()
     for key in keys { builder.push(key, .Value, [1, 2, 3]) }
-    let b = Block.check(bytes_copy(builder.end_block()))?
+    let b = Block.unpack(bytes_copy(builder.end_block()))?
     let p = b.seek(keys[0])
     assert walk(b, mut p) == ENTRIES * (keys[0].len() + 3)
     let l = EntryList.new()

@@ -1,17 +1,19 @@
 /// A table: a sorted run of entries in one immutable file.
 ///
 /// ```text
-/// block*     see block.blood
+/// block*     packed: see block.blood
 /// index      for each block, in order:
-///            32 bytes  BLAKE3 of the block
+///            32 bytes  BLAKE3 of the packed block
 ///            u64       where the block ends; it starts where the one before ends
 ///            u32       length of the lower bound, which follows
+/// filter     of the keys: see filter.blood
 /// footer     u64       bytes of the index
 ///            u32       magic and format version
 /// ```
 ///
-/// A table's name is the hash of its *tail*, the index and footer. The tail has every block's hash,
-/// so the name covers the whole file, and yet one block can be checked without reading the others.
+/// A table's name is the hash of its *tail*, all that follows the blocks. The tail has the hash
+/// of every block, so the name covers the whole file, and yet one block can be checked without
+/// reading the others.
 namespace xf
 
 /// Names an object by a BLAKE3 hash: a table by its tail, a manifest by all its bytes.
@@ -26,7 +28,7 @@ pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3
 pub enum Corrupt { BadHash, BadFormat, Missing }
 
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
-pub const TABLE_MAGIC: u32 = 0x3254_4658
+pub const TABLE_MAGIC: u32 = 0x3354_4658
 priv const FOOTER_BYTES: u64 = 12
 
 /// What a manifest records about a table.
@@ -39,7 +41,7 @@ pub struct TableInfo {
     pub deletes: u64,
     pub operands: u64,
     pub file_bytes: u64,
-    /// Bytes of the index and footer, so that one read fetches them.
+    /// Bytes of the index, filter and footer, so that one read fetches them.
     pub tail_bytes: u64,
     pub key_first: Vec<u8>,
     pub key_last: Vec<u8>,
@@ -68,6 +70,8 @@ pub struct TableBuilder {
     priv entries: u64,
     priv deletes: u64,
     priv operands: u64,
+    /// `filter_hash` of every key.
+    priv hashes: Vec<u64>,
     priv key_first: Vec<u8>,
 }
 
@@ -82,6 +86,7 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
         entries: 0,
         deletes: 0,
         operands: 0,
+        hashes: [],
         key_first: [],
     }
 }
@@ -97,6 +102,7 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
     t.builder.push(key, kind, body)
     t.entry_bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
     t.entries += 1
+    t.hashes.push(filter_hash(key))
     if kind is .Delete { t.deletes += 1 }
     if kind is .Operand { t.operands += 1 }
     if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
@@ -135,6 +141,8 @@ pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
         tail.push_bytes(block.lower)
     }
     let index_bytes = tail.len()
+    filter_add(t.hashes, mut tail)
+    let filter = bytes_copy(tail[index_bytes..tail.len()])
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
     let info = TableInfo {
@@ -151,18 +159,23 @@ pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
     let rest = bytes_copy(t.builder.finished())
     rest.push_bytes(tail)
     let TableBuilder { blocks, .. } = move t
-    (Table { info, blocks }, rest)
+    (Table { info, blocks, filter }, rest)
 }
+
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be
 /// trusted to say where each block is and what it hashes to. There is at least one block, they fill
 /// the file up to the tail, and their lower bounds increase, so they can be searched by bisection.
-pub fn tail_blocks(tail: [u8], info: TableInfo) -> Vec<BlockInfo> fails { Corrupt } {
+/// The filter is not empty.
+pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     if ContentId.of(tail) != info.id { fail Corrupt.BadHash }
     if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
     if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
-    let index_bytes = tail.len() - FOOTER_BYTES
-    let footer = ByteReader.new(tail[index_bytes..tail.len()])
-    if footer.u64()? != index_bytes || footer.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
+    let filter_end = tail.len() - FOOTER_BYTES
+    let footer = ByteReader.new(tail[filter_end..tail.len()])
+    let index_bytes = footer.u64()?
+    if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }
+    let filter = tail[index_bytes..filter_end]
+    if filter.len() != filter_bytes(info.entries) { fail Corrupt.BadFormat }
     let r = ByteReader.new(tail[0..index_bytes])
     let blocks: Vec<BlockInfo> = []
     let start: u64 = 0
@@ -183,5 +196,5 @@ pub fn tail_blocks(tail: [u8], info: TableInfo) -> Vec<BlockInfo> fails { Corrup
         start = end
     }
     if blocks.len() == 0 || start != info.file_bytes - info.tail_bytes { fail Corrupt.BadFormat }
-    blocks
+    Table { info: info.clone(), blocks, filter: bytes_copy(filter) }
 }

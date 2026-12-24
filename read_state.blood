@@ -281,7 +281,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
         out.tables.push(info.id)
         out.disk_bytes += info.file_bytes
         if s.tables.get_view(info.id) is .Some(table) {
-            out.memory_bytes += INDEX_BLOCK_BYTES * table.blocks.len()
+            out.memory_bytes += INDEX_BLOCK_BYTES * table.blocks.len() + table.filter.len()
         }
     }
     out
@@ -385,7 +385,8 @@ pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 pub struct Lookup {
     /// What the memtables have.
     pub found: Option<Entry>,
-    /// The one block of each run that may have the key, newest first. None if `found` settles it.
+    /// For each run whose filter lets the key pass, newest first, the one block that may have it.
+    /// None if `found` settles it.
     pub blocks: Vec<BlockPlace>,
 }
 
@@ -410,6 +411,7 @@ pub fn ReadState.find(
         assert false
         return Lookup { found, blocks }
     }
+    let hash = filter_hash(key)
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
         let at = run_seek(run, key)
@@ -418,6 +420,7 @@ pub fn ReadState.find(
             assert false
             continue
         }
+        if !filter_may_have(table.filter, hash) { continue }
         blocks.push(table.place(table.block_for(key)))
     }
     Lookup { found, blocks }

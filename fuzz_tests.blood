@@ -107,14 +107,16 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         tail.push_u32_le(lower.len().to_u32()) // Fits: at most 3.
         tail.push_bytes(lower)
     }
-    tail.push_u64_le(tail.len())
+    let index_bytes = tail.len()
+    for _ in 0..32 * t.pick(3) { tail.push_byte(t.pick(256).to_u8()) } // Fits: below 256.
+    tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
     harm(mut t, mut tail)
     let off = if t.pick(8) == 7 { t.pick(4) } else { 0 }
     let info = TableInfo {
         id: ContentId.of(tail),
         entry_bytes: 100,
-        entries: 1,
+        entries: 1 + 25 * t.pick(2),
         deletes: 0,
         operands: 0,
         file_bytes: end + tail.len() + off,
@@ -122,12 +124,12 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         key_first: [],
         key_last: [],
     }
-    let blocks = tail_blocks(tail, info) catch {
+    let table = Table.of_tail(tail, info) catch {
         Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
     }
     let again: Vec<u8> = []
     let start: u64 = 0
-    for b in blocks {
+    for b in table.blocks {
         assert b.start == start
         assert b.end > start
         start = b.end
@@ -137,9 +139,11 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         again.push_bytes(b.lower)
     }
     assert start == info.file_bytes - info.tail_bytes
+    again.push_bytes(table.filter)
     assert std.bytes.eq(again, tail[0..tail.len() - FOOTER_BYTES])
+    assert table.filter.len() == filter_bytes(info.entries)
+    let _ = filter_may_have(table.filter, t.uint_span(0, std.u64.MAX))
     let probe = t.bytes(4)
-    let table = Table { info, blocks }
     let expected: u64 = 0
     for i in 0..table.blocks.len() { if table.blocks[i].lower <= probe { expected = i } }
     assert table.block_for(probe) == expected

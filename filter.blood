@@ -1,0 +1,66 @@
+/// Tells which keys a table does not have, without reading a block.
+///
+/// This is the split-block Bloom filter of Parquet. A key's hash picks one group of 256 bits, and
+/// one bit in each of its eight words. So a question reads one cache line. With the size below,
+/// about one key in a hundred that the table does not have passes.
+///
+/// ```text
+/// group*     eight times a u32
+/// ```
+namespace xf
+
+priv const GROUP_BYTES: u64 = 32
+/// Ten bits for each key.
+priv const GROUP_KEYS: u64 = 25
+
+/// One odd number for each word of a group, from Parquet's specification.
+priv const SALTS: [u32; 8] = [
+    0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d,
+    0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31,
+]
+
+/// The hash of a key, as filters take it. It is part of the table format.
+pub fn filter_hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
+
+/// Bytes of the filter of a table with this many entries.
+pub fn filter_bytes(entries: u64) -> u64 {
+    let groups = entries / GROUP_KEYS + if entries % GROUP_KEYS == 0 { 0 } else { 1 }
+    groups * GROUP_BYTES // Fits: less than two bytes for each entry, or one group.
+}
+
+/// Where the hash's group starts, in a filter that is not empty.
+priv fn group_start(bytes: u64, hash: u64) -> u64 {
+    let groups = bytes / GROUP_BYTES
+    assert groups > 0
+    assert groups <= 0xffff_ffff
+    // Scales the upper half of the hash to the number of groups. Both factors have 32 bits.
+    (((hash >> 32) * groups) >> 32) * GROUP_BYTES
+}
+
+/// The hash's bit in word number `word` of its group.
+@overflow(wrap)
+priv fn bit(hash: u64, word: u64) -> u32 {
+    let low = (hash & 0xffff_ffff).to_u32() // Fits: masked.
+    1u32 << ((low * SALTS[word]) >> 27)
+}
+
+/// Adds the filter of the keys with these hashes to the end of `out`.
+pub fn filter_add(hashes: [u64], mut out: Vec<u8>) {
+    let bytes = filter_bytes(hashes.len())
+    let words: Vec<u32> = Vec.filled(bytes / 4, 0u32)
+    for hash in hashes {
+        let first = group_start(bytes, hash) / 4
+        for i in 0..8u64 { words[first + i] = words[first + i] | bit(hash, i) }
+    }
+    for word in words { out.push_u32_le(word) }
+}
+
+/// Whether a table with this filter may have the key with this hash. If not, it does not.
+pub fn filter_may_have(filter: [u8], hash: u64) -> bool {
+    let start = group_start(filter.len(), hash)
+    for i in 0..8u64 {
+        let word = std.bytes.load_u32_le(filter, start + 4 * i)
+        if word & bit(hash, i) == 0 { return false }
+    }
+    true
+}

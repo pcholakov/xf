@@ -538,9 +538,11 @@ test "closing the store ends its snapshots, which then keep nothing" {
     }
 }
 
+/// One that does not compress.
 priv fn large_value(size: u64) -> Vec<u8> {
-    let value = Vec.zeroed_u8(size)
-    value[0] = 1
+    let r = Random { state: size }
+    let value: Vec<u8> = []
+    for _ in 0..size { value.push_byte((r.next() % 256).to_u8()) } // Fits: % 256.
     value
 }
 

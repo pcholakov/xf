@@ -1,0 +1,85 @@
+namespace xf
+
+/// Bytes with repeats at any distance, long and short, between ones that do not compress.
+priv fn some_input(mut r: Random, bytes_max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bytes = r.below(bytes_max)
+    while out.len() < bytes {
+        let count = 1 + r.below(if r.below(8) == 0 { 700 } else { 20 })
+        match r.below(3) {
+            0 => for _ in 0..count { out.push(r.below(256).to_u8()) } // Fits: below 256.
+            1 => for _ in 0..count { out.push(7) }
+            _ => {
+                let from = r.below(out.len() + 1)
+                for i in from..std.num.min(from + count, out.len()) { out.push(out[i]) }
+            }
+        }
+    }
+    out
+}
+
+test "what is compressed comes back, and depends on nothing but the input" (seed: u64) {
+    let r = Random { state: seed }
+    let used = Compressor.new()
+    for i in 0..300u64 {
+        // One is longer than the distance that a match can have.
+        let input = some_input(mut r, if i == 0 { 200_000 } else { 1 + 8 * i })
+        let packed: Vec<u8> = []
+        used.add(input, mut packed)
+        assert decompressed(packed, input.len())? == input
+        let again: Vec<u8> = []
+        let fresh = Compressor.new()
+        fresh.add(input, mut again)
+        assert again == packed
+        // A length that is wrong shows.
+        for bytes in [input.len() + 1, input.len().saturating_sub(1)] {
+            if bytes == input.len() { continue }
+            assert try { let _ = decompressed(packed, bytes)?; false } catch {
+                Corrupt.BadFormat => true
+                Corrupt.BadHash | Corrupt.Missing => false
+            }
+        }
+    }
+}
+
+test "damaged bytes are refused or give the length asked for" (seed: u64) {
+    let r = Random { state: seed }
+    let c = Compressor.new()
+    for _ in 0..2000 {
+        let packed: Vec<u8> = []
+        let input = some_input(mut r, 300)
+        c.add(input, mut packed)
+        for _ in 0..1 + r.below(3) {
+            let at = r.below(packed.len())
+            packed[at] = r.below(256).to_u8() // Fits: below 256.
+        }
+        if r.below(4) == 0 { packed.truncate(r.below(packed.len())) }
+        let out = decompressed(packed, input.len()) catch {
+            Corrupt.BadFormat => continue
+            Corrupt.BadHash | Corrupt.Missing => []
+        }
+        assert out.len() == input.len()
+    }
+}
+
+test "repeats take little room" {
+    let packed: Vec<u8> = []
+    let c = Compressor.new()
+    c.add(Vec.zeroed_u8(16_384), mut packed)
+    assert packed.len() < 80
+}
+
+/// Two bytes hold a distance, so one more than 65,535 is too far.
+test "a repeat is found as far away as the format allows, and no further" {
+    let r = Random { state: 1 }
+    for distance in 65_534..65_538u64 {
+        let input: Vec<u8> = []
+        for _ in 0..distance { input.push(r.below(256).to_u8()) } // Fits: below 256.
+        for i in 0..1000u64 { input.push(input[i]) }
+        let packed: Vec<u8> = []
+        let c = Compressor.new()
+        c.add(input, mut packed)
+        assert decompressed(packed, input.len())? == input
+        assert (packed.len() < distance + 900) == (distance <= 65_535)
+    }
+}

@@ -1,0 +1,130 @@
+/// Compresses blocks, in LZ4's block format.
+///
+/// The compressed bytes are stored and hashed, so every replica must make the
+/// same ones. That is why the compressor is part of the engine and not a library: a change to it is
+/// a change of the table format. What it makes depends on nothing but its input.
+namespace xf
+
+/// Shorter ones are not worth the three bytes that they take.
+priv const MATCH_BYTES_MIN: u64 = 4
+/// The format wants the last bytes as literals, and no match that begins close to the end.
+priv const END_LITERALS: u64 = 5
+priv const END_NO_MATCH: u64 = 12
+priv const DISTANCE_MAX: u64 = 65_535
+priv const TABLE_BITS: u32 = 12
+
+/// Compresses one input after another.
+pub struct Compressor {
+    /// Where four bytes with this hash were seen last, plus one. Zero if nowhere.
+    priv seen: Vec<u32>,
+}
+
+/// A compressor. All of them make the same bytes.
+pub fn Compressor.new() -> Compressor { Compressor { seen: Vec.filled(1u64 << TABLE_BITS, 0u32) } }
+
+@overflow(wrap)
+priv fn hash_of(four: u32) -> u64 { ((four * 0x9e37_79b1) >> (32 - TABLE_BITS)).to_u64() }
+
+/// Adds `input`, compressed, to the end of `out`.
+pub fn Compressor.add(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
+    assert input.len() <= 0x7fff_ffff
+    for slot in mut c.seen { slot = 0 }
+    let literals: u64 = 0 // Where those start that are not written yet.
+    let at: u64 = 0
+    let missed: u64 = 0 // How long since a match.
+    while at + END_NO_MATCH < input.len() {
+        let four = std.bytes.load_u32_le(input, at)
+        let slot = hash_of(four)
+        let before = c.seen[slot].to_u64()
+        c.seen[slot] = (at + 1).to_u32() // Fits: asserted above.
+        let is_match = before > 0 && at + 1 - before <= DISTANCE_MAX
+            && std.bytes.load_u32_le(input, before - 1) == four
+        if !is_match {
+            // Goes faster through what does not compress.
+            missed += 1
+            at += 1 + missed / 32
+            continue
+        }
+        missed = 0
+        let from = before - 1
+        let rest = input[at + MATCH_BYTES_MIN..input.len() - END_LITERALS]
+        let more = std.bytes.common_prefix_len(
+            input[from + MATCH_BYTES_MIN..from + MATCH_BYTES_MIN + rest.len()], rest)
+        push_sequence(mut out, input[literals..at], .Some((at - from, more)))
+        at += MATCH_BYTES_MIN + more
+        literals = at
+    }
+    push_sequence(mut out, input[literals..input.len()], .None)
+}
+
+/// Writes literals, and then a match, except at the end: its distance, and how many bytes it has
+/// beyond the fewest.
+priv fn push_sequence(mut out: Vec<u8>, literals: [u8], match_: Option<(u64, u64)>) {
+    let more = if match_ is .Some(m) { m.1 } else { 0 }
+    let token = std.num.min(literals.len(), 15) * 16 + std.num.min(more, 15)
+    out.push(token.to_u8()) // Fits: 15 and 15 make 255.
+    push_length(mut out, literals.len())
+    out.push_bytes(literals)
+    if match_ is .Some(m) {
+        out.push_u16_le(m.0.to_u16()) // Fits: at most `DISTANCE_MAX`.
+        push_length(mut out, more)
+    }
+}
+
+/// Writes what of a length does not fit in the token.
+priv fn push_length(mut out: Vec<u8>, length: u64) {
+    if length < 15 { return }
+    let rest = length - 15
+    while rest >= 255 {
+        out.push(255)
+        rest -= 255
+    }
+    out.push(rest.to_u8()) // Fits: below 255.
+}
+
+/// Reads what `push_length` wrote.
+priv fn length_at(input: [u8], mut at: u64, token: u64) -> u64 fails { Corrupt } {
+    let length = token
+    if token < 15 { return length }
+    loop {
+        if at >= input.len() { fail Corrupt.BadFormat }
+        let byte = input[at].to_u64()
+        at += 1
+        length += byte
+        if byte < 255 { return length }
+    }
+}
+
+/// Undoes `Compressor.add`. The result must have `bytes` bytes, and `input` may be anything.
+pub fn decompressed(input: [u8], bytes: u64) -> Vec<u8> fails { Corrupt } {
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes)
+    decompress(input, bytes, mut out)?
+    out
+}
+
+/// The same, into `out`, which must be empty.
+pub fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
+    assert out.len() == 0
+    out.write_spare_u8(bytes) { mut w =>
+        let at: u64 = 0
+        loop {
+            if at >= input.len() { fail Corrupt.BadFormat }
+            let token = input[at].to_u64()
+            at += 1
+            let literals = length_at(input, mut at, token / 16)?
+            if literals > input.len() - at || literals > w.remaining() { fail Corrupt.BadFormat }
+            w.push_bytes(input[at..at + literals])
+            at += literals
+            if at == input.len() { break }
+            if input.len() - at < 2 { fail Corrupt.BadFormat }
+            let distance = std.bytes.load_u16_le(input, at).to_u64()
+            at += 2
+            let count = MATCH_BYTES_MIN + length_at(input, mut at, token % 16)?
+            if distance == 0 || distance > w.total_len() || count > w.remaining() {
+                fail Corrupt.BadFormat
+            }
+            w.copy_within(distance, count)
+        }
+    }
+    if out.len() != bytes { fail Corrupt.BadFormat }
+}

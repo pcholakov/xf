@@ -16,7 +16,9 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   rest is in commits, where `xf` compacts and RocksDB does not. `xf` takes no more CPU time in all,
   but on the one thread that applies records.
 - **In short runs on EBS, about half of what is left goes away when RocksDB does not compress.**
-  Whether compression would do as much for `xf` is *not measured*.
+  Compression and filters did more than that for `xf`: with both and a helper thread it does 13,000
+  records a second there, from 5,800, and 23,500 on NVMe, from 17,500. RocksDB did not run again:
+  see [Compression and filters](#compression-and-filters).
 - **Pauses were the largest gap, and are close on NVMe since `8e5b59c`.** At 1,000 records a second,
   one record in a thousand waits 2.4 ms or more there, from 44, and 1.3 ms in RocksDB. On EBS it is
   38 ms, from 82, against 5.5. Close to the most that `xf` can do on EBS, records still queue for
@@ -90,7 +92,7 @@ leader, by what the partition's thread was doing:
   30 with it. That is half of the 54 seconds between the two engines, but [runs differ
   widely](#how-far-to-trust-this). Half of each value here compresses very well, and RocksDB still
   read 1.4 GiB from the disk with compression, so this may not carry over to `xf`.
-- **Gets are no longer behind** those of RocksDB without compression, though `xf` has no filters.
+- **Gets are no longer behind** those of RocksDB without compression, though `xf` had no filters.
 
 ### Longer runs
 
@@ -223,6 +225,57 @@ For each byte received:
 So `xf` writes twice as much while a store is filled, but only 13 to 24% more once it runs. RocksDB
 also merges two memtables into each flush, and two flushes at a time into level 1.
 
+## Compression and filters
+
+Blocks are now compressed, and tables have filters: see
+[DESIGN.md](DESIGN.md#tables-and-blocks). With a helper thread on the benchmark machine, over 400,000
+records after filling, in transactions of 32, one run each:
+
+| before / after | NVMe | EBS |
+|---|---|---|
+| records a second, in the engine | 17,460 / 23,510 | 5,850 / 12,980 |
+| written | 2,583 / 1,553 MiB | 2,600 / 1,556 MiB |
+| read from the disk | 2,298 / 511 MiB | 2,240 / 507 MiB |
+| files at the end | 1,789 / 1,051 MiB | 1,789 / 1,051 MiB |
+| CPU time, all threads | 19.5 / 21.2 s | 23.2 / 22.6 s |
+| mean of a `get` that finds nothing | 20 / 2.5 µs | 40 / 3.2 µs |
+| mean of a scan | 102 / 49 µs | 402 / 127 µs |
+
+At 1,000 records a second, from when a record arrives until it is committed, in milliseconds:
+
+| 99% / 99.9% / worst | before | after |
+|---|---|---|
+| NVMe | 1.2 / 2.0 / 5.1 | 0.5 / 0.8 / 3.4 |
+| EBS | 6.6 / 27 / 44 | 2.3 / 5.0 / 27 |
+
+- **Most of the gain is in reads.** The store has 1 GiB of memory, Linux's cache of files included,
+  and is now no larger than that. So the gain should be smaller for a store that is far larger than
+  memory. That is *not measured*.
+- **At full speed the helper now falls behind more,** since the store asks for more. One record then
+  waited for up to 0.4 seconds on NVMe and 0.5 on EBS. These runs came before that waiting was
+  spread over the records.
+- **Filling a store takes a third more CPU time,** 134 seconds and not 100, to compress what is
+  soon compacted again.
+
+The output is in [`compare/results/XFT3`](compare/results/XFT3), and that of the runs before in
+[`compare/results/7b38bdd`](compare/results/7b38bdd). To tell the two changes apart, 300,000 records
+ran in memory on the development machine, the mean of two runs each:
+
+| | before | compressed | and with filters |
+|---|---|---|---|
+| records a second, in the engine | 44,900 | 36,400 | 37,400 |
+| the same, with a helper thread | 60,400 | *not measured* | 51,700 |
+| written | 2,304 MiB | 1,338 MiB | 1,355 MiB |
+| files at the end | 293 MiB | 166 MiB | 168 MiB |
+| CPU time | 12.7 s | 15.7 s | 15.3 s |
+| mean of a `get` that finds nothing | 5.0 µs | 5.4 µs | 1.3 µs |
+
+- **`xf` writes 40% less.** Half of each value here compresses very well, so other data may gain
+  less. In memory, where writing is free, only the CPU time that it costs shows.
+- **Decompressing each new block to compare it** came after these runs, and costs another 2%.
+- **Filters answer most lookups of absent keys.** The rest of a lookup, such as the search in the
+  memtables, stays.
+
 ## Exports
 
 From the trials of exports, on an EBS volume that others were using. They store what this comparison
@@ -269,10 +322,11 @@ In the order that these measurements suggest. The gains are *estimates*.
    [DESIGN.md](DESIGN.md#open-questions)). It may help less now that levels follow the data. It
    needs runs of at least 5,000,000 records to judge.
 2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
-   find anything, where RocksDB has filters. `Memtable.find` also combined all versions of a key,
-   which `d4ce4f4` fixed after these runs.
-3. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
-   than these.
+   find anything, where RocksDB has filters. The filters of `xf` are of whole keys, so scans cannot
+   use them yet. `Memtable.find` also combined all versions of a key, which `d4ce4f4` fixed after
+   these runs.
+3. **Compress less, or better.** Try it with values that compress less than these, and without
+   compressing the tables that are soon compacted again.
 4. **Compact and build tables on another thread.** A caller now can:
    [DESIGN.md](DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread) is what
    it gains. It still has to be measured with other partitions that use the CPUs.

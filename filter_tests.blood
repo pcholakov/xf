@@ -1,0 +1,63 @@
+namespace xf
+
+priv fn number_key(n: u64) -> Vec<u8> {
+    let key: Vec<u8> = []
+    key.push_u64_le(n)
+    key
+}
+
+/// Every key that was added must pass, and few others may.
+test "a filter lets every key of its table pass, and few others" (seed: u64) {
+    let r = Random { state: seed }
+    for _ in 0..20 {
+        let keys = 1 + r.below(3000)
+        let hashes: Vec<u64> = []
+        for _ in 0..keys { hashes.push(filter_hash(number_key(r.next()))) }
+        let filter: Vec<u8> = []
+        filter_add(hashes, mut filter)
+        assert filter.len() == filter_bytes(keys)
+        for hash in hashes { assert filter_may_have(filter, hash) }
+        let passed: u64 = 0
+        for _ in 0..5000 {
+            if filter_may_have(filter, filter_hash(number_key(r.next()))) { passed += 1 }
+        }
+        // About 1% is expected of a full filter. 2.5% is far outside chance.
+        assert passed < 125
+    }
+}
+
+/// The bits are part of the format. The hash is from the reference implementation of XXH64.
+test "a filter has the bits that Parquet specifies" {
+    assert filter_hash([]) == 0xef46_db37_51d8_e999
+    let filter: Vec<u8> = []
+    filter_add([0xef46_db37_51d8_e999], mut filter)
+    assert filter.len() == 32
+    let expected: [u8; 32] = [
+        0, 0, 0, 32, 1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 16,
+        0, 64, 0, 0, 0, 0, 64, 0, 0, 0, 0, 32, 0, 0, 0, 64,
+    ]
+    assert std.bytes.eq(filter, expected)
+}
+
+test "a lookup reads almost no block for a key that a store lacks" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        // Even keys only, so that the others lie between them.
+        let r = Random { state: seed }
+        for lsn in 1..2000u64 {
+            let key = key_of(2 * r.below(KEY_SPACE / 2))
+            let batch = Batch { writes: [.Put { key, value: [1] }], is_checkpoint: false }
+            apply(mut s, Lsn { raw: lsn }, batch)?
+        }
+        assert s.tables_visible().all().len() > 0
+        let blocks: u64 = 0
+        for i in 0..KEY_SPACE / 2 {
+            s.state.with { mut state =>
+                blocks += state.find(state.now(), key_of(2 * i + 1)).blocks.len()
+            }
+        }
+        // About 1% for each run is expected.
+        assert blocks < KEY_SPACE / 2 / 10
+    }
+}

@@ -290,8 +290,8 @@ A read looks in the active memtable, then the last cycle's writes until they are
 frozen memtable, or its flush table once written), then each level, newest first. It stops at the
 first value or delete, and combines any operands found on the way. Reads also apply the filter: a
 value that `keep` rejects reads as absent. When compaction drops it is therefore never visible.
-Table indexes stay in memory, so a lookup reads at most one block from the flush table and one per
-level.
+Table indexes and filters stay in memory, so a lookup reads at most one block from the flush table
+and one per level, and mostly none from a table that lacks the key.
 
 Blocks that reads use stay in a cache with a fixed budget, `LocalOptions.cache_bytes_max`
 (`cache.blood`). Each is held under its hash, so the cache cannot return the wrong block, even after
@@ -310,20 +310,29 @@ says how other threads use them.
 
 ### Tables and blocks
 
-`table.blood` and `block.blood` give the layout byte by byte. A table is a run of blocks, an index,
-and a footer.
+`table.blood`, `block.blood` and `filter.blood` give the layout byte by byte. A table is a run of
+blocks, an index, a filter and a footer.
 
 - **A read fetches one block.** The index gives each block's place, its hash, and a key at or
   before everything in it.
-- **A table is named by the hash of its index and footer.** The index has every block's hash, so the
+- **A table is named by the hash of all that follows its blocks.** The index has every block's hash, so the
   name still covers the whole file. One block can be checked against the name without reading the
   rest, which also catches a sound block read from the wrong place.
 - **Keys share prefixes within a block,** and every 16th entry starts afresh so that a search can
   begin there.
 - **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
   file. Bounds then depend on the records alone, and not on how well keys compress.
-- **A block is checked from end to end once,** when it is read from the file, and is kept as it is
-  in the file. A read then goes to the right restart and decodes only the entries it needs.
+- **Blocks are compressed,** in LZ4's block format, unless that saves less than an eighth. Replicas
+  must store the same bytes, so the compressor, `compress.blood`, is part of the engine, and a change
+  to what it makes is a change of the format. Hashes cover the compressed bytes, so damage is found
+  before anything is decompressed. The original is gone by then, so an error in the compressor
+  would lose data. That is why the builder decompresses each block and compares, before it drops
+  what it had.
+- **A filter tells which keys a table does not have,** and stays in memory with the index. It is the
+  split-block Bloom filter of Parquet, with ten bits for each key. About one absent key in a hundred
+  passes. Scans do not use it.
+- **A block is checked from end to end once,** when it is read from the file, and is kept in memory
+  decompressed. A read then goes to the right restart and decodes only the entries it needs.
 - **There is one way to write a run of entries,** so equal contents have equal names.
 
 *Considered instead:* naming a table by the hash of its bytes, and checking a block with BLAKE3's
@@ -334,8 +343,9 @@ of the tree would have to be stored in any case.
 *Also considered:* a short checksum after each block, as RocksDB does. It finds flipped bits, but a
 stale or misplaced block has a checksum that matches.
 
-Bloom filters and compression will need a new format version, since they change stored bytes. They
-come together, so that there is one change and not two: see [Speed](#speed).
+*Considered instead of LZ4 in Blood:* the LZ4 or Zstandard library, at a fixed version. Zstandard
+makes smaller files. But the engine asks nothing of the world outside it but files, and a library in
+C would join the trusted computing base. Another version of it may also make other bytes.
 
 ### Recovery
 
@@ -795,8 +805,8 @@ Preset `Config.small_partition()`:
   - **Decision:** the preset keeps its values until a run of the recorded workload in
     [`compare/`](compare/README.md) shows that others are better.
   - Only three levels were in use, so this says little about very large stores.
-- **Reads.** A lookup reads at most one block from the flush table and one per level. Bloom filters
-  would avoid most of these and are the first optimization to consider.
+- **Reads.** A lookup reads at most one block from the flush table and one per level. The
+  filters avoid most of these for keys that a table does not have.
 - **Memory.** At most two memtables (64 MiB): the active one, and the last one, which is freed a
   part at a time while the active one fills. Those that snapshots kept wait their turn to be freed
   in the same way. The block cache adds 64 MiB in the preset. Table
@@ -1045,9 +1055,8 @@ In this order, each measured on the recorded workload in [`compare/`](compare/RE
 2. **Changes that leave stored bytes alone:** build, hash and sync tables on another thread, and
    then perhaps keep files open between reads. None may change a root. Blood's BLAKE3 is vectorized
    already.
-3. **Bloom filters and block compression,** in one new format version. The kept stores of the old
-   version come first, so that the change is a deliberate one. A compression library's version must
-   be pinned, because its output is stored bytes.
+3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
+   in [FINDINGS.md](FINDINGS.md#compression-and-filters).
 
 ### M2.5: can Restate use it?
 

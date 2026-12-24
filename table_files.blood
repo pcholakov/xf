@@ -39,8 +39,13 @@ priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
     }
 }
 
-/// A table whose blocks stay in its file. Only the index is in memory.
-pub struct Table { pub info: TableInfo, pub blocks: Vec<BlockInfo> }
+/// A table whose blocks stay in its file. Only the index and the filter are in memory.
+pub struct Table {
+    pub info: TableInfo,
+    pub blocks: Vec<BlockInfo>,
+    /// Tells which keys the table does not have: see filter.blood.
+    pub filter: Vec<u8>,
+}
 
 /// The table that `info` describes. Reads and checks its tail, but no block.
 pub fn Table.open(info: TableInfo) -> Table
@@ -48,7 +53,7 @@ pub fn Table.open(info: TableInfo) -> Table
 {
     if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
     let tail = read_checked(info.id, info.file_bytes - info.tail_bytes, info.file_bytes)?
-    Table { info: info.clone(), blocks: tail_blocks(tail, info)? }
+    Table.of_tail(tail, info)?
 }
 
 /// The whole file of the table that `info` describes, with every byte checked.
@@ -59,7 +64,7 @@ pub fn table_file(info: TableInfo) -> Vec<u8>
     let file = read_checked(info.id, 0, info.file_bytes)?
     if file.len() != info.file_bytes { fail Corrupt.BadFormat }
     // The blocks fill the file up to the tail, and the tail has the hash of each.
-    for block in tail_blocks(file[info.file_bytes - info.tail_bytes..file.len()], info)? {
+    for block in Table.of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?.blocks {
         if ContentId.of(file[block.start..block.end]) != block.id { fail Corrupt.BadHash }
     }
     file
@@ -74,7 +79,7 @@ pub fn BlockPlace.read(p: BlockPlace) -> Block
 {
     let bytes = read_checked(p.table, p.block.start, p.block.end)?
     if ContentId.of(bytes) != p.block.id { fail Corrupt.BadHash }
-    Block.check(move bytes)?
+    Block.unpack(move bytes)?
 }
 
 /// Where block number `block` is.

@@ -314,7 +314,11 @@ test "a full disk loses nothing, and never keeps the store from opening" (seed: 
                     if root.lsn.raw > 0 { assert r.roots.get_cloned(root.lsn) == .Some(root) }
                 }
                 end = live(mut c, r)
-                assert end == .Full
+                if end is .Finished {
+                    // Opening freed what loans had written, and they end at other records now.
+                    assert c.is_lending
+                    break
+                }
                 // The replay fits where it did before, less a sixteenth of a cycle, of 3 records
                 // with LSNs up to 3 apart. That is how much sooner compaction starts after opening.
                 // With work lent out, it depends on how far that had got.

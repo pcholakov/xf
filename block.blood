@@ -11,6 +11,14 @@
 ///
 /// Every `RESTART_INTERVAL`th entry is a restart, so a search can go to the right one by bisection
 /// and decode only what follows it.
+///
+/// This is how a block is in memory. In a file it is *packed*:
+///
+/// ```text
+/// bytes      the block, compressed if that saves an eighth
+/// size       u32     bytes of the block in memory; if there are as many above, they are not
+///                    compressed
+/// ```
 namespace xf
 
 priv const RESTART_INTERVAL: u64 = 16
@@ -26,11 +34,25 @@ pub struct BlockBuilder {
     /// Whether no entry was ever added. `key_last` is that of the last one.
     priv is_new: bool,
     priv key_last: Vec<u8>,
+    priv compressor: Compressor,
+    /// These hold nothing between blocks. They are kept for their memory.
+    priv packed: Vec<u8>,
+    priv unpacked: Vec<u8>,
 }
 
 /// A builder of one empty block.
 pub fn BlockBuilder.new() -> BlockBuilder {
-    BlockBuilder { bytes: [], start: 0, restarts: [], entries: 0, is_new: true, key_last: [] }
+    BlockBuilder {
+        bytes: [],
+        start: 0,
+        restarts: [],
+        entries: 0,
+        is_new: true,
+        key_last: [],
+        compressor: Compressor.new(),
+        packed: [],
+        unpacked: [],
+    }
 }
 
 /// The bytes that the entries of the block in progress take.
@@ -61,7 +83,20 @@ pub fn BlockBuilder.push(mut b: BlockBuilder, key: [u8], kind: EntryKind, body: 
     b.key_last.push_bytes(key)
 }
 
-/// Finishes the block in progress, so that the next entry starts another. Returns the block.
+/// The entries are gone once their block is compressed. So it has to come back as it was.
+priv fn BlockBuilder.check_packed(mut b: BlockBuilder) {
+    let bytes_len = b.bytes_len()
+    // With room to spare, since the next blocks can be a little larger.
+    if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }
+    let is_read = try { decompress(b.packed, bytes_len, mut b.unpacked)?; true } catch {
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => false
+    }
+    assert is_read
+    assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])
+    b.unpacked.clear()
+}
+
+/// Finishes the block in progress, so that the next entry starts another. Returns it packed.
 pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     assert b.entries > 0
     // `Config.validate` keeps a block this small.
@@ -69,6 +104,15 @@ pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     for at in b.restarts { b.bytes.push_u32_le(at.to_u32()) } // Fits: at most `bytes_len`.
     b.bytes.push_u32_le(b.restarts.len().to_u32()) // Fits: at most one for each byte.
     let start = b.start
+    let bytes_len = b.bytes_len()
+    b.compressor.add(b.bytes[start..b.bytes.len()], mut b.packed)
+    if b.packed.len() <= bytes_len - bytes_len / 8 {
+        b.check_packed()
+        b.bytes.truncate(start)
+        b.bytes.push_bytes(b.packed)
+    }
+    b.packed.clear()
+    b.bytes.push_u32_le(bytes_len.to_u32()) // Fits: asserted above.
     b.start = b.bytes.len()
     b.restarts.clear()
     b.entries = 0
@@ -153,6 +197,20 @@ priv fn entry_layout(entries: [u8], start: u64) -> EntryLayout fails { Corrupt }
     EntryLayout { start, shared, kind, key_start: at, body_start, end }
 }
 
+/// The block that `end_block` packed. Checks everything that a reader relies on.
+pub fn Block.unpack(move packed: Vec<u8>) -> Block fails { Corrupt } {
+    if packed.len() < 4 { fail Corrupt.BadFormat }
+    let end = packed.len() - 4
+    let bytes_len = std.bytes.load_u32_le(packed, end).to_u64()
+    if bytes_len == end {
+        packed.truncate(end)
+        return Block.check(move packed)?
+    }
+    // One byte stands for at most 255. So a damaged size cannot ask for much memory.
+    if bytes_len / 255 > end { fail Corrupt.BadFormat }
+    Block.check(decompressed(packed[0..end], bytes_len)?)?
+}
+
 /// Checks everything that a reader of the block relies on. It does not check that the entries are
 /// spelled the way `BlockBuilder` would.
 pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
@@ -191,7 +249,7 @@ pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
 /// A block without entries, to stand in where none was read yet. Only `check` makes real ones.
 pub fn Block.empty() -> Block { Block { bytes: [], entries_end: 0 } }
 
-/// The size of the block as stored, with its restarts.
+/// The size of the block in memory, with its restarts.
 pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
 
 priv fn Block.restarts(b: Block) -> u64 { (b.bytes.len() - b.entries_end) / 4 - 1 } // Exact.
