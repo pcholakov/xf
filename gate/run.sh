@@ -102,6 +102,11 @@ rust() {
     # `compare` needs RocksDB, which takes minutes to build, so its lints are left to its builds.
     (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
     (
+        cd trial/soak &&
+            cargo fmt --check &&
+            cargo clippy --quiet --all-targets -- -D warnings
+    ) || fail "trial/soak"
+    (
         # In a list, because `set -e` does not count before `||`.
         cd rust &&
             cargo fmt --check &&

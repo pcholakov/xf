@@ -1,0 +1,14 @@
+[package]
+name = "xf-soak"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Runs two replicas of a store for days, kills them, and checks every read."
+
+[dependencies]
+xf = { path = "../../rust" }
+
+[profile.release]
+debug = "line-tables-only"
+
+[workspace]
