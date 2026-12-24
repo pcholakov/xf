@@ -424,9 +424,9 @@ fn timeline(path: &Path, dir: &Path, live: &Live) -> Result<(), Failure> {
         thread::sleep(next.saturating_sub(started.elapsed()));
         let is_done = live.is_done.load(Ordering::Relaxed);
         let is_measuring = live.is_measuring.load(Ordering::Relaxed);
-        let phase = match (was_measuring, is_measuring && !is_done) {
-            (false, false) => "fill",
-            (true, true) => "steady",
+        let phase = match (was_measuring, is_measuring, is_done) {
+            (false, false, false) => "fill",
+            (true, true, false) => "steady",
             _ => "mixed",
         };
         was_measuring = is_measuring;

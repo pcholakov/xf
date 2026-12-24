@@ -6,9 +6,9 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 ## In short
 
 - **RocksDB is 1.7 to 2 times as fast on local NVMe, and 2.8 to 2.9 times on EBS.** Before the work
-  on scans and pauses, it was 6 to 7 times as fast on NVMe, and 4 to 5 on EBS.
-  RocksDB also leaves work for after the clock stops, 4 to 8 seconds of it. With that counted, it is
-  1.3 to 1.5 times as fast on NVMe, and 2.3 to 2.4 on EBS.
+  on scans and pauses, it was 6 to 7 times as fast on NVMe, and 4 to 5 on EBS. RocksDB also leaves
+  work for after the clock stops, 4 to 8 seconds of it. With that counted, it is 1.3 to 1.5 times as
+  fast on NVMe, and 2.3 to 2.4 on EBS.
 - **`xf` slows down as it runs, which those figures hide.** Over 3,000,000 records on NVMe it went
   from 12,700 a second to 9,500, while its files grew by 36% around the same amount of data. See
   [Longer runs](#longer-runs). This is the first thing to look into.
@@ -33,8 +33,8 @@ limits, and [`compare/results/`](compare/results) has the output of every run. I
 - One partition, one request to Restate recorded once and played by many at a time, with reads that
   see the transaction's own writes. Each log record writes about 900 bytes.
 - 200,000 finished requests are kept. A run ends with 1.7 GiB of files for `xf`, 0.8 for RocksDB,
-  and 1.5 to 1.6 for RocksDB without compression. Then 400,000 records are measured, in which each request that
-  finishes removes an old one.
+  and 1.5 to 1.6 for RocksDB without compression. Then 400,000 records are measured, in which each
+  request that finishes removes an old one.
 - An `i7i.4xlarge` with ext4, on its local NVMe and on a gp3 volume with 16,000 IOPS and 500 MiB/s.
   Memory is limited to 1 GiB with Linux's page cache.
 - `xf` at `dabb8a8` is "before", and at `e363782` "after". RocksDB's code and settings are the same
@@ -86,7 +86,8 @@ leader, by what the partition's thread was doing:
 | EBS, RocksDB, not compressed | 30.3 | 22.6 | 3.2 | 57.5 | 25.4 |
 
 - **The first gap was a mistake of ours.** Every read unpacked a whole 16 KiB block to find one or
-  two keys. Reading only the part that is needed and several smaller changes, made scans five times as fast on NVMe.
+  two keys. Reading only the part that is needed and several smaller changes, made scans five times
+  as fast on NVMe.
 - **Commits are now most of the gap on NVMe:** 9 of 14 seconds. `xf` compacts inside `apply`, while
   RocksDB flushes and compacts on other threads. Half of the calls to `apply` take 7 µs or less,
   which would add up to 3 of their 11 seconds. *Estimate:* most of the rest is compaction, and
@@ -141,12 +142,13 @@ At 4,000 a second, which on EBS is close to the most that `xf` can do:
 | NVMe | 0.08 / 29 / 65 / 74 | 0.07 / 1.0 / 1.8 / 6.3 |
 | EBS | 78 / 1,007 / 1,102 / 1,102 | 0.07 / 62 / 193 / 205 |
 
-- **Close to its limit, `xf` queues.** On EBS no transaction took more than 104 ms, but records waited
-  for up to a second, because pauses follow each other faster than the queue drains. Working ahead
-  puts a cycle's compaction into its first quarter, which may add to this. *Not measured.*
-- **The worst pauses are the ends of cycles.** One comes after every 32 MiB of writes. A run at 1,000 a second has
-  only three of them. The record that ends a cycle takes 56 ms on NVMe and 75 ms on EBS, most of it to copy the memtable out and
-  build and sync its tables. `publish` adds 11 and 24 ms.
+- **Close to its limit, `xf` queues.** On EBS no transaction took more than 104 ms, but records
+  waited for up to a second, because pauses follow each other faster than the queue drains. Working
+  ahead puts a cycle's compaction into its first quarter, which may add to this. *Not measured.*
+- **The worst pauses are the ends of cycles.** One comes after every 32 MiB of writes. A run at
+  1,000 a second has only three of them. The record that ends a cycle takes 56 ms on NVMe and 75 ms
+  on EBS, most of it to copy the memtable out and build and sync its tables. `publish` adds 11 and
+  24 ms.
 - **The next worst take 10 to 40 ms.** *Estimate:* these build and sync a table of 8 MiB.
 - **This workload has no checkpoint records.** With files in memory, working ahead took the typical
   checkpoint from about 190 to 22 ms, and the slowest from about 610 to 410 ms. The target is 100
@@ -161,9 +163,9 @@ For each byte received, over a whole run, which includes filling the store:
 | 6.0 | 2.8 | 5.0 |
 
 So most of this gap is compression too, for values that compress this well. Filling is 92% of the
-bytes received. RocksDB also merges two memtables into each flush, and two
-flushes at a time into level 1. The steady part of a run is too short to compare: `xf` writes the
-same in every cycle, but RocksDB can put its compaction off until later.
+bytes received. RocksDB also merges two memtables into each flush, and two flushes at a time into
+level 1. The steady part of a run is too short to compare: `xf` writes the same in every cycle, but
+RocksDB can put its compaction off until later.
 
 ## Exports
 
@@ -173,15 +175,15 @@ details:
 
 - **A new process imports a root, replays the rest of the log and ends in the same root hash,** for
   two workloads of 4 and 5 GiB of writes.
-- **Later exports copy only what changed.** For what Restate does, that is 262 MiB (the
-  median) for each 64 MiB of new writes, with a store of 1.7 GiB: 17% of a root on average. Below about 150 to 200 MiB, an export shares nothing
-  with the one before.
+- **Later exports copy only what changed.** For what Restate does, that is 262 MiB (the median) for
+  each 64 MiB of new writes, with a store of 1.7 GiB: 17% of a root on average. Below about 150 to
+  200 MiB, an export shares nothing with the one before.
 - **Importing 0.9 GiB took 12 to 18 seconds,** because it copies the whole store before it opens.
 - **It survives crashes.** In 180 lives of a store with 68 kills on LazyFS, all 893 exports that
   were reported as done survived.
 - **Unfinished:** an interrupted export or import starts over, damage inside a file of an export
-  shows only on import, one machine at a time can export to a directory, and Rust cannot call it yet.
-  [FAULTS.md](FAULTS.md#exports) has the remaining gaps in crash safety.
+  shows only on import, one machine at a time can export to a directory, and Rust cannot call it
+  yet. [FAULTS.md](FAULTS.md#exports) has the remaining gaps in crash safety.
 
 ## What the design costs
 
@@ -192,8 +194,8 @@ details:
   replicas have to switch at the same record.
 - **Tables are named by their contents,** so every one is hashed: about 14% of the CPU samples of a
   [profile](compare/results/e363782/long/profile.txt) on NVMe. That meets the condition under which
-  [DESIGN.md](DESIGN.md#alternatives-considered) wanted to reconsider it. It is also what makes roots
-  comparable and exports share tables, so our advice is to keep it, and to make it cheaper.
+  [DESIGN.md](DESIGN.md#alternatives-considered) wanted to reconsider it. It is also what makes
+  roots comparable and exports share tables, so our advice is to keep it, and to make it cheaper.
 
 **Because of the protocol that we chose,** which could change without giving up equal stores:
 
@@ -207,13 +209,14 @@ details:
 
 In the order that these measurements suggest. The gains are *estimates*.
 
-1. **Stop the store from growing and slowing down.** First count bytes, deletions and reads by level.
-   Then try levels whose sizes follow the data (question 3 in [DESIGN.md](DESIGN.md#open-questions)),
-   and a choice of tables that prefers deletions. Reads and exports gain from both.
-2. **Read less.** Two things stand out. `Memtable.find` combines all versions of a key from the oldest,
-   even if the newest is a plain value, and this workload overwrites one key with every record. And a
-   finished request is removed after scans of its journal, a quarter of which never find anything,
-   where RocksDB has filters.
+1. **Stop the store from growing and slowing down.** First count bytes, deletions and reads by
+   level. Then try levels whose sizes follow the data (question 3 in
+   [DESIGN.md](DESIGN.md#open-questions)), and a choice of tables that prefers deletions. Reads and
+   exports gain from both.
+2. **Read less.** Two things stand out. `Memtable.find` combines all versions of a key from the
+   oldest, even if the newest is a plain value, and this workload reads and overwrites
+   the key of its duplicate check all the time. And a finished request is removed after scans of its journal, a quarter of which never
+   find anything, where RocksDB has filters.
 3. **Shorten the queues under load.** Measure several rates, with and without checkpoints, and with
    less working ahead.
 4. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
@@ -243,8 +246,8 @@ In the order that these measurements suggest. The gains are *estimates*.
   position in the log once for each commit, and has the indexes that we recorded turned off. Here
   followers take 128, every record has its position, and the indexes are on: about 6% and 14% of the
   bytes. Both engines get the same.
-- **One size of store against one size of memory.** How
-  the gap changes with a store that is much larger, or fits, is *not measured*.
+- **One size of store against one size of memory.** How the gap changes with a store that is much
+  larger, or fits, is *not measured*.
 - **One partition.** Many of them share the disk and the CPUs, and `xf` then uses a thread for each.
   RocksDB's background threads would no longer be free. *Not measured.*
 - **The preset of `xf` was never tuned,** and RocksDB has the defaults of Restate. Giving RocksDB as
