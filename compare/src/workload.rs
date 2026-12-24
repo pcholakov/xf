@@ -19,6 +19,8 @@ pub struct Shape {
 
 pub struct Action {
     pub kind: Kind,
+    /// Whether the row belongs to the request's object, and not to the partition as a whole.
+    pub is_of_object: bool,
     key: Range<usize>,
     value: Range<usize>,
 }
@@ -27,6 +29,8 @@ pub struct Action {
 #[derive(Default)]
 pub struct Record {
     pub actions: Vec<Action>,
+    /// The virtual object that the request is for.
+    pub object: u64,
     bytes: Vec<u8>,
 }
 
@@ -147,6 +151,7 @@ impl Workload {
         let steps = &part[active.next];
         record.actions.clear();
         record.bytes.clear();
+        record.object = active.request.object;
         let mut filler = Random(mix(self.seed ^ self.records));
         for step in steps {
             add(record, step, &active.fields, &mut filler);
@@ -271,6 +276,7 @@ fn add(record: &mut Record, step: &Step, fields: &Fields, filler: &mut Random) {
     let end = record.bytes.len();
     record.actions.push(Action {
         kind: step.kind,
+        is_of_object: step.is_of_object,
         key: start..middle,
         value: middle..end,
     });

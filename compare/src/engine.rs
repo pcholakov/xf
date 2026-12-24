@@ -9,6 +9,9 @@ pub type Failure = Box<dyn std::error::Error + Send + Sync>;
 /// of the log. Its reads see the writes that it made before.
 pub trait Engine {
     fn begin(&mut self) -> Result<(), Failure>;
+    /// Says whose rows the next calls read and write: those of a virtual object, or, without one,
+    /// those of the partition itself.
+    fn turn_to(&mut self, _object: Option<u64>) {}
     fn get(&mut self, key: &[u8], seen: &mut Digest) -> Result<(), Failure>;
     /// Reads every pair whose key starts with `prefix`.
     fn scan(&mut self, prefix: &[u8], seen: &mut Digest) -> Result<(), Failure>;

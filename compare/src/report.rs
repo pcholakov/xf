@@ -137,16 +137,19 @@ pub fn memory_max() -> Result<u64, Failure> {
 }
 
 /// Bytes of the files under `dir`.
-pub fn files(dir: &Path) -> Result<u64, Failure> {
-    let mut sum = 0;
+pub fn files(dir: &Path) -> Result<(u64, u64), Failure> {
+    let (mut count, mut bytes) = (0, 0);
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         // Either engine may delete a file meanwhile.
         match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => sum += files(&path)?,
-            Ok(metadata) => sum += metadata.len(),
+            Ok(metadata) if metadata.is_dir() => {
+                let inside = files(&path)?;
+                (count, bytes) = (count + inside.0, bytes + inside.1);
+            }
+            Ok(metadata) => (count, bytes) = (count + 1, bytes + metadata.len()),
             Err(_) => {}
         }
     }
-    Ok(sum)
+    Ok((count, bytes))
 }

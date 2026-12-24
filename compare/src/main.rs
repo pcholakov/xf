@@ -6,6 +6,7 @@
 
 mod engine;
 mod gauge;
+mod group;
 mod report;
 mod rocks;
 mod script;
@@ -28,9 +29,9 @@ use script::Kind;
 use workload::{Record, Shape, Workload};
 
 const USAGE: &str = "\
-usage: xf-compare xf|rocksdb|steps DIR [NAME=VALUE]...
+usage: xf-compare xf|group|rocksdb|steps DIR [NAME=VALUE]...
 
-With `steps`, DIR gets a file of records for each partition, which trial/ can apply.
+`group` is `xf` with a store for each tenant. With `steps`, DIR gets a file of records for each partition, which trial/ can apply.
 
 DIR must not exist, and belongs on the disk to measure.
 
@@ -41,6 +42,10 @@ DIR must not exist, and belongs on the disk to measure.
   retained=20000       finished requests to keep, in each partition; each takes about 10 KiB
   active=64            requests in progress at once
   objects=100000       virtual objects, with 1 KiB of state each
+  tenants=1            stores that objects are spread over; the partition's own rows get one more (group)
+  skew=0               percentage of objects that the first tenant has; 0 is an even share (group)
+  table_kib=256        smallest target for a table in a store with a small share (group)
+  scaled=1             0 gives each store all limits of the preset, not a share of them (group)
   indexes=1            0 leaves out secondary indexes, and with them all merges
   compression=1        0 turns it off (rocksdb)
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
@@ -55,6 +60,10 @@ struct Options {
     rate: u64,
     partitions: usize,
     shape: Shape,
+    tenants: u64,
+    skew: u64,
+    is_scaled: bool,
+    table_kib: u64,
     has_indexes: bool,
     is_compressed: bool,
     memory_mib: usize,
@@ -78,6 +87,10 @@ fn options(args: &[String]) -> Option<Options> {
             retained: 20_000,
             objects: 100_000,
         },
+        tenants: 1,
+        skew: 0,
+        is_scaled: true,
+        table_kib: 256,
         has_indexes: true,
         is_compressed: true,
         memory_mib: 0,
@@ -95,6 +108,10 @@ fn options(args: &[String]) -> Option<Options> {
             "retained" => o.shape.retained = number()? as usize,
             "active" => o.shape.active = number().filter(|n| *n > 0)? as usize,
             "objects" => o.shape.objects = number()?,
+            "tenants" => o.tenants = number().filter(|n| *n > 0)?,
+            "skew" => o.skew = number().filter(|n| *n < 100)?,
+            "table_kib" => o.table_kib = number().filter(|n| *n > 0 && *n <= 8192)?,
+            "scaled" => o.is_scaled = number()? != 0,
             "indexes" => o.has_indexes = number()? != 0,
             "compression" => o.is_compressed = number()? != 0,
             "memory" => o.memory_mib = number()? as usize,
@@ -103,7 +120,7 @@ fn options(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    matches!(engine.as_str(), "xf" | "rocksdb" | "steps").then_some(o)
+    matches!(engine.as_str(), "xf" | "group" | "rocksdb" | "steps").then_some(o)
 }
 
 /// What the timeline needs to know while partitions run.
@@ -214,6 +231,8 @@ impl<E: Engine> Partition<E> {
         for record in &*records {
             for action in &record.actions {
                 let key = record.key(action);
+                let object = action.is_of_object.then_some(record.object);
+                self.engine.turn_to(object);
                 match action.kind {
                     Kind::Get => {
                         let missing = tally.read.missing;
@@ -444,7 +463,7 @@ fn timeline(path: &Path, dir: &Path, live: &Live) -> Result<(), Failure> {
             used.written,
             used.read,
             used.cpu.as_millis(),
-            files(dir)?
+            files(dir)?.1
         )?;
         (last, records, received) = (now, all, bytes);
         if is_done {
@@ -533,7 +552,8 @@ fn print(o: &Options, outcome: &Outcome) -> Result<(), Failure> {
         "| written for each byte received, settled | {:.2} |",
         share(written)
     );
-    println!("| files at the end | {} |", mib(files(&o.dir)?));
+    let (count, bytes) = files(&o.dir)?;
+    println!("| files at the end | {count}, {} |", mib(bytes));
     println!("| memory at most | {} |", mib(memory_max()?));
     println!(
         "| calls of merge operators | {} |",
@@ -571,6 +591,19 @@ fn compare(o: &Options) -> Result<(), Failure> {
         };
         let store = |i| xf::Xf::create(&o.dir.join(format!("{i}")), (cache * MIB) as u64);
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
+        run(o, engines?, &live)?
+    } else if o.engine == "group" {
+        let group = |i| {
+            let settings = group::Settings {
+                tenants: o.tenants,
+                skew: o.skew,
+                is_scaled: o.is_scaled,
+                table_bytes_min: o.table_kib << 10,
+                cache_bytes_max: (64 * MIB) as u64,
+            };
+            group::Group::create(&o.dir.join(format!("{i}")), settings)
+        };
+        let engines: Result<Vec<_>, _> = (0..o.partitions).map(group).collect();
         run(o, engines?, &live)?
     } else if o.engine == "steps" {
         let steps = |i| steps::Steps::create(&o.dir.join(format!("{i}.steps")));

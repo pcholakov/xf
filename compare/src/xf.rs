@@ -11,10 +11,10 @@ use crate::gauge;
 use crate::report::Times;
 use crate::script::Kind;
 
-const MIB: u64 = 1 << 20;
+pub const MIB: u64 = 1 << 20;
 
 /// `Config.small_partition()`.
-const CONFIG: Config = Config {
+pub const CONFIG: Config = Config {
     memtable_bytes_max: 32 * MIB,
     cycle_records_max: 65_536,
     record_bytes_max: 4 * MIB,
@@ -25,7 +25,7 @@ const CONFIG: Config = Config {
     levels: 5,
 };
 
-struct Gauges;
+pub struct Gauges;
 
 impl Operators for Gauges {
     fn id(&self) -> u64 {
@@ -55,7 +55,7 @@ pub struct Xf {
     publishes: Times,
 }
 
-fn failure(error: Error) -> Failure {
+pub fn failure(error: Error) -> Failure {
     format!("xf: {error:?}").into()
 }
 
@@ -84,7 +84,7 @@ impl Xf {
 }
 
 /// The first key after all those that start with `prefix`.
-fn after(prefix: &[u8]) -> Vec<u8> {
+pub fn after(prefix: &[u8]) -> Vec<u8> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
         if last < u8::MAX {

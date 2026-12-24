@@ -6,7 +6,7 @@ use std::{env, fs, process};
 use crate::engine::{Digest, Engine};
 use crate::script::{Kind, session};
 use crate::workload::{Random, Record, Shape, Workload};
-use crate::{gauge, rocks, xf};
+use crate::{gauge, group, rocks, xf};
 
 /// A directory that goes away with the test.
 struct Scratch(PathBuf);
@@ -53,6 +53,7 @@ fn digests(engine: &mut impl Engine, batch: usize) -> (Digest, Digest) {
             workload.next(&mut record);
             for action in &record.actions {
                 let (key, value) = (record.key(action), record.value(action));
+                engine.turn_to(action.is_of_object.then_some(record.object));
                 match action.kind {
                     Kind::Get => engine.get(key, &mut read).expect("reads"),
                     Kind::Scan => engine.scan(key, &mut read).expect("reads"),
@@ -70,13 +71,25 @@ fn digests(engine: &mut impl Engine, batch: usize) -> (Digest, Digest) {
 }
 
 #[test]
-fn the_workload_reads_the_same_from_both_engines_and_in_any_batches() {
+fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
     let mut seen = Vec::new();
     for batch in [1, 50] {
         let scratch = Scratch::new(&format!("workload-{batch}"));
         let (mut xf, mut rocks) = scratch.engines();
         seen.push(digests(&mut xf, batch));
         seen.push(digests(&mut rocks, batch));
+        for (tenants, skew) in [(1, 0), (7, 0), (7, 80)] {
+            let settings = group::Settings {
+                tenants,
+                skew,
+                is_scaled: true,
+                table_bytes_min: 256 << 10,
+                cache_bytes_max: 1 << 20,
+            };
+            let dir = scratch.0.join(format!("group-{tenants}-{skew}"));
+            let mut group = group::Group::create(&dir, settings).expect("opens");
+            seen.push(digests(&mut group, batch));
+        }
     }
     assert!(seen[0].0.found > 0 && seen[0].0.missing > 0 && seen[0].1.found > 0);
     assert!(seen.iter().all(|digests| *digests == seen[0]), "{seen:?}");

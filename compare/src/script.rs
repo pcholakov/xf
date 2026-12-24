@@ -56,6 +56,8 @@ pub enum Body {
 #[derive(Debug)]
 pub struct Step {
     pub kind: Kind,
+    /// Whether the key has the partition key of an object, or of what an object calls.
+    pub is_of_object: bool,
     pub key: Vec<Part>,
     pub body: Body,
 }
@@ -111,6 +113,7 @@ fn step(verb: &str, table: &str, key: &str, rest: &[&str]) -> Step {
     }
     Step {
         kind,
+        is_of_object: key.contains(".partition_key}"),
         key: parts,
         body,
     }
