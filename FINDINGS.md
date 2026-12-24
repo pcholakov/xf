@@ -8,10 +8,10 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 - **Once both have settled down, RocksDB is 2.5 times as fast on local NVMe, and 3.9 times on EBS.**
   In short runs on a store that was just filled, it is 1.7 to 2 times as fast on NVMe, and 2.8 to
   2.9 on EBS. Before the work on scans and pauses, those were 6 to 7 and 4 to 5.
-- **`xf` slows down as it runs.** Over 5,000,000 records it loses a third of its speed on NVMe and
-  almost half on EBS, while its files grow by 46% around the same amount of data. Then it levels
-  off. RocksDB loses 8% on NVMe and 16% on EBS. See [Longer runs](#longer-runs). This is the first
-  thing to fix.
+- **`xf` slowed down as it ran, which is fixed.** Over 5,000,000 records it lost a third of its speed
+  on NVMe and almost half on EBS, while its files grew by 46% around the same amount of data.
+  `4567f68` stops that: see [Levels that follow the data](#levels-that-follow-the-data). The gaps
+  above are from before the fix. *Estimate:* they are now about 1.9 and 2.5 times.
 - **In the long runs, more than half of the gap on NVMe and three quarters on EBS is in reads.** The
   rest is in commits, where `xf` compacts and RocksDB does not. `xf` takes no more CPU time in all,
   but on the one thread that applies records.
@@ -129,6 +129,26 @@ Microseconds for each record, over all 8,000,000:
 | EBS, `xf` | 163 | 123 | 65 |
 | EBS, RocksDB | 55 | 37 | 7 |
 
+### Levels that follow the data
+
+Since `4567f68`, a level holds no more than its share of the deepest one that has tables, so level 2
+no longer fills up with deletions. Runs of 6,000,000 records with 2 a transaction, before it (at
+`d4ce4f4`) and after, in records a second:
+
+| records | NVMe, before | NVMe, after | EBS, before | EBS, after |
+|---|---|---|---|---|
+| the first 1,000,000 | 12,320 | 11,290 | 4,480 | 3,970 |
+| the third | 9,740 | 11,100 | 3,070 | 3,650 |
+| the sixth | 8,490 | 11,290 | 2,540 | 3,770 |
+| all | 9,660 | 10,960 | 3,040 | 3,630 |
+
+- **The files stay between 1.7 and 2.0 GiB.** The run ends with 1,901 MiB of them, and ended with
+  2,591 before.
+- **It costs 8 to 11% of the speed of a young store,** and 2% more bytes written. The 99% of `apply`
+  rose from 0.25 to 0.30 ms on NVMe, and from 1.02 to 1.15 ms on EBS.
+- **All runs ended with the same contents.** NVMe has the mean of two runs each way, and EBS one.
+  The two disks were measured at the same time, and RocksDB did not run again.
+
 ## Pauses
 
 At 1,000 records a second, from when a record arrives until it is committed, in milliseconds:
@@ -212,10 +232,9 @@ details:
 
 In the order that these measurements suggest. The gains are *estimates*.
 
-1. **Stop the store from growing and slowing down.** A fix is being measured. It needs runs of at
-   least 5,000,000 records to judge. Candidates are levels whose sizes follow the data (question 3
-   in [DESIGN.md](DESIGN.md#open-questions)), and a choice of tables that prefers deletions. Reads
-   and exports gain from both.
+1. **Compact tables with many deletions first,** as RocksDB does (question 3 in
+   [DESIGN.md](DESIGN.md#open-questions)). It may help less now that levels follow the data. It
+   needs runs of at least 5,000,000 records to judge.
 2. **Read less.** A finished request is removed after scans of its journal, a quarter of which never
    find anything, where RocksDB has filters. `Memtable.find` also combined all versions of a key,
    which `d4ce4f4` fixed after these runs.
