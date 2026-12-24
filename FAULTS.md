@@ -292,8 +292,9 @@ export that was reported must import. After the rest of the log, the roots and t
 those of a store that nobody disturbed. Each disk is checked once more with a random part of the
 writes that came after the flush, whole or torn between sectors of 4 KiB.
 
-On `334912d` with Linux 7.0, the store kept every promise: 1,000 records with a helper thread and
-1,000 without, on each of the three, which made 6,014 flushes. No reported export was lost.
+On Linux 7.0, the store kept every promise: 1,000 records with a helper thread and 1,000 without, on
+each of the three. That made 6,014 flushes on `334912d`, and 6,065 on `3afcea8`, where the helper
+also publishes. No reported export was lost.
 
 To see that it bites, we left out one sync at a time:
 
