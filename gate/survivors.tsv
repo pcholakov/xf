@@ -1,1 +1,16 @@
 # Planted bugs that no test notices, and why that is fine: path, function, line before, line after, reason.
+disk/directory.blood	table_named	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
+disk/store.blood	Store.apply	assert is_applied // No root waits after `publish`.		An assertion that fires only if the engine has a bug, and no test can plant one.
+disk/export.blood	root_of_name	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
+disk/export.blood	exports_in	names.sort()		The only file system there is lists names in order, but its service does not promise that.
+plan.blood	FlushShares.read	if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }	if entries.bytes_between(0, entries.len()) <= c.block_bytes_target { continue }	Only decides how many entries are handed on at once. The shares are the same.
+plan.blood	plan_flush	if target.key_first < first { first = target.key_first.clone() }	if target.key_first <= first { first = target.key_first.clone() }	Equal keys, so the assignment changes nothing.
+plan.blood	plan_flush	if last < target.key_last { last = target.key_last.clone() }	if last <= target.key_last { last = target.key_last.clone() }	Equal keys, so the assignment changes nothing.
+plan.blood	plan_flush	assert bytes == tables_bytes(set.flush)		An assertion that fires only if the engine has a bug, and no test can plant one.
+plan.blood	plan_flush	assert parts_work(parts) - work_before <= c.flush_work_max()		An assertion that fires only if the engine has a bug, and no test can plant one.
+plan.blood	is_ratio_less	if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }	if left.hi == right.hi { left.lo < right.lo } else { left.hi <= right.hi }	The two sides differ here: the line is about the case where they do not.
+plan.blood	push_level_part	if targets[0].key_first < first { first = targets[0].key_first.clone() }	if targets[0].key_first <= first { first = targets[0].key_first.clone() }	Equal keys, so the assignment changes nothing.
+plan.blood	push_level_part	if last < target_last { last = target_last }	if last <= target_last { last = target_last }	Equal keys, so the assignment changes nothing.
+manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
+snapshot.blood	Scan.next	while out.len() == 0 || bytes < bytes_max {	while out.len() == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
+plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.

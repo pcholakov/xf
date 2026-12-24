@@ -786,15 +786,29 @@ test "names of exports read back, and nothing else does" {
     ] { assert root_of_name(other) is .None }
 }
 
-/// Exports each root that it gets, one after the other. Returns how many.
+/// Exports each root that it gets, one after the other. Returns how many, or 0 if one failed.
 priv fn keep_exporting(from: std.sync.Channel<Export>, to: str) -> u64 needs { std.sys.Fs } {
     let done: u64 = 0
+    let has_failed = false
     loop {
-        let export = from.recv() catch { std.sync.ChannelClosed {} => return done }
+        let export = from.recv() catch {
+            std.sync.ChannelClosed {} => return if has_failed { 0 } else { done }
+        }
         defer Export.release(move export)
         let count: Option<ExportCount> = try export.copy_to(to)
-        if count is .None { return 0 }
+        // Goes on after a failure, because the sender waits until the export is released.
+        if count is .None { has_failed = true }
         done += 1
+    }
+}
+
+/// Returns nothing if an export is underway, unless told to wait for its end.
+priv fn export_when_ready(s: Store, is_waiting: bool) -> Option<Export> {
+    loop {
+        let export = s.export() catch {
+            ExportUnderway {} => { if is_waiting { continue }; return .None }
+        }
+        return .Some(move export)
     }
 }
 
@@ -818,8 +832,11 @@ test "another thread exports while the store applies records, on a real file sys
                     defer std.sync.Channel.close(queue)
                     for record in r.log {
                         s.apply(record.0, record.1)?
-                        // Whenever the last one is done.
-                        let export = s.export() catch { ExportUnderway {} => continue }
+                        // Whenever the last one is done. Every 50 records it waits for that, or a
+                        // busy machine would export too few.
+                        let is_due = record.0.raw % 50 == 0
+                        let ready = export_when_ready(s, is_due)
+                        let .Some(export) = move ready else { continue }
                         match queue.try_send(move export) {
                             .Ok(_) => { begun += 1 }
                             .Err(std.sync.SendError.Full { item }) => Export.release(move item)

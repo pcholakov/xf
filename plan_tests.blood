@@ -71,3 +71,41 @@ test "a table overlaps exactly those that share a key with it" (seed: u64) {
         }
     }
 }
+
+/// Which of `count` equal tables that overlap `cost` bytes each are chosen from level 2.
+priv fn chosen_of(c: Config, count: u64, goal: u64, cost: u64) -> Vec<u64> {
+    let sources: Vec<TableInfo> = [spanning(0, 0) for _ in 0..count]
+    let overlaps: Vec<Overlap> = [Overlap { low: 0, high: 1, bytes: cost } for _ in 0..count]
+    let chosen = choose(c, 2, goal, sources, overlaps)
+    [ i for i in 0..count if chosen[i] ]
+}
+
+test "a level sheds tables only above its limits, and never more than its budget" {
+    let c = tiny()
+    let most = c.level_tables_max(2)
+    let plenty = 40 * (most + 1)
+    assert chosen_of(c, most, plenty, 0) == []
+    // One too many. All are as good, so the one with the lowest key goes.
+    assert chosen_of(c, most + 1, plenty, 0) == [0]
+    // Too many bytes, and a budget for exactly one table, or for almost one.
+    assert chosen_of(c, 2, 0, c.level_work_max() - 40) == [0]
+    assert chosen_of(c, 2, 0, c.level_work_max() - 39) == []
+}
+
+test "a table moves unread, unless that would leave deletes or operands at the bottom" {
+    for is_deep in [false, true] {
+        for deletes in 0..2u64 {
+            for has_target in [false, true] {
+                let below: Vec<TableInfo> = if is_deep { [spanning(1, 1)] } else { [] }
+                let set = TableSet { flush: [], levels: [[], [], below] }
+                let targets: Vec<TableInfo> = if has_target { [spanning(0, 2)] } else { [] }
+                let parts: Vec<Part> = []
+                let source = TableInfo { deletes, ..spanning(1, 1) }
+                push_level_part(mut parts, set, 1, [source], targets)
+                assert parts[0].is_bottom == !is_deep
+                assert parts[0].is_move == (!has_target && (is_deep || deletes == 0))
+                assert parts[0].work > 0 != parts[0].is_move
+            }
+        }
+    }
+}

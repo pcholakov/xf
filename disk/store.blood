@@ -237,7 +237,7 @@ pub fn Store.publish(mut s: Store) needs { std.sys.Fs } fails { Stopped } {
     }
     s.engine.mark_published(s.engine.root_defined())
     // Files must not build up, however few records a cycle has.
-    while s.leftovers.len() > 0 && s.delete_leftover() {}
+    while s.delete_leftover() {}
     s.leftovers = s.directory.leftovers(s.engine.held()) catch { std.sys.IoError { .. } => [] }
 }
 

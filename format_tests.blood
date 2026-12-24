@@ -179,6 +179,27 @@ test "a manifest that breaks a limit is refused" {
             m.tables.levels[bottom] = [t]
             assert is_manifest_refused(m)
         }
+        // Exactly at the limits, everything is fine.
+        let edge = sound.clone()
+        edge.tables.flush = []
+        let flush_max = c.memtable_bytes_max + c.record_bytes_max
+        let most = c.table_bytes_max()
+        for bytes in [most, most, flush_max - 2 * most] {
+            let key = key_of(edge.tables.flush.len())
+            edge.tables.flush.push(TableInfo {
+                entry_bytes: bytes,
+                entries: 1,
+                deletes: 0,
+                operands: 0,
+                key_first: key.clone(),
+                key_last: key,
+                ..sound.tables.flush[0].clone()
+            })
+        }
+        assert !is_manifest_refused(edge)
+        // Two tables of a run may not even share one key.
+        edge.tables.flush[1].key_first = edge.tables.flush[0].key_last.clone()
+        assert is_manifest_refused(edge)
         let full = sound.clone()
         let t = full.tables.levels[0][0].clone()
         t.entry_bytes = c.table_bytes_max()

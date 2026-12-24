@@ -6,7 +6,8 @@
 #
 # JOBS is how many run at once, 4 by default. Each needs a core or two, and up to 8 GiB. OUT is the
 # directory for verdicts and for what the tests printed. Bugs that have a verdict there are not run
-# again, so a run that was cut short goes on where it was.
+# again, so a run that was cut short goes on where it was. Every job has a copy of the repository in
+# TMPDIR, which is fastest in memory: TMPDIR=/dev/shm.
 #
 # This only runs tools. `mutants.blood` decides what to plant and what may survive.
 set -euo pipefail
@@ -15,8 +16,7 @@ cd "$(dirname "$(realpath "$0")")/.."
 root=$PWD
 out=${OUT:-$(mktemp -d)}
 mkdir -p "$out/logs"
-# In memory if possible: every job has a copy of the repository.
-copies=$(mktemp -d -p "$([ -w /dev/shm ] && echo /dev/shm || echo "${TMPDIR:-/tmp}")")
+copies=$(mktemp -d)
 trap 'rm -rf "$copies"' EXIT
 
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}
