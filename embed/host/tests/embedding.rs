@@ -10,7 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use xf_host::{
-    Config, Error, LocalOptions, LogRange, Operators, Progress, Snapshot, Stop, Store, Write,
+    Config, Error, LocalOptions, LogRange, Operators, Progress, SNAPSHOT_TOO_OLD, STORE_CLOSED,
+    Snapshot, Stop, Store, Write,
 };
 
 const KEYS: u64 = 400;
@@ -20,7 +21,8 @@ const NO_LOG: LogRange = LogRange {
     highest: 0,
 };
 const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_cycles_max: 1000,
+    snapshot_disk_bytes_max: u64::MAX,
+    snapshot_memory_bytes_max: u64::MAX,
     cache_bytes_max: 65_536,
 };
 
@@ -363,6 +365,45 @@ fn a_value_of_any_size_is_looked_up_once() {
             assert_eq!(applied.0.load(Ordering::Relaxed), before + 1);
         }
     }
+}
+
+#[test]
+fn any_thread_takes_snapshots_between_records() {
+    const LSN_MAX: u64 = 6000;
+    let dir = Dir::new("any-thread");
+    let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+    let shared = store.reader().unwrap();
+    let taken = AtomicU64::new(0);
+    thread::scope(|scope| {
+        for n in 0..READERS {
+            let (reader, taken) = (shared.clone(), &taken);
+            scope.spawn(move || {
+                let mut random = Random(n);
+                // What the log says about the record that the snapshot was taken after.
+                let (mut model, mut lsn) = (Model::new(), 0);
+                while lsn < LSN_MAX {
+                    let mut snapshot = reader.snapshot().unwrap();
+                    assert!(snapshot.lsn() >= lsn);
+                    for lsn in lsn + 1..=snapshot.lsn() {
+                        update(&mut model, &record(lsn));
+                    }
+                    lsn = snapshot.lsn();
+                    check(&mut snapshot, &model, &mut random);
+                    taken.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for lsn in 1..=LSN_MAX {
+            write(&mut store, lsn, &record(lsn)).unwrap();
+        }
+    });
+    println!("{} snapshots", taken.into_inner());
+    let mut snapshot = shared.snapshot().unwrap();
+    drop(store);
+    let too_old = snapshot.get(b"key").unwrap_err();
+    assert_eq!(too_old, Error::Refused(SNAPSHOT_TOO_OLD));
+    let closed = shared.snapshot().err();
+    assert_eq!(closed, Some(Error::Refused(STORE_CLOSED)));
 }
 
 /// A store with `operand` merged into one key, on top of enough records to have tables.

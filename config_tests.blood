@@ -28,7 +28,8 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
             let s = Store.create(c, local())?
             defer Store.close(move s)
             let options = LocalOptions {
-                snapshot_cycles_max: r.below(20),
+                snapshot_disk_bytes_max: r.below(20_000),
+                snapshot_memory_bytes_max: r.below(20_000),
                 cache_bytes_max: r.below(4096),
             }
             let other = Store.create(c, options)?

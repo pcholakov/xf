@@ -38,14 +38,24 @@ pub struct Config {
 /// they are not in the manifest.
 @derive(Copy)
 pub struct LocalOptions {
-    /// How many cycles a snapshot may outlive the one it was taken in.
-    pub snapshot_cycles_max: u64,
+    /// The most that all snapshots together may keep on disk and in memory which nothing else needs.
+    /// The oldest ones expire when a cycle ends with more, and when a root is published. So either
+    /// can go over by about what one cycle replaces.
+    ///
+    /// No single snapshot can keep more on disk than the store's size when it was taken. In memory,
+    /// one keeps up to one memtable and the indexes of its tables.
+    pub snapshot_disk_bytes_max: u64,
+    pub snapshot_memory_bytes_max: u64,
     /// The memory for blocks that reads may need again. Zero keeps none.
     pub cache_bytes_max: u64,
 }
 
 pub fn LocalOptions.small_partition() -> LocalOptions {
-    LocalOptions { snapshot_cycles_max: 64, cache_bytes_max: 67_108_864 }
+    LocalOptions {
+        snapshot_disk_bytes_max: 34_359_738_368,
+        snapshot_memory_bytes_max: 268_435_456,
+        cache_bytes_max: 67_108_864,
+    }
 }
 
 @derive(Copy)

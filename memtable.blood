@@ -21,11 +21,16 @@ pub struct Memtable {
     /// backwards means reading from one fence to the next, and then turning that around. A key's
     /// hash decides whether it is a fence, so a write rarely has to look here.
     priv fences: Vec<Vec<u8>>,
+    /// What was written, as `Entry.bytes_len` counts it.
+    priv bytes: u64,
 }
 
 priv const FENCE_INTERVAL: u64 = 64
 
-pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), fences: [] } }
+pub fn Memtable.new() -> Memtable { Memtable { versions: std.BTreeMap.new(), fences: [], bytes: 0 } }
+
+/// The size of everything ever written to it.
+pub fn Memtable.bytes(m: Memtable) -> u64 { m.bytes }
 
 /// How many fences are before `key`.
 priv fn Memtable.fences_before(m: Memtable, key: [u8]) -> u64 {
@@ -45,6 +50,7 @@ priv fn Memtable.add_fence(mut m: Memtable, key: [u8]) {
 }
 
 pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
+    m.bytes += entry.bytes_len()
     let Entry { key, kind, body } = move entry
     let key = MemtableKey { raw: key }
     let all = m.versions.remove(key) ?? []

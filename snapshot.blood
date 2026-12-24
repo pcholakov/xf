@@ -1,7 +1,7 @@
 /// Reads of one fixed state, from any thread, while the store goes on applying records.
 namespace xf
 
-/// The snapshot outlived `LocalOptions.snapshot_cycles_max`, or its store was closed.
+/// The snapshot kept more than `LocalOptions` allows, or its store was closed.
 @derive(Copy)
 pub struct SnapshotTooOld {}
 
@@ -19,6 +19,31 @@ pub linear struct Snapshot {
 pub fn Snapshot.new(state: ReadHandle) -> Snapshot {
     let (pin, lsn) = state.with { mut s => (s.pin(), s.now().lsn) }
     Snapshot { lsn, state: state.share(), pin }
+}
+
+/// Takes snapshots of a store from any thread, while another one applies records.
+///
+/// It can outlive the store, but only to find that it is closed.
+pub linear struct Reader { priv state: ReadHandle }
+
+@derive(Copy)
+pub struct StoreClosed {}
+
+/// The store after the last applied record. That may be a newer one by the time this returns.
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
+    let taken: Option<(u64, Lsn)> = r.state.with { mut s =>
+        if s.is_cleared() { .None } else { .Some((s.pin(), s.now().lsn)) }
+    }
+    let .Some(at) = taken else { fail StoreClosed {} }
+    Snapshot { lsn: at.1, state: r.state.share(), pin: at.0 }
+}
+
+/// Another one, for another thread.
+pub fn Reader.share(r: Reader) -> Reader { Reader { state: r.state.share() } }
+
+pub fn Reader.release(move r: Reader) {
+    let Reader { state } = move r
+    ReadHandle.release(move state)
 }
 
 /// Another handle on the same view, for another thread. Each one must be released.

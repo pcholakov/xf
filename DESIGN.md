@@ -250,9 +250,9 @@ simpler, but it would hold bytes before anyone checked them, so one bad read wou
 
 A snapshot is an LSN, that cycle's memtable, and the set of tables visible at that LSN, the flush
 table included. The memtable keeps every version of a key, so a snapshot reads the newest version at
-or below its LSN. Old memtables and tables stay until no snapshot needs them. Snapshots have a
-maximum age in cycles, because each one holds memory and disk space. A snapshot past that age fails
-with `SnapshotTooOld`. [Concurrent readers](#concurrent-readers) says how other threads use them.
+or below its LSN. Old memtables and tables stay until no snapshot needs them. That takes memory and
+disk space, so `LocalOptions` limits both. Once snapshots keep more, the oldest ones fail with
+`SnapshotTooOld`. [Concurrent readers](#concurrent-readers) says how other threads use them.
 
 ### Tables and blocks
 
@@ -322,8 +322,8 @@ directory, and [FAULTS.md](FAULTS.md#exports) has the rules.
 - **An export is named by its root.** The caller keeps the root that `copy_to` made durable, and
   passes it to `import`, which checks every byte against it. So the directory needs no pointer to
   the newest export, and nothing in it ever changes. `exports_in` lists what is there.
-- **A hold does not expire,** unlike a snapshot, because copying a store takes longer than a few
-  cycles. A store allows one hold at a time. So a slow or forgotten export costs at most the size of
+- **A hold does not expire,** unlike a snapshot, because copying a store that was begun should end.
+  A store allows one hold at a time. So a slow or forgotten export costs at most the size of
   one root in disk space. It never changes a root.
 - **Only the newest export vouches for tables that are there.** Another table may be a leftover that
   never reached the disk. Reading the manifests of all exports would find a few more tables to
@@ -333,8 +333,8 @@ directory, and [FAULTS.md](FAULTS.md#exports) has the rules.
 
 *Considered instead of a hold:*
 
-- *A snapshot.* It expires. Without a maximum age, a reader that forgets one would hold any number
-  of old tables.
+- *A snapshot.* It expires once snapshots keep too much, and it keeps a memtable that an export does
+  not need.
 - *Hard links to the tables in a directory of their own,* as RocksDB's checkpoints do, and Restate
   with them. The store would not need to know about exports, and a hold would survive a restart.
   But a crash leaves the links behind, to be found and deleted, and the target could still not be
@@ -406,8 +406,8 @@ A configuration change is a log record. It takes effect at the end of its cycle,
 switches at the same LSN. The caller sends it only once every replica runs code that supports the
 new version.
 
-Settings that do not change stored bytes are local: `LocalOptions` has how old a snapshot may get
-and how much memory the block cache may take. Replicas may differ in them.
+Settings that do not change stored bytes are local: `LocalOptions` has how much snapshots may
+keep and how much memory the block cache may take. Replicas may differ in them.
 
 ## Interface
 
@@ -430,6 +430,10 @@ pub fn Store.hold_published(s: Store) -> Option<RootHold>
 
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
 pub fn Store.snapshot(s: Store) -> Snapshot
+pub fn Store.reader(s: Store) -> Reader
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed }
+pub fn Reader.share(r: Reader) -> Reader
+pub fn Reader.release(move r: Reader)
 pub fn Snapshot.share(s: Snapshot) -> Snapshot
 pub fn Snapshot.get(s: Snapshot, key: Vec<u8>) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
@@ -494,15 +498,22 @@ One thread applies records. Any number of others read, each through its own `Sna
   reads a file while holding the lock. A reader takes it to look up one key or to copy one batch of
   the memtable, then reads blocks without it. That bounds how long a reader can hold up `apply`.
 - **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
-  was pinned to. Only the thread that applies records takes a new snapshot, so it does that between
-  records.
+  was pinned to. A whole record becomes visible while the lock is held once, and so does each new
+  set of tables, which reads the same as the one before.
+- **Any thread can take a snapshot,** with a `Reader` that the store gave it. It gets the state after
+  the last applied record.
 - **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A scan
   holds its own share of the snapshot, so the snapshot it came from can be released first. To read
   from another thread, send it a share through a channel.
-- **The store decides how long a snapshot lives.** At the end of a cycle it expires those that are
-  too old, frees what only they needed, and only then may their files be deleted. So a reader that
-  forgets its snapshot cannot hold memory or disk space for longer than that. Closing the store
-  expires all of them.
+- **The store decides how long a snapshot lives.** `LocalOptions` says how much all of them together
+  may keep that nothing else needs, on disk and in memory. When a cycle ends with more, the store
+  expires the oldest ones, frees what only they needed, and only then may their files be deleted. So
+  a long query lasts as long as there is room, and a reader that forgets its snapshot cannot take
+  more than that room. Closing the store expires all of them.
+- **One snapshot costs little.** It keeps one memtable, and of the tables only those that compaction
+  has replaced since. So on disk it can never keep more than the store's size when it was taken. The
+  preset allows 32 GiB on disk and 256 MiB in memory, so a store of up to 32 GiB never expires its
+  only snapshot for disk space.
 - **After any failed read, a snapshot checks its age again.** Blocks are read by table name, not
   through files that are held open, because a snapshot can need thousands of tables. So a read can
   find the file gone, or half written if the same table is being built again. If the snapshot has
@@ -525,6 +536,10 @@ One thread applies records. Any number of others read, each through its own `Sna
 *Considered instead for the tables:* a counted reference to each table in every snapshot, so that
 readers need no lock to find a block. But a snapshot of a large store would count thousands of them,
 and the store would still have to ask which tables are in use before it deletes a file.
+
+*Considered instead for how long a snapshot lives:* a number of cycles. It is simple, but says
+nothing about cost: the same number is a few seconds in a busy store and hours in a quiet one. With
+64 cycles, a query had to end before about 2 GiB of writes, however much room there was.
 
 *Considered instead for the memtable:*
 
@@ -918,7 +933,8 @@ What reading Restate's code has shown so far:
 crate over it, which calls operators written in Rust. Its tests show:
 
 - **Reads beside writes.** Six threads read snapshots while a seventh applies 12,000 records. All
-  reads match a sorted map. A second replica and a store that was reopened reach the same root.
+  reads match a sorted map, also when each thread takes its own snapshots at any time. A second
+  replica and a store that was reopened reach the same root.
 - **A panic in an operator, and a trap in Blood, stop that store only.** The call that failed says
   why: the panic's message, or the assertion with its file and line. Every later call on that store,
   from any thread, gets the same answer. No thread hangs. Other stores in the process go on.

@@ -265,6 +265,27 @@ pub fn Store.snapshot(s: Store) -> Snapshot {
     Snapshot { inner: s.engine.snapshot(), dir: s.directory.path.clone() }
 }
 
+/// Takes snapshots on other threads. Release it when done.
+pub fn Store.reader(s: Store) -> Reader {
+    Reader { inner: s.engine.reader(), dir: s.directory.path.clone() }
+}
+
+/// An `xf.Reader` with the place of the files. See there for what the calls do.
+pub linear struct Reader { priv inner: xf.Reader, priv dir: str }
+
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed } {
+    Snapshot { inner: r.inner.snapshot()?, dir: r.dir.clone() }
+}
+
+pub fn Reader.share(r: Reader) -> Reader {
+    Reader { inner: r.inner.share(), dir: r.dir.clone() }
+}
+
+pub fn Reader.release(move r: Reader) {
+    let Reader { inner, .. } = move r
+    xf.Reader.release(move inner)
+}
+
 /// An `xf.Snapshot` with the place of its files. See there for what the calls do.
 ///
 /// It can outlive the store, but only to find that it has expired.

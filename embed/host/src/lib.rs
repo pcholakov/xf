@@ -14,7 +14,7 @@ mod transaction;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ffi::Wait;
 pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
@@ -69,6 +69,12 @@ pub const OUT_OF_ORDER: i32 = -12;
 /// refuses it. Apply one without writes at its LSN instead.
 pub const RECORD_TOO_LARGE: i32 = -13;
 
+/// The `Error::Refused` for a read of a snapshot that kept more than `LocalOptions` allows, or whose
+/// store is closed.
+pub const SNAPSHOT_TOO_OLD: i32 = -15;
+/// The `Error::Refused` for a [`Reader`] whose store is closed.
+pub const STORE_CLOSED: i32 = -18;
+
 /// Positions in the caller's log: see `LogRange` in `disk/store.blood`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LogRange {
@@ -92,7 +98,8 @@ pub struct Config {
 /// `xf.LocalOptions`. The fields are explained there.
 #[derive(Clone, Copy, Debug)]
 pub struct LocalOptions {
-    pub snapshot_cycles_max: u64,
+    pub snapshot_disk_bytes_max: u64,
+    pub snapshot_memory_bytes_max: u64,
     pub cache_bytes_max: u64,
 }
 
@@ -135,6 +142,18 @@ pub struct Snapshot {
     lsn: u64,
     shared: Arc<Shared>,
     buffer: Vec<u8>,
+}
+
+/// Takes snapshots of a store from any thread, while another one applies records. It can outlive the
+/// store, but only to find that it is closed.
+#[derive(Clone)]
+pub struct Reader(Arc<HostReader>);
+
+struct HostReader {
+    raw: u64,
+    /// Held during a call, since only one thread at a time may use `raw`.
+    turn: Mutex<()>,
+    shared: Arc<Shared>,
 }
 
 /// A key and its value.
@@ -206,17 +225,40 @@ impl Store {
     }
 
     pub fn snapshot(&mut self) -> Result<Snapshot, Error> {
-        let (raw, lsn) = ffi::snapshot(&self.shared, self.raw)?;
-        Ok(Snapshot {
+        let taken = ffi::snapshot(&self.shared, self.raw)?;
+        Ok(Snapshot::new(taken, &self.shared))
+    }
+
+    /// Takes snapshots on other threads.
+    pub fn reader(&mut self) -> Result<Reader, Error> {
+        let raw = ffi::reader(&self.shared, self.raw)?;
+        Ok(Reader(Arc::new(HostReader {
             raw,
-            lsn,
+            turn: Mutex::new(()),
             shared: self.shared.clone(),
-            buffer: Vec::new(),
-        })
+        })))
+    }
+}
+
+impl Reader {
+    /// The state after the last applied record. That may be a newer one by the time this returns.
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        let HostReader { raw, turn, shared } = &*self.0;
+        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(Snapshot::new(ffi::reader_snapshot(shared, *raw)?, shared))
     }
 }
 
 impl Snapshot {
+    fn new((raw, lsn): (u64, u64), shared: &Arc<Shared>) -> Snapshot {
+        Snapshot {
+            raw,
+            lsn,
+            shared: shared.clone(),
+            buffer: Vec::new(),
+        }
+    }
+
     pub fn lsn(&self) -> u64 {
         self.lsn
     }
@@ -279,6 +321,12 @@ impl Drop for Store {
             // SAFETY: `lock` is open, since only `ffi::close` closes it, and nothing uses it now.
             drop(unsafe { OwnedFd::from_raw_fd(self.lock) });
         }
+    }
+}
+
+impl Drop for HostReader {
+    fn drop(&mut self) {
+        ffi::reader_release(&self.shared, self.raw);
     }
 }
 

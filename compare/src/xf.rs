@@ -62,7 +62,8 @@ fn failure(error: Error) -> Failure {
 impl Xf {
     pub fn create(dir: &Path, cache_bytes_max: u64) -> Result<Xf, Failure> {
         let options = LocalOptions {
-            snapshot_cycles_max: 64,
+            snapshot_disk_bytes_max: 32 << 30,
+            snapshot_memory_bytes_max: 256 << 20,
             cache_bytes_max,
         };
         let store = Store::create(dir, LogRange::default(), CONFIG, options, Gauges);

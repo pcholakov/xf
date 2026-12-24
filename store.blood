@@ -357,14 +357,12 @@ priv fn Store.end_cycle(mut s: Store)
     assert s.job.work <= s.config.cycle_work_max()
 }
 
-/// Drops snapshots past their age, then every table and memtable that nothing needs.
+/// Expires snapshots that keep too much, then drops every table and memtable that nothing needs.
 priv fn Store.drop_unused(mut s: Store) {
-    // Stops at zero, where every snapshot is young enough.
-    let cycle_oldest = s.cycle.saturating_sub(s.options.snapshot_cycles_max)
     let roots = s.published.manifest.tables.ids()
     for id in s.defined.manifest.tables.ids() { roots.push(id) }
     if s.halfway is .Some(set) { for id in set.ids() { roots.push(id) } }
-    s.state.with { mut state => state.drop_unused(cycle_oldest, roots) }
+    s.state.with { mut state => state.drop_unused(s.options, roots) }
 }
 
 /// The defined root's manifest, if it still waits to be published. The files of all its tables are
@@ -428,6 +426,9 @@ pub fn Store.tables_visible(s: Store) -> TableSet { s.visible.clone() }
 pub fn Store.snapshot(s: Store) -> Snapshot {
     Snapshot.new(s.state)
 }
+
+/// Takes snapshots on other threads. Release it when done.
+pub fn Store.reader(s: Store) -> Reader { Reader { state: s.state.share() } }
 
 /// The value of `key` now.
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>

@@ -341,28 +341,101 @@ priv fn is_too_old(s: Snapshot) -> bool
     }
 }
 
-test "a snapshot is refused once it is too old, and only then" {
+/// What `s` holds for its snapshots only: files, and memtables.
+priv fn kept_bytes(s: Store) -> (u64, u64) {
+    let needed: Set<ContentId> = Set.new()
+    for id in s.published.manifest.tables.ids() { needed.insert(id) }
+    for id in s.defined.manifest.tables.ids() { needed.insert(id) }
+    for id in s.visible.ids() { needed.insert(id) }
+    if s.halfway is .Some(set) { for id in set.ids() { needed.insert(id) } }
+    s.state.with { mut state =>
+        let files: u64 = 0
+        for id in state.table_ids() {
+            if needed.contains(id) { continue }
+            if state.tables.get_view(id) is .Some(table) { files += table.info.file_bytes }
+        }
+        let memtables: u64 = 0
+        for cycle in state.memtables.keys_view().to_vec() {
+            if cycle == state.now.cycle { continue }
+            if state.memtables.get_view(cycle) is .Some(m) { memtables += m.bytes() }
+        }
+        (files, memtables)
+    }
+}
+
+/// How many of `held` have expired. They are in the order they were taken, and none may be older than
+/// one that is still served.
+priv fn expired_first(held: Vec<Snapshot>) -> u64
+    needs { TableFiles, Operators, std.test.Asserts } fails { std.sys.IoError, Corrupt }
+{
+    let expired: u64 = 0
+    for i in 0..held.len_linear() {
+        if !is_too_old(held.items[i])? { continue }
+        assert expired == i
+        expired += 1
+    }
+    expired
+}
+
+test "the oldest snapshots expire once they keep too much, and no others" (seed: u64) {
     provide { MemoryTables, Tail } {
-        let options = LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
+        let r = Random { state: seed }
+        let options = LocalOptions {
+            snapshot_disk_bytes_max: 4000 + r.below(20_000),
+            snapshot_memory_bytes_max: 4000 + r.below(20_000),
+            cache_bytes_max: 0,
+        }
+        let unlimited = Store.create(tiny(), local())?
+        defer Store.close(move unlimited)
         let s = Store.create(tiny(), options)?
         defer Store.close(move s)
+        let kept: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move kept)
+        let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move held)
+        let some_expired: u64 = 0
+        for record in log_of(r.next(), .Uniform, 1500) {
+            apply(mut unlimited, record.0, record.1)?
+            let cycle = s.cycle
+            apply(mut s, record.0, record.1)?
+            if r.below(20) == 0 {
+                held.push_linear(s.snapshot())
+                kept.push_linear(unlimited.snapshot())
+            }
+            if s.cycle == cycle { continue }
+            let (disk, memory) = kept_bytes(s)
+            assert disk <= options.snapshot_disk_bytes_max
+            assert memory <= options.snapshot_memory_bytes_max
+            let expired = expired_first(held)?
+            if expired > 0 && expired < held.len_linear() { some_expired += 1 }
+        }
+        assert some_expired > 0
+        // Nothing expires as long as there is room.
+        assert expired_first(kept)? == 0
+    }
+}
+
+test "a snapshot that may keep nothing lasts until the store moves on" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local_brief())?
+        defer Store.close(move s)
+        let batch = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
+        apply(mut s, Lsn { raw: 1 }, batch)?
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(key_of(0), key_of(9))?
         defer Scan.close(move scan)
-        let checkpoint = Batch { writes: [], is_checkpoint: true }
-        for i in 0..4 {
-            assert is_too_old(snapshot)? == (i > 2)
+        for i in 2..5u64 {
+            assert is_too_old(snapshot)? == (i > 3)
             let is_scan_refused = try { let _ = scan.next(1)?; false } catch {
                 SnapshotTooOld {} => true
                 e => fail e
             }
-            assert is_scan_refused == (i > 2)
-            apply(mut s, Lsn { raw: i + 1 }, checkpoint)?
+            assert is_scan_refused == (i > 3)
+            apply(mut s, Lsn { raw: i }, Batch { writes: [], is_checkpoint: i == 3 })?
         }
         // What only the snapshot needed went with it.
         assert s.state.with { mut state => state.memtables.len() } == 1
-        assert s.state.with { mut state => state.retired.len() } == 0
     }
 }
 
@@ -411,8 +484,13 @@ test "closing the store ends its snapshots, which then keep nothing" {
         }
         let snapshot = s.snapshot()
         defer Snapshot.release(move snapshot)
+        let reader = s.reader()
+        defer Reader.release(move reader)
         Store.close(move s)
         assert is_too_old(snapshot)?
+        assert try { Snapshot.release(move reader.snapshot()?); false } catch {
+            StoreClosed {} => true
+        }
         assert snapshot.state.with { mut state => state.memtables.len() } == 0
         assert snapshot.state.with { mut state => state.table_ids().len() } == 0
     }
@@ -474,7 +552,7 @@ layer ExpiringTables(
 ): TableFiles {
     fn write(_id: ContentId, _bytes: [u8]) fails { std.sys.IoError } {}
     fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.drop_unused(std.u64.MAX, []) }
+        std.sync.Shared.with_mutex(state) { mut s => { s.pins = Map.new() } }
         fail std.sys.io(std.sys.IoKind.NotFound, "")
     }
 }

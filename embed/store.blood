@@ -59,6 +59,9 @@ pub const TOO_MANY: i32 = -16
 /// Only for a call that must not wait for the disk: it would have to.
 @export("XF_WOULD_BLOCK")
 pub const WOULD_BLOCK: i32 = -17
+/// The store of a reader is closed.
+@export("XF_STORE_CLOSED")
+pub const STORE_CLOSED: i32 = -18
 
 /// A snapshot, and the last key read from it with its value, if the host had no room for that yet.
 priv linear struct HostSnapshot {
@@ -140,13 +143,18 @@ pub fn c_create(
     trimmed: u64,
     highest: u64,
     config: [u64],
-    snapshot_cycles_max: u64,
+    snapshot_disk_bytes_max: u64,
+    snapshot_memory_bytes_max: u64,
     cache_bytes_max: u64,
     context: u64,
     mut store: u64,
     mut lock: i32,
 ) -> i32 {
-    let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
+    let options = xf.LocalOptions {
+        snapshot_disk_bytes_max,
+        snapshot_memory_bytes_max,
+        cache_bytes_max,
+    }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
         start(path, log, .Some(config_of(config)), options, mut store, mut lock)
@@ -158,13 +166,18 @@ pub fn c_open(
     path: [u8],
     trimmed: u64,
     highest: u64,
-    snapshot_cycles_max: u64,
+    snapshot_disk_bytes_max: u64,
+    snapshot_memory_bytes_max: u64,
     cache_bytes_max: u64,
     context: u64,
     mut store: u64,
     mut lock: i32,
 ) -> i32 {
-    let options = xf.LocalOptions { snapshot_cycles_max, cache_bytes_max }
+    let options = xf.LocalOptions {
+        snapshot_disk_bytes_max,
+        snapshot_memory_bytes_max,
+        cache_bytes_max,
+    }
     let log = log_range(trimmed, highest)
     provide { std.sys.SystemFs, Host, HostOperators(context) } {
         start(path, log, .None, options, mut store, mut lock)
@@ -337,6 +350,10 @@ pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     let taken = held.snapshot()
     std.hot.box_put<xf.disk.Store>(store, move held)
     lsn = taken.lsn().raw
+    box_snapshot(move taken, mut snapshot)
+}
+
+priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
     let boxed = HostSnapshot { snapshot: move taken, waiting: .None }
     match std.hot.try_box_new_shared<HostSnapshot>(move boxed) {
         .Ok(raw) => {
@@ -349,6 +366,56 @@ pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
             TOO_MANY
         }
     }
+}
+
+/// Something that takes snapshots while another thread uses the store. One thread at a time may
+/// use it.
+@export("xf_reader")
+pub fn c_reader(store: u64, mut reader: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Store>(store) {
+        .Claimed(s) => move s
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let made = held.reader()
+    std.hot.box_put<xf.disk.Store>(store, move held)
+    match std.hot.try_box_new_shared<xf.disk.Reader>(move made) {
+        .Ok(raw) => {
+            reader = raw
+            OK
+        }
+        .Err(extra) => {
+            xf.disk.Reader.release(move extra)
+            TOO_MANY
+        }
+    }
+}
+
+@export("xf_reader_release")
+pub fn c_reader_release(reader: u64) -> i32 {
+    let held = match std.hot.try_box_into_inner<xf.disk.Reader>(reader) {
+        .Some(r) => move r
+        .None => return INVALID
+    }
+    xf.disk.Reader.release(move held)
+    OK
+}
+
+@export("xf_reader_snapshot")
+pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.Reader>(reader) {
+        .Claimed(r) => move r
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let result = try held.snapshot()
+    std.hot.box_put<xf.disk.Reader>(reader, move held)
+    let taken = match move result {
+        .Ok(s) => move s
+        .Err(_) => return STORE_CLOSED
+    }
+    lsn = taken.lsn().raw
+    box_snapshot(move taken, mut snapshot)
 }
 
 @export("xf_snapshot_release")

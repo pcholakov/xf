@@ -119,7 +119,7 @@ test "a store made from an export ends in the same roots, and a second export co
 test "an export keeps its tables while the store goes on, and only until it is released" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         // Snapshots expire long before the export ends.
-        let options = xf.LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
+        let options = xf.local_brief()
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?

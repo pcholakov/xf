@@ -12,7 +12,8 @@ use xf_host::{
 };
 
 const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_cycles_max: 1000,
+    snapshot_disk_bytes_max: u64::MAX,
+    snapshot_memory_bytes_max: u64::MAX,
     cache_bytes_max: 65_536,
 };
 const RECORD_BYTES_MAX: usize = 2048;

@@ -547,7 +547,8 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
     let r = Reference.new(seed, 200)?
     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
-        let options = xf.LocalOptions { snapshot_cycles_max: 1000, cache_bytes_max: 0 }
+        let options = xf.local()
+        options.cache_bytes_max = 0
         let s = Store.create(STORE_PATH, c.log, xf.tiny(), options)?
         defer Store.close(move s)
         replay(mut s, mut c, r)?
@@ -580,7 +581,8 @@ test "a read in memory gives what the others give, or says that it needs a file"
     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
         // Room for every block.
-        let options = xf.LocalOptions { snapshot_cycles_max: 1000, cache_bytes_max: 1_048_576 }
+        let options = xf.local()
+        options.cache_bytes_max = 1_048_576
         let s = Store.create(STORE_PATH, c.log, xf.tiny(), options)?
         defer Store.close(move s)
         replay(mut s, mut c, r)?
@@ -638,7 +640,7 @@ test "a scan of an empty range reads no table" {
 
 test "the files of an expired snapshot go, and it says that it is too old" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-        let options = xf.LocalOptions { snapshot_cycles_max: 2, cache_bytes_max: 0 }
+        let options = xf.local_brief()
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?

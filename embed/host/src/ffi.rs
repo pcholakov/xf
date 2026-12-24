@@ -21,8 +21,8 @@ const HOST_FAILED: i32 = -1;
 
 #[rustfmt::skip]
 unsafe extern "C" {
-    fn xf_create(path: *const u8, path_len: usize, trimmed: u64, highest: u64, config: *const u64, config_len: usize, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
-    fn xf_open(path: *const u8, path_len: usize, trimmed: u64, highest: u64, snapshot_cycles_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
+    fn xf_create(path: *const u8, path_len: usize, trimmed: u64, highest: u64, config: *const u64, config_len: usize, snapshot_disk_bytes_max: u64, snapshot_memory_bytes_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
+    fn xf_open(path: *const u8, path_len: usize, trimmed: u64, highest: u64, snapshot_disk_bytes_max: u64, snapshot_memory_bytes_max: u64, cache_bytes_max: u64, context: u64, store: *mut u64, lock: *mut i32) -> i32;
     fn xf_close(store: u64) -> i32;
     fn xf_apply(store: u64, context: u64, lsn: u64, writes: *const u8, writes_len: usize, is_checkpoint: u32) -> i32;
     fn xf_publish(store: u64) -> i32;
@@ -30,6 +30,9 @@ unsafe extern "C" {
     fn xf_progress(store: u64, applied: *mut u64, durable: *mut u64, root_lsn: *mut u64, root: *mut u8, root_len: usize) -> i32;
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
+    fn xf_reader(store: u64, reader: *mut u64) -> i32;
+    fn xf_reader_release(reader: u64) -> i32;
+    fn xf_reader_snapshot(reader: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
     fn xf_snapshot_get(snapshot: u64, context: u64, key: *const u8, key_len: usize, in_memory: u32, out: *mut u8, out_len: usize, len: *mut u64) -> i32;
     fn xf_scan(snapshot: u64, from: *const u8, from_len: usize, to: *const u8, to_len: usize, is_backward: u32, scan: *mut u64) -> i32;
@@ -108,7 +111,8 @@ pub fn create(
             log.highest,
             config.as_ptr(),
             config.len(),
-            options.snapshot_cycles_max,
+            options.snapshot_disk_bytes_max,
+            options.snapshot_memory_bytes_max,
             options.cache_bytes_max,
             context_of(shared),
             &mut store,
@@ -133,7 +137,8 @@ pub fn open(
             path.len(),
             log.trimmed,
             log.highest,
-            options.snapshot_cycles_max,
+            options.snapshot_disk_bytes_max,
+            options.snapshot_memory_bytes_max,
             options.cache_bytes_max,
             context_of(shared),
             &mut store,
@@ -144,7 +149,7 @@ pub fn open(
 }
 
 /// Returns whether the store was closed. One that has stopped for good is not, because a lock in it
-/// may be lost. The same goes for the other two below: their memory stays taken.
+/// may be lost. The same goes for those below: their memory stays taken.
 pub fn close(shared: &Shared, store: u64) -> bool {
     let mut is_closed = false;
     // The result does not tell: another thread can stop the store after this has closed it.
@@ -160,6 +165,11 @@ pub fn close(shared: &Shared, store: u64) -> bool {
 pub fn snapshot_release(shared: &Shared, snapshot: u64) {
     // SAFETY: takes no pointers.
     let _ = call(shared, || unsafe { xf_snapshot_release(snapshot) });
+}
+
+pub fn reader_release(shared: &Shared, reader: u64) {
+    // SAFETY: takes no pointers.
+    let _ = call(shared, || unsafe { xf_reader_release(reader) });
 }
 
 pub fn scan_close(shared: &Shared, scan: u64) {
@@ -270,6 +280,23 @@ pub fn snapshot(shared: &Shared, store: u64) -> Result<(u64, u64), Error> {
     let (mut raw, mut lsn) = (0, 0);
     // SAFETY: the pointers go to separate variables.
     call(shared, || unsafe { xf_snapshot(store, &mut raw, &mut lsn) })?;
+    Ok((raw, lsn))
+}
+
+pub fn reader(shared: &Shared, store: u64) -> Result<u64, Error> {
+    let mut raw = 0;
+    // SAFETY: the pointer goes to `raw`.
+    call(shared, || unsafe { xf_reader(store, &mut raw) })?;
+    Ok(raw)
+}
+
+/// Only one thread at a time may use the reader.
+pub fn reader_snapshot(shared: &Shared, reader: u64) -> Result<(u64, u64), Error> {
+    let (mut raw, mut lsn) = (0, 0);
+    // SAFETY: the pointers go to separate variables.
+    call(shared, || unsafe {
+        xf_reader_snapshot(reader, &mut raw, &mut lsn)
+    })?;
     Ok((raw, lsn))
 }
 

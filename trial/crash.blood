@@ -26,7 +26,11 @@ priv fn small() -> xf.Config {
 }
 
 priv fn local() -> xf.LocalOptions {
-    xf.LocalOptions { snapshot_cycles_max: 4, cache_bytes_max: 65_536 }
+    xf.LocalOptions {
+        snapshot_disk_bytes_max: 1_048_576,
+        snapshot_memory_bytes_max: 1_048_576,
+        cache_bytes_max: 65_536,
+    }
 }
 
 priv const KEYS: u64 = 5000
