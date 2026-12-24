@@ -1,5 +1,5 @@
 # Assertions for every hundred functions that are not trivial, at least: package, number.
 # Raise a number when the gate prints a higher one. Lowering it needs a `Checks: ` line.
-xf	32
+xf	34
 disk	3
-embed	5
+embed	7
