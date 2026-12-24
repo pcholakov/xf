@@ -41,6 +41,9 @@ record:
 With `rate`, records arrive at a steady pace and a transaction takes those that are waiting, up to
 `batch`. That is how Restate forms batches, so use it to look at pauses.
 
+[`results/`](results) has the output of our runs, by the commit of `xf` that ran, and
+[FINDINGS.md](../FINDINGS.md) says what we make of it.
+
 ## RocksDB's settings
 
 `src/rocks.rs` follows Restate's partition store at the same commit, with its default configuration.

@@ -40,7 +40,7 @@ cargo test --release
 ```
 
 `compare/` runs what a Restate partition does against `xf` and RocksDB. Its
-[README](compare/README.md) says how.
+[README](compare/README.md) says how, and [FINDINGS.md](FINDINGS.md) what we learned.
 
 ## Rules for agents
 
