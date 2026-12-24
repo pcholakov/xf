@@ -43,6 +43,8 @@ fn digests(engine: &mut impl Engine, batch: usize) -> (Digest, Digest) {
         active: 16,
         retained: 300,
         objects: 200,
+        tenants: 7,
+        burst: 0,
     };
     let mut workload = Workload::new(session(true), shape, 7);
     let (mut read, mut contents) = (Digest::default(), Digest::default());

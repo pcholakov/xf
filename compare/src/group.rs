@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use xf_host::{Config, LocalOptions, LogRange, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
-use crate::report::Times;
+use crate::report::{Times, Usage};
 use crate::script::Kind;
 use crate::xf::{CONFIG, Gauges, MIB, after, failure};
 
@@ -63,6 +63,11 @@ pub struct Group {
     endings: Times,
     publishes: Times,
     cycles: u64,
+    /// Bytes that the memtables had when their cycles ended, and that were written in the `apply`
+    /// which ended them. What is more than the first is mostly compaction that was left.
+    ending_received: u64,
+    ending_written: u64,
+    is_ending: bool,
     ended_stores: u64,
 }
 
@@ -130,6 +135,9 @@ impl Group {
             endings: Times::default(),
             publishes: Times::default(),
             cycles: 0,
+            ending_received: 0,
+            ending_written: 0,
+            is_ending: false,
             ended_stores: 0,
         })
     }
@@ -247,6 +255,8 @@ impl Engine for Group {
             }
         }
         if is_ending {
+            self.is_ending = true;
+            self.ending_received += self.cycle_bytes;
             (self.cycle_bytes, self.cycle_records) = (0, 0);
         }
     }
@@ -255,10 +265,13 @@ impl Engine for Group {
         // Batches are much smaller than a cycle, so at most one ends in a transaction.
         let (mut ending, mut publishing) = (Duration::ZERO, Duration::ZERO);
         let mut ended = 0;
+        let is_ending = std::mem::take(&mut self.is_ending);
         for member in &mut self.members {
             let Some(transaction) = member.transaction.take() else {
                 continue;
             };
+            let before = is_ending.then(Usage::now).transpose()?;
+            let mut written = 0;
             let mut applying = Instant::now();
             let committed = transaction.commit_with(&mut member.store, |store| {
                 let took = applying.elapsed();
@@ -268,6 +281,12 @@ impl Engine for Group {
                 } else {
                     member.root_lsn = root_lsn;
                     ending += took;
+                    if let Some(before) = &before {
+                        written = Usage::now()
+                            .expect("it could be read before")
+                            .since(before)
+                            .asked;
+                    }
                     let start = Instant::now();
                     store.publish()?;
                     publishing += start.elapsed();
@@ -277,6 +296,7 @@ impl Engine for Group {
                 Ok(())
             });
             committed.map_err(failure)?;
+            self.ending_written += written;
         }
         if ended > 0 {
             self.endings.add(ending);
@@ -292,12 +312,16 @@ impl Engine for Group {
             member.store.publish().map_err(failure)?;
         }
         eprintln!(
-            "{} cycles; {} stores, of which {:.1} had writes in each",
+            "{} cycles; {} stores, of which {:.1} had writes in each; the `apply` that ends one wrote \
+             {:.1} MiB for {:.1} MiB received in the cycle",
             self.cycles,
             self.members.len(),
-            self.ended_stores as f64 / self.cycles.max(1) as f64
+            self.ended_stores as f64 / self.cycles.max(1) as f64,
+            self.ending_written as f64 / (self.cycles.max(1) * MIB) as f64,
+            self.ending_received as f64 / (self.cycles.max(1) * MIB) as f64,
         );
         (self.cycles, self.ended_stores) = (0, 0);
+        (self.ending_written, self.ending_received) = (0, 0);
         Ok(())
     }
 

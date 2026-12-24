@@ -44,6 +44,8 @@ DIR must not exist, and belongs on the disk to measure.
   objects=100000       virtual objects, with 1 KiB of state each
   tenants=1            stores that objects are spread over; the partition's own rows get one more (group)
   skew=0               percentage of objects that the first tenant has; 0 is an even share (group)
+  burst=0              percentage of requests that are for the first tenant once the store is full; its
+                       store's limits do not know (needs an even share)
   table_kib=256        smallest target for a table in a store with a small share (group)
   scaled=1             0 gives each store all limits of the preset, not a share of them (group)
   indexes=1            0 leaves out secondary indexes, and with them all merges
@@ -60,7 +62,6 @@ struct Options {
     rate: u64,
     partitions: usize,
     shape: Shape,
-    tenants: u64,
     skew: u64,
     is_scaled: bool,
     table_kib: u64,
@@ -86,8 +87,9 @@ fn options(args: &[String]) -> Option<Options> {
             active: 64,
             retained: 20_000,
             objects: 100_000,
+            tenants: 1,
+            burst: 0,
         },
-        tenants: 1,
         skew: 0,
         is_scaled: true,
         table_kib: 256,
@@ -108,8 +110,9 @@ fn options(args: &[String]) -> Option<Options> {
             "retained" => o.shape.retained = number()? as usize,
             "active" => o.shape.active = number().filter(|n| *n > 0)? as usize,
             "objects" => o.shape.objects = number()?,
-            "tenants" => o.tenants = number().filter(|n| *n > 0)?,
+            "tenants" => o.shape.tenants = number().filter(|n| *n > 0)?,
             "skew" => o.skew = number().filter(|n| *n < 100)?,
+            "burst" => o.shape.burst = number().filter(|n| *n <= 100)?,
             "table_kib" => o.table_kib = number().filter(|n| *n > 0 && *n <= 8192)?,
             "scaled" => o.is_scaled = number()? != 0,
             "indexes" => o.has_indexes = number()? != 0,
@@ -374,6 +377,9 @@ fn run<E: Engine + Send>(
 
     let fill = phase(&mut partitions, Partition::fill)?;
     live.is_measuring.store(true, Ordering::Relaxed);
+    for partition in &mut partitions {
+        partition.workload.burst();
+    }
     let steady = phase(&mut partitions, |p| p.measure(o.records, o.batch, o.rate))?;
     live.is_done.store(true, Ordering::Relaxed);
 
@@ -595,7 +601,7 @@ fn compare(o: &Options) -> Result<(), Failure> {
     } else if o.engine == "group" {
         let group = |i| {
             let settings = group::Settings {
-                tenants: o.tenants,
+                tenants: o.shape.tenants,
                 skew: o.skew,
                 is_scaled: o.is_scaled,
                 table_bytes_min: o.table_kib << 10,

@@ -15,6 +15,10 @@ pub struct Shape {
     pub retained: usize,
     /// Virtual objects that the requests are spread over. Each keeps 1 KiB of state for good.
     pub objects: u64,
+    /// Those whose number is a multiple of this belong to the first tenant.
+    pub tenants: u64,
+    /// The percentage of requests that are for the first tenant once it is busy. 0 changes nothing.
+    pub burst: u64,
 }
 
 pub struct Action {
@@ -105,6 +109,8 @@ pub struct Workload {
     random: Random,
     active: Vec<Active>,
     busy: HashSet<u64>,
+    /// Whether the first tenant has become busy.
+    is_bursting: bool,
     finished: VecDeque<Request>,
     started: u64,
     records: u64,
@@ -121,6 +127,7 @@ impl Workload {
             random: Random(mix(seed + 2)),
             active: Vec::new(),
             busy: HashSet::new(),
+            is_bursting: false,
             finished: VecDeque::new(),
             started: 0,
             records: 0,
@@ -136,6 +143,11 @@ impl Workload {
     /// Whether as many requests are retained as there will ever be.
     pub fn is_full(&self) -> bool {
         self.finished.len() >= self.shape.retained
+    }
+
+    /// From now on, the first tenant gets its larger part of the new requests.
+    pub fn burst(&mut self) {
+        self.is_bursting = self.shape.burst > 0;
     }
 
     /// Replaces `record` with the next one.
@@ -180,8 +192,19 @@ impl Workload {
 
     /// A new request, for an object that has none in progress.
     fn request(&mut self) -> Request {
+        let Shape {
+            objects,
+            tenants,
+            burst,
+            ..
+        } = self.shape;
+        let is_first = self.is_bursting && self.random.below(100) < burst;
         let object = loop {
-            let object = self.random.below(self.shape.objects);
+            let object = if is_first {
+                self.random.below(objects / tenants) * tenants
+            } else {
+                self.random.below(objects)
+            };
             if self.busy.insert(object) {
                 break object;
             }
