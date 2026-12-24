@@ -10,6 +10,8 @@
 #   gate/run.sh install    makes Git run `quick` and `message` before each commit, and everything
 #                          before each push, in every worktree of this repository
 #
+# A clone has no hooks at first, so the first run of any of these installs them too.
+#
 # This only runs tools. What breaks a rule is decided in `gate/*.blood`.
 set -euo pipefail
 
@@ -77,6 +79,13 @@ rust() {
     ) || fail "embed/host"
 }
 
+install() { git config --local core.hooksPath gate/hooks; }
+
+if ! git config --local core.hooksPath > "$scratch/hooks"; then
+    install
+    echo "gate: installed. Git now runs it before each commit and push in this clone."
+fi
+
 case ${1:-all} in
     all)
         build
@@ -91,7 +100,7 @@ case ${1:-all} in
     quick) build; quick ;;
     commits) build; commits "${2:-origin/main..HEAD}" ;;
     message) file=$(realpath "$2"); build; message "$file" ;;
-    install) git config core.hooksPath gate/hooks ;;
+    install) install ;;
     *) sed -n '4,13p' "$0" >&2; exit 2 ;;
 esac
 [ $status = 0 ] && echo "gate: passed"

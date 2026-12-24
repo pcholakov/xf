@@ -3,6 +3,15 @@
 A small, deterministic key-value storage engine in Blood. It runs under an external log and has no
 write-ahead log of its own.
 
+## In a new clone, before anything else
+
+```sh
+gate/run.sh install
+```
+
+Git then runs the gate before each commit and push. A clone without this can push anything, and one
+did: nothing on GitHub checks `main`. Prefer a worktree of a clone that has it.
+
 ## Read first
 
 1. [DESIGN.md](DESIGN.md): what we are building, why, and the milestones.
@@ -58,8 +67,7 @@ as you say.
 - Tune performance only in the order of [DESIGN.md](DESIGN.md#speed), and measure each change on the
   recorded workload in `compare/`.
 - Commit subjects are imperative, capitalised and under 72 characters. The body says why.
-- Run `gate/run.sh install` once in a new clone. Git then runs the gate before each commit and
-  push. Do not go around it with `--no-verify`. If a rule is wrong for one place, add that place to
+- Do not go around the gate with `--no-verify`. If a rule is wrong for one place, add that place to
   `gate/exceptions.tsv` with a reason. If it is wrong everywhere, change the gate.
 - If a commit removes or changes an assertion or a test, lowers a number in a test, or adds an
   exception, say why on a line of its message that starts with `Checks: `.

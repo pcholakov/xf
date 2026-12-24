@@ -1,2 +1,9 @@
 #!/bin/bash
+# The hooks of this repository replace those that a machine has for all of them, so run its own too.
+set -euo pipefail
+pushed=$(cat)
+shared=$(git config --global --includes --path core.hooksPath || true)
+if [ -n "$shared" ] && [ -x "$shared/pre-push" ]; then
+    "$shared/pre-push" "$@" <<< "$pushed"
+fi
 exec "$(dirname "$0")/../run.sh"
