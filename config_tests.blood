@@ -107,6 +107,42 @@ test "a configuration whose limits would overflow is refused" {
     assert !is_accepted(c)
 }
 
+/// A set whose only tables are one per level, with these bytes in it, from level 1 on.
+priv fn set_of(bytes: [u64]) -> TableSet {
+    let set = TableSet.new(bytes.len().to_u8()) // Fits: the preset's five levels.
+    for i in 0..bytes.len() {
+        if bytes[i] == 0 { continue }
+        set.levels[i].push(TableInfo {
+            id: ContentId.of([]),
+            entry_bytes: bytes[i],
+            entries: 1,
+            deletes: 0,
+            operands: 0,
+            file_bytes: 0,
+            tail_bytes: 0,
+            key_first: [1],
+            key_last: [1],
+        })
+    }
+    set
+}
+
+test "a level should hold its share of the deepest one's bytes" {
+    let c = Config.small_partition()
+    let mib: u64 = 1 << 20
+    // Nothing lies deeper, so only the limit applies.
+    assert level_bytes_goal(c, set_of([0, 900 * mib, 0, 0, 0]), 2) == 1024 * mib
+    assert level_bytes_goal(c, set_of([0, 150 * mib, 2048 * mib, 0, 0]), 2) == 256 * mib
+    assert level_bytes_goal(c, set_of([0, 0, 100 * mib, 32_768 * mib, 0]), 2) == 512 * mib
+    // Never below level 1's limit, nor above its own.
+    assert level_bytes_goal(c, set_of([0, 100 * mib, 8 * mib, 0, 0]), 2) == 128 * mib
+    assert level_bytes_goal(c, set_of([0, 0, 0, 0, 1 << 40]), 2) == 1024 * mib
+    // Far above its share, it sheds only what a level may receive in a cycle.
+    let held = 900 * mib
+    let goal = level_bytes_goal(c, set_of([0, held, 8 * mib, 0, 0]), 2)
+    assert goal == held - c.shed_bytes_max()
+}
+
 test "ratios compare exactly where their products pass 2^64" {
     let huge: u64 = 1 << 60
     assert is_ratio_less(huge, 64, huge, 32)

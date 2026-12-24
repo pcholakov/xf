@@ -1,6 +1,6 @@
 namespace xf
 
-priv const MANIFEST_MAGIC: u32 = 0x324d_4658
+priv const MANIFEST_MAGIC: u32 = 0x334d_4658
 
 /// The tables a read consults, newest first: the last cycle's flush, then each level.
 pub struct TableSet {

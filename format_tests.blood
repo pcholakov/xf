@@ -34,7 +34,7 @@ test "the root of a fixed log is pinned" {
         let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
-        let pinned = "be61c1da97d4cf8129ffbbb304beff5311276d2ecdcccab9841685f2966525a7"
+        let pinned = "bd30100f32e1038c77f53f867873cc176d328ff3bdfa8e89fdaba5f05d8a34ea"
         assert hex(s.root_defined().id) == pinned
     }
 }

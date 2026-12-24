@@ -188,8 +188,34 @@ priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && 
     if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }
 }
 
-/// Chooses tables until `level` is within its limits or the job's budget is spent.
-priv fn choose(c: Config, level: u8, sources: [TableInfo], overlaps: Vec<Overlap>) -> Vec<bool> {
+/// The bytes that `level` should hold at the end of a cycle, at most its limit. While the store is
+/// small, the limit alone would let `level` hold as many entries as the deepest, which would then
+/// keep everything that those delete or replace.
+///
+/// A level far above its share gets there over several cycles, each moving at most what a level may
+/// receive in one. That happens when a level below it holds its first table.
+pub fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
+    let limit = c.level_bytes_max(level)
+    let deepest = c.levels
+    while deepest > level && set.level(deepest).len() == 0 { deepest -= 1 }
+    if deepest == level { return limit }
+    let share = tables_bytes(set.level(deepest))
+    for _ in level..deepest { share /= c.level_growth }
+    let goal = std.num.max(share, c.level_1_bytes_max)
+    let bytes = tables_bytes(set.level(level))
+    if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }
+    std.num.min(limit, goal)
+}
+
+/// Chooses tables until `level` holds at most `goal` bytes and no more tables than its limit, or
+/// the job's budget is spent.
+priv fn choose(
+    c: Config,
+    level: u8,
+    goal: u64,
+    sources: [TableInfo],
+    overlaps: Vec<Overlap>,
+) -> Vec<bool> {
     let chosen: Vec<bool> = []
     for _ in sources { chosen.push(false) }
     let bytes = tables_bytes(sources)
@@ -197,7 +223,7 @@ priv fn choose(c: Config, level: u8, sources: [TableInfo], overlaps: Vec<Overlap
     let work: u64 = 0
     // Bounded: each pass chooses one table or stops.
     for _ in 0..sources.len() {
-        let is_over_bytes = bytes > c.level_bytes_max(level)
+        let is_over_bytes = bytes > goal
         let is_over_count = count > c.level_tables_max(level)
         if !is_over_bytes && !is_over_count { break }
         let best: Option<u64> = .None
@@ -234,7 +260,7 @@ priv fn plan_level(mut parts: Vec<Part>, c: Config, set: TableSet, level: u8) {
     let sources = set.level(level)
     let targets = set.level(level + 1)
     let overlaps = overlaps_of(sources, targets)
-    let chosen = choose(c, level, sources, overlaps)
+    let chosen = choose(c, level, level_bytes_goal(c, set, level), sources, overlaps)
     let at: u64 = 0
     while at < sources.len() {
         if !chosen[at] {

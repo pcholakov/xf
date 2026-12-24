@@ -166,10 +166,16 @@ both a source and a target in the same half, so the jobs in a half are independe
   own last key. The final table also owns everything after it. The flush is merged only into tables
   that own at least one of its entries, so a cycle with few writes rewrites few tables. The flush
   is divided while it is written. After opening a store, it is read back for this.
-- **Other levels:** while a level is over its limit, choose a table to move down. Take the one with
-  the fewest overlapping bytes below it per byte of its own. Break ties by lowest key.
+- **Other levels:** while a level holds more than it should, choose a table to move down. Take the
+  one with the fewest overlapping bytes below it per byte of its own. Break ties by lowest key.
 - **Limits** apply to a level's bytes and to its table count, so many small tables cannot build up.
   The deepest level has no limit.
+- **A level's share.** A level should hold no more than its share of the deepest level that has
+  tables: that level's bytes, divided by the growth factor once for each level between. The share is
+  never below level 1's limit or above the level's own. Without it, a store of 2 GiB may keep 1 GiB
+  of deletes and new values in level 2, and everything they hide in level 3. A level far above its
+  share gets there over several cycles, each of which aims to move `Config.shed_bytes_max` out of
+  it.
 - **Budget:** one job stops choosing tables before it would exceed `Config.level_work_max`.
 - **Move without rewriting** when a table overlaps nothing below. A table moving to the bottom must
   also hold no deletes and no operands, because those are resolved there.
@@ -832,8 +838,8 @@ because its output is stored bytes.
    that allowance, but operator results would have to obey it too.
 2. **How should write cost be tuned?** Deferred until there is a real workload. The options are a
    larger memtable, several memtables merged into one flush, or merging two flushes at once.
-3. **Can level sizes follow the data?** RocksDB sizes levels from the deepest one up, which avoids
-   half-empty levels. It would stay deterministic here, because it depends only on what is stored.
+3. **Should tables with many deletes move down first?** RocksDB compacts them early. Here a level's
+   share bounds how much its deletes can hide, but not how long.
 4. **Range deletes.** Restate uses a few. Can the caller scan and delete instead?
 5. **Values the filter never sees.** A table that moves to the bottom without being rewritten skips
    the filter, so its garbage can stay indefinitely. Reads hide it, but it takes space.
