@@ -505,8 +505,9 @@ priv fn has_files(s: Store) -> bool needs { std.sys.Fs } fails { std.sys.IoError
     true
 }
 
-/// More lives of one store than any run has faults and random ends.
-priv const SESSIONS_MAX: u64 = 100
+/// More sessions than any run needs. With few roots in the log, a store often ends before it
+/// reaches the next one, and then begins at the same record again.
+priv const SESSIONS_MAX: u64 = 5000
 
 /// The thread of one store: opens it as often as it takes to apply the whole log.
 priv fn keep_applying(
