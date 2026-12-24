@@ -738,8 +738,13 @@ priv fn copy_once(
             meet_damage(board, "export")
             false
         }
-        ExportRefused.Locked | ExportRefused.Taken => {
-            blame(board, "an export was refused")
+        ExportRefused.Taken => {
+            // A disk that lies can lose every root of the directory and keep some of the tables.
+            meet_damage(board, "export into files that are not an export's")
+            false
+        }
+        ExportRefused.Locked => {
+            blame(board, "an export found the directory locked")
             false
         }
     }
