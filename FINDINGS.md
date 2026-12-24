@@ -184,6 +184,33 @@ not run again.
   `e363782`, but EBS varies too much to say that it is worse.
 - **This workload has no checkpoint records.** [DESIGN.md](DESIGN.md#pauses) has their times.
 
+### With a helper thread
+
+Since `7b38bdd` another thread can make the tables: see
+[DESIGN.md](DESIGN.md#lending-the-work-out). Transactions of 32 records, one run each, with the
+output in [`compare/results/7b38bdd`](compare/results/7b38bdd):
+
+| records a second, in the engine | without | with |
+|---|---|---|
+| NVMe | 13,610 | 17,460 |
+| EBS | 4,430 | 5,850 |
+
+From when a record arrives until it is committed, in milliseconds. The runs without are those above:
+
+| half within / 99% / 99.9% / worst | without | with |
+|---|---|---|
+| NVMe, 1,000 a second | 0.07 / 1.2 / 2.4 / 6.9 | 0.07 / 1.2 / 2.0 / 5.1 |
+| EBS, 1,000 a second | 0.08 / 11 / 38 / 74 | 0.12 / 6.6 / 27 / 44 |
+| NVMe, 4,000 a second | 0.08 / 3.0 / 12 / 20 | 0.07 / 2.0 / 10 / 19 |
+| EBS, 4,000 a second | 436 / 1,577 / 1,611 / 1,624 | 1.6 / 470 / 553 / 553 |
+
+- **It is 28% faster on NVMe and 32% on EBS,** for the same CPU time and the same contents.
+- **`publish` still syncs on the thread that applies records,** for 18 to 19 ms on EBS. That is most
+  of what is left of the slowest records there.
+- **While the store was filled, a transaction took up to 0.6 seconds on NVMe and 2.4 on EBS,** and
+  one took 0.28 seconds on EBS after that. The thread was behind, and one record waited for all that
+  was left. That waiting has since been spread over many records. It is not measured again on disks.
+
 ## Bytes written
 
 For each byte received:
@@ -247,10 +274,8 @@ In the order that these measurements suggest. The gains are *estimates*.
 3. **Compress blocks.** It should write and read fewer bytes. Try it with values that compress less
    than these.
 4. **Compact and build tables on another thread.** A caller now can:
-   [DESIGN.md](DESIGN.md#lending-the-work-out) says how. In memory, on the development machine,
-   300,000 records went from 45,000 to 60,000 a second in the engine, and the mean commit from 0.45
-   to 0.27 ms, with the same contents and the same CPU time. It still has to be measured on real
-   disks, and with other partitions that use the CPUs.
+   [DESIGN.md](DESIGN.md#lending-the-work-out) says how, and [above](#with-a-helper-thread) is what
+   it gains. It still has to be measured with other partitions that use the CPUs.
 5. **Have several syncs under way at once.** On EBS this would hide most of what a sync costs. It
    changes how a failed write is noticed: see question 7 in [DESIGN.md](DESIGN.md#open-questions).
 
