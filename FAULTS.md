@@ -207,7 +207,7 @@ Each step fakes less than the one before, and finds different bugs.
 | 2 | **Crash at every step** on Blood's simulated disk (`std.sim.sim_fs_cut_sweep`) | code that breaks the publish order | **done** for writing one root over another: `disk/directory_tests.blood`; step 3 stops the whole store at every step |
 | 3 | **Our own faulty disk,** driven by a seed, under the whole store | bad reactions to combined faults | **done** for creating, publishing, opening and deleting, and for a disk that fills up at any point: `disk/store_tests.blood`. The same for exports and imports: `disk/export_tests.blood` |
 | 4 | **LazyFS** on Linux, killing the process and dropping the page cache | mistakes about the real file system calls | **done**: `trial/crash.sh`; three seeds, 180 lives of which 108 were killed, and unsynced data dropped after 135 of them. 20 stores were made from exports, and all 479 exports that were reported could be imported. With a helper thread in a random half of the lives: three more seeds, 180 lives of which 163 were killed, and all 842 exports could be imported |
-| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | **done** for lost power, with `dm-log-writes`: `trial/replay.sh`, see [below](#what-a-lost-disk-holds). `dm-flakey`, for syncs that fail on a real file system, is not done |
+| 5 | **Faulty block devices** (`dm-flakey`, `dm-log-writes`) under ext4, XFS and Btrfs | differences between file systems | **done** for lost power, with `dm-log-writes`: `trial/replay.sh`, see [below](#what-a-lost-disk-holds); and for syncs that fail, with `dm-flakey`: `trial/flakey.sh`, see [below](#when-a-real-sync-fails) |
 | 6 | **Resetting a virtual machine** during writes, many times | what the others miss | before production |
 
 Every run in steps 2 to 6 checks the same thing: after recovery and replay, the root hashes equal
@@ -314,6 +314,26 @@ it with and without a helper.
 
 It needs root and the kernel module `dm-log-writes`. Its disks are files in memory, so that nothing
 else on the machine is touched.
+
+### When a real sync fails
+
+`trial/flakey.sh` runs a store on a real file system on a disk that fails every write for a while,
+again and again. The store must stop as soon as a sync fails. Then the disk works again, and the
+next process opens the store: often after mounting again, and otherwise with what the kernel still
+has in memory but never wrote. It must have all that it had called durable, and every read must be
+right.
+
+On Linux 7.0, that held in 90 rounds on each of ext4, XFS and Btrfs, three quarters of them with a
+helper. A failed sync stopped the store in all 270. In 96 of them the next process opened it without
+mounting again.
+
+To see that it bites, we let the store sync a table again after a failure, which rule 2 forbids.
+On ext4 the second sync succeeds and the table is lost, and each of three runs caught that within 14
+rounds. XFS and Btrfs hid the mistake in all six runs. XFS shuts itself down when a flush fails, so
+there every later sync fails too.
+
+With `strace`, we also let a signal interrupt one sync. The store stopped there. Before it called
+`fsync` itself, it went on.
 
 ## Open question
 

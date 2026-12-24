@@ -4,6 +4,9 @@
 //!
 //! - `root LSN ID`: a root that was defined, or found when the store was opened.
 //! - `exported LSN ID`: an export is complete.
+//!
+//! With `disk_fails=1`, a store that stops because of its disk is no failure. The process then ends
+//! with status 5: see `trial/flakey.sh`.
 
 use crate::Args;
 use crate::check::{self, Problem};
@@ -19,7 +22,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::{JoinHandle, sleep, spawn};
 use std::time::{Duration, Instant};
-use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Reader, Root, Store, Write};
+use xf::{
+    Config, Error, LocalOptions, LogRange, Operators, Output, Reader, Root, Stop, Store, Write,
+};
 
 /// How many records may be applied before the log must be told again.
 const RESERVE: u64 = 20_000;
@@ -69,6 +74,8 @@ struct Shared {
     name: String,
     state: PathBuf,
     is_over: AtomicBool,
+    /// Whether the disk may fail.
+    disk_fails: bool,
     gets: AtomicU64,
     scans: AtomicU64,
     bytes: AtomicU64,
@@ -97,13 +104,24 @@ impl Shared {
                 self.expired.fetch_add(1, Relaxed);
                 None
             }
+            Err(Problem::Failed(Error::Io | Error::Stopped(Stop::DiskFailed(_))))
+                if self.disk_fails =>
+            {
+                None
+            }
             Err(Problem::Failed(error)) => self.fail(&format!("a read failed: {error}")),
             Err(Problem::Wrong(what)) => self.fail(&what),
         }
     }
 
     fn must<T>(&self, what: &str, result: Result<T, Error>) -> T {
-        result.unwrap_or_else(|e| self.fail(&format!("{what}: {e}")))
+        result.unwrap_or_else(|e| {
+            if self.disk_fails && matches!(e, Error::Stopped(Stop::DiskFailed(_)) | Error::Io) {
+                say!("stopped by {what}: {e}");
+                exit(5);
+            }
+            self.fail(&format!("{what}: {e}"))
+        })
     }
 }
 
@@ -111,6 +129,7 @@ pub fn run(args: &Args) {
     let shared = Arc::new(Shared {
         name: args.need("name").into(),
         state: args.need("state").into(),
+        disk_fails: args.number("disk_fails", 0) == 1,
         ..Shared::default()
     });
     let for_hook = shared.clone();
@@ -450,7 +469,7 @@ impl Applier {
         if let Some(export) = self.export.take() {
             export.join().expect("it exits instead of panicking");
         }
-        if self.applied == self.until {
+        if self.applied == self.until && is_checkpoint(self.until) {
             let began = Instant::now();
             while self.durable.value < self.until {
                 if began.elapsed() > Duration::from_secs(600) {
