@@ -61,5 +61,8 @@ for work in "typical batch=2 records=400000" "paced batch=32 rate=1000 records=1
         run "$name-xf-burst" xf tenants=60 burst=80 $settings
         run "$name-60-burst" group tenants=60 burst=80 $settings
         run "$name-60-preset-burst" group tenants=60 burst=80 scaled=0 $settings
+        # One cycle for all stores.
+        run "$name-60-together" together tenants=60 table_kib=2048 $settings
+        run "$name-60-together-burst" together tenants=60 burst=80 table_kib=2048 $settings
     }
 done

@@ -101,6 +101,8 @@ pub linear struct Store {
     priv lead_from: u64,
     /// Set while compaction runs, so it stays set if that fails.
     priv is_compacting: bool,
+    /// What the store aims for in level 1. Its limit, except in a group: see `Group`.
+    priv level_1_goal: u64,
 }
 
 /// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
@@ -115,6 +117,7 @@ priv fn Store.start(
     options: LocalOptions,
     move manifest: Manifest,
     move tables: Map<ContentId, Table>,
+    level_1_goal: u64,
 ) -> Store
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
@@ -123,7 +126,8 @@ priv fn Store.start(
     let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
     errdefer ReadHandle.release(move state)
     let divided = FlushShares.read(config, manifest.tables, state)?
-    let job = Job.new(config, .First, plan(config, .First, manifest.tables, divided.shares))
+    let parts = plan_towards(config, level_1_goal, .First, manifest.tables, divided.shares)
+    let job = Job.new(config, .First, parts)
     Store {
         config,
         options,
@@ -145,6 +149,7 @@ priv fn Store.start(
         traffic: Traffic { received: 0, written: 0 },
         lead_from: 0,
         is_compacting: false,
+        level_1_goal,
     }
 }
 
@@ -163,7 +168,7 @@ pub fn Store.create(
         cycle: 0,
         tables: TableSet.new(config.levels),
     }
-    Store.start(options, manifest, Map.new())?
+    Store.start(options, manifest, Map.new(), config.level_1_bytes_max)?
 }
 
 /// The store as of a root that was published before. Checks the index of every table, but a block
@@ -174,10 +179,22 @@ pub fn Store.open(
 ) -> Store
     needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
 {
+    let level_1_goal = manifest.config.level_1_bytes_max
+    Store.open_towards(move manifest, options, level_1_goal)?
+}
+
+/// The same as `open`, for a store of a group whose level 1 has its own goal.
+pub fn Store.open_towards(
+    move manifest: Manifest,
+    options: LocalOptions,
+    level_1_goal: u64,
+) -> Store
+    needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
+{
     if manifest.operators_id != Operators.id() { fail WrongOperators {} }
     let tables: Map<ContentId, Table> = Map.new()
     for info in manifest.tables.files() { tables.insert(info.id, Table.open(info)?) }
-    Store.start(options, manifest, tables)?
+    Store.start(options, manifest, tables, level_1_goal)?
 }
 
 /// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
@@ -188,7 +205,8 @@ pub fn Store.close(move s: Store) {
     assert lent == Lent.Nothing // It would find that everything is gone.
 }
 
-priv fn Write.entry(w: Write) -> Entry {
+/// What the memtable keeps of a write.
+pub fn Write.entry(w: Write) -> Entry {
     match w {
         .Put { key, value } => Entry { key: key.clone(), kind: .Value, body: value.clone() }
         .Delete { key } => Entry { key: key.clone(), kind: .Delete, body: [] }
@@ -342,7 +360,8 @@ priv fn Store.compact(mut s: Store, progress: u64, lead: u64, total_max: u64)
     }
 }
 
-priv fn Store.advance(mut s: Store, work_wanted: u64)
+/// Moves the current half's work on until `work_wanted` of it is done.
+pub fn Store.advance(mut s: Store, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let before = s.job.work_done
@@ -365,12 +384,13 @@ pub fn Store.start_second(mut s: Store)
     assert set.is_valid(s.config)
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
-    s.job = Job.new(s.config, .Second, plan(s.config, .Second, set, []))
+    let parts = plan_towards(s.config, s.level_1_goal, .Second, set, [])
+    s.job = Job.new(s.config, .Second, parts)
     s.halfway = .Some(set)
 }
 
 /// Makes the first half's output visible, after finishing it if need be.
-priv fn Store.show_first(mut s: Store)
+pub fn Store.show_first(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     if s.job.half is .First {
@@ -400,7 +420,7 @@ priv fn Store.show_second(mut s: Store)
 }
 
 /// Finishes the cycle's compaction and starts the next cycle. The memtable is written later.
-priv fn Store.end_cycle(mut s: Store)
+pub fn Store.end_cycle(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     assert s.published.root == s.defined.root
@@ -420,7 +440,8 @@ priv fn Store.end_cycle(mut s: Store)
     s.drop_unused()
 }
 
-priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
+/// The same for the flush of the last cycle.
+pub fn Store.advance_flush(mut s: Store, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     let .Some(flush) = std.mem.take(mut s.flush) else { return }
@@ -433,7 +454,7 @@ priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
 
 /// Finishes writing the last cycle's memtable, if that is not done, and defines its root. The first
 /// half of compaction can then start.
-priv fn Store.finish_flush(mut s: Store)
+pub fn Store.finish_flush(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     if s.flush is .None { return }
@@ -456,7 +477,8 @@ priv fn Store.finish_flush(mut s: Store)
     })
     s.state.with { mut state => state.show_flush(s.visible, std.mem.take(mut added)) }
     s.drop_unused()
-    s.job = Job.new(s.config, .First, plan(s.config, .First, s.visible, shares))
+    let parts = plan_towards(s.config, s.level_1_goal, .First, s.visible, shares)
+    s.job = Job.new(s.config, .First, parts)
     assert s.job.work <= s.visible.grown(s.config).cycle_work_max()
 }
 

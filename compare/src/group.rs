@@ -37,6 +37,43 @@ pub struct Settings {
     pub cache_bytes_max: u64,
 }
 
+impl Settings {
+    /// The part of the partition's data that each store gets.
+    pub fn shares(&self) -> Vec<f64> {
+        let tenants = self.tenants;
+        let count = if tenants == 1 { 1 } else { tenants + 1 };
+        let first = self.skew as f64 / 100.0;
+        let share = |i| match i {
+            _ if tenants == 1 => 1.0,
+            _ if i == tenants => PARTITION_SHARE,
+            _ if self.skew == 0 => (1.0 - PARTITION_SHARE) / tenants as f64,
+            0 => (1.0 - PARTITION_SHARE) * first,
+            _ => (1.0 - PARTITION_SHARE) * (1.0 - first) / (tenants - 1) as f64,
+        };
+        (0..count).map(share).collect()
+    }
+
+    /// The store that has the rows of an object, or of the partition itself.
+    pub fn store_of(&self, object: Option<u64>) -> usize {
+        let Settings { tenants, skew, .. } = *self;
+        match object {
+            _ if tenants == 1 => 0,
+            None => tenants as usize,
+            Some(object) => {
+                // Objects are numbered from zero, and each is as busy as any other.
+                let (hundred, rest) = (object % 100, object / 100);
+                if skew == 0 {
+                    (object % tenants) as usize
+                } else if hundred < skew {
+                    0
+                } else {
+                    (1 + (rest * 100 + hundred) % (tenants - 1)) as usize
+                }
+            }
+        }
+    }
+}
+
 struct Member {
     store: Store,
     /// Begun by the first read or write of a transaction.
@@ -91,18 +128,8 @@ fn config(share: f64, table_bytes_min: u64) -> Config {
 impl Group {
     pub fn create(dir: &Path, settings: Settings) -> Result<Group, Failure> {
         std::fs::create_dir(dir)?;
-        let tenants = settings.tenants;
-        let count = if tenants == 1 { 1 } else { tenants + 1 };
         let mut members = Vec::new();
-        for i in 0..count {
-            let first = settings.skew as f64 / 100.0;
-            let share = match i {
-                _ if tenants == 1 => 1.0,
-                _ if i == tenants => PARTITION_SHARE,
-                _ if settings.skew == 0 => (1.0 - PARTITION_SHARE) / tenants as f64,
-                0 => (1.0 - PARTITION_SHARE) * first,
-                _ => (1.0 - PARTITION_SHARE) * (1.0 - first) / (tenants - 1) as f64,
-            };
+        for (i, share) in settings.shares().into_iter().enumerate() {
             let config = if settings.is_scaled {
                 config(share, settings.table_bytes_min)
             } else {
@@ -166,22 +193,7 @@ impl Engine for Group {
     }
 
     fn turn_to(&mut self, object: Option<u64>) {
-        let Settings { tenants, skew, .. } = self.settings;
-        self.turn = match object {
-            _ if tenants == 1 => 0,
-            None => tenants as usize,
-            Some(object) => {
-                // Objects are numbered from zero, and each is as busy as any other.
-                let (hundred, rest) = (object % 100, object / 100);
-                if skew == 0 {
-                    (object % tenants) as usize
-                } else if hundred < skew {
-                    0
-                } else {
-                    (1 + (rest * 100 + hundred) % (tenants - 1)) as usize
-                }
-            }
-        };
+        self.turn = self.settings.store_of(object);
     }
 
     fn get(&mut self, key: &[u8], seen: &mut Digest) -> Result<(), Failure> {

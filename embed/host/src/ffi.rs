@@ -114,6 +114,47 @@ unsafe extern "C" {
         len: *mut u64,
     ) -> i32;
     fn xf_scan_close(scan: u64) -> i32;
+    fn xf_group_create(
+        path: *const u8,
+        path_len: usize,
+        config: *const u64,
+        config_len: usize,
+        snapshot_disk_bytes_max: u64,
+        snapshot_memory_bytes_max: u64,
+        cache_bytes_max: *const u64,
+        stores: usize,
+        context: u64,
+        group: *mut u64,
+    ) -> i32;
+    fn xf_group_open(
+        path: *const u8,
+        path_len: usize,
+        snapshot_disk_bytes_max: u64,
+        snapshot_memory_bytes_max: u64,
+        cache_bytes_max: *const u64,
+        stores: usize,
+        context: u64,
+        group: *mut u64,
+    ) -> i32;
+    fn xf_group_close(group: u64) -> i32;
+    fn xf_group_apply(
+        group: u64,
+        context: u64,
+        lsn: u64,
+        writes: *const u8,
+        writes_len: usize,
+        is_checkpoint: u32,
+    ) -> i32;
+    fn xf_group_publish(group: u64) -> i32;
+    fn xf_group_progress(
+        group: u64,
+        applied: *mut u64,
+        durable: *mut u64,
+        root_lsn: *mut u64,
+        root: *mut u8,
+        root_len: usize,
+    ) -> i32;
+    fn xf_group_snapshot(group: u64, store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn blood_last_trap_msg() -> *const c_char;
 }
 
@@ -159,15 +200,112 @@ fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
     }
 }
 
-pub fn create(
+/// A group of `caches.len()` stores in one directory: a new one if there is a `config`.
+pub fn group_start(
     shared: &Shared,
     path: &Path,
-    log: LogRange,
-    c: Config,
+    config: Option<Config>,
     options: LocalOptions,
-) -> Result<(u64, RawFd), Error> {
+    caches: &[u64],
+) -> Result<u64, Error> {
     let path = path.as_os_str().as_encoded_bytes();
-    let config = [
+    let config = config.map(fields);
+    let mut group = 0;
+    // SAFETY: as in `create`.
+    call(shared, || unsafe {
+        match &config {
+            Some(config) => xf_group_create(
+                path.as_ptr(),
+                path.len(),
+                config.as_ptr(),
+                config.len(),
+                options.snapshot_disk_bytes_max,
+                options.snapshot_memory_bytes_max,
+                caches.as_ptr(),
+                caches.len(),
+                context_of(shared),
+                &mut group,
+            ),
+            None => xf_group_open(
+                path.as_ptr(),
+                path.len(),
+                options.snapshot_disk_bytes_max,
+                options.snapshot_memory_bytes_max,
+                caches.as_ptr(),
+                caches.len(),
+                context_of(shared),
+                &mut group,
+            ),
+        }
+    })?;
+    Ok(group)
+}
+
+pub fn group_close(shared: &Shared, group: u64) {
+    // SAFETY: takes no pointers.
+    let _ = call(shared, || unsafe { xf_group_close(group) });
+}
+
+pub fn group_apply(
+    shared: &Shared,
+    group: u64,
+    lsn: u64,
+    writes: &[u8],
+    is_checkpoint: bool,
+) -> Result<(), Error> {
+    // SAFETY: as in `create`.
+    call(shared, || unsafe {
+        xf_group_apply(
+            group,
+            context_of(shared),
+            lsn,
+            writes.as_ptr(),
+            writes.len(),
+            is_checkpoint.into(),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn group_publish(shared: &Shared, group: u64) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    call(shared, || unsafe { xf_group_publish(group) })?;
+    Ok(())
+}
+
+pub fn group_progress(shared: &Shared, group: u64) -> Result<Progress, Error> {
+    let mut p = Progress {
+        applied: 0,
+        durable: 0,
+        root_lsn: 0,
+        root: [0; 32],
+    };
+    // SAFETY: the pointers go to separate fields of `p`.
+    call(shared, || unsafe {
+        let root = p.root.as_mut_ptr();
+        xf_group_progress(
+            group,
+            &mut p.applied,
+            &mut p.durable,
+            &mut p.root_lsn,
+            root,
+            32,
+        )
+    })?;
+    Ok(p)
+}
+
+pub fn group_snapshot(shared: &Shared, group: u64, store: u64) -> Result<(u64, u64), Error> {
+    let (mut raw, mut lsn) = (0, 0);
+    // SAFETY: the pointers go to separate variables.
+    call(shared, || unsafe {
+        xf_group_snapshot(group, store, &mut raw, &mut lsn)
+    })?;
+    Ok((raw, lsn))
+}
+
+fn fields(c: Config) -> [u64; 8] {
+    [
         c.memtable_bytes_max,
         c.cycle_records_max,
         c.record_bytes_max,
@@ -176,7 +314,18 @@ pub fn create(
         c.level_1_bytes_max,
         c.level_growth,
         c.levels,
-    ];
+    ]
+}
+
+pub fn create(
+    shared: &Shared,
+    path: &Path,
+    log: LogRange,
+    c: Config,
+    options: LocalOptions,
+) -> Result<(u64, RawFd), Error> {
+    let path = path.as_os_str().as_encoded_bytes();
+    let config = fields(c);
     let (mut store, mut lock) = (0, -1);
     // SAFETY: the pointers cover live slices. `shared` outlives the call, as `context` must.
     call(shared, || unsafe {

@@ -1,0 +1,206 @@
+/// The C interface of a group of stores: `host/src/group.rs` is the other side of it. See
+/// `store.blood` for how the calls behave. A prototype: there is no way to free the lock after a
+/// trap, and the cause of a failure is only its status.
+namespace xf.embed
+
+priv fn start_group(
+    path: [u8],
+    config: Option<xf.Config>,
+    disk_bytes_max: u64,
+    memory_bytes_max: u64,
+    caches: [u64],
+    mut group: u64,
+) -> i32
+    needs { std.sys.Fs, xf.Operators }
+{
+    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
+    let options: Vec<xf.LocalOptions> = []
+    for cache_bytes_max in caches {
+        options.push(xf.LocalOptions {
+            snapshot_disk_bytes_max: disk_bytes_max,
+            snapshot_memory_bytes_max: memory_bytes_max,
+            cache_bytes_max,
+        })
+    }
+    let started: xf.disk.StoreGroup = try {
+        if config is .Some(c) {
+            xf.disk.StoreGroup.create(name, c, options)?
+        } else {
+            xf.disk.StoreGroup.open(name, options)?
+        }
+    } catch {
+        xf.disk.StoreRefused.Locked => return LOCKED
+        xf.disk.StoreRefused.NoManifest => return NO_MANIFEST
+        xf.disk.StoreRefused.Exists => return EXISTS
+        xf.disk.StoreRefused.LogTrimmed => return LOG_TRIMMED
+        xf.disk.StoreRefused.LogBehind => return LOG_BEHIND
+        xf.disk.StoreRefused.Corrupt => return CORRUPT
+        xf.disk.StoreRefused.WrongOperators => return WRONG_OPERATORS
+        std.sys.IoError { .. } => return IO
+        xf.ConfigError.TooSmall => return CONFIG
+        xf.ConfigError.TooLarge => return CONFIG
+        xf.ConfigError.TooFewLevels => return CONFIG
+    }
+    match std.hot.try_box_new_shared<xf.disk.StoreGroup>(move started) {
+        .Ok(raw) => {
+            group = raw
+            OK
+        }
+        .Err(extra) => {
+            xf.disk.StoreGroup.close(move extra)
+            TOO_MANY
+        }
+    }
+}
+
+/// Creates a group with one store for each size of a cache in `caches`. See `xf_create`.
+@export("xf_group_create")
+pub fn c_group_create(
+    path: [u8],
+    config: [u64],
+    snapshot_disk_bytes_max: u64,
+    snapshot_memory_bytes_max: u64,
+    caches: [u64],
+    context: u64,
+    mut group: u64,
+) -> i32 {
+    if config.len != 8 { return INVALID }
+    if config[7] > 255 { return CONFIG }
+    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        start_group(
+            path,
+            .Some(config_of(config)),
+            snapshot_disk_bytes_max,
+            snapshot_memory_bytes_max,
+            caches,
+            mut group,
+        )
+    }
+}
+
+/// Opens a group at its published root.
+@export("xf_group_open")
+pub fn c_group_open(
+    path: [u8],
+    snapshot_disk_bytes_max: u64,
+    snapshot_memory_bytes_max: u64,
+    caches: [u64],
+    context: u64,
+    mut group: u64,
+) -> i32 {
+    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        start_group(
+            path,
+            .None,
+            snapshot_disk_bytes_max,
+            snapshot_memory_bytes_max,
+            caches,
+            mut group,
+        )
+    }
+}
+
+/// Closes a group. Its snapshots and scans expire, but still have to be released.
+@export("xf_group_close")
+pub fn c_group_close(group: u64) -> i32 {
+    let held = match std.hot.try_box_into_inner<xf.disk.StoreGroup>(group) {
+        .Some(g) => move g
+        .None => return INVALID
+    }
+    provide { std.sys.SystemFs } { xf.disk.StoreGroup.close(move held) }
+    OK
+}
+
+/// Reads the writes of a record: for each store that has some, its number and their length as
+/// `u32`, then the writes as `batch_of` reads them.
+priv fn batches_of(bytes: [u8]) -> Vec<(u64, xf.Batch)> fails { xf.Corrupt } {
+    let out: Vec<(u64, xf.Batch)> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        if bytes.len - at < 8 { fail xf.Corrupt.BadFormat }
+        let header = xf.ByteReader.new(bytes[at..at + 8])
+        let store = header.u32()?.to_u64()
+        let len = header.u32()?.to_u64()
+        at += 8
+        if bytes.len - at < len { fail xf.Corrupt.BadFormat }
+        out.push((store, batch_of(bytes[at..at + len], false)?))
+        at += len
+    }
+    out
+}
+
+/// Applies the record at `lsn`, whose writes are laid out as `batches_of` reads them.
+@export("xf_group_apply")
+pub fn c_group_apply(group: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
+    let batches = batches_of(writes) catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
+    }
+    let held = match std.hot.try_box_claim<xf.disk.StoreGroup>(group) {
+        .Claimed(g) => move g
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        try { held.apply(xf.Lsn { raw: lsn }, batches, is_checkpoint != 0)?; OK } catch {
+            xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
+            xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
+            std.sys.IoError { .. } => IO
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
+        }
+    }
+    std.hot.box_put<xf.disk.StoreGroup>(group, move held)
+    status
+}
+
+/// Makes the last root that was defined durable, if it is not yet.
+@export("xf_group_publish")
+pub fn c_group_publish(group: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.StoreGroup>(group) {
+        .Claimed(g) => move g
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let status = provide { std.sys.SystemFs } {
+        try { held.publish()?; OK } catch { std.sys.IoError { .. } => IO }
+    }
+    std.hot.box_put<xf.disk.StoreGroup>(group, move held)
+    status
+}
+
+/// As `xf_progress`. The root names those of all stores.
+@export("xf_group_progress")
+pub fn c_group_progress(
+    group: u64,
+    mut applied: u64,
+    mut durable: u64,
+    mut root_lsn: u64,
+    mut root: [u8],
+) -> i32 {
+    if root.len != 32 { return INVALID }
+    let held = match std.hot.try_box_claim<xf.disk.StoreGroup>(group) {
+        .Claimed(g) => move g
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    applied = held.applied().raw
+    durable = held.lsn_durable().raw
+    let defined = held.root_defined()
+    root_lsn = defined.lsn.raw
+    for i in 0..32u64 { root[i] = defined.id.raw[i] }
+    std.hot.box_put<xf.disk.StoreGroup>(group, move held)
+    OK
+}
+
+/// Takes a snapshot of one store after the last applied record, whose LSN goes to `lsn`.
+@export("xf_group_snapshot")
+pub fn c_group_snapshot(group: u64, store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
+    let held = match std.hot.try_box_claim<xf.disk.StoreGroup>(group) {
+        .Claimed(g) => move g
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let taken = held.snapshot(store)
+    std.hot.box_put<xf.disk.StoreGroup>(group, move held)
+    lsn = taken.lsn().raw
+    box_snapshot(move taken, mut snapshot)
+}

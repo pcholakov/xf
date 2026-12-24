@@ -13,6 +13,7 @@ mod script;
 mod steps;
 #[cfg(test)]
 mod tests;
+mod together;
 mod workload;
 mod xf;
 
@@ -29,9 +30,10 @@ use script::Kind;
 use workload::{Record, Shape, Workload};
 
 const USAGE: &str = "\
-usage: xf-compare xf|group|rocksdb|steps DIR [NAME=VALUE]...
+usage: xf-compare xf|group|together|rocksdb|steps DIR [NAME=VALUE]...
 
-`group` is `xf` with a store for each tenant. With `steps`, DIR gets a file of records for each
+`group` is `xf` with a store for each tenant, and `together` the prototype that
+gives them one cycle. With `steps`, DIR gets a file of records for each
 partition, which trial/ can apply.
 
 DIR must not exist, and belongs on the disk to measure.
@@ -139,7 +141,11 @@ fn options(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    matches!(engine.as_str(), "xf" | "group" | "rocksdb" | "steps").then_some(o)
+    matches!(
+        engine.as_str(),
+        "xf" | "group" | "together" | "rocksdb" | "steps"
+    )
+    .then_some(o)
 }
 
 /// What the timeline needs to know while partitions run.
@@ -633,6 +639,13 @@ fn compare(o: &Options) -> Result<(), Failure> {
         let (live, dir) = (live.clone(), o.dir.clone());
         thread::spawn(move || timeline(&path, &dir, &live))
     });
+    let settings = || group::Settings {
+        tenants: o.shape.tenants,
+        skew: o.skew,
+        is_scaled: o.is_scaled,
+        table_bytes_min: o.table_kib << 10,
+        cache_bytes_max: (64 * MIB) as u64,
+    };
     let outcome = if o.engine == "xf" {
         // The memtable's limit is in the preset, and there can be two of them.
         let cache = if o.memory_mib == 0 {
@@ -646,17 +659,12 @@ fn compare(o: &Options) -> Result<(), Failure> {
         };
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
         run(o, engines?, &live)?
+    } else if o.engine == "together" {
+        let group = |i| together::Together::create(&o.dir.join(format!("{i}")), settings());
+        let engines: Result<Vec<_>, _> = (0..o.partitions).map(group).collect();
+        run(o, engines?, &live)?
     } else if o.engine == "group" {
-        let group = |i| {
-            let settings = group::Settings {
-                tenants: o.shape.tenants,
-                skew: o.skew,
-                is_scaled: o.is_scaled,
-                table_bytes_min: o.table_kib << 10,
-                cache_bytes_max: (64 * MIB) as u64,
-            };
-            group::Group::create(&o.dir.join(format!("{i}")), settings)
-        };
+        let group = |i| group::Group::create(&o.dir.join(format!("{i}")), settings());
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(group).collect();
         run(o, engines?, &live)?
     } else if o.engine == "steps" {

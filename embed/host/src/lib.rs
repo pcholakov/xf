@@ -9,6 +9,7 @@
 //! go on. Once it is dropped, this process can open its directory again.
 
 mod ffi;
+mod group;
 mod helper;
 mod transaction;
 
@@ -18,6 +19,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use ffi::Wait;
+pub use group::Group;
 use helper::Helper;
 pub use transaction::{PairRef, SavePoint, Transaction, TransactionScan};
 
