@@ -163,7 +163,7 @@ priv fn slow_decompressed(packed: [u8], bytes_max: u64) -> Option<Vec<u8>> {
             out.push(packed[at])
             at += 1
         }
-        if at == packed.len() { return .Some(out) }
+        if at == packed.len() { return if token % 16 == 0 { .Some(out) } else { .None } }
         if at + 2 > packed.len() { return .None }
         let distance = packed[at].to_u64() + 256 * packed[at + 1].to_u64()
         at += 2

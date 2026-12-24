@@ -83,3 +83,22 @@ test "a repeat is found as far away as the format allows, and no further" {
         assert (packed.len() < distance + 900) == (distance <= 65_535)
     }
 }
+
+/// The last token has no match, so half of it says nothing. Two inputs must not mean the same.
+test "a last token that gives a match a length is refused" {
+    for literals in [0u8, 3, 14] {
+        for more in 0..16u8 {
+            let packed: Vec<u8> = [literals * 16 + more]
+            for i in 0..literals { packed.push(i) }
+            let is_read = try {
+                let out = decompressed(packed, literals.to_u64())?
+                assert std.bytes.eq(out, packed[1..packed.len()])
+                true
+            } catch {
+                Corrupt.BadFormat => false
+                Corrupt.BadHash | Corrupt.Missing => false
+            }
+            assert is_read == (more == 0)
+        }
+    }
+}

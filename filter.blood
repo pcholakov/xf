@@ -23,7 +23,7 @@ priv const SALTS: [u32; 8] = [
 pub fn filter_hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
 
 /// Bytes of the filter of a table with this many entries.
-pub fn filter_bytes(entries: u64) -> u64 {
+pub fn filter_bytes(entries: u64) -> u64 requires entries > 0 {
     let groups = entries / GROUP_KEYS + if entries % GROUP_KEYS == 0 { 0 } else { 1 }
     groups * GROUP_BYTES // Fits: less than two bytes for each entry, or one group.
 }
@@ -44,8 +44,10 @@ priv fn bit(hash: u64, word: u64) -> u32 {
     1u32 << ((low * SALTS[word]) >> 27)
 }
 
-/// Adds the filter of the keys with these hashes to the end of `out`.
+/// Adds the filter of the keys with these hashes, of which there is at least one, to the end of
+/// `out`.
 pub fn filter_add(hashes: [u64], mut out: Vec<u8>) {
+    assert hashes.len() > 0
     let bytes = filter_bytes(hashes.len())
     let words: Vec<u32> = Vec.filled(bytes / 4, 0u32)
     for hash in hashes {

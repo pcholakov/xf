@@ -228,7 +228,7 @@ priv fn is_tail_accepted(lines: Vec<IndexLine>, file_bytes: u64, keys: u64) -> b
         tail.push_bytes(line.lower)
     }
     let index_bytes = tail.len()
-    filter_add(Vec.filled(keys, filter_hash([1])), mut tail)
+    if keys > 0 { filter_add(Vec.filled(keys, filter_hash([1])), mut tail) }
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
     let whole = build_table([Entry { key: [1], kind: .Value, body: [] }], 64).table

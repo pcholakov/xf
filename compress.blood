@@ -115,7 +115,11 @@ pub fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
             if literals > input.len() - at || literals > w.remaining() { fail Corrupt.BadFormat }
             w.push_bytes(input[at..at + literals])
             at += literals
-            if at == input.len() { break }
+            if at == input.len() {
+                // No match follows, so the token must not give one a length.
+                if token % 16 != 0 { fail Corrupt.BadFormat }
+                break
+            }
             if input.len() - at < 2 { fail Corrupt.BadFormat }
             let distance = std.bytes.load_u16_le(input, at).to_u64()
             at += 2
