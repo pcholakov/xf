@@ -326,11 +326,6 @@ pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed } {
     Snapshot { inner: r.inner.snapshot()?, dir: r.dir.clone() }
 }
 
-/// Another one, for another thread. Each one must be released.
-pub fn Reader.share(r: Reader) -> Reader {
-    Reader { inner: r.inner.share(), dir: r.dir.clone() }
-}
-
 /// Gives the reader back. Its snapshots stay.
 pub fn Reader.release(move r: Reader) {
     let Reader { inner, .. } = move r

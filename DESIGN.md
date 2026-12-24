@@ -536,7 +536,6 @@ pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
 pub fn Store.snapshot(s: Store) -> Snapshot
 pub fn Store.reader(s: Store) -> Reader
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed }
-pub fn Reader.share(r: Reader) -> Reader
 pub fn Reader.release(move r: Reader)
 pub fn Snapshot.share(s: Snapshot) -> Snapshot
 pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>

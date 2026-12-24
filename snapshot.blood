@@ -39,9 +39,6 @@ pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
     Snapshot { lsn: at.1, state: r.state.share(), pin: at.0 }
 }
 
-/// Another one, for another thread.
-pub fn Reader.share(r: Reader) -> Reader { Reader { state: r.state.share() } }
-
 /// Gives the reader back. Its snapshots stay.
 pub fn Reader.release(move r: Reader) {
     let Reader { state } = move r
