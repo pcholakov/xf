@@ -2,6 +2,7 @@
 ///
 /// - `files LIST` checks the files named in LIST, one on each line. Paths start at the root of the
 ///   repository, which must be the current directory.
+/// - `sizes LIST` checks what Git keeps. Each line of LIST has a size in bytes, a tab and a path.
 /// - `lints REPORT` reads what `blood lint --json` printed.
 /// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
 /// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
@@ -56,6 +57,7 @@ priv fn check_files(list: str) -> Vec<Finding>
     check_density(densities, std.sys.Fs.read_text(DENSITY_PATH)?, mut found)
     check_bugs(std.sys.Fs.read_text(BUGS_PATH)?, tests, mut found)
     let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
+    exceptions.retain { e => e.rule != "large-file" } // Those are for `sizes`.
     without_exceptions(found, exceptions)
 }
 
@@ -115,6 +117,11 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         let c = Commit.of(text)
         check_message(c, mut found)
         check_weakening(c, mut found)
+    } else if command == "sizes" && args.len() == 2 {
+        check_sizes(std.sys.Fs.read_text(args[1])?, mut found)?
+        let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
+        exceptions.retain { e => e.rule == "large-file" }
+        return without_exceptions(found, exceptions)
     } else if command == "mutants" && args.len() == 1 {
         let all = all_mutants()?
         for i in 0..all.len() { say("$i ${all[i].line} ${all[i].key()}") }
@@ -124,7 +131,7 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
     } else if command == "verdicts" && args.len() == 2 {
         return check_verdicts(std.sys.Fs.read_text(args[1])?)?
     } else {
-        let what = "files LIST | lints REPORT | calls REPORT | commit NAME AUTHOR MESSAGE DIFF"
+        let what = "a command that `gate/main.blood` lists, with its arguments"
         found.push(Finding { rule: "usage", path: "gate", line: 0, item: "", what })
     }
     found

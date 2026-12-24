@@ -273,3 +273,11 @@ test "a mutant that survives has to be on the list, and nothing else may be" {
     let stale = check_survivors(all, [], "$list\na.blood\tg\tx()\t\tBecause.\na.blood\tf\n")
     assert stale.findings.len() == 2
 }
+
+test "build output and large files stay out of Git" {
+    let found: Vec<Finding> = []
+    let list = "9\ttarget/a\n9\tb/target/c\n1048576\ttargets/d\n1048577\te\n"
+    check_sizes(list, mut found)?
+    let broken = [ "${f.rule} ${f.path}" for f in found ]
+    assert broken == ["build-output target/a", "build-output b/target/c", "large-file e"]
+}
