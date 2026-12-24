@@ -133,7 +133,7 @@ impl Transaction {
             return Err(Error::OutOfOrder);
         }
         let (encoded_start, writes_start) = self.buffer.record_start();
-        // The encoding adds as much to each write as the store counts for an entry's header.
+        // `encode` adds as much to each write as the store counts for it: `XF_WRITE_HEADER_BYTES`.
         let bytes = self.buffer.encoded.len() - encoded_start;
         if bytes as u64 > self.record_bytes_max {
             self.buffer.truncate(writes_start);

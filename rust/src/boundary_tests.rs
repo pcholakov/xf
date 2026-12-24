@@ -24,8 +24,6 @@ use crate::{Operators, Output};
 
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
-const BUSY: i32 = -1;
-const INVALID: i32 = -2;
 
 /// SplitMix64.
 struct Random(u64);

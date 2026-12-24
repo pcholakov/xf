@@ -336,13 +336,19 @@ pub fn c_close(store: u64) -> i32 {
     }
 }
 
+/// What comes before the key and body of each write: its kind, and two lengths. As much as an
+/// entry's header, so that the host can tell from its encoding whether a record is too large.
+@export("XF_WRITE_HEADER_BYTES")
+pub const WRITE_HEADER_BYTES: u64 = 9
+
 /// Reads the writes of a record as `encode` in `rust/src/ffi.rs` lays them out.
 priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corrupt } {
+    assert WRITE_HEADER_BYTES == xf.ENTRY_HEADER_BYTES
     let record = xf.Record.new(is_checkpoint)
     let at: u64 = 0
-    // Bounded: every pass reads at least nine bytes.
+    // Bounded: every pass reads a header.
     while at < bytes.len {
-        let key_start = at + 9
+        let key_start = at + WRITE_HEADER_BYTES
         if key_start > bytes.len { fail xf.Corrupt.BadFormat }
         let kind: xf.EntryKind = match bytes[at] {
             0 => .Value
@@ -446,7 +452,7 @@ pub fn c_publish(store: u64) -> i32 {
 /// Why the store returned `STOPPED`: `kind` is one of the three below, and `out` gets a text for
 /// people. `NONE` if the store has not stopped.
 @export("xf_stop_cause")
-pub fn c_stop_cause(store: u64, mut kind: u32, mut out: [u8], mut len: u64) -> i32 {
+pub fn c_stop_cause(store: u64, mut kind: i32, mut out: [u8], mut len: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
         if held.stop_cause() is .Some(cause) {
             give(std.bytes.of_str(describe(cause, mut kind)), mut out, mut len)
@@ -456,7 +462,7 @@ pub fn c_stop_cause(store: u64, mut kind: u32, mut out: [u8], mut len: u64) -> i
     }
 }
 
-priv fn describe(cause: xf.disk.StopCause, mut kind: u32) -> str {
+priv fn describe(cause: xf.disk.StopCause, mut kind: i32) -> str {
     match cause {
         .DiskFull => {
             kind = STOP_DISK_FULL
@@ -478,11 +484,14 @@ priv fn describe(cause: xf.disk.StopCause, mut kind: u32) -> str {
 }
 
 /// `xf_stop_cause`: the disk is full.
-pub const STOP_DISK_FULL: u32 = 0
+@export("XF_STOP_DISK_FULL")
+pub const STOP_DISK_FULL: i32 = 0
 /// `xf_stop_cause`: the disk or the system failed.
-pub const STOP_FAILED: u32 = 1
+@export("XF_STOP_FAILED")
+pub const STOP_FAILED: i32 = 1
 /// `xf_stop_cause`: a table is damaged or missing.
-pub const STOP_DAMAGED: u32 = 2
+@export("XF_STOP_DAMAGED")
+pub const STOP_DAMAGED: i32 = 2
 
 priv fn io_reason(kind: std.sys.IoKind) -> str {
     match kind {

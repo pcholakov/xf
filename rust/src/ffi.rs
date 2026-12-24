@@ -14,17 +14,15 @@ use crate::{
 #[path = "boundary_tests.rs"]
 mod boundary_tests;
 
-const TRAPPED: i32 = 0;
-const OK: i32 = 1;
-const NONE: i32 = 2;
-const TOO_SMALL: i32 = 3;
-const STOPPED: i32 = -14;
-const WAITING: i32 = -19;
-const STOP_DISK_FULL: u32 = 0;
-const STOP_FAILED: u32 = 1;
-const STOP_DAMAGED: u32 = 2;
+/// What `embed/` exports, without its `XF_`. `build.rs` takes it from the header that `blood`
+/// writes.
+#[allow(dead_code, reason = "not every status needs a name here")]
+mod numbers {
+    include!(concat!(env!("OUT_DIR"), "/numbers.rs"));
+}
+use numbers::*;
+
 const HOST_OK: i32 = 0;
-const HOST_FAILED: i32 = -1;
 
 unsafe extern "C" {
     fn xf_create(
@@ -68,7 +66,7 @@ unsafe extern "C" {
     fn xf_publish(store: u64) -> i32;
     fn xf_stop_cause(
         store: u64,
-        kind: *mut u32,
+        kind: *mut i32,
         out: *mut u8,
         out_len: usize,
         len: *mut u64,
@@ -244,24 +242,24 @@ fn trap_message() -> String {
 /// What the negative statuses in `store.blood` mean.
 fn error_of(status: i32) -> Error {
     match status {
-        -3 => Error::Io,
-        -4 => Error::Corrupt,
-        -5 => Error::BadConfig,
-        -6 => Error::Locked,
-        -7 => Error::NoManifest,
-        -8 => Error::Exists,
-        -9 => Error::LogTrimmed,
-        -10 => Error::LogBehind,
-        -11 => Error::WrongOperators,
-        -12 => Error::OutOfOrder,
-        -13 => Error::RecordTooLarge,
-        -15 => Error::SnapshotTooOld,
-        -16 => Error::TooMany,
-        -17 => Error::WouldBlock,
-        -18 => Error::StoreClosed,
-        -20 => Error::ExportTaken,
-        -21 => Error::ExportDamaged,
-        -22 => Error::ExportUnderway,
+        IO => Error::Io,
+        CORRUPT => Error::Corrupt,
+        CONFIG => Error::BadConfig,
+        LOCKED => Error::Locked,
+        NO_MANIFEST => Error::NoManifest,
+        EXISTS => Error::Exists,
+        LOG_TRIMMED => Error::LogTrimmed,
+        LOG_BEHIND => Error::LogBehind,
+        WRONG_OPERATORS => Error::WrongOperators,
+        OUT_OF_ORDER => Error::OutOfOrder,
+        RECORD_TOO_LARGE => Error::RecordTooLarge,
+        SNAPSHOT_TOO_OLD => Error::SnapshotTooOld,
+        TOO_MANY => Error::TooMany,
+        WOULD_BLOCK => Error::WouldBlock,
+        STORE_CLOSED => Error::StoreClosed,
+        TAKEN => Error::ExportTaken,
+        TARGET_DAMAGED => Error::ExportDamaged,
+        EXPORT_UNDERWAY => Error::ExportUnderway,
         other => Error::Unexpected(other),
     }
 }
@@ -526,6 +524,7 @@ pub fn apply(
 /// Adds one write: its kind, the lengths of its key and body as little-endian `u32`, then both.
 /// Returns the two lengths.
 pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
+    const { assert!(WRITE_HEADER_BYTES as usize == size_of::<u8>() + 2 * size_of::<u32>()) };
     let (kind, key, body): (u8, &[u8], &[u8]) = match *write {
         Write::Put { key, value } => (0, key, value),
         Write::Delete { key } => (1, key, &[]),

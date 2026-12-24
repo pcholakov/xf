@@ -27,12 +27,18 @@ fn main() {
         Ok(other) => panic!("unknown XF_SANITIZER: {other}"),
         Err(_) => {}
     }
+    let header = Path::new(&out).join("xf.h");
     let status = build
         .arg("-o")
         .arg(&library)
+        .arg("--emit-header")
+        .arg(&header)
         .status()
         .expect("`blood` must be on the path: see README.md");
     assert!(status.success(), "blood build failed");
+    let header = std::fs::read_to_string(header).expect("blood wrote the header");
+    let numbers = Path::new(&out).join("numbers.rs");
+    std::fs::write(numbers, numbers_of(&header)).expect("OUT_DIR is writable");
     println!("cargo:rustc-link-search=native={out}");
     println!("cargo:rustc-link-lib=static=xf_embed");
     println!("cargo:rerun-if-env-changed=XF_SANITIZER");
@@ -44,4 +50,16 @@ fn main() {
             }
         }
     }
+}
+
+/// Rust constants for the numbers that the header defines, so that nobody has to copy them.
+fn numbers_of(header: &str) -> String {
+    let defined = header.lines().filter_map(|line| {
+        let (name, number) = line.strip_prefix("#define XF_")?.split_once(' ')?;
+        let digits = number.trim_start_matches("UINT64_C");
+        let number = digits.trim_matches(['(', ')']).parse::<i32>();
+        let number = number.unwrap_or_else(|e| panic!("cannot read {line}: {e}"));
+        Some(format!("pub const {name}: i32 = {number};\n"))
+    });
+    defined.collect()
 }

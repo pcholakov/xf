@@ -36,7 +36,9 @@ priv shareable extern service Host {
     fn lend(lent: u64, bytes: [u8]) = "xf_host_lend"
 }
 
-priv const HOST_FAILED: i32 = -1
+/// What the host returns when an operator panicked.
+@export("XF_HOST_FAILED")
+pub const HOST_FAILED: i32 = -1
 
 /// There is no result to go on with when the host fails, and no failure in `xf.Operators`. So this
 /// traps, which ends the call from the host that led here.
