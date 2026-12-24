@@ -52,6 +52,12 @@ pub fn Helper.close(move h: Helper, mut s: Store) {
     Vec.drain_with(move loan) { move own => s.give_up(move own) }
 }
 
+/// Drops a loan whose store is gone, which only a failed test leaves behind.
+pub fn Loan.drop_late(move l: Loan) {
+    let Loan { state, .. } = move l
+    ReadHandle.release(move state)
+}
+
 test "lending the work out never changes a root or what is read" (seed: u64) {
     provide { MemoryTables, Tail } {
         for keys in KEYS_ALL {

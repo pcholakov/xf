@@ -99,6 +99,8 @@ priv struct Board {
     priv applied: Vec<xf.Lsn>,
     /// Whether snapshots of each store may keep as much as they like.
     priv is_patient: Vec<bool>,
+    /// How often a call of `publish` of each store has begun or ended.
+    priv publishes: Vec<u64>,
     priv logs: Vec<LogRange>,
     priv homes: Vec<Home>,
     /// The stores that still lack records in this life.
@@ -116,6 +118,16 @@ priv struct Board {
     priv count: SimCount,
 }
 
+/// The first of the threads that work on what a store lends out. Each store has its own.
+priv const HELPERS: u64 = STORES + 2
+
+/// Every loan is back with its store when a life ends, unless the test has failed.
+priv fn Loan.drop_late(move l: Loan) {
+    let Loan { inner, turn, .. } = move l
+    DiskTurn.release(move turn)
+    inner.drop_late()
+}
+
 /// Where a store lives now. It moves when it begins again.
 priv struct Home {
     priv path: str,
@@ -126,21 +138,27 @@ priv struct Home {
 /// How often the interesting things happened, to show that a run was worth it.
 @derive(Copy, Eq, Show)
 priv struct SimCount {
-    priv reads: u64,
+    priv reads: u32,
     /// Snapshots that were taken in the middle of a call of `apply`.
-    priv amid: u64,
-    priv expired: u64,
-    priv exports: u64,
-    priv imports: u64,
-    priv failures: u64,
-    priv opens: u64,
-    priv damaged: u64,
+    priv amid: u32,
+    /// Pieces of work on a loan during which the same store applied records.
+    priv beside_apply: u32,
+    /// The same for a call of `publish`, or a part of one.
+    priv beside_publish: u32,
+    priv expired: u32,
+    priv exports: u32,
+    priv imports: u32,
+    priv failures: u32,
+    priv opens: u32,
+    priv damaged: u32,
 }
 
 priv fn SimCount.zero() -> SimCount {
     SimCount {
         reads: 0,
         amid: 0,
+        beside_apply: 0,
+        beside_publish: 0,
         expired: 0,
         exports: 0,
         imports: 0,
@@ -153,6 +171,8 @@ priv fn SimCount.zero() -> SimCount {
 priv fn SimCount.add(mut c: SimCount, more: SimCount) {
     c.reads += more.reads
     c.amid += more.amid
+    c.beside_apply += more.beside_apply
+    c.beside_publish += more.beside_publish
     c.expired += more.expired
     c.exports += more.exports
     c.imports += more.imports
@@ -168,6 +188,7 @@ priv fn Board.shared(is_lying: bool) -> std.sync.Shared<std.sync.Mutex<Board>> {
         begun: [zero, zero],
         applied: [zero, zero],
         is_patient: [true, true],
+        publishes: [0, 0],
         logs: [log, log],
         homes: [Home { path: "/a", from: .None }, Home { path: "/b", from: .None }],
         writing: 0,
@@ -300,6 +321,8 @@ priv fn run_store(
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     readers: std.sync.Channel<Reader>,
     exports: std.sync.Channel<Export>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
@@ -350,7 +373,7 @@ priv fn run_store(
     expect(board, at == s.lsn_durable(), "a store came back ahead of its root")
     check_root(s, t, board)
     let has_stopped = false
-    let end = try { apply_log(mut s, who, t, board, readers, exports, mut r)? } catch {
+    let end = try { apply_log(mut s, who, t, board, readers, exports, lent, back, mut r)? } catch {
         Stopped { cause } => {
             has_stopped = true
             meet_stop(board, cause)
@@ -365,10 +388,6 @@ priv fn run_store(
         }
         RecordRefused.OutOfOrder | RecordRefused.TooLarge => {
             blame(board, "a record was refused")
-            .Closed
-        }
-        std.NotFound => {
-            blame(board, "a loan was lost")
             .Closed
         }
     }
@@ -427,33 +446,88 @@ priv fn apply_log(
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     readers: std.sync.Channel<Reader>,
     exports: std.sync.Channel<Export>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
-    needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
-    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
+    needs { Nemesis, Turns, xf.Operators }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
-    let lent: Vec<Loan> = Vec.new_linear<Loan>()
-    // The store cannot be closed without it.
-    defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
-    apply_lending(mut s, mut lent, who, t, board, readers, exports, mut r)?
+    let turn = s.turn.share()
+    defer DiskTurn.release(move turn)
+    provide { Turns.Beside(turn.failure, HELPERS + who), Turns.Disk, std.sys.SimFs } {
+        let is_lent = false
+        // The store cannot be closed without it.
+        defer give_up_lent(mut s, is_lent, back)
+        apply_lending(mut s, mut is_lent, who, t, board, readers, exports, lent, back, mut r)?
+    }
+}
+
+/// Waits for the loan that is out, if there is one, and drops it.
+priv fn give_up_lent(mut s: Store, is_lent: bool, back: std.sync.Channel<Loan>) needs { Turns } {
+    // At least once, since the helper may have been kept from its turns.
+    Turns.pass()
+    while is_lent {
+        match back.try_recv() {
+            .Ok(loan) => {
+                s.give_up(move loan)
+                return
+            }
+            .Err(_) => Turns.pass()
+        }
+    }
+}
+
+/// Takes the loan back if it has come, and lends out what comes next.
+priv fn exchange(
+    mut s: Store,
+    mut is_lent: bool,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
+) fails { Stopped } {
+    match back.try_recv() {
+        .Ok(loan) => {
+            is_lent = false
+            s.take_back(move loan)?
+        }
+        .Err(_) => {}
+    }
+    let next = s.lend()
+    if move next is .Some(loan) {
+        is_lent = true
+        hand_over(lent, move loan)
+    }
+}
+
+/// There is room, since a store has one loan at most.
+priv fn hand_over(to: std.sync.Channel<Loan>, move loan: Loan) {
+    let own = loan
+    loop {
+        match to.try_send(move own) {
+            .Ok(_) => return
+            .Err(std.sync.SendError.Full { item }) => { own = item }
+            .Err(std.sync.SendError.Closed { item }) => { own = item }
+        }
+    }
 }
 
 /// Applies the rest of the log, and does all else that a store does at moments of its own.
 ///
-/// A loan is worked on between records, by this thread: while the loan uses the disk, only the
-/// other threads have turns.
+/// Another thread works on what is lent, whenever it has a turn.
 priv fn apply_lending(
     mut s: Store,
-    mut lent: Vec<Loan>,
+    mut is_lent: bool,
     who: u64,
     t: Truth,
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     readers: std.sync.Channel<Reader>,
     exports: std.sync.Channel<Export>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
-    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt, std.NotFound }
+    fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     let publish_odds = 1 + r.below(20)
     let is_lending = r.below(2) == 0
@@ -462,19 +536,22 @@ priv fn apply_lending(
         if !goes_on(board) || r.below(100) == 0 { return .Closed }
         if r.below(400) == 0 { return .Lost }
         Turns.pass()
+        if is_lending {
+            exchange(mut s, mut is_lent, lent, back)?
+            while s.is_waiting(record.1) {
+                Turns.pass()
+                exchange(mut s, mut is_lent, lent, back)?
+            }
+        }
         std.sync.Shared.with_mutex(board) { mut b =>
             b.begun[who] = record.0
             // Durable in the log before it is applied.
             b.logs[who].highest = std.num.max(b.logs[who].highest, record.0)
         }
-        if is_lending {
-            work_lent(mut s, mut lent, r.below(3) * 500)?
-            while s.is_waiting(record.1) { work_lent(mut s, mut lent, std.u64.MAX)? }
-        }
         s.apply(record.0, record.1)?
         std.sync.Shared.with_mutex(board) { mut b => b.applied[who] = record.0 }
         check_root(s, t, board)
-        if r.below(publish_odds) == 0 { s.publish()? }
+        if r.below(publish_odds) == 0 { publish_noted(mut s, who, board)? }
         // The caller may trim whatever is durable.
         std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
         if r.below(6) == 0 {
@@ -488,13 +565,25 @@ priv fn apply_lending(
         }
         if r.below(4) == 0 { serve(s, readers, exports, mut r) }
     }
-    while lent.len_linear() > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
-    s.publish()?
+    while is_lent {
+        Turns.pass()
+        exchange(mut s, mut is_lent, lent, back)?
+    }
+    publish_noted(mut s, who, board)?
     std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
     expect(board, s.root_defined() == t.last, "the last root differs")
     expect(board, s.lsn_durable() == t.last.lsn, "the last root is not durable")
     expect(board, has_files(s)?, "files are missing")
     .Finished
+}
+
+/// Publishes, and lets the others know while it does.
+priv fn publish_noted(mut s: Store, who: u64, board: std.sync.Shared<std.sync.Mutex<Board>>)
+    needs { std.sys.Fs } fails { Stopped }
+{
+    std.sync.Shared.with_mutex(board) { mut b => b.publishes[who] += 1 }
+    defer std.sync.Shared.with_mutex(board) { mut b => b.publishes[who] += 1 }
+    s.publish()?
 }
 
 /// Whether every table that is held has its file.
@@ -517,6 +606,8 @@ priv fn keep_applying(
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     readers: std.sync.Channel<Reader>,
     exports: std.sync.Channel<Export>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
 )
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
@@ -526,7 +617,7 @@ priv fn keep_applying(
     let is_done = false
     for _ in 0..SESSIONS_MAX {
         if is_done || !goes_on(board) { break }
-        match run_store(who, t, board, readers, exports, mut r) {
+        match run_store(who, t, board, readers, exports, lent, back, mut r) {
             .Finished => { is_done = true }
             .Closed => {}
             .Lost => start_over(who, board, mut r)
@@ -534,6 +625,57 @@ priv fn keep_applying(
     }
     expect(board, is_done || !goes_on(board), "a store never finished")
     std.sync.Shared.with_mutex(board) { mut b => b.writing -= 1 }
+}
+
+/// The thread that works on what the store of thread `store` lends out.
+priv fn keep_helping(
+    store: u64,
+    seed: u64,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
+)
+    needs { Nemesis, Turns, xf.Operators }
+{
+    Turns.begin(HELPERS + store)
+    defer Turns.end()
+    let r = xf.Random { state: seed }
+    // Every store waits for its loan before it is done.
+    while is_busy(board) {
+        Turns.pass()
+        let got = lent.try_recv()
+        let .Ok(loan) = move got else { continue }
+        let turn = loan.turn.share()
+        defer DiskTurn.release(move turn)
+        provide { Turns.Beside(turn.failure, store), Turns.Disk, std.sys.SimFs } {
+            work_on(mut loan, store, board, mut r)
+        }
+        hand_over(back, move loan)
+    }
+}
+
+/// Does all of the work, or as much as the disk allows, in pieces.
+priv fn work_on(
+    mut loan: Loan,
+    store: u64,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    mut r: xf.Random,
+)
+    needs { std.sys.Fs, Turns, xf.Operators }
+{
+    let is_done = false
+    while !is_done {
+        let before = std.sync.Shared.with_mutex(board) { mut b =>
+            (b.applied[store], b.publishes[store])
+        }
+        is_done = loan.advance(r.below(1500))
+        std.sync.Shared.with_mutex(board) { mut b =>
+            if b.applied[store] > before.0 { b.count.beside_apply += 1 }
+            // It is odd in the middle of one.
+            if b.publishes[store] > before.1 || before.1 % 2 == 1 { b.count.beside_publish += 1 }
+        }
+        Turns.pass()
+    }
 }
 
 /// Leaves a store behind and begins another one, empty or from an export. The log still has
@@ -829,6 +971,14 @@ priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r
     defer std.sync.Channel.close_drain(move readers_b) { move x => Reader.release(move x) }
     let exports: std.sync.Channel<Export> = std.sync.Channel.new(1)
     defer std.sync.Channel.close_drain(move exports) { move x => Export.release(move x) }
+    let lent_a: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move lent_a) { move x => x.drop_late() }
+    let back_a: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move back_a) { move x => x.drop_late() }
+    let lent_b: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move lent_b) { move x => x.drop_late() }
+    let back_b: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move back_b) { move x => x.drop_late() }
     let before = Nemesis.fired().len()
     std.sync.Shared.with_mutex(board) { mut b =>
         b.writing = STORES
@@ -837,16 +987,22 @@ priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r
     let seeds: Vec<u64> = [r.next() for _ in 0..THREADS_MAX]
     Turns.open(THREADS_MAX)
     scope {
-        let a = fork { keep_applying(0, seeds[0], t, board, readers_a, exports) }
+        let a = fork { keep_applying(0, seeds[0], t, board, readers_a, exports, lent_a, back_a) }
         errdefer std.tasks.Task.cancel(move a)
-        let b = fork { keep_applying(1, seeds[1], t, board, readers_b, exports) }
+        let b = fork { keep_applying(1, seeds[1], t, board, readers_b, exports, lent_b, back_b) }
         errdefer std.tasks.Task.cancel(move b)
         let c = fork { keep_looking(2, seeds[2], t, board, readers_a, readers_b) }
         errdefer std.tasks.Task.cancel(move c)
+        let d = fork { keep_helping(0, seeds[4], board, lent_a, back_a) }
+        errdefer std.tasks.Task.cancel(move d)
+        let e = fork { keep_helping(1, seeds[5], board, lent_b, back_b) }
+        errdefer std.tasks.Task.cancel(move e)
         keep_copying(3, board, exports)
         std.tasks.Task.join_ok(move a)
         std.tasks.Task.join_ok(move b)
         std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
     }
 }
 
@@ -950,6 +1106,8 @@ test "simulation: the runs reach what they are for" (seed: u64) {
         for i in 0..40u64 { all.add(run_of(seed * 1000 + i)?.count) }
         assert all.reads > 1000
         assert all.amid > 100
+        assert all.beside_apply > 50
+        assert all.beside_publish > 15
         assert all.expired > 40
         assert all.exports > 40
         assert all.imports > 40

@@ -4,8 +4,8 @@
 /// call to the disk, and wherever it calls `Turns.pass`. All that threads share is touched between
 /// two such points, so the order of turns is the only thing that chance could change.
 ///
-/// A thread that waited for anything but its turn would stop the run for good. So code that holds a
-/// lock while it uses the disk makes a simulation hang.
+/// A thread that waited for anything but its turn would stop the run for good. If code holds a lock
+/// while it uses the disk, `Turns.Beside` has to keep whoever wants that lock from having a turn.
 namespace xf.disk
 
 /// Decides whose turn it is.
@@ -18,6 +18,8 @@ pub shareable service Turns {
     fn pass()
     /// The thread is done, and takes no more turns.
     fn end()
+    /// Thread `who` has no turns from now on, or has them again.
+    fn hold(who: u64, is_held: bool)
     /// How many turns there were, and a sum over their order.
     fn trace() -> (u64, u64)
 }
@@ -26,6 +28,8 @@ priv struct Order {
     priv random: xf.Random,
     /// The threads that are not done.
     priv alive: Vec<u64>,
+    /// Those of them that have no turns for now. Never all.
+    priv held: Set<u64>,
     priv current: u64,
     /// The odds, out of 8, that a thread keeps its turn.
     priv stickiness: u64,
@@ -35,7 +39,9 @@ priv struct Order {
 
 /// Picks who runs next.
 priv fn Order.choose(mut o: Order) -> u64 {
-    o.current = o.alive[o.random.below(o.alive.len())]
+    let ready = o.alive.clone()
+    ready.retain { i => !o.held.contains(i) }
+    o.current = ready[o.random.below(ready.len())]
     o.turns += 1
     // Wraps: only a fingerprint.
     o.sum = o.sum.wrapping_mul(1_000_003).wrapping_add(o.current + 1)
@@ -46,6 +52,7 @@ priv fn Order.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<Order>> {
     std.sync.Shared.new_mutex<Order>(Order {
         random: xf.Random { state: seed },
         alive: [],
+        held: Set.new(),
         current: 0,
         stickiness: seed % 8,
         turns: 0,
@@ -53,7 +60,7 @@ priv fn Order.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<Order>> {
     })
 }
 
-pub const THREADS_MAX: u64 = 4
+pub const THREADS_MAX: u64 = 6
 
 /// One for each thread, open while it has its turn.
 priv struct Gates {
@@ -61,6 +68,8 @@ priv struct Gates {
     priv b: std.sync.Semaphore,
     priv c: std.sync.Semaphore,
     priv d: std.sync.Semaphore,
+    priv e: std.sync.Semaphore,
+    priv f: std.sync.Semaphore,
 }
 
 priv fn Gates.closed() -> Gates {
@@ -69,6 +78,8 @@ priv fn Gates.closed() -> Gates {
         b: std.sync.Semaphore.new(0),
         c: std.sync.Semaphore.new(0),
         d: std.sync.Semaphore.new(0),
+        e: std.sync.Semaphore.new(0),
+        f: std.sync.Semaphore.new(0),
     }
 }
 
@@ -78,7 +89,9 @@ priv fn Gates.open(g: Gates, who: u64) {
         0 => g.a.release(1)
         1 => g.b.release(1)
         2 => g.c.release(1)
-        _ => g.d.release(1)
+        3 => g.d.release(1)
+        4 => g.e.release(1)
+        _ => g.f.release(1)
     }
 }
 
@@ -88,7 +101,9 @@ priv fn Gates.enter(g: Gates, who: u64) {
         0 => g.a.acquire(1)
         1 => g.b.acquire(1)
         2 => g.c.acquire(1)
-        _ => g.d.acquire(1)
+        3 => g.d.acquire(1)
+        4 => g.e.acquire(1)
+        _ => g.f.acquire(1)
     }
 }
 
@@ -101,6 +116,7 @@ pub layer Turns.Seeded(seed: u64): Turns {
         assert count <= THREADS_MAX
         let first = std.sync.Shared.with_mutex(order) { mut o =>
             o.alive = [i for i in 0..count]
+            o.held.clear()
             o.choose()
         }
         gates.with { g => g.open(first) }
@@ -129,9 +145,35 @@ pub layer Turns.Seeded(seed: u64): Turns {
         }
         if next is .Some(to) { gates.with { g => g.open(to) } }
     }
+    fn hold(who: u64, is_held: bool) {
+        std.sync.Shared.with_mutex(order) { mut o =>
+            assert who != o.current
+            if is_held { let _ = o.held.insert(who) } else { let _ = o.held.remove(who) }
+        }
+    }
     fn trace() -> (u64, u64) {
         std.sync.Shared.with_mutex(order) { mut o => (o.turns, o.sum) }
     }
+}
+
+/// For one of two threads that share the lock of a store. Whenever this one gives its turn away
+/// while the lock is taken, it is this one that has it, so the `other` one must not run.
+///
+/// Give a turn away once more when the lock is free for good, or the other one never runs again.
+/// What the other one could do without the lock in the meantime is not tried.
+pub layer Turns.Beside(
+    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    other: u64,
+): Turns needs { Turns } {
+    fn open(count: u64) { Turns.open(count) }
+    fn begin(who: u64) { Turns.begin(who) }
+    fn pass() {
+        Turns.hold(other, lock.with { m => m.is_locked() })
+        Turns.pass()
+    }
+    fn end() { Turns.end() }
+    fn hold(who: u64, is_held: bool) { Turns.hold(who, is_held) }
+    fn trace() -> (u64, u64) { Turns.trace() }
 }
 
 /// Whether a real system would wait here until the lock is free.
