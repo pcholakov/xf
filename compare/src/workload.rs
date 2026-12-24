@@ -15,6 +15,8 @@ pub struct Shape {
     pub retained: usize,
     /// Virtual objects that the requests are spread over. Each keeps 1 KiB of state for good.
     pub objects: u64,
+    /// The percentage of each value that is random, and so does not compress.
+    pub random: usize,
     /// Those whose number is a multiple of this belong to the first tenant.
     pub tenants: u64,
     /// The percentage of requests that are for the first tenant once it is busy. 0 changes nothing.
@@ -166,7 +168,7 @@ impl Workload {
         record.object = active.request.object;
         let mut filler = Random(mix(self.seed ^ self.records));
         for step in steps {
-            add(record, step, &active.fields, &mut filler);
+            add(record, step, &active.fields, self.shape.random, &mut filler);
         }
         active.next += 1;
         if active.next == part.len() {
@@ -280,7 +282,7 @@ fn fields(seed: u64, request: Request) -> Fields {
     fields
 }
 
-fn add(record: &mut Record, step: &Step, fields: &Fields, filler: &mut Random) {
+fn add(record: &mut Record, step: &Step, fields: &Fields, random: usize, filler: &mut Random) {
     let start = record.bytes.len();
     for part in &step.key {
         match part {
@@ -294,7 +296,7 @@ fn add(record: &mut Record, step: &Step, fields: &Fields, filler: &mut Random) {
     let middle = record.bytes.len();
     match &step.body {
         Body::Operand(operand) => record.bytes.extend_from_slice(operand),
-        Body::Length(length) => fill(&mut record.bytes, *length, filler),
+        Body::Length(length) => fill(&mut record.bytes, *length, random, filler),
     }
     let end = record.bytes.len();
     record.actions.push(Action {
@@ -305,11 +307,15 @@ fn add(record: &mut Record, step: &Step, fields: &Fields, filler: &mut Random) {
     });
 }
 
-/// The first half is random and the second is always the same. Zlib at its fastest halves the
-/// values in the recording too, but their payloads were made up as well.
-fn fill(bytes: &mut Vec<u8>, length: usize, filler: &mut Random) {
+/// The first `random` percent are random, and the rest is always the same. Zlib at its fastest
+/// halves the values in the recording, as if this were 50, but their payloads were made up as well.
+fn fill(bytes: &mut Vec<u8>, length: usize, random: usize, filler: &mut Random) {
     const TEXT: &[u8] = &[b'x'; 2048];
-    let random = if length <= 16 { length } else { length / 2 };
+    let random = if length <= 16 {
+        length
+    } else {
+        length * random / 100
+    };
     let end = bytes.len() + random;
     while bytes.len() < end {
         bytes.extend_from_slice(&filler.next().to_le_bytes());

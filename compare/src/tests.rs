@@ -43,6 +43,7 @@ fn digests(engine: &mut impl Engine, batch: usize) -> (Digest, Digest) {
         active: 16,
         retained: 300,
         objects: 200,
+        random: 50,
         tenants: 7,
         burst: 0,
     };

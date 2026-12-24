@@ -75,11 +75,13 @@ of memtables and 64 MiB of cache. `memory=128` gives RocksDB as much.
 
 - **Estimated, not measured:** the mix of requests, the payloads of 512 bytes to 1 KiB, how many
   objects there are, and that half of each value is random. Real payloads may be much larger.
+  `random=100` gives data that does not compress.
 - **The page cache.** Both engines read through Linux's page cache. Limit it, for example with
   `systemd-run -p MemoryMax`, or a store that fits in memory says nothing about reads from disk.
-- **Compression.** RocksDB compresses and `xf` does not. `compression=0` turns that off.
-- **Threads.** `xf` does all its work on the partition's thread. RocksDB flushes and compacts on
-  others, so compare the CPU seconds too.
+- **Compression.** Both engines compress. `compression=0` turns that off in RocksDB.
+- **Threads.** `xf` does all its work on the partition's thread, or gives table building to one
+  more with `helper=1`, as in `measure.sh`. RocksDB flushes and compacts on others, so compare the
+  CPU seconds too.
 - **Durability.** `xf` syncs its files when a cycle ends. RocksDB syncs them when it flushes. In both,
   a transaction is not durable when it commits, because the caller has a log.
 - **Restate itself is not here:** no decoding, no other partitions' locks, no log.

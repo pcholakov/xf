@@ -43,6 +43,7 @@ DIR must not exist, and belongs on the disk to measure.
   retained=20000       finished requests to keep, in each partition; each takes about 10 KiB
   active=64            requests in progress at once
   objects=100000       virtual objects, with 1 KiB of state each
+  random=50            percentage of each value that is random, and so does not compress
   tenants=1            stores to spread objects over, and one more for the partition's rows (group)
   skew=0               percentage of objects that the first tenant has; 0 is an even share (group)
   burst=0              percentage of requests that are for the first tenant once the store is full;
@@ -94,6 +95,7 @@ fn options(args: &[String]) -> Option<Options> {
             active: 64,
             retained: 20_000,
             objects: 100_000,
+            random: 50,
             tenants: 1,
             burst: 0,
         },
@@ -122,6 +124,7 @@ fn options(args: &[String]) -> Option<Options> {
             "objects" => o.shape.objects = number()?,
             "tenants" => o.shape.tenants = number().filter(|n| *n > 0)?,
             "skew" => o.skew = number().filter(|n| *n < 100)?,
+            "random" => o.shape.random = number().filter(|n| *n <= 100)? as usize,
             "burst" => o.shape.burst = number().filter(|n| *n <= 100)?,
             "table_kib" => o.table_kib = number().filter(|n| *n > 0 && *n <= 8192)?,
             "scaled" => o.is_scaled = number()? != 0,
