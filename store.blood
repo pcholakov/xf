@@ -88,6 +88,8 @@ pub linear struct Store {
     priv job: Job,
     /// The work that is out: `flush`, which is then `None`, or `job`, which is then empty.
     priv lent: Lent,
+    /// All the work of what is lent, done or not.
+    priv lent_work: u64,
     /// Set once work was lent. The store then leaves what is not due to the next loan.
     priv is_lending: bool,
     priv defined: DefinedRoot,
@@ -135,6 +137,7 @@ priv fn Store.start(
         halfway: .None,
         job,
         lent: .Nothing,
+        lent_work: 0,
         is_lending: false,
         defined: root.clone(),
         published: root,

@@ -51,6 +51,18 @@ pub fn Loan.advance(mut l: Loan, bytes: u64)
         }
         .Lost => assert false
     }
+    l.report()
+}
+
+/// Lets the store see how far the work is.
+priv fn Loan.report(l: Loan) {
+    let done = match l.task {
+        .Flush(flush) => flush.work_done
+        .Compaction(job) => job.work_done
+        .Lost => 0
+    }
+    let is_done = l.is_done()
+    l.state.with { mut s => { s.lent_done = if is_done { std.u64.MAX } else { done } } }
 }
 
 /// Lends out the work that comes next. `None` if there is none now, or if some is lent already.
@@ -63,6 +75,7 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
         // The root is defined at a fixed record, and compaction can start only then.
         if flush.is_done() { return .None }
         s.lent = .Flush
+        s.lent_work = flush.work
         let work_before = flush.work_done
         let .Some(own) = std.mem.take(mut s.flush) else { return .None }
         return .Some(s.loan(.Flush(own), work_before))
@@ -70,6 +83,7 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
     if s.job.half is .First && s.job.is_done() { s.start_second() }
     if s.job.is_done() { return .None }
     s.lent = .Compaction
+    s.lent_work = s.job.work
     let half = s.job.half
     let job = std.mem.replace(mut s.job, Job.new(s.config, half, []))
     let work_before = job.work_done
@@ -78,7 +92,9 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
 
 priv fn Store.loan(mut s: Store, move task: Task, work_before: u64) -> Loan {
     s.is_lending = true
-    Loan { config: s.config, state: s.state.share(), task, work_before }
+    let l = Loan { config: s.config, state: s.state.share(), task, work_before }
+    l.report()
+    l
 }
 
 /// Takes finished work back. It must be this store's.
@@ -114,10 +130,36 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
     s.is_compacting = true
 }
 
-/// Whether `batch` cannot be applied before the loan is back.
+/// Whether `batch` should wait, either until the loan is back or until more of it is done.
+///
+/// If the thread that has the loan is too slow, someone has to wait for it. This spreads that over
+/// the records, so that not all of it comes before the one that needs the loan back.
 pub fn Store.is_waiting(s: Store, batch: Batch) -> bool {
     let progress = s.progress_after(batch.bytes())
-    s.needs_loan(progress, batch.is_checkpoint || progress == PROGRESS_FULL)
+    if s.needs_loan(progress, batch.is_checkpoint || progress == PROGRESS_FULL) { return true }
+    if s.lent == Lent.Nothing { return false }
+    let due = s.lent_due(progress)
+    let done = std.u64.MAX
+    s.state.with { mut state => { done = state.lent_done } }
+    done < due
+}
+
+/// How much of what is lent should be done when the cycle is at `progress`. It starts late, so that
+/// a short delay holds up nobody, and catches up until the loan has to be back.
+priv fn Store.lent_due(s: Store, progress: u64) -> u64 {
+    let (start, end): (u64, u64) = match s.lent {
+        .Nothing => return 0
+        .Flush => (0, PROGRESS_FLUSH)
+        .Compaction => if s.job.half is .First {
+            (PROGRESS_FLUSH, PROGRESS_HALF)
+        } else {
+            (PROGRESS_HALF, PROGRESS_FULL)
+        }
+    }
+    let late = (end - start) / 8
+    let steps = end - start - late
+    let done = std.num.min(progress.saturating_sub(start + late), steps)
+    s.lent_work * done / steps // Rounds down.
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.

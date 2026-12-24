@@ -241,7 +241,7 @@ priv fn batch_of(bytes: [u8], is_checkpoint: bool) -> xf.Batch fails { xf.Corrup
 }
 
 /// Applies the record at `lsn`, whose writes are laid out as `batch_of` reads them. Returns
-/// `WAITING` if it needs a loan back first.
+/// `WAITING` if it needs a loan back first, or more of it done.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
     let batch = batch_of(writes, is_checkpoint != 0) catch {

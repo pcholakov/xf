@@ -41,6 +41,8 @@ pub struct ReadState {
     /// The tables that work in progress has written, or found to be held. Their files must stay.
     /// Each moves on to `tables` when the work is done.
     priv claimed: Set<ContentId>,
+    /// How much of the work that is lent out is done. The thread that has it says so here.
+    priv lent_done: u64,
 }
 
 /// A counted reference to a `ReadState`. Each one must be released.
@@ -67,6 +69,7 @@ pub fn ReadHandle.new(
         pin_next: 0,
         root_held: .None,
         claimed: Set.new(),
+        lent_done: 0,
     }
     state.memtables.insert(cycle, Memtable.new())
     state.sets.insert(0, manifest.tables.clone())

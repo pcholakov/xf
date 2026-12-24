@@ -55,5 +55,6 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
     s.engine.give_up(move inner)
 }
 
-/// Whether `batch` cannot be applied before the loan is back.
+/// Whether `batch` should wait, either until the loan is back or until more of it is done. Only the
+/// first is a must.
 pub fn Store.is_waiting(s: Store, batch: xf.Batch) -> bool { s.engine.is_waiting(batch) }

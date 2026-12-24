@@ -7,14 +7,21 @@ use std::thread::JoinHandle;
 
 use crate::{Error, Shared, ffi};
 
-/// How much the thread does before it looks whether the store is being closed.
-const SLICE_BYTES: u64 = 4 << 20;
+/// How much the thread does before it says so, and looks whether the store is being closed.
+const SLICE_BYTES: u64 = 256 << 10;
+
+/// What the thread says.
+enum News {
+    /// It did a slice of the loan.
+    Slice,
+    /// The loan comes back. Says whether it is over.
+    Back(u64, bool),
+}
 
 /// Does a store's compaction, and makes its tables, on a thread of its own.
 pub(crate) struct Helper {
     lent: Sender<u64>,
-    /// Each loan comes back, with whether it is over.
-    back: Receiver<(u64, bool)>,
+    news: Receiver<News>,
     is_out: bool,
     is_closing: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -23,7 +30,7 @@ pub(crate) struct Helper {
 impl Helper {
     pub fn start(shared: &Arc<Shared>) -> std::io::Result<Helper> {
         let (lent, to_do) = channel();
-        let (done, back) = channel();
+        let (tell, news) = channel();
         let is_closing = Arc::new(AtomicBool::new(false));
         let (shared, closing) = (shared.clone(), is_closing.clone());
         let thread = std::thread::Builder::new()
@@ -34,36 +41,43 @@ impl Helper {
                     let is_over = loop {
                         match ffi::loan_advance(&shared, loan, SLICE_BYTES) {
                             Ok(true) if closing.load(Ordering::Relaxed) => break false,
-                            Ok(true) => {}
+                            Ok(true) => {
+                                if tell.send(News::Slice).is_err() {
+                                    return;
+                                }
+                            }
                             Ok(false) | Err(_) => break true,
                         }
                     };
-                    if done.send((loan, is_over)).is_err() {
+                    if tell.send(News::Back(loan, is_over)).is_err() {
                         return;
                     }
                 }
             })?;
         Ok(Helper {
             lent,
-            back,
+            news,
             is_out: false,
             is_closing,
             thread,
         })
     }
 
-    /// Takes finished work back, and lends out what comes next. If `must_wait`, waits for the work
-    /// that is out.
+    /// Takes finished work back, and lends out what comes next. If `must_wait`, waits until the
+    /// thread has done something since the last call.
     pub fn turn(&mut self, shared: &Shared, store: u64, must_wait: bool) -> Result<(), Error> {
-        if self.is_out {
-            let back = match self.back.try_recv() {
-                Err(TryRecvError::Empty) if must_wait => self.back.recv().ok(),
+        let mut must_wait = must_wait;
+        while self.is_out {
+            let news = match self.news.try_recv() {
+                Err(TryRecvError::Empty) if must_wait => self.news.recv().ok(),
                 Err(TryRecvError::Empty) => return Ok(()),
                 other => other.ok(),
             };
-            let (loan, is_over) = back.expect("the thread returns every loan");
-            self.is_out = false;
-            ffi::take_back(shared, store, loan, is_over)?;
+            must_wait = false;
+            if let News::Back(loan, is_over) = news.expect("the thread returns every loan") {
+                self.is_out = false;
+                ffi::take_back(shared, store, loan, is_over)?;
+            }
         }
         if let Some(loan) = ffi::lend(shared, store)? {
             self.lent.send(loan).expect("the thread waits for loans");
@@ -73,13 +87,18 @@ impl Helper {
     }
 
     /// Ends the thread. The store can only be closed after this.
-    pub fn stop(self, shared: &Shared, store: u64) {
+    pub fn stop(mut self, shared: &Shared, store: u64) {
         self.is_closing.store(true, Ordering::Relaxed);
-        if self.is_out
-            && let Ok((loan, _)) = self.back.recv()
-        {
-            // Fails only if the store has stopped, and then nothing of it is given back.
-            let _ = ffi::take_back(shared, store, loan, false);
+        while self.is_out {
+            match self.news.recv() {
+                Ok(News::Slice) => {}
+                Ok(News::Back(loan, _)) => {
+                    // Fails only if the store has stopped, and then nothing of it is given back.
+                    let _ = ffi::take_back(shared, store, loan, false);
+                    self.is_out = false;
+                }
+                Err(_) => break,
+            }
         }
         drop(self.lent);
         self.thread

@@ -271,6 +271,9 @@ on any thread, and `Store.take_back` returns it.
   visible at a fixed record. If it is not back by then, `is_waiting` says that this record has to
   wait. Records, reads and publishing go on meanwhile, and a replica without a second thread gets
   the same bytes.
+- **Waiting for a slow helper is spread over the records.** `is_waiting` also holds back a record
+  when the loan is behind a schedule that ends where the store needs it back. So a store that gets
+  records faster than its helper can work slows down, and does not stop for a whole loan at once.
 - **There is one loan at a time,** because each piece of work starts from the results of the last.
 - **A store that has lent work no longer works ahead by itself.** It does what is due if the caller
   stops lending. The helper is as far ahead as it can be, so a checkpoint finds less left to do.

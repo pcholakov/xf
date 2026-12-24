@@ -85,3 +85,40 @@ test "lending the work out never changes a root or what is read" (seed: u64) {
         }
     }
 }
+
+/// A thread that does nothing until someone waits for it. The waiting has to be spread over the
+/// records, not left to the one that needs the loan back.
+test "a helper that is too slow holds up many records a little, and none for long" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        // Many records in a cycle, so that the share of each is small.
+        c.memtable_bytes_max = 32_768
+        c.cycle_records_max = 2048
+        c.level_1_bytes_max = 65_536
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        let r = Random { state: seed }
+        let most: u64 = 0
+        let waiting: u64 = 0
+        for i in 1..12_000u64 {
+            let key = key_of(r.below(KEY_SPACE))
+            let put: Write = .Put { key, value: Vec.filled(20, 7u8) }
+            let batch = Batch { writes: [put], is_checkpoint: false }
+            h.borrow(mut s)
+            let slices: u64 = 0
+            while s.is_waiting(batch) {
+                h.advance(mut s, 256)?
+                h.borrow(mut s)
+                slices += 1
+            }
+            if slices > 0 { waiting += 1 }
+            most = std.num.max(most, slices)
+            apply(mut s, Lsn { raw: i }, batch)?
+        }
+        // Left to the last record, it would be 300 slices at once.
+        assert most <= 10
+        assert waiting > 1000
+    }
+}
