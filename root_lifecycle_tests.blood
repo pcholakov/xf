@@ -11,11 +11,14 @@
 /// Bound: `CYCLES` cycles, `CYCLE_RECORDS` records in a full cycle, `CRASHES_MAX` crashes, and one
 /// output per cycle. The last cycle gets only one record, like a partition that goes quiet. The
 /// results are exhaustive within that bound only.
+///
+/// `disk/lifecycle_conformance_tests.blood` checks that what the real store does is among the steps
+/// here.
 namespace xf
 
-priv const CYCLES: u8 = 3
-priv const CYCLE_RECORDS: u8 = 2
-priv const CRASHES_MAX: u8 = 2
+pub const CYCLES: u8 = 3
+pub const CYCLE_RECORDS: u8 = 2
+pub const CRASHES_MAX: u8 = 2
 
 @derive(Eq, Hash, Show, Copy)
 pub enum FileState { Absent, Unsynced, Synced, Torn }
@@ -29,7 +32,7 @@ pub struct RootFiles {
 
 @derive(Eq, Hash, Show, Copy)
 pub struct RootState {
-    /// The newest root whose content is fixed. Zero is the empty store.
+    /// The newest root whose content is fixed. Zero is the root that the store starts from.
     pub defined: u8,
     /// The newest root that survives a crash.
     pub published: u8,
@@ -54,7 +57,8 @@ pub enum RootAction {
     WriteFlush,
     Sync,
     Publish,
-    DeleteUnused,
+    /// Deletes a file that no root needs, and the next one will not either.
+    DeleteUnused { root: u8, is_flush: bool },
     /// Every unsynced flush shares one fate, and every unsynced output another.
     Crash { flush: FileFate, output: FileFate },
     /// The log has nothing more to deliver.
@@ -62,7 +66,7 @@ pub enum RootAction {
 }
 
 /// The sound rules, and one planted bug for each rule that must hold.
-@derive(Eq, Copy)
+@derive(Eq, Copy, Show)
 pub enum RootRule {
     Sound,
     /// Publishes a manifest before the files it names are synced.
@@ -126,14 +130,26 @@ priv fn crashed(f: FileState, fate: FileFate) -> FileState {
     }
 }
 
-priv fn delete_unused(m: RootLifecycle, s: RootState) -> RootState {
-    let next = s
-    for root in 1..CYCLES + 1 {
-        let is_published = root == s.published && m.rule != .DeleteOnDefine
-        let is_needed = is_published || root == s.defined || root == s.defined + 1
-        if !is_needed { next = with_files(next, root, NO_FILES) }
+priv fn is_needed(m: RootLifecycle, s: RootState, root: u8) -> bool {
+    let is_published = root == s.published && m.rule != .DeleteOnDefine
+    is_published || root == s.defined || root == s.defined + 1
+}
+
+priv fn delete_unused(
+    m: RootLifecycle,
+    s: RootState,
+    root: u8,
+    is_flush: bool,
+) -> Option<RootState> {
+    let files = files_of(s, root)
+    let file = if is_flush { files.flush } else { files.output }
+    if is_needed(m, s, root) || !is_present(file) { return .None }
+    let after = if is_flush {
+        RootFiles { flush: .Absent, ..files }
+    } else {
+        RootFiles { output: .Absent, ..files }
     }
-    next
+    .Some(with_files(s, root, after))
 }
 
 priv fn crash(m: RootLifecycle, s: RootState, flush: FileFate, output: FileFate) -> RootState {
@@ -177,7 +193,9 @@ impl verify.Model<RootState, RootAction> for RootLifecycle {
         out.push(.WriteFlush)
         out.push(.Sync)
         out.push(.Publish)
-        out.push(.DeleteUnused)
+        for root in 1..CYCLES + 1 {
+            for is_flush in [true, false] { out.push(.DeleteUnused { root, is_flush }) }
+        }
         out.push(.Idle)
         let fates: [FileFate; 3] = [.Lost, .Torn, .Kept]
         for flush in fates {
@@ -243,10 +261,7 @@ impl verify.Model<RootState, RootAction> for RootLifecycle {
                     .None
                 }
             }
-            .DeleteUnused => {
-                let next = delete_unused(m, s)
-                if next != s { .Some(next) } else { .None }
-            }
+            .DeleteUnused { root, is_flush } => delete_unused(m, s, root, is_flush)
             .Crash { flush, output } => if s.crashes < CRASHES_MAX {
                 .Some(crash(m, s, flush, output))
             } else {
@@ -299,7 +314,7 @@ impl verify.Temporal<RootState, RootAction, RootPredicate, RootFairness> for Roo
             .WriteFlush => .Some(.WriteFlush)
             .Sync => .Some(.Sync)
             .Publish => .Some(.Publish)
-            .DeleteUnused | .Crash { .. } | .Idle => .None
+            .DeleteUnused { .. } | .Crash { .. } | .Idle => .None
         }
     }
 

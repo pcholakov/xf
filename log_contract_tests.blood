@@ -1,77 +1,121 @@
 /// The contract between the store and the external log: who may forget a record, and when.
 ///
 /// The caller owns the log. It appends records and may trim old ones. The store applies records in
-/// order and loses everything since its last checkpoint in a crash. The caller must therefore keep
-/// every record after `durable`, the last position a checkpoint covers.
+/// order.
+///
+/// A cycle ends after a record that asks for a checkpoint, or once it has enough records. It leaves
+/// a root, which is made at once after a checkpoint, and otherwise with the next record. A root is
+/// durable once it is published, which the store does by itself when the next cycle ends. A crash
+/// loses every record after the durable root, so the caller must keep those.
 ///
 /// Fault model: the store crashes and restarts. The log itself does not lose records.
-/// Bound: logs of up to `RECORDS_MAX` records. The result is exhaustive within that bound only.
+/// Bound: logs of up to `RECORDS_MAX` records, in cycles of `CYCLE_LENGTH`. The result is
+/// exhaustive within that bound only. `disk/log_conformance_tests.blood` holds the store to it.
 namespace xf
 
 priv const RECORDS_MAX: u8 = 6
+/// Records after which a cycle ends without a checkpoint.
+pub const CYCLE_LENGTH: u8 = 2
 
 /// Positions in the log. Each one counts the records it covers, so zero means none.
 @derive(Eq, Hash, Show, Copy)
 pub struct LogState {
     pub appended: u8,
+    /// Bit `i` is set if record `i` asks for a checkpoint. The first record is 1.
+    pub checkpoints: u8,
     pub trimmed: u8,
     pub applied: u8,
+    /// Where the last cycle ended.
+    pub ended: u8,
+    /// The newest root.
+    pub defined: u8,
     pub durable: u8,
 }
 
 @derive(Eq, Hash, Show, Copy)
-pub enum LogAction { Append, Apply, Checkpoint, Trim, Crash }
+pub enum LogAction { Append { is_checkpoint: bool }, Apply, Publish, Trim, Crash }
 
-/// How far the caller trims.
-@derive(Eq, Copy)
-pub enum TrimRule {
-    ToDurable,
-    /// Planted bug: trims records that a crash would need again.
-    ToApplied,
+/// The sound rules, and planted bugs.
+@derive(Eq, Copy, Show)
+pub enum LogRule {
+    Sound,
+    /// Trims records that a crash would need again.
+    TrimToApplied,
+    /// Trims to the newest root, which may not be durable yet.
+    TrimToDefined,
+    /// Ends a cycle while the root before it waits to be published.
+    LetRootsWait,
 }
 
+/// All rules but the sound ones.
+pub const LOG_BUGS: [LogRule; 3] = [.TrimToApplied, .TrimToDefined, .LetRootsWait]
+
 @derive(Copy)
-pub struct LogContract { pub trim_rule: TrimRule }
+pub struct LogContract { pub rule: LogRule, pub records_max: u8 }
+
+pub fn LogState.new() -> LogState {
+    LogState {
+        appended: 0,
+        checkpoints: 0,
+        trimmed: 0,
+        applied: 0,
+        ended: 0,
+        defined: 0,
+        durable: 0,
+    }
+}
+
+/// Whether record `i` asks for a checkpoint.
+priv fn LogState.is_checkpoint(s: LogState, i: u8) -> bool { (s.checkpoints >> i) & 1 == 1 }
+
+priv fn log_applied(m: LogContract, s: LogState) -> LogState {
+    let next = s.applied + 1
+    // Whatever root the last cycle left is there by now.
+    let after = LogState { applied: next, defined: s.ended, ..s }
+    if !s.is_checkpoint(next) && next - s.ended < CYCLE_LENGTH { return after }
+    if m.rule != .LetRootsWait { after.durable = after.defined }
+    after.ended = next
+    if s.is_checkpoint(next) { after.defined = next }
+    after
+}
 
 impl verify.Model<LogState, LogAction> for LogContract {
-    fn init(_m: Self, mut out: Vec<LogState>) {
-        out.push(LogState { appended: 0, trimmed: 0, applied: 0, durable: 0 })
-    }
+    fn init(_m: Self, mut out: Vec<LogState>) { out.push(LogState.new()) }
 
     fn actions(_m: Self, _s: LogState, mut out: Vec<LogAction>) {
-        out.push(.Append)
+        out.push(.Append { is_checkpoint: false })
+        out.push(.Append { is_checkpoint: true })
         out.push(.Apply)
-        out.push(.Checkpoint)
+        out.push(.Publish)
         out.push(.Trim)
         out.push(.Crash)
     }
 
     fn step(m: Self, s: LogState, a: LogAction) -> Option<LogState> {
         match a {
-            .Append => if s.appended < RECORDS_MAX {
-                .Some(LogState { appended: s.appended + 1, ..s })
-            } else {
-                .None
+            .Append { is_checkpoint } => {
+                if s.appended == m.records_max { return .None }
+                let appended = s.appended + 1
+                let mark: u8 = if is_checkpoint { 1 << appended } else { 0 }
+                .Some(LogState { appended, checkpoints: s.checkpoints | mark, ..s })
             }
-            .Apply => if s.applied < s.appended {
-                .Some(LogState { applied: s.applied + 1, ..s })
-            } else {
-                .None
-            }
-            .Checkpoint => if s.durable < s.applied {
-                .Some(LogState { durable: s.applied, ..s })
+            .Apply => if s.applied < s.appended { .Some(log_applied(m, s)) } else { .None }
+            .Publish => if s.durable < s.defined {
+                .Some(LogState { durable: s.defined, ..s })
             } else {
                 .None
             }
             .Trim => {
-                let target = match m.trim_rule {
-                    .ToDurable => s.durable
-                    .ToApplied => s.applied
+                let target = match m.rule {
+                    .TrimToApplied => s.applied
+                    .TrimToDefined => s.defined
+                    _ => s.durable
                 }
                 if s.trimmed < target { .Some(LogState { trimmed: target, ..s }) } else { .None }
             }
             .Crash => if s.durable < s.applied {
-                .Some(LogState { applied: s.durable, ..s })
+                let at = s.durable
+                .Some(LogState { applied: at, ended: at, defined: at, ..s })
             } else {
                 .None
             }
@@ -82,6 +126,9 @@ impl verify.Model<LogState, LogAction> for LogContract {
         if s.trimmed > s.durable {
             broken.push(verify.FailureId.invariant("trim", .Custom("lost_records")))
         }
+        if s.applied - s.durable >= 2 * CYCLE_LENGTH {
+            broken.push(verify.FailureId.invariant("replay", .Custom("unbounded_replay")))
+        }
     }
 }
 
@@ -89,17 +136,28 @@ impl verify.Named<LogAction> for LogContract {
     fn action_name(_m: Self, a: LogAction) -> str { "$a" }
 }
 
-test "trimming to the durable position never loses a record" {
-    verify.spec<LogContract, LogState, LogAction>(LogContract { trim_rule: .ToDurable })
+/// How many records the cycle in progress has.
+pub fn Store.records_in_cycle(s: Store) -> u64 { s.cycle_records }
+
+priv fn log_proof(rule: LogRule) -> verify.Proof<LogAction> {
+    let model = LogContract { rule, records_max: RECORDS_MAX }
+    verify.spec<LogContract, LogState, LogAction>(model)
         .try_explore(.{ name: "log_contract" })
         .verdict
-        .assert_proved()
 }
 
-test "trimming to the applied position is caught" {
-    let proof = verify.spec<LogContract, LogState, LogAction>(LogContract { trim_rule: .ToApplied })
-        .try_explore(.{ name: "log_contract" })
-        .verdict
-    verify.breaks("trim_to_applied", proof, op: .Some("trim"), kind: .Some(.Custom("lost_records")))
-        .assert_caught()
+test "trimming to the durable position never loses a record, and little has to be replayed" {
+    log_proof(.Sound).assert_proved()
+}
+
+priv fn log_caught(name: str, rule: LogRule, op: str, kind: str) -> verify.BreakVerdict {
+    verify.breaks(name, log_proof(rule), op: .Some(op.clone()), kind: .Some(.Custom(kind.clone())))
+}
+
+test "each planted bug in the contract with the log is caught" {
+    verify.assert_all_break([
+        log_caught("trim_to_applied", .TrimToApplied, "trim", "lost_records"),
+        log_caught("trim_to_defined", .TrimToDefined, "trim", "lost_records"),
+        log_caught("let_roots_wait", .LetRootsWait, "replay", "unbounded_replay"),
+    ])
 }

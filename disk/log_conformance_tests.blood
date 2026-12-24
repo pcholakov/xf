@@ -1,0 +1,124 @@
+/// The real `Store` against the model in `log_contract_tests.blood`. `replay_tests.blood` does the
+/// comparing.
+///
+/// The caller here does what the contract asks: it trims what `lsn_durable` says, and replays from
+/// there. A crash is a power loss between two calls. `publish_conformance_tests.blood` has those
+/// within a call.
+namespace xf.disk
+
+priv fn log_config() -> xf.Config {
+    xf.Config { cycle_records_max: xf.CYCLE_LENGTH.to_u64(), ..xf.tiny() }
+}
+
+priv fn lsn_at(position: u8) -> xf.Lsn { xf.Lsn { raw: position.to_u64() } }
+
+/// An LSN as the model counts.
+priv fn position_of(lsn: xf.Lsn) -> u8 { lsn.raw.to_u8() } // Fits: no log here is longer.
+
+/// What the caller keeps.
+@derive(Copy)
+priv struct CallerLog { priv appended: u8, priv checkpoints: u8, priv trimmed: u8 }
+
+priv fn CallerLog.range(c: CallerLog) -> LogRange {
+    LogRange { trimmed: lsn_at(c.trimmed), highest: lsn_at(c.appended) }
+}
+
+/// Does `a`, unless it changes nothing. Returns whether it did.
+priv fn log_step(mut s: Store, mut c: CallerLog, records_max: u8, a: xf.LogAction) -> bool
+    needs { std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    match a {
+        .Append { is_checkpoint } => {
+            if c.appended == records_max { return false }
+            c.appended += 1
+            if is_checkpoint { c.checkpoints = c.checkpoints | 1 << c.appended }
+        }
+        .Apply => {
+            let next = position_of(s.applied()) + 1
+            if next > c.appended { return false }
+            let is_checkpoint = (c.checkpoints >> next) & 1 == 1
+            let writes: Vec<xf.Write> = [.Put { key: [next % 2], value: [next] }]
+            s.apply(lsn_at(next), xf.Batch { writes, is_checkpoint })?
+        }
+        .Publish => {
+            if s.lsn_durable() == s.root_defined().lsn { return false }
+            s.publish()?
+        }
+        .Trim => {
+            let durable = position_of(s.lsn_durable())
+            if c.trimmed == durable { return false }
+            c.trimmed = durable
+        }
+        .Crash => return s.lsn_durable() < s.applied()
+    }
+    true
+}
+
+/// One life of the process. Goes along `script` from `at` to the next crash or the end. `None` if a
+/// step cannot happen.
+priv fn log_life(
+    mut c: CallerLog,
+    records_max: u8,
+    script: Vec<xf.LogAction>,
+    mut at: u64,
+) -> Option<xf.LogState>
+    needs { std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, RecordRefused, Stopped }
+{
+    let s = Store.open(STORE_PATH, c.range(), xf.local())?
+    defer Store.close(move s)
+    while at < script.len() {
+        let a = script[at]
+        if !log_step(mut s, mut c, records_max, a)? { return .None }
+        at += 1
+        if a is .Crash { break }
+    }
+    .Some(xf.LogState {
+        appended: c.appended,
+        checkpoints: c.checkpoints,
+        trimmed: c.trimmed,
+        applied: position_of(s.applied()),
+        ended: position_of(xf.Lsn { raw: s.applied().raw - s.engine.records_in_cycle() }),
+        defined: position_of(s.root_defined().lsn),
+        durable: position_of(s.lsn_durable()),
+    })
+}
+
+/// All lives of the process, from an empty log to the end of `script`.
+priv fn log_lives(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.LogState>
+    needs { std.sys.Fs, Nemesis, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let c = CallerLog { appended: 0, checkpoints: 0, trimmed: 0 }
+    Store.close(move Store.create(STORE_PATH, c.range(), log_config(), xf.local())?)
+    let at: u64 = 0
+    loop {
+        let begun = at
+        let got = log_life(mut c, m.records_max, script, mut at)?
+        let has_crashed = at > begun && script[at - 1] is .Crash
+        if got is .None || !has_crashed { return got }
+        Nemesis.power_loss()
+    }
+}
+
+/// Where the store and its log are after `script`. `None` if some of that cannot happen.
+pub fn logged_by(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.LogState> {
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        // A store that is used as the contract says never refuses, so no model has that.
+        let got: Option<Option<xf.LogState>> = try log_lives(m, script)
+        got ?? .None
+    }
+}
+
+/// See `dispute`.
+priv fn log_dispute(rule: xf.LogRule) -> str {
+    dispute(.Log(xf.LogContract { rule, records_max: 4 }), .Log)
+}
+
+test "the store keeps its side of the contract with the log" {
+    assert log_dispute(.Sound) == ""
+}
+
+test "a store with any other contract would not pass for its model" {
+    for rule in xf.LOG_BUGS { assert log_dispute(rule) != "" }
+}

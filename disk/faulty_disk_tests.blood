@@ -143,6 +143,8 @@ pub shareable service Nemesis {
     fn restart()
     /// The machine loses power. The cache is lost, except for what luck wrote in time.
     fn power_loss()
+    /// The disk as it is now.
+    fn state() -> FaultyDisk
 }
 
 /// An empty, honest disk. `seed` decides everything that is left to chance.
@@ -188,6 +190,7 @@ pub layer Nemesis.Fresh(seed: u64): Nemesis {
     fn power_loss() {
         std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| { d.power_loss() })
     }
+    fn state() -> FaultyDisk { std.sync.Shared.with_mutex(disk) { mut d => d.clone() } }
 }
 
 /// Puts the faulty disk where `std.sys.SimFs` expects Blood's own.

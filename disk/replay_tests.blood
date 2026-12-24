@@ -6,23 +6,24 @@ namespace xf.disk
 
 /// A protocol whose model the code is held to.
 @derive(Copy)
-pub enum Protocol { Publish(xf.Publish), Export(xf.Exporting) }
+pub enum Protocol { Publish(xf.Publish), Export(xf.Exporting), Log(xf.LogContract) }
 
 /// An action of one of the models.
 @derive(Copy, Eq, Show)
-pub enum Act { Publish(xf.PublishAction), Export(xf.ExportAction) }
+pub enum Act { Publish(xf.PublishAction), Export(xf.ExportAction), Log(xf.LogAction) }
 
 /// A state of one of the models.
 @derive(Copy, Eq, Hash, Show)
 pub enum Scene {
     Publish(xf.PublishState),
     Export(xf.ExportState),
+    Log(xf.LogState),
     /// Whatever the code does that the model has no state for.
     Unknown,
 }
 
-/// What the code starts from.
-pub enum Grounds { Publish(Publishing), Export(Exports) }
+/// What the code starts from. For the log, that is nothing.
+pub enum Grounds { Publish(Publishing), Export(Exports), Log }
 
 /// Where the code is after `script`. `Unknown` if the last action cannot happen there.
 priv fn replayed(p: Protocol, g: Grounds, script: Vec<Act>) -> Scene {
@@ -38,6 +39,11 @@ priv fn replayed(p: Protocol, g: Grounds, script: Vec<Act>) -> Scene {
             let actions: Vec<xf.ExportAction> = []
             for a in script { if a is .Export(action) { actions.push(action) } }
             if exported_by(base, m, actions) is .Some(s) { .Export(s) } else { .Unknown }
+        }
+        .Log(m) => {
+            let actions: Vec<xf.LogAction> = []
+            for a in script { if a is .Log(action) { actions.push(action) } }
+            if logged_by(m, actions) is .Some(s) { .Log(s) } else { .Unknown }
         }
     }
 }
@@ -56,6 +62,7 @@ impl verify.Model<Scene, Act> for Protocol {
                 verify.Model.init(m, mut starts)
                 for s in starts { out.push(.Export(s)) }
             }
+            .Log(_) => out.push(.Log(xf.LogState.new()))
         }
     }
     fn actions(p: Self, scene: Scene, mut out: Vec<Act>) {
@@ -69,6 +76,11 @@ impl verify.Model<Scene, Act> for Protocol {
             verify.Model.actions(m, s, mut actions)
             for a in actions { out.push(.Export(a)) }
         }
+        if p is .Log(m) && scene is .Log(s) {
+            let actions: Vec<xf.LogAction> = []
+            verify.Model.actions(m, s, mut actions)
+            for a in actions { out.push(.Log(a)) }
+        }
     }
     fn step(p: Self, scene: Scene, act: Act) -> Option<Scene> {
         if p is .Publish(m) && scene is .Publish(s) && act is .Publish(a) {
@@ -76,6 +88,9 @@ impl verify.Model<Scene, Act> for Protocol {
         }
         if p is .Export(m) && scene is .Export(s) && act is .Export(a) {
             if verify.Model.step(m, s, a) is .Some(next) { return .Some(.Export(next)) }
+        }
+        if p is .Log(m) && scene is .Log(s) && act is .Log(a) {
+            if verify.Model.step(m, s, a) is .Some(next) { return .Some(.Log(next)) }
         }
         .None
     }

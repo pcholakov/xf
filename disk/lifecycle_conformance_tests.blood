@@ -1,0 +1,273 @@
+/// The real `Store` against the model in `root_lifecycle_tests.blood`.
+///
+/// One call of the store takes several steps of the model, in an order that nobody can see from
+/// outside. So this follows every state that the model could be in. After each call it drops those
+/// that do not fit what the store and its disk show. If none is left, the store did something that
+/// the model does not allow.
+namespace xf.disk
+
+/// Records before the first cycle of the model. They leave a root with one flush and one level 1
+/// table, so that every later one has a merge to do.
+priv const BEFORE: u64 = 4
+/// The records of the model's cycles: two full ones, and one that a checkpoint ends early.
+priv const AFTER: u64 = 5
+
+/// Every record writes the same two keys, so that no table can move on without being rewritten. The
+/// first alone writes one between them, so that a merge never writes the same table as a flush.
+priv fn cycle_record(i: u64) -> xf.Batch {
+    // Fits: there are few records.
+    let writes: Vec<xf.Write> = [.Put { key: [key], value: [i.to_u8()] } for key in [1u8, 3]]
+    if i == 1 { writes.push(.Put { key: [2], value: [1] }) }
+    xf.Batch { writes, is_checkpoint: i == BEFORE || i == BEFORE + AFTER }
+}
+
+priv fn cycle_config() -> xf.Config {
+    xf.Config { cycle_records_max: xf.CYCLE_RECORDS.to_u64(), ..xf.tiny() }
+}
+
+priv const CYCLE_LOG: LogRange = LogRange {
+    trimmed: xf.Lsn { raw: 0 },
+    highest: xf.Lsn { raw: BEFORE + AFTER },
+}
+
+/// The names of the files that a root of the model adds.
+priv struct RootNames { priv lsn: xf.Lsn, priv flush: xf.ContentId, priv output: xf.ContentId }
+
+/// What a store without faults writes. The first root is the one that the model starts from.
+priv fn cycle_names() -> Vec<RootNames>
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let out: Vec<RootNames> = []
+    provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = Store.create(STORE_PATH, CYCLE_LOG, cycle_config(), xf.local())?
+        defer Store.close(move s)
+        for i in 1..=BEFORE + AFTER {
+            s.apply(xf.Lsn { raw: i }, cycle_record(i))?
+            // One record can define two roots, and publishes the first of them.
+            for m in [s.engine.manifest_published(), s.engine.manifest_defined()] {
+                let is_known = out.len() > 0 && m.lsn <= out[out.len() - 1].lsn
+                if m.lsn.raw < BEFORE || is_known { continue }
+                assert m.tables.files().len() == 2
+                let output = m.tables.level(1)[0].id
+                out.push(RootNames { lsn: m.lsn, flush: m.tables.flush[0].id, output })
+            }
+        }
+    }
+    assert out.len() == xf.CYCLES.to_u64() + 1
+    let ids: Set<xf.ContentId> = Set.new()
+    for root in out {
+        assert ids.insert(root.flush)
+        assert ids.insert(root.output)
+    }
+    out
+}
+
+priv fn file_state(d: FaultyDisk, id: xf.ContentId) -> xf.FileState {
+    let path = table_path(STORE_PATH, id)
+    let .Some(index) = d.names.get_cloned(path) else { return .Absent }
+    let file = d.files[index]
+    let is_named = d.names_on_disk.get_cloned(path) == .Some(index)
+    if is_named && file.on_disk == file.cached { .Synced } else { .Unsynced }
+}
+
+priv fn files_at(d: FaultyDisk, root: RootNames) -> xf.RootFiles {
+    xf.RootFiles { flush: file_state(d, root.flush), output: file_state(d, root.output) }
+}
+
+/// What can be seen of a state of the model.
+@derive(Copy, Eq, Show)
+priv struct Sight {
+    priv ended: u8,
+    priv published: u8,
+    priv records: u8,
+    priv files: [xf.RootFiles; 3],
+}
+
+priv fn sight_of(s: xf.RootState) -> Sight {
+    Sight {
+        ended: s.defined,
+        published: s.published,
+        records: s.records,
+        files: [s.root_1, s.root_2, s.root_3],
+    }
+}
+
+/// The last root of the model at or before `lsn`.
+priv fn root_at(names: Vec<RootNames>, lsn: xf.Lsn) -> u8 {
+    let out: u8 = 0
+    for i in 0..names.len() { if names[i].lsn <= lsn { out = i.to_u8() } } // Fits: a few roots.
+    out
+}
+
+priv fn look_at(s: Store, names: Vec<RootNames>) -> Sight needs { Nemesis } {
+    let d = Nemesis.state()
+    let ended = root_at(names, s.applied())
+    Sight {
+        ended,
+        published: root_at(names, s.lsn_durable()),
+        records: (s.applied().raw - names[ended].lsn.raw).to_u8(), // Fits: at most a cycle.
+        files: [files_at(d, names[1]), files_at(d, names[2]), files_at(d, names[3])],
+    }
+}
+
+/// The states that the model can be in, given what was seen so far.
+priv struct Belief { priv model: xf.RootLifecycle, priv states: Vec<xf.RootState> }
+
+priv fn Belief.new(rule: xf.RootRule) -> Belief {
+    let model = xf.RootLifecycle { rule }
+    let states: Vec<xf.RootState> = []
+    verify.Model.init(model, mut states)
+    Belief { model, states }
+}
+
+/// Takes one step of the kind that `is_crash` says from every state.
+priv fn Belief.step(b: Belief, from: xf.RootState, is_crash: bool) -> Vec<xf.RootState> {
+    let actions: Vec<xf.RootAction> = []
+    verify.Model.actions(b.model, from, mut actions)
+    let out: Vec<xf.RootState> = []
+    for a in actions {
+        if (a is .Crash { .. }) != is_crash { continue }
+        if verify.Model.step(b.model, from, a) is .Some(next) { out.push(next) }
+    }
+    out
+}
+
+priv fn Belief.crash(mut b: Belief) {
+    let after: Set<xf.RootState> = Set.new()
+    for s in b.states { for next in b.step(s, true) { after.insert(next) } }
+    b.states = after.items()
+}
+
+/// Lets the model take any steps but a crash, and keeps the states that look like `seen`.
+priv fn Belief.follow(mut b: Belief, seen: Sight) {
+    let met: Set<xf.RootState> = Set.new()
+    let open = b.states.clone()
+    for s in open { met.insert(s) }
+    while open.len() > 0 {
+        let from = open.pop() ?? break
+        for s in b.step(from, false) {
+            // Nothing but a crash goes back from here.
+            let is_past = s.defined > seen.ended || s.published > seen.published
+            if !is_past && met.insert(s) { open.push(s) }
+        }
+    }
+    b.states = [s for s in met.items() if sight_of(s) == seen]
+}
+
+/// What a store does wrong on purpose.
+@derive(Copy, Eq)
+priv enum Misdeed { Nothing, PublishUnsynced, DeleteOnDefine }
+
+/// Publishes, or does what a misdeed does instead.
+priv fn publish_or_not(mut s: Store, misdeed: Misdeed) needs { std.sys.Fs } fails { Stopped } {
+    if misdeed is .PublishUnsynced {
+        if s.engine.unpublished() is .Some(_) { s.engine.mark_published(s.root_defined()) }
+    } else {
+        s.publish()?
+    }
+}
+
+/// One life of the store. Returns what the model does not allow, or whether the log is done.
+priv fn cycle_life(
+    names: Vec<RootNames>,
+    mut b: Belief,
+    misdeed: Misdeed,
+    mut crashes: u8,
+    mut r: xf.Random,
+) -> Result<bool, str>
+    needs { std.sys.Fs, Nemesis, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, RecordRefused, Stopped, xf.Corrupt }
+{
+    let s = Store.open(STORE_PATH, CYCLE_LOG, xf.local())?
+    defer Store.close(move s)
+    let last = names[names.len() - 1].lsn
+    loop {
+        let seen = look_at(s, names)
+        let believed = b.states.clone()
+        b.follow(seen)
+        if b.states.len() == 0 { return .Err("from $believed to $seen") }
+        if s.lsn_durable() == last { return .Ok(true) }
+        let choice = r.below(8)
+        if choice < 4 && s.applied() < last {
+            let next = s.applied().raw + 1
+            s.apply(xf.Lsn { raw: next }, cycle_record(next))?
+        } else if choice < 6 {
+            provide { DirectoryTables(STORE_PATH) } { s.engine.compact_ahead(r.below(60))? }
+        } else if choice < 7 {
+            publish_or_not(mut s, misdeed)?
+        } else if crashes < xf.CRASHES_MAX {
+            crashes += 1
+            return .Ok(false)
+        }
+        if misdeed is .DeleteOnDefine && s.engine.unpublished() is .Some(_) {
+            let published = root_at(names, s.lsn_durable()).to_u64()
+            s.directory.delete_table(names[published].flush)?
+        }
+    }
+}
+
+/// Runs the store from one end of the log to the other, as `seed` decides. Returns the first thing
+/// that the model does not allow, if there is one, and how many crashes there were.
+priv fn follow_cycles(
+    names: Vec<RootNames>,
+    rule: xf.RootRule,
+    misdeed: Misdeed,
+    seed: u64,
+) -> (str, u8)
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt }
+{
+    let r = xf.Random { state: seed }
+    let b = Belief.new(rule)
+    let crashes: u8 = 0
+    provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        {
+            let s = Store.create(STORE_PATH, CYCLE_LOG, cycle_config(), xf.local())?
+            defer Store.close(move s)
+            for i in 1..=BEFORE { s.apply(xf.Lsn { raw: i }, cycle_record(i))? }
+            s.publish()?
+            assert s.lsn_durable() == names[0].lsn
+        }
+        loop {
+            match cycle_life(names, mut b, misdeed, mut crashes, mut r)? {
+                .Ok(is_done) => if is_done { return ("", crashes) }
+                .Err(what) => return (what, crashes)
+            }
+            if r.below(2) == 0 { Nemesis.restart() } else { Nemesis.power_loss() }
+            b.crash()
+        }
+    }
+}
+
+priv const LIFE_RUNS: u64 = 100
+
+test "whatever the store does to a root, its model allows" (seed: u64) {
+    let names = cycle_names()?
+    let crashes: u64 = 0
+    for i in 0..LIFE_RUNS {
+        let (what, count) = follow_cycles(names, .Sound, .Nothing, seed * LIFE_RUNS + i)?
+        assert what == ""
+        crashes += count.to_u64()
+    }
+    assert crashes > LIFE_RUNS / 2
+}
+
+/// Whether the model ever objects.
+priv fn is_told_apart(rule: xf.RootRule, misdeed: Misdeed) -> bool
+    needs { std.test.Asserts }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt }
+{
+    let names = cycle_names()?
+    for seed in 0..LIFE_RUNS {
+        if follow_cycles(names, rule, misdeed, seed)?.0 != "" { return true }
+    }
+    false
+}
+
+test "a store that treats its roots in any other way is told from its model" {
+    assert is_told_apart(.Sound, .PublishUnsynced)?
+    assert is_told_apart(.Sound, .DeleteOnDefine)?
+    assert is_told_apart(.KeepLeftovers, .Nothing)?
+    assert is_told_apart(.NoCheckpointRecord, .Nothing)?
+}
