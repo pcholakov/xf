@@ -19,3 +19,6 @@ a92058e	not recorded	a table that two depths share is copied once	The same write
 a1b181d	fuzzing	a delete that comes with a body is refused	`batch_of` took a delete that came with a body, and dropped the body without a word.
 a4cd7a3	proof	a level sheds what it receives although records are far larger than tables	Each small table was charged for all of the large one that it shared with its neighbours, so the budget ran out and the level grew for ever.
 9ded860	review	a last token that gives a match a length is refused	The decompressor ignored half of the last token, so sixteen inputs meant the same block.
+766f8d9	review	a_scan_has_no_current_pair_after_it_failed	A scan of a transaction still had a current pair after `next` failed, and looked for it in a batch that was gone.
+766f8d9	review	a_result_that_is_far_too_long_stays_too_long	The length of a result that did not fit could wrap around, and pass for a short one.
+5f3eb6e	review	a_helper_publishes_without_being_asked	The helper got new work only just before a record, so the last root before a quiet log was never published.
