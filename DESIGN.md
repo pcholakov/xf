@@ -174,8 +174,12 @@ both a source and a target in the same half, so the jobs in a half are independe
   own last key. The final table also owns everything after it. The flush is merged only into tables
   that own at least one of its entries, so a cycle with few writes rewrites few tables. The flush
   is divided while it is written. After opening a store, it is read back for this.
-- **Other levels:** while a level holds more than it should, choose a table to move down. Take the
-  one with the fewest overlapping bytes below it per byte of its own. Break ties by lowest key.
+- **Other levels:** while a level holds more than it should, choose tables to move down. Take those
+  with the fewest overlapping bytes below them per byte of their own. Break ties by lowest key.
+  Neighbours go together until they have half the bytes of the largest possible table, so in the
+  preset a full table goes alone. Small tables that each went alone could all overlap the same large
+  one, and each would pay for it. The budget would then run out before the level had shed what it
+  receives.
 - **Limits** apply to a level's bytes and to its table count, so many small tables cannot build up.
   The deepest level has no limit.
 - **A level's share.** A level should hold no more than its share of the deepest level that has

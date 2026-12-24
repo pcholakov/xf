@@ -64,7 +64,6 @@ test "a table overlaps exactly those that share a key with it" (seed: u64) {
         assert overlaps.len() == sources.len()
         for i in 0..sources.len() {
             let o = overlaps[i]
-            assert o.bytes == 40 * (o.high - o.low)
             for j in 0..targets.len() {
                 assert shares_key(sources[i], targets[j]) == (o.low <= j && j < o.high)
             }
@@ -72,24 +71,60 @@ test "a table overlaps exactly those that share a key with it" (seed: u64) {
     }
 }
 
-/// Which of `count` equal tables that overlap `cost` bytes each are chosen from level 2.
-priv fn chosen_of(c: Config, count: u64, goal: u64, cost: u64) -> Vec<u64> {
-    let sources: Vec<TableInfo> = [spanning(0, 0) for _ in 0..count]
-    let overlaps: Vec<Overlap> = [Overlap { low: 0, high: 1, bytes: cost } for _ in 0..count]
-    let chosen = choose(c, 2, goal, sources, overlaps)
+test "small neighbours move together, and pay once for what they overlap" (seed: u64) {
+    let r = Random { state: seed }
+    let c = tiny()
+    let enough = c.table_bytes_max() - c.table_bytes_max() / 2
+    for _ in 0..200 {
+        let sources = some_run(mut r)
+        for i in 0..sources.len() { sources[i].entry_bytes = 1 + r.below(enough + 50) }
+        let targets = some_run(mut r)
+        let groups = groups_of(c, sources, targets, overlaps_of(sources, targets))
+        let next: u64 = 0
+        for g in groups {
+            assert g.low == next
+            next = g.high
+            let members = sources[g.low..g.high]
+            assert g.entry_bytes == tables_bytes(members)
+            assert g.entry_bytes >= enough || next == sources.len()
+            assert tables_bytes(sources[g.low..g.high - 1]) < enough
+            let shared: u64 = 0
+            for t in targets {
+                let is_shared = false
+                for s in members { if shares_key(s, t) { is_shared = true } }
+                if is_shared { shared += t.entry_bytes }
+            }
+            assert g.overlap_bytes == shared
+        }
+        assert next == sources.len()
+    }
+}
+
+/// Which of `count` tables of `bytes` each are chosen from level 2, if all of them overlap the same
+/// table of `cost` bytes.
+priv fn chosen_of(c: Config, count: u64, bytes: u64, goal: u64, cost: u64) -> Vec<u64> {
+    let source = TableInfo { entry_bytes: bytes, ..spanning(0, 0) }
+    let target = TableInfo { entry_bytes: cost, ..spanning(0, 0) }
+    let sources: Vec<TableInfo> = [source.clone() for _ in 0..count]
+    let overlaps: Vec<Overlap> = [Overlap { low: 0, high: 1 } for _ in 0..count]
+    let chosen = choose(c, 2, goal, sources, [target], overlaps)
     [ i for i in 0..count if chosen[i] ]
 }
 
 test "a level sheds tables only above its limits, and never more than its budget" {
     let c = tiny()
+    // The least that moves alone.
+    let enough = c.table_bytes_max() / 2
     let most = c.level_tables_max(2)
-    let plenty = 40 * (most + 1)
-    assert chosen_of(c, most, plenty, 0) == []
+    let plenty = enough * (most + 1)
+    assert chosen_of(c, most, enough, plenty, 0) == []
     // One too many. All are as good, so the one with the lowest key goes.
-    assert chosen_of(c, most + 1, plenty, 0) == [0]
+    assert chosen_of(c, most + 1, enough, plenty, 0) == [0]
     // Too many bytes, and a budget for exactly one table, or for almost one.
-    assert chosen_of(c, 2, 0, c.level_work_max() - 40) == [0]
-    assert chosen_of(c, 2, 0, c.level_work_max() - 39) == []
+    assert chosen_of(c, 2, enough, 0, c.level_work_max() - enough) == [0]
+    assert chosen_of(c, 2, enough, 0, c.level_work_max() - enough + 1) == []
+    // Two small tables cost no more than one.
+    assert chosen_of(c, 4, enough / 2, 0, c.level_work_max() - enough) == [0, 1]
 }
 
 test "a table moves unread, unless that would leave deletes or operands at the bottom" {

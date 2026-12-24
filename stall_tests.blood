@@ -179,6 +179,38 @@ test "a store that outgrows its levels goes on, with work that grows as slowly a
     }
 }
 
+/// A record that alone fills a memtable ends up in the deepest level, in a table that also has the
+/// lowest key. All that follows falls between the two. So each table that moves down overlaps that
+/// one large table, and can be far smaller.
+test "a level sheds what it receives although records are far larger than tables" {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        c.memtable_bytes_max = 32_768
+        c.cycle_records_max = 65_536
+        c.record_bytes_max = 32_768
+        c.level_1_bytes_max = 32_768
+        c.level_growth = 2
+        c.levels = 3
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let writes: Vec<Write> = [
+            .Put { key: key_of(0), value: [1] },
+            .Put { key: key_of(1 << 20), value: Vec.zeroed_u8(32_000) },
+        ]
+        apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: false })?
+        for i in 1..60_000u64 {
+            // First above the large record, which moves to the deepest level meanwhile.
+            let key = if i < 15_000 { (1 << 20) + i } else { i }
+            let write: Write = .Put { key: key_of(key), value: [1, 2, 3, 4, 5, 6, 7, 8] }
+            apply(mut s, Lsn { raw: i + 1 }, Batch { writes: [write], is_checkpoint: false })?
+            let set = s.tables_visible()
+            let now = set.grown(c)
+            let held = tables_bytes(set.level(2))
+            assert held <= now.level_bytes_max(2) + now.shed_bytes_max()
+        }
+    }
+}
+
 /// Puts `count` entries of 16 bytes at the keys from `first` on.
 priv fn puts(first: u64, count: u64) -> Vec<Write> {
     [.Put { key: key_of(i), value: [1, 2, 3] } for i in first..first + count]

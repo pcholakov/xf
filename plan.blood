@@ -164,9 +164,9 @@ pub fn parts_work(parts: Vec<Part>) -> u64 {
     total
 }
 
-/// The tables one level below that a table overlaps: `low..high`, and their bytes.
+/// The tables one level below that a table overlaps: `low..high`.
 @derive(Copy)
-priv struct Overlap { priv low: u64, priv high: u64, priv bytes: u64 }
+priv struct Overlap { priv low: u64, priv high: u64 }
 
 priv fn overlaps_of(sources: [TableInfo], targets: [TableInfo]) -> Vec<Overlap> {
     let out: Vec<Overlap> = []
@@ -174,12 +174,8 @@ priv fn overlaps_of(sources: [TableInfo], targets: [TableInfo]) -> Vec<Overlap> 
     for s in sources {
         while low < targets.len() && targets[low].key_last < s.key_first { low += 1 }
         let high = low
-        let bytes: u64 = 0
-        while high < targets.len() && targets[high].key_first <= s.key_last {
-            bytes += targets[high].entry_bytes
-            high += 1
-        }
-        out.push(Overlap { low, high, bytes })
+        while high < targets.len() && targets[high].key_first <= s.key_last { high += 1 }
+        out.push(Overlap { low, high })
     }
     out
 }
@@ -210,50 +206,91 @@ pub fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
     std.num.min(limit, goal)
 }
 
-/// Chooses tables until `level` holds at most `goal` bytes and no more tables than its limit, or
-/// the job's budget is spent.
+/// Neighbouring tables that move together: `low..high`.
+@derive(Copy)
+priv struct Group {
+    priv low: u64,
+    priv high: u64,
+    priv entry_bytes: u64,
+    /// The bytes of all tables below that they overlap, each counted once.
+    priv overlap_bytes: u64,
+}
+
+/// Divides a level into groups of at least half the size of the largest table, except for the last.
+///
+/// Neighbours can overlap the same table below, which each group must then pay for. So small tables
+/// that each moved alone would cost far more than all of them together, and the budget could be
+/// spent before a level had shed what it receives.
+priv fn groups_of(
+    c: Config,
+    sources: [TableInfo],
+    targets: [TableInfo],
+    overlaps: Vec<Overlap>,
+) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let g = Group { low: 0, high: 0, entry_bytes: 0, overlap_bytes: 0 }
+    // The tables below that come before this one are counted already, or belong to other groups.
+    let target: u64 = 0
+    for i in 0..sources.len() {
+        g.high = i + 1
+        g.entry_bytes += sources[i].entry_bytes
+        for t in std.num.max(target, overlaps[i].low)..overlaps[i].high {
+            g.overlap_bytes += targets[t].entry_bytes
+        }
+        target = overlaps[i].high
+        if 2 * g.entry_bytes >= c.table_bytes_max() || i + 1 == sources.len() {
+            out.push(g)
+            g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }
+            target = 0
+        }
+    }
+    out
+}
+
+/// Chooses groups until `level` holds at most `goal` bytes and no more tables than its limit, or
+/// the job's budget is spent. Returns for each table whether it was chosen.
 priv fn choose(
     c: Config,
     level: u8,
     goal: u64,
     sources: [TableInfo],
+    targets: [TableInfo],
     overlaps: Vec<Overlap>,
 ) -> Vec<bool> {
+    let groups = groups_of(c, sources, targets, overlaps)
     let chosen: Vec<bool> = []
     for _ in sources { chosen.push(false) }
     let bytes = tables_bytes(sources)
     let count = sources.len()
     let work: u64 = 0
-    // Bounded: each pass chooses one table or stops.
-    for _ in 0..sources.len() {
+    // Bounded: each pass chooses one group or stops.
+    for _ in 0..groups.len() {
         let is_over_bytes = bytes > goal
         let is_over_count = count > c.level_tables_max(level)
         if !is_over_bytes && !is_over_count { break }
-        let best: Option<u64> = .None
-        for i in 0..sources.len() {
-            if chosen[i] { continue }
+        let best: Option<Group> = .None
+        for g in groups {
+            if chosen[g.low] { continue }
             let .Some(b) = best else {
-                best = .Some(i)
+                best = .Some(g)
                 continue
             }
             // Over on bytes: least rewriting per byte moved. Over on count: least rewriting. Ties
-            // go to the lowest key, because `i` only grows.
-            let cost = overlaps[i].bytes
-            let cost_best = overlaps[b].bytes
+            // go to the lowest key, because groups are in key order.
             let is_better = if is_over_bytes {
-                is_ratio_less(cost, sources[i].entry_bytes, cost_best, sources[b].entry_bytes)
+                is_ratio_less(g.overlap_bytes, g.entry_bytes, b.overlap_bytes, b.entry_bytes)
             } else {
-                cost < cost_best
+                g.overlap_bytes < b.overlap_bytes
             }
-            if is_better { best = .Some(i) }
+            if is_better { best = .Some(g) }
         }
         let .Some(b) = best else { break }
-        let cost = sources[b].entry_bytes + overlaps[b].bytes
+        let cost = b.entry_bytes + b.overlap_bytes
         if work + cost > c.level_work_max() { break }
         work += cost
-        bytes -= sources[b].entry_bytes
-        count -= 1
-        chosen[b] = true
+        bytes -= b.entry_bytes
+        count -= b.high - b.low
+        for i in b.low..b.high { chosen[i] = true }
     }
     chosen
 }
@@ -263,7 +300,7 @@ priv fn plan_level(mut parts: Vec<Part>, c: Config, set: TableSet, level: u8) {
     let sources = set.level(level)
     let targets = set.level(level + 1)
     let overlaps = overlaps_of(sources, targets)
-    let chosen = choose(c, level, level_bytes_goal(c, set, level), sources, overlaps)
+    let chosen = choose(c, level, level_bytes_goal(c, set, level), sources, targets, overlaps)
     let at: u64 = 0
     while at < sources.len() {
         if !chosen[at] {
