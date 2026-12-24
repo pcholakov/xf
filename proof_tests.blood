@@ -1,0 +1,99 @@
+/// Writes what `config.blood` and `plan.blood` return, for `proof/run.sh` to compare with the model
+/// that the proof is about. See `proof/budget.lean`.
+namespace xf
+
+priv fn spaced(numbers: Vec<u64>) -> str {
+    let out = ""
+    for n in numbers { out.push(" $n") }
+    out
+}
+
+/// The kind of the line, and the fields that the proof uses.
+priv fn config_text(kind: u64, c: Config) -> str {
+    let sizes = "${c.memtable_bytes_max} ${c.record_bytes_max} ${c.table_bytes_target}"
+    "$kind $sizes ${c.level_1_bytes_max} ${c.level_growth} ${c.levels}"
+}
+
+priv fn limits_line(mut r: Random, c: Config) -> str {
+    // Up to a few thousand times the planned size.
+    let bytes = r.next() % (c.level_bytes_max(c.levels) << r.below(12))
+    let grown = c.grown_for(bytes)
+    let out = "${config_text(0, c)} | $bytes | ${grown.level_growth} ${grown.table_bytes_max()}"
+    out.push(" ${grown.shed_bytes_max()} ${grown.level_work_max()}")
+    for level in 1..c.levels + 1 { out.push(" ${grown.level_bytes_max(level)}") }
+    for level in 1..c.levels + 1 { out.push(" ${grown.level_tables_max(level)}") }
+    out
+}
+
+priv fn some_table(bytes: u64, first: u64, last: u64) -> TableInfo {
+    TableInfo {
+        id: ContentId.of([]),
+        entry_bytes: bytes,
+        entries: 2,
+        deletes: 0,
+        operands: 0,
+        file_bytes: bytes,
+        tail_bytes: 0,
+        key_first: key_of(first),
+        key_last: key_of(last),
+    }
+}
+
+priv fn goal_line(mut r: Random, c: Config) -> str {
+    let set = TableSet.new(c.levels)
+    let held: Vec<u64> = []
+    for level in 1..c.levels + 1 {
+        let bytes = if r.below(3) == 0 { 0 } else { r.below(2 * c.level_bytes_max(level)) }
+        held.push(bytes)
+        if bytes > 0 { set.levels[level.to_u64() - 1].push(some_table(bytes, 1, 1)) }
+    }
+    let level = 1 + r.below(c.levels.to_u64() - 1).to_u8() // Fits: at most 8 levels.
+    "${config_text(1, c)} | $level${spaced(held)} | ${level_bytes_goal(c, set, level)}"
+}
+
+/// Tables with gaps between them, and of any sizes that compaction can write.
+priv fn some_level(mut r: Random, c: Config, count: u64, width: u64) -> Vec<TableInfo> {
+    let out: Vec<TableInfo> = []
+    let is_small = r.below(2) == 0
+    let at = r.below(width)
+    for _ in 0..count {
+        let last = at + r.below(width)
+        let largest = if is_small { 1 + c.table_bytes_max() / 20 } else { c.table_bytes_max() }
+        out.push(some_table(1 + r.below(largest), at, last))
+        at = last + 1 + r.below(width)
+    }
+    out
+}
+
+priv fn choose_line(mut r: Random, c: Config) -> str {
+    let (count, width, width_below) = (1 + r.below(40), 1 + r.below(30), 1 + r.below(30))
+    let sources = some_level(mut r, c, count, width)
+    let targets = some_level(mut r, c, count * width / width_below, width_below)
+    let level = 1 + r.below(c.levels.to_u64() - 1).to_u8() // Fits: at most 8 levels.
+    let goal = r.below(tables_bytes(sources) + 1)
+    let overlaps = overlaps_of(sources, targets)
+    let chosen = choose(c, level, goal, sources, targets, overlaps)
+    let out = "${config_text(2, c)} | $level $goal |"
+    for i in 0..sources.len() {
+        out.push(" ${sources[i].entry_bytes} ${overlaps[i].low} ${overlaps[i].high}")
+    }
+    let below: Vec<u64> = [t.entry_bytes for t in targets]
+    let marks: Vec<u64> = [if is_chosen { 1 } else { 0 } for is_chosen in chosen]
+    "$out |${spaced(below)} |${spaced(marks)}"
+}
+
+test "proof: every configuration has limits, goals and a choice, written when asked for" {
+    provide { std.sys.Host } {
+        let r = Random { state: 1 }
+        let out = ""
+        for _ in 0..3000 {
+            let c = random_config(mut r)
+            // Budgets small enough to end a choice, and tables that are far smaller than records.
+            c.level_1_bytes_max = c.memtable_bytes_max
+            if r.below(2) == 0 { c.table_bytes_target = 32 + r.below(50) }
+            out.push("${limits_line(mut r, c)}\n${goal_line(mut r, c)}\n${choose_line(mut r, c)}\n")
+        }
+        assert out.lines().len() == 9000
+        if std.sys.Env.var("XF_PROOF") is .Some(path) { std.sys.write_text(path, out)? }
+    }
+}

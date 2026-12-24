@@ -249,6 +249,9 @@ priv fn groups_of(
 
 /// Chooses groups until `level` holds at most `goal` bytes and no more tables than its limit, or
 /// the job's budget is spent. Returns for each table whether it was chosen.
+///
+/// `proof/` shows that a level over its limit gets back to it, or sheds at least what one cycle
+/// brings, whatever the tables are.
 priv fn choose(
     c: Config,
     level: u8,

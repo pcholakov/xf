@@ -11,7 +11,7 @@ technique, or a stronger one, for every claim it covers.
 | Blood 0.0.19 | the whole system | chosen |
 | `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
-| Lean | deductive proof of an algorithm or a model | when needed |
+| Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |
 
 Blood is pre-alpha and part of the trusted computing base. `package.blood` pins its version. An
 upgrade gets its own change, with every quality gate passing.
@@ -38,7 +38,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | technique | tool |
 |---|---|
 | Impossible by construction | Blood's types, `linear`, `needs`, `caps: []`, `const` assertions |
-| Deductive proof | Lean, for models and algorithms. Nothing proves Blood code directly. |
+| Deductive proof | Lean, for models and algorithms: `proof/budget.lean`. Nothing proves Blood code directly. |
 | Exhaustive checking | `pkg/verify`: `explore` and `liveness`; Quint |
 | Conformance between model and code | `pkg/verify`: `refine`, through `disk/replay_tests.blood`, which runs the code again for each step of a model; `linearizable` for calls on several threads. Where one call takes several steps of a model, follow every state it could be in: `disk/lifecycle_conformance_tests.blood` |
 | Property-based testing and fuzzing | `pkg/verify`: `property` and `compare`; `blood test --fuzz`, which is guided by coverage: `trial/fuzz.sh` |
