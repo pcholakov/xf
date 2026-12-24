@@ -27,6 +27,7 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
     let root = s.engine.root_defined()
     let waiting: Option<(xf.Root, xf.Manifest)> = .None
     if s.turn.published() != .Some(root) && s.engine.unpublished() is .Some(manifest) {
+        assert manifest.lsn == root.lsn
         waiting = .Some((root, manifest))
     }
     let .Some(inner) = s.engine.lend(waiting is .Some(_)) else { return .None }
@@ -56,12 +57,13 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
 
 /// Takes a loan back that `advance` is done with. If it met a failure, the store stops.
 pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
-    let Loan { inner, turn, failure, .. } = move l
+    let Loan { inner, waiting, turn, failure, .. } = move l
     DiskTurn.release(move turn)
     if move failure is .Some(cause) {
         s.engine.give_up(move inner)
         fail s.stop(cause)
     }
+    assert waiting is .None // Or nobody would publish that root.
     s.engine.take_back(move inner)
 }
 

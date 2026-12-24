@@ -97,6 +97,7 @@ pub fn Export.copy_to(e: Export, to: str) -> ExportCount
             count.bytes_copied += info.file_bytes
         }
     }
+    assert count.tables_copied + count.tables_kept == manifest.tables.files().len()
     sync_names(to)?
     // Also when it is there: it can be visible and yet lost to a failed sync.
     target.write_renamed(FILE_NAME_NEW, root_name(e.root()), manifest_file(manifest))?
@@ -277,5 +278,6 @@ pub fn Store.import(
     directory.sync_tables()?
     directory.write_manifest(manifest)?
     directory.unmark()?
-    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
+    assert engine.root_published() == root
+    Store.at_root(move engine, move directory)
 }

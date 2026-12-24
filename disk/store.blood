@@ -114,6 +114,14 @@ pub fn Store.create(
     directory.write_manifest(engine.manifest_defined())?
     // An import may have left the directory.
     directory.unmark()?
+    Store.at_root(move engine, move directory)
+}
+
+/// A store whose defined root is durable, and which has no records after it.
+pub fn Store.at_root(move engine: xf.Store, move directory: Directory) -> Store {
+    assert engine.unpublished() is .None
+    assert engine.root_defined() == engine.root_published()
+    assert engine.applied() == engine.root_published().lsn
     Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
 }
 
@@ -165,7 +173,8 @@ pub fn Store.open(
     directory.delete_unfinished()?
     for id in directory.leftovers(engine.held())? { directory.delete_table(id)? }
     directory.reserve_again(manifest)?
-    Store { engine, directory, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
+    assert engine.root_published().lsn == manifest.lsn
+    Store.at_root(move engine, move directory)
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
@@ -203,12 +212,17 @@ pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
+    let durable = s.lsn_durable()
     s.notice_published()
     if !s.apply_once(lsn, mut record)? {
         s.publish()?
         let is_applied = s.apply_once(lsn, mut record)?
         assert is_applied // No root waits after `publish`.
     }
+    assert s.applied() == lsn
+    assert s.engine.root_defined().lsn <= lsn
+    // What the caller may have trimmed stays durable (promise 2).
+    assert s.lsn_durable() >= durable
     // Rather later than while another thread syncs a file.
     if s.turn.is_free() { let _ = s.delete_leftover() }
 }
@@ -236,6 +250,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bo
 /// Takes no more records or roots. What reached the disk is unknown, and trying again could hide
 /// that (rule 2).
 pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
+    if s.stopped is .Some(first) { return Stopped { cause: first.clone() } }
     s.stopped = .Some(cause.clone())
     Stopped { cause }
 }
@@ -250,6 +265,7 @@ pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stoppe
         error => fail s.stop(StopCause.of(error))
     }
     s.notice_published()
+    assert s.engine.unpublished() is .None
 }
 
 /// Lets go of the root before the defined one, if a `Loan` or `publish` has made that durable.
@@ -259,7 +275,9 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
     if s.engine.unpublished() is .None { return }
     let root = s.engine.root_defined()
     if s.turn.published() != .Some(root) { return }
+    assert root.lsn >= s.lsn_durable()
     s.engine.mark_published(root)
+    assert s.engine.root_published() == root
     // Files must not build up, however few records a cycle has.
     while s.delete_leftover() {}
     s.leftovers = s.directory.leftovers(s.engine.held()) catch { std.sys.IoError { .. } => [] }
