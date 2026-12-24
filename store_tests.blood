@@ -632,6 +632,51 @@ test "a read that loses its file to expiry says that the snapshot is too old" {
     }
 }
 
+/// `Tail`, but no call may come while the store's lock is held: the host's code takes as long as it
+/// likes, and the thread that applies would wait for it.
+priv layer TailOutsideLock(
+    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+): Operators {
+    fn id() -> u64 { 1 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        if value is .Some(v) { tail_of(v, operand) } else { tail_of([], operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        tail_of(older, newer)
+    }
+    fn keep(_key: [u8], value: [u8]) -> bool { value.len() > 0 }
+}
+
+test "no operator runs while the lock that apply needs is held" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        provide { TailOutsideLock(s.state.shared) } {
+            for i in 1..=6u64 {
+                let write: Write = .Merge { key: key_of(1), operand: [1, 2] }
+                apply(mut s, Lsn { raw: i }, Batch { writes: [write], is_checkpoint: false })?
+            }
+            let value = s.get(key_of(1))?
+            assert value is .Some(_)
+            let snapshot = s.snapshot()
+            defer Snapshot.release(move snapshot)
+            assert snapshot.get(key_of(1))? == value
+            let scan = snapshot.scan(key_of(0), key_of(9))?
+            defer Scan.close(move scan)
+            assert value == .Some(scan.next(100)?[0].1.clone())
+            let back = snapshot.scan_back(key_of(0), key_of(9))?
+            defer Scan.close(move back)
+            assert value == .Some(back.next(100)?[0].1.clone())
+            // The flush combines the same versions.
+            apply(mut s, Lsn { raw: 7 }, Batch { writes: [], is_checkpoint: true })?
+            s.compact_ahead(std.u64.MAX)?
+            assert s.get(key_of(1))? == value
+        }
+    }
+}
+
 test "a record that ends a cycle waits until the last root is published" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?

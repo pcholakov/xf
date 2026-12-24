@@ -604,7 +604,8 @@ One thread applies records. Any number of others read, each through its own `Sna
 - **The store and its readers share one small state behind a lock** (`read_state.blood`): memtables,
   table indexes, the sets of tables that were visible, and which snapshots still need which. Nobody
   reads a file while holding the lock. A reader takes it to look up one key or to copy one batch of
-  the memtable, then reads blocks without it. That bounds how long a reader can hold up `apply`.
+  the memtable, then reads blocks and runs the operators without it. That bounds how long a reader
+  can hold up `apply` by the versions it copies, and never by the host's code.
 - **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
   was pinned to. A whole record becomes visible while the lock is held once, and so does each new
   set of tables, which reads the same as the one before.

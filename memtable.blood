@@ -93,46 +93,24 @@ priv fn deciding(versions: Vec<Version>, lsn: Lsn) -> (u64, u64) {
     (first, end)
 }
 
-/// Combines a key's versions at or below `lsn`.
-priv fn collapse(
-    key: [u8],
-    versions: Vec<Version>,
-    lsn: Lsn,
-) -> Option<Entry> needs { Operators } {
-    let (first, end) = deciding(versions, lsn)
-    let result: Option<Entry> = .None
-    for i in first..end {
-        let next = Entry {
-            key: bytes_copy(key),
-            kind: versions[i].kind,
-            body: versions[i].body.clone(),
-        }
-        result = match move result {
-            .Some(older) => .Some(entry_combine(older, move next))
-            .None => .Some(next)
-        }
-    }
-    result
-}
-
-/// The single entry that stands for every write to `key` at or below `lsn`.
-pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Option<Entry> needs { Operators } {
+/// Copies the versions that decide what `key` holds at `lsn`, oldest first. The caller combines
+/// them, without the lock.
+pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Vec<Entry> {
     let wanted = MemtableKey { raw: bytes_copy(key) }
-    let .Some(versions) = m.versions.get_view(wanted) else { return .None }
-    collapse(key, versions, lsn)
+    let .Some(versions) = m.versions.get_view(wanted) else { return [] }
+    let (first, end) = deciding(versions, lsn)
+    let out: Vec<Entry> = []
+    for i in first..end {
+        let version = versions[i]
+        out.push(Entry { key: bytes_copy(key), kind: version.kind, body: version.body.clone() })
+    }
+    out
 }
 
-/// Adds to `out` what `collapse` makes of `versions`, if anything.
-priv fn push_collapsed(mut out: EntryList, key: Vec<u8>, versions: Vec<Version>, lsn: Lsn)
-    needs { Operators }
-{
+/// Adds the versions that decide what `key` holds at `lsn`, oldest first.
+priv fn push_deciding(mut out: EntryList, key: [u8], versions: Vec<Version>, lsn: Lsn) {
     let (first, end) = deciding(versions, lsn)
-    if first + 1 == end {
-        // One version decides, so there is no need for a copy to combine with.
-        out.push(key, versions[first].kind, versions[first].body)
-    } else if collapse(key, versions, lsn) is .Some(entry) {
-        out.push(key, entry.kind, entry.body)
-    }
+    for i in first..end { out.push(key, versions[i].kind, versions[i].body) }
 }
 
 /// Stops going through a map, before `key`.
@@ -146,9 +124,10 @@ pub struct ChunkEnd {
     pub bytes: u64,
 }
 
-/// Adds one entry to `out` for each key in `from..to` written at or below `lsn`, until it has
-/// looked at about `bytes_max` bytes, and at least at one key. So it takes little time even if
-/// there is nothing to find. Without `to`, it goes on to the end.
+/// Adds what decides each key of `from..to` at `lsn` to `out`: the oldest version first, for
+/// `EntryList.combine_versions` to make one entry of. Goes on until it has looked at about
+/// `bytes_max` bytes, and at least at one key. So it takes little time even if there is nothing to
+/// find. Without `to`, it goes on to the end.
 pub fn Memtable.chunk(
     m: Memtable,
     lsn: Lsn,
@@ -156,7 +135,7 @@ pub fn Memtable.chunk(
     to: Option<Vec<u8>>,
     bytes_max: u64,
     mut out: EntryList,
-) -> ChunkEnd needs { Operators } {
+) -> ChunkEnd {
     let bytes: u64 = 0
     let until: std.Bound<MemtableKey> = if to is .Some(key) {
         .Excluded { value: MemtableKey { raw: key.clone() } }
@@ -169,7 +148,7 @@ pub fn Memtable.chunk(
             let key = held.raw
             if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
             for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
-            push_collapsed(mut out, key, versions, lsn)
+            push_deciding(mut out, key, versions, lsn)
         }
         .None
     } catch { ChunkFull { key } => .Some(key) }
@@ -177,7 +156,7 @@ pub fn Memtable.chunk(
 }
 
 /// The same from the other end: the keys of `from..to` from the last to the first, at least one of
-/// them. Adds them in that order.
+/// them. Adds the keys in that order, but the versions of each still from the oldest.
 ///
 /// Returns the lowest key it looked at, before which all others are, or `None` at the end.
 pub fn Memtable.chunk_back(
@@ -187,7 +166,7 @@ pub fn Memtable.chunk_back(
     to: Vec<u8>,
     bytes_max: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> needs { Operators } {
+) -> Option<Vec<u8>> {
     let end = to.clone()
     let bytes: u64 = 0
     // Bounded: each pass goes back by a fence.
@@ -215,7 +194,7 @@ priv fn Memtable.push_back(
     bytes_max: u64,
     mut bytes: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> needs { Operators } {
+) -> Option<Vec<u8>> {
     let first: std.Bound<MemtableKey> = .Included { value: MemtableKey { raw: from.clone() } }
     let until: std.Bound<MemtableKey> = .Excluded { value: MemtableKey { raw: to.clone() } }
     // Sizes first, so that nothing is copied that does not fit.
@@ -235,12 +214,15 @@ priv fn Memtable.push_back(
     let at: u64 = 0
     m.versions.for_each_range(first, until) { held, versions =>
         if at == left_out && at > 0 { lowest = .Some(held.raw.clone()) }
-        if at >= left_out { push_collapsed(mut some, held.raw, versions, lsn) }
+        if at >= left_out { push_deciding(mut some, held.raw, versions, lsn) }
         at += 1
     }
-    for i in 0..some.len() {
-        let last = some.len() - 1 - i
-        out.push(some.key(last), some.kind(last), some.body(last))
+    let end = some.len()
+    while end > 0 {
+        let start = end - 1
+        while start > 0 && std.bytes.eq(some.key(start - 1), some.key(end - 1)) { start -= 1 }
+        for i in start..end { out.push(some.key(i), some.kind(i), some.body(i)) }
+        end = start
     }
     lowest
 }

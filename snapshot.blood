@@ -82,7 +82,7 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
         }
     }
     let .Some(lookup) = found else { fail SnapshotTooOld {} }
-    lookup.finish(s.state, key) catch {
+    Lookup.finish(move lookup, s.state, key) catch {
         e => {
             s.check_age()?
             fail e
@@ -90,16 +90,28 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     }
 }
 
-/// Reads blocks from newest to oldest until one settles the value.
+/// Combines what the memtables have, then reads blocks from newest to oldest until one settles the
+/// value.
 pub fn Lookup.finish(
-    l: Lookup,
+    move l: Lookup,
     state: ReadHandle,
     key: [u8],
 ) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let found = l.found.clone()
-    for place in l.blocks {
+    let Lookup { versions, blocks } = move l
+    let found: Option<Entry> = .None
+    for some in move versions {
+        let combined: Option<Entry> = .None
+        for version in move some {
+            combined = match move combined {
+                .Some(older) => .Some(entry_combine(older, move version))
+                .None => .Some(version)
+            }
+        }
+        if move combined is .Some(older) { found = merge_older(move found, move older) }
+    }
+    for place in blocks {
         if found is .Some(entry) && !(entry.kind is .Operand) { break }
         let .Some(older) = state.find_in_block(place, key)? else { continue }
         found = merge_older(move found, move older)
@@ -272,6 +284,7 @@ priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
             }
         }
         if !is_served { fail SnapshotTooOld {} }
+        batch.combine_versions()
         s.memtables[index].batch = batch
         s.memtables[index].rest = rest
     }

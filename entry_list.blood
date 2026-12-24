@@ -94,5 +94,35 @@ pub fn EntryList.drop_front(mut l: EntryList, count: u64) {
     l.first = 0
 }
 
+/// Makes one entry of those next to each other that have the same key, which go from the oldest to
+/// the newest. Copies nothing if every key is there once.
+pub fn EntryList.combine_versions(mut l: EntryList) needs { Operators } {
+    for i in 1..std.num.max(l.len(), 1) {
+        if std.bytes.eq(l.key(i - 1), l.key(i)) { break }
+    } else {
+        return
+    }
+    let out = EntryList.new()
+    let at: u64 = 0
+    while at < l.len() {
+        let end = at + 1
+        while end < l.len() && std.bytes.eq(l.key(at), l.key(end)) { end += 1 }
+        if end == at + 1 {
+            out.push(l.key(at), l.kind(at), l.body(at))
+        } else {
+            let entry = l.entry(at)
+            for i in at + 1..end { entry = entry_combine(entry, l.entry(i)) }
+            out.push(entry.key, entry.kind, entry.body)
+        }
+        at = end
+    }
+    l = out
+}
+
+/// A copy of entry `i`.
+priv fn EntryList.entry(l: EntryList, i: u64) -> Entry {
+    Entry { key: bytes_copy(l.key(i)), kind: l.kind(i), body: bytes_copy(l.body(i)) }
+}
+
 /// Drops all entries, but keeps the memory for others.
 pub fn EntryList.clear(mut l: EntryList) { l.drop_front(l.len()) }

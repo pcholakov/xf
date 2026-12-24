@@ -577,7 +577,7 @@ pub fn Store.reader(s: Store) -> Reader { Reader { state: s.state.share() } }
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let lookup = Lookup { found: .None, blocks: [] }
+    let lookup = Lookup { versions: [], blocks: [] }
     s.state.with { mut state => { lookup = state.find(state.now(), key) } }
-    lookup.finish(s.state, key)?
+    Lookup.finish(move lookup, s.state, key)?
 }

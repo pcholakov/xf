@@ -308,6 +308,7 @@ pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u6
         let entries = std.mem.replace(mut f.entries, EntryList.new())
         let end = ChunkEnd { rest: .None, bytes: 0 }
         state.with { mut s => end = s.chunk(cycle, lsn, from, .None, slice, mut entries) }
+        entries.combine_versions()
         f.divided.add(entries)
         for i in 0..entries.len() {
             f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)

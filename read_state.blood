@@ -1,7 +1,8 @@
 /// What the store and its readers share: memtables, table indexes, and who still needs which.
 ///
-/// It sits behind one lock. Nothing here reads a file, so nobody holds the lock while waiting for
-/// a disk. A reader takes it to copy out what it needs, then reads blocks without it.
+/// It sits behind one lock. Nothing here reads a file or calls an operator, so nobody holds the
+/// lock while waiting for a disk or for the host's code. A reader takes it to copy out what it
+/// needs, then reads blocks and combines versions without it.
 namespace xf
 
 /// Which state of the store a read sees.
@@ -383,33 +384,33 @@ pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
 /// Where to look for one key.
 pub struct Lookup {
-    /// What the memtables have.
-    pub found: Option<Entry>,
+    /// What the memtables have, newest first. The versions in each go from the oldest to the
+    /// newest.
+    pub versions: Vec<Vec<Entry>>,
     /// For each run whose filter lets the key pass, newest first, the one block that may have it.
-    /// None if `found` settles it.
+    /// None if `versions` settle it.
     pub blocks: Vec<BlockPlace>,
 }
 
 /// Looks `key` up as of `point`, without reading a file. `point` must still be held.
-pub fn ReadState.find(
-    s: ReadState,
-    point: ReadPoint,
-    key: [u8],
-) -> Lookup needs { Operators } {
-    let blocks: Vec<BlockPlace> = []
-    let found: Option<Entry> = .None
+///
+/// Like everything here, it calls no operator: that is the host's code, and could take long.
+pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
+    let l = Lookup { versions: [], blocks: [] }
     for age in 0..point.cycle - point.cycle_oldest + 1 {
         let .Some(m) = s.memtables.get_view(point.cycle - age) else {
             assert false
             continue
         }
-        let .Some(older) = m.find(key, point.lsn) else { continue }
-        found = merge_older(move found, move older)
-        if found is .Some(entry) && !(entry.kind is .Operand) { return Lookup { found, blocks } }
+        let versions = m.find(key, point.lsn)
+        if versions.len() == 0 { continue }
+        let is_settled = !(versions[0].kind is .Operand)
+        l.versions.push(versions)
+        if is_settled { return l }
     }
     let .Some(set) = s.sets.get_view(point.set) else {
         assert false
-        return Lookup { found, blocks }
+        return l
     }
     let hash = filter_hash(key)
     for depth in 0..set.levels.len() + 1 {
@@ -421,9 +422,9 @@ pub fn ReadState.find(
             continue
         }
         if !filter_may_have(table.filter, hash) { continue }
-        blocks.push(table.place(table.block_for(key)))
+        l.blocks.push(table.place(table.block_for(key)))
     }
-    Lookup { found, blocks }
+    l
 }
 
 /// For each run of a point, newest first, the tables that may have keys in `from..to`. Nothing if
@@ -461,7 +462,7 @@ pub fn ReadState.chunk_back(
     to: Vec<u8>,
     bytes_max: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> needs { Operators } {
+) -> Option<Vec<u8>> {
     let .Some(m) = s.memtables.get_view(cycle) else {
         assert false
         return .None
@@ -479,7 +480,7 @@ pub fn ReadState.chunk(
     to: Option<Vec<u8>>,
     bytes_max: u64,
     mut out: EntryList,
-) -> ChunkEnd needs { Operators } {
+) -> ChunkEnd {
     let .Some(m) = s.memtables.get_view(cycle) else {
         assert false
         return ChunkEnd { rest: .None, bytes: 0 }
