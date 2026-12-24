@@ -680,7 +680,7 @@ core.
 A caller may need to read writes that it has not applied yet. Restate does: one of its transactions
 spans up to 32 log records, and later ones read what earlier ones wrote. RocksDB has
 `WriteBatchWithIndex` for this. Here it is `Transaction`, in the Rust binding
-(`embed/host/src/transaction.rs`). The engine knows nothing of it and only ever gets finished
+(`rust/src/transaction.rs`). The engine knows nothing of it and only ever gets finished
 records.
 
 ```rust
@@ -742,7 +742,7 @@ disk all happen outside transactions, on the store or a snapshot.
 
 ### From Rust
 
-The crate `xf` is a Rust program's way to a store: `Store`, `Snapshot`, `Scan`, `Transaction`,
+The crate [`xf`](rust/README.md) is a Rust program's way to a store: `Store`, `Snapshot`, `Scan`, `Transaction`,
 `Export` and the trait `Operators`. Under it is a C interface (`embed/`). A call through it should
 cost what the same call costs inside Blood, so:
 
@@ -1194,8 +1194,8 @@ What reading Restate's code has shown so far:
 | A partition's position in the log is written once for each transaction, with the size of that transaction | Restate changes: it writes the position with each record, and keeps the size elsewhere |
 | A log record may hold 32 MiB by default; the preset accepts 4 MiB | Restate changes: it splits larger values. Reconsider if its measured batch sizes show that they are common. |
 
-**Embedding in Rust works,** with a caveat about failures. `embed/` is a C interface and a Rust
-crate over it, which calls operators written in Rust. Its tests show:
+**Embedding in Rust works,** with a caveat about failures. `embed/` is a C interface, and
+`rust/` a crate over it, which calls operators written in Rust. Its tests show:
 
 - **Reads beside writes.** Six threads read snapshots while a seventh applies 12,000 records. All
   reads match a sorted map, also when each thread takes its own snapshots at any time. A second

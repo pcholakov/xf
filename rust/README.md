@@ -1,0 +1,49 @@
+# `xf` for Rust
+
+An embedded, ordered key-value store for programs that already have a log. The log is the only one:
+after a crash, the program replays what the store had not made durable. Replicas that apply the same
+records hold the same bytes, and comparing one hash shows it. [DESIGN.md](../DESIGN.md) has the
+rest.
+
+This is an experiment. The interface and the files change without notice.
+
+## Build
+
+It takes Rust, `clang` 16 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.19 with
+`blood` on the path. It is only tested on Linux on x86-64. Then, in this directory:
+
+```sh
+cargo run --release --example words
+```
+
+This builds the store too, and links it into the program. The first build downloads one package,
+which only the tests of the store use. To use the crate elsewhere, add it by path or by Git:
+
+```toml
+[dependencies]
+xf = { path = "../xf/rust" }
+
+# An operator that panics can only stop its store if panics unwind, which is the default.
+[profile.release]
+panic = "unwind"
+```
+
+## Use
+
+[`examples/words.rs`](examples/words.rs) has a merge operator, a transaction, a scan, and an export
+that another store is made from. `cargo doc --open` describes every call. In short:
+
+- **`Store`** applies records, on one thread at a time. `start_helper` moves most of its work to
+  another.
+- **`Snapshot`** and **`Scan`** read, on any thread. They lend the bytes they find until the next
+  call, so nothing is copied or allocated for it. Copy what must live longer.
+- **`Transaction`** reads writes that are not applied yet.
+- **`Operators`** is what the program defines: how to merge, and which values to drop. Results go
+  straight into the store's memory.
+- **`Store::export`** and **`Store::import`** copy a store to another process or machine.
+
+## What a call costs
+
+A point read takes 20 to 45 ns longer than the same read inside Blood, and a scanned pair 10 ns.
+[DESIGN.md](../DESIGN.md#from-rust) has the numbers and says what is left, and `trial/cost.sh`
+measures them.

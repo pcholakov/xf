@@ -4,7 +4,7 @@ use std::mem::take;
 use std::path::Path;
 use std::time::Instant;
 
-use xf_host::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction};
+use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::gauge;

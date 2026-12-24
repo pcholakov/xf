@@ -1,6 +1,6 @@
 /// What single calls cost, to compare with the same calls from Rust: see `cost.sh`.
 ///
-/// `embed/host/examples/cost.rs` does exactly the same through the crate. Change both together.
+/// `rust/examples/cost.rs` does exactly the same through the crate. Change both together.
 namespace xf.trial
 
 priv const COST_KEYS: u64 = 20_000

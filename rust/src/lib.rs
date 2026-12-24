@@ -1,4 +1,4 @@
-//! An `xf` store for Rust programs.
+//! A deterministic, ordered key-value store that runs under a log of the caller.
 //!
 //! One thread at a time writes, through [`Store`]. Any thread reads, through a [`Snapshot`] of its
 //! own. The merge operators are written in Rust: see [`Operators`]. A caller that must read what it
@@ -7,6 +7,15 @@
 //! A trap in the store, or a panic in an operator, stops the store and everything that came from
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
 //! go on. Once it is dropped, this process can open its directory again.
+//!
+//! The store itself is written in Blood, and `DESIGN.md` in its repository describes it. Reads lend
+//! memory of the store instead of copying it, so they cost little more than from Blood.
+//!
+//! # Example
+//!
+#![doc = "```"]
+#![doc = include_str!("../examples/words.rs")]
+#![doc = "```"]
 
 mod error;
 mod export;
@@ -219,6 +228,9 @@ impl Store {
     }
 
     /// Applies the record at `lsn`, and does a share of compaction. The record is not durable yet.
+    ///
+    /// LSNs rise, but may skip numbers. `is_checkpoint` ends the cycle, so that a root covers just
+    /// this record. It changes what is stored, so every replica must pass the same.
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
         let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {
@@ -321,7 +333,16 @@ impl Snapshot {
 
     /// The value of `key`, if there is one. It may read files.
     ///
-    /// The store lends the value until the next call, so this copies nothing.
+    /// The store lends the value until the next call, so this copies nothing. The compiler refuses
+    /// to keep it for longer:
+    ///
+    /// ```compile_fail,E0499
+    /// fn both(snapshot: &mut xf::Snapshot) -> Result<bool, xf::Error> {
+    ///     let a = snapshot.get(b"a")?;
+    ///     let b = snapshot.get(b"b")?;
+    ///     Ok(a == b)
+    /// }
+    /// ```
     pub fn get(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
         self.get_with(key, Wait::ForDisk)
     }

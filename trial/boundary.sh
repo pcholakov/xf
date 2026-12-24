@@ -7,7 +7,7 @@
 # seed. Rust's own code is not checked, only the store's and what crosses between them.
 set -euo pipefail
 sanitizer=$1 seeds=$2
-cd "$(dirname "$0")/../embed/host"
+cd "$(dirname "$0")/../rust"
 export XF_SANITIZER=$sanitizer XF_BOUNDARY_SEEDS=$seeds
 export RUSTFLAGS="-Clinker=clang -Clink-arg=-fsanitize=$sanitizer"
 export UBSAN_OPTIONS=halt_on_error=1

@@ -10,7 +10,7 @@ use std::collections::BinaryHeap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use xf_host::{Config, LocalOptions, LogRange, Store, Transaction};
+use xf::{Config, LocalOptions, LogRange, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::report::{Times, Usage};

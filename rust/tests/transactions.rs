@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, process};
 
-use xf_host::{
+use xf::{
     Config, Error, LocalOptions, LogRange, Operators, Output, Stop, Store, Transaction, Write,
 };
 

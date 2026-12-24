@@ -16,8 +16,8 @@ trap 'rm -rf "$scratch"' EXIT
 
 blood build xf.trial.main -o "$scratch/trial" > "$scratch/build" ||
     { cat "$scratch/build"; exit 1; }
-(cd embed/host && cargo build --quiet --release --example cost)
-rust=${CARGO_TARGET_DIR:-embed/host/target}/release/examples/cost
+(cd rust && cargo build --quiet --release --example cost)
+rust=${CARGO_TARGET_DIR:-rust/target}/release/examples/cost
 
 # Instructions, nanoseconds, allocations and the sum of what was read.
 run() { # CALL COUNT COMMAND...

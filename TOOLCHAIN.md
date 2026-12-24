@@ -89,7 +89,7 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | `// Fits: ` or an assertion above a narrowing `to_*` | the gate | Clippy |
 | No recursion, however long the cycle | the call graph of `blood show --callers`. It does not see calls through a service. | |
 | One condition in each assertion | the gate | |
-| `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `embed/host` |
+| `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
 | A check that is removed, changed or lowered is explained | the gate | the gate |
 

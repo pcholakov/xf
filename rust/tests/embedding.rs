@@ -14,7 +14,7 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use xf_host::{
+use xf::{
     Config, Error, ExportCount, LocalOptions, LogRange, Operators, Output, Progress, Root,
     Snapshot, Stop, Store, Write, exports_in,
 };
@@ -95,7 +95,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("xf-host-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("xf-embedding-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Dir(dir)
     }

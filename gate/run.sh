@@ -68,7 +68,7 @@ prove() {
 ledger() {
     local last commits
     last=$(tail -n 1 compare/ledger.tsv | cut -f 2)
-    commits=$(git log --oneline "$last..HEAD" -- '*.blood' embed/host/src \
+    commits=$(git log --oneline "$last..HEAD" -- '*.blood' rust/src \
         ':!*_tests.blood' ':!gate' ':!trial' 2> /dev/null) || return 0
     [ -z "$commits" ] || {
         echo "warning: these changed the engine since compare/ledger.sh last ran, for $last:"
@@ -103,11 +103,11 @@ rust() {
     (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
     (
         # In a list, because `set -e` does not count before `||`.
-        cd embed/host &&
+        cd rust &&
             cargo fmt --check &&
             cargo clippy --quiet --all-targets -- -D warnings &&
             cargo test --quiet --release
-    ) || fail "embed/host"
+    ) || fail rust
 }
 
 install() { git config --local core.hooksPath gate/hooks; }

@@ -1,4 +1,4 @@
-/// The C interface of a store. `host/src/ffi.rs` is the other side of it.
+/// The C interface of a store. `rust/src/ffi.rs` is the other side of it.
 ///
 /// A store, a snapshot or a scan is a number that the host passes back. Calls on different ones may
 /// run at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
@@ -303,7 +303,7 @@ pub fn c_close(store: u64) -> i32 {
     OK
 }
 
-/// Reads the writes of a record as `encode` in `host/src/ffi.rs` lays them out.
+/// Reads the writes of a record as `encode` in `rust/src/ffi.rs` lays them out.
 priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corrupt } {
     let record = xf.Record.new(is_checkpoint)
     let at: u64 = 0
@@ -730,7 +730,7 @@ pub fn c_scan(
     }
 }
 
-/// Adds a pair as `Batch` in `host/src/scan.rs` reads it.
+/// Adds a pair as `Batch` in `rust/src/scan.rs` reads it.
 priv fn push_pair(mut out: Vec<u8>, key: [u8], value: [u8]) {
     assert key.len < 4_294_967_296 // A record is smaller.
     assert value.len < 4_294_967_296 // As above.

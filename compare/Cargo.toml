@@ -8,7 +8,7 @@ description = "Runs what a Restate partition does against xf and against RocksDB
 # The RocksDB build that Restate uses.
 [dependencies]
 rocksdb = { package = "rust-rocksdb", version = "0.55.0", features = ["multi-threaded-cf", "jemalloc"], git = "https://github.com/restatedev/rust-rocksdb", rev = "30e863576e064900c5d9bb043db5b8bb5dc0011c" }
-xf-host = { path = "../embed/host" }
+xf = { path = "../rust" }
 
 [profile.release]
 debug = "line-tables-only"

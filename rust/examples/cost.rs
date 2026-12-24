@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use xf_host::{Config, Error, LocalOptions, LogRange, Operators, Output, Snapshot, Store, Write};
+use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Snapshot, Store, Write};
 
 const KEYS: u64 = 20_000;
 const OPERANDS: u64 = 64;

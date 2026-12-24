@@ -44,7 +44,7 @@ blood build xf.trial.main -o /tmp/xf-trial/trial
 how the disk was used. `trial/disk.sh` measures the disk alone. `trial/export.sh` exports the store
 while it runs, and compares what a new process makes from one of the exports.
 
-`embed/host/` is a Rust crate that runs the store with operators written in Rust. In that directory:
+`rust/` is the [crate for Rust programs](rust/README.md). In that directory:
 
 ```sh
 cargo test --release
