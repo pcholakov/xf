@@ -52,8 +52,8 @@ One store holds one partition: one ordered key space, one writer, any number of 
 **Out of scope for v1:** transactions in the engine (the Rust binding has [its
 own](#transactions)), several key spaces in one store, range deletes, values stored
 apart from keys, compression, custom key order, and any write that is not in the log.
-[TENANTS.md](TENANTS.md) proposes how tenants and large values could come later, and says why
-encryption belongs in Restate.
+[TENANTS.md](TENANTS.md) says how tenants and large values could come later, and why encryption
+belongs in Restate.
 
 ## Guarantees
 
@@ -998,14 +998,14 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | done: Restate can use it, with the changes listed there |
 | **M3** | A run beside RocksDB in Restate's partition store: every write goes to both, and reads are compared | On a real workload, the reads of the state machine agree. They still agree after a restart and a replay. The log shows which reads were not compared. | next |
 | **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
-| **M5** | A group of stores, so that tenants can be split off, moved and dropped. See [TENANTS.md](TENANTS.md) | The protocol is modelled first. A store of 100 GiB splits, and one moves to another partition, without rewriting a table. It survives a crash at every step. | proposal |
+| **M5** | Move a partition, and so a tenant that has one of its own, to another cluster: exports from Rust, and limits for many small stores. See [TENANTS.md](TENANTS.md) | A partition is exported while it runs, stops at a record, and goes on in another cluster from the same root. Only the last export and the import make it wait, and we know for how long. A crash at any step leaves one owner. A process with 1,000 mostly quiet stores stays within a memory limit that we set first. | started: exports and imports exist, but not for Rust |
 | **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas store each table once. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
 
 **Why this order.** M3 needs nothing from the later ones, and tells us whether `xf` is right for
 Restate at all. M4 comes next because sharing tables and adopting results only work if replicas
 write the same bytes. Today Restate's need not: each node chooses some storage features for itself.
-M5 comes before M6 because it decides whose data a file holds, and so what object storage can share,
-move and delete.
+M5 comes before M6 because it needs little that is new, and its exports are the first step to object
+storage.
 
 **Beside these:**
 

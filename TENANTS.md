@@ -1,315 +1,167 @@
-# Tenants and large values: proposal
+# Tenants and large values
 
-Status: proposal, not built. [DESIGN.md](DESIGN.md) is the design note, and its milestones say when
-each part comes. What it says about other systems was read in their code and documents on
-2026-12-24. Two reviewers read earlier versions, and this one answers them.
+Status: direction of 2026-12-24. Nothing here needs a change to the engine now. Restoring [one
+tenant out of a snapshot](#restoring-one-tenant-out-of-a-snapshot) is worked out on paper, and not
+built. [DESIGN.md](DESIGN.md) is the design note, and its milestones say when each part comes.
 
-## What we want
+## One partition for each tenant
 
-1. Split a store in two, or move one tenant to another partition, without rewriting the data.
-2. Serve about 1,000 such tenants in one cluster. With Restate's default of 24 partitions, that is
-   about 40 in each, and 60 in an unlucky one.
-3. Stop rewriting large values, if they turn out to matter.
-4. Keep what `xf` is for: replicas that apply the same log hold the same bytes, and one hash shows
-   it.
+A tenant that has to move on its own gets **a partition of its own**. A partition has one store, as
+now. To move the tenant to another cluster, Restate moves that store whole, with the
+[export and import](DESIGN.md#exports) that exist, and moves the tenant's identity with it.
 
-A key for each tenant is Restate's concern, not the store's: see [Encryption](#encryption).
+1. **Export while the partition runs,** as often as wanted. Each export copies only the tables that
+   the one before does not name.
+2. **Stop the partition** with a checkpoint record. Its root then covers every record. The old
+   cluster applies nothing after it, or there would be two tenants.
+3. **Export that root.** Only this copy and the import make the tenant wait.
+4. **Import it in the new cluster,** by the root that the old one names. Every byte is checked
+   against it.
+5. **Go on with a log whose next record comes after the root's LSN.** Then the old store can go.
 
-## A group of stores
+This gives us more than a common store would: tenants do not share a cycle, a cache or a file, a
+tenant is dropped by deleting a directory, and rows that belong to a partition, such as the outbox,
+belong to the tenant.
 
-A tenant that has to move on its own gets **a store of its own**
-inside the partition. All other data shares one store. Together they are a **group**, which has one
-root.
+**What `xf` still lacks for this:**
 
-- **The group's manifest names the root of each store.** Its hash is the partition's root.
-  Publishing it publishes all of them at once.
-- **All cycles end at the same record.** This is not optional. Restate reads its state while it
-  applies a record. If a crash left one store ahead of another, replay would read rows from the
-  future and decide differently.
-- **A store at rest keeps its root,** so it costs nothing. For that, the LSN and the cycle have to
-  move from a store's manifest to the group's. Today they are in the store's, so its root changes in
-  every cycle.
-- **Records create, adopt and drop stores.** So every replica does it at the same place. It takes
-  effect when the cycle ends: see [Ending a cycle together](#ending-a-cycle-together).
+- **Exports from Rust.** The binding cannot call them yet.
+- **Limits for many small stores.** With `Config.small_partition`, a store can hold up to two
+  memtables of 32 MiB and a cache of 64 MiB. With 1,000 partitions, a node may have hundreds of
+  stores. Smaller limits help a lot: 60 stores with limits that fit their data [needed 45 MiB
+  more](compare/results/8e5b59c/tenants-nvme) than one store, and 200 needed 140 MiB more. A cache
+  that all stores of a process share would help too. Blocks go by their hash, so it is safe, and the
+  branch below has it.
+- **Partitions that go quiet.** They do no work, but keep a memtable that is partly full, and the
+  log since the last root. Restate can send a checkpoint record.
 
-| to do this | what happens |
+**What Restate has to change,** from reading its code at `4db7345de`:
+
+- **A tenant has to get a partition.** Partitions are ranges of hashed keys today. So the data of a
+  tenant is spread over all of them, unless all of it is in one scope. The default is 24
+  partitions, and 65,535 are allowed.
+- **Keys that hold the partition's number:** the outbox, timers, deduplication and the state
+  machine's own rows. The new cluster has to use the same number, or the keys have to do without.
+- **A log that starts late.** Restate can make a log whose first LSN is not the oldest one. Whether
+  it can do so for a partition that moves in has not been checked.
+- **Snapshots of another cluster** are refused today, by name and by fingerprint.
+- **What is not in the store:** deployments and services are the cluster's metadata.
+
+### Set aside: a store for each tenant inside a partition
+
+The first plan was a group of stores in each partition, with one cycle and one root. We built and
+measured a prototype. With 60 tenants, one recorded load and one cycle for all of them:
+
+| | NVMe: records a second | longest wait, at a steady 1,000 a second | EBS: records a second | longest wait, at a steady 1,000 a second |
+|---|---|---|---|---|
+| one store | 16,545 | 6.0 ms | 8,539 | 25 ms |
+| 60 stores, one cycle | 16,073 | 6.3 ms | 6,603 | 20 ms |
+| 60 stores, each with its own pace | | | 6,073 | 1,791 ms |
+
+It works, but we do not need it:
+
+- **It solved a problem that partitions already solve.** Partitions have logs of their own, so their
+  stores never have to end a cycle at the same record.
+- **It would cost a lot more.** Creating, moving, splitting and dropping a store inside a group each
+  need rules of their own for crashes, and a model. The prototype has none of them.
+- **Its size was wrong.** We expected 1,000 tenants to be about 40 in each of 24 partitions. But a
+  tenant is spread over all partitions, unless it has a scope.
+
+The branch [`tenant-groups`](https://github.com/pcholakov/xf/tree/tenant-groups) has the design, the
+prototype and all measurements. Reconsider it if many small tenants must share a partition and still
+move on their own.
+
+## Restoring one tenant out of a snapshot
+
+Status: worked out, **not built**. It matters only if tenants share a partition. Then one of them
+may have to be restored, or moved, without the others.
+
+**The result is a new store** that holds the keys of one range, such as all keys with one prefix. It
+cannot go into a store that has data: that would be a write that is not in the log.
+
+### What happens to each table
+
+Every run, that is the flush and each level, is sorted and its tables do not overlap. The manifest
+has the first and last key of each. So for each table of the snapshot:
+
+| the table | what happens |
 |---|---|
-| move a tenant | A record tells the new group to adopt a store by its root. The tables are the same files, and nothing merges with other data. A replica that lacks them waits, so they are copied first. |
-| drop a tenant | A record removes its store from the group's manifest. |
-| stop serving a tenant | Its store is no longer read, written or compacted. No other store notices. |
+| has no key in the range | It is left out, and not even read. |
+| has only keys in the range | **The same file, with the same name.** It is copied and checked as in an import. |
+| crosses an end of the range | It is **cut**: the blocks in the range are read, and their entries go to one new table in the same place. Values, deletes and operands stay what they are, and nothing is merged. |
 
-**What it costs** is measured on NVMe, and not on EBS yet: see [below](#what-a-group-costs). For the
-40 to 60 tenants in a partition that we aim for, the load runs at 90% of the speed of one store.
-What does not work yet is the end of a cycle. The stores share the memory of one memtable, so each
-flush is divided among them.
+**At most two tables of each run are cut,** one at each end. With five levels and a flush, that is
+12 tables of about 8 MiB, however large the store or the tenant is.
 
-*Considered instead:*
+*Computed* from the manifest and the indexes of one real store, with 883 MiB of files from the
+recorded load. The range is a share of the store at 20 places. Figures are means, and the most in
+brackets:
 
-- **One tree, with tables cut where the tenant changes.** Small tenants can share a table, so it
-  could serve thousands of them. This was our first version. It has three problems:
-  - Tables of a tenant that moves in can overlap one that holds its neighbours, and can put a level
-    over its limit, which stops the store for good.
-  - Small tables between large ones exceed the limit on tables for each level.
-  - It needs a new format and new rules for planning, where a group keeps those of a
-    single store.
-
-  Reconsider it if hundreds of tenants in one partition have to move on their own.
-- **Independent stores, each with its own root.** They would come back from a crash at different
-  records, as described above.
-- **A tree for each table and index,** as in Egres. Its unit is smaller than ours needs to be.
-
-### What a group costs
-
-Measured on 2026-12-24 with `8e5b59c` on local NVMe, with
-[`compare/tenants.sh`](compare/tenants.sh). One recorded load is spread over more and more stores,
-with one more for the partition's own rows. All of them read the same and end with the same
-contents as one store. Each figure is from one run. The output is in
-[`compare/results/8e5b59c/tenants-nvme`](compare/results/8e5b59c/tenants-nvme).
-
-No group exists yet, so the driver ends all cycles with a checkpoint at the same record, and each
-store publishes for itself. There is no manifest for the group, which would add little. There is
-no common pace for the work either, and that matters a lot.
-
-The store holds 1.7 GiB and the process has 1 GiB of memory. The figures are for the 400,000
-records after it was filled. Except for the first two rows, limits for a tenant's store are those
-of the preset times its share of the data.
-
-| | records a second | syncs in a cycle | files | written | process memory | end of a cycle |
-|---|---|---|---|---|---|---|
-| one store that ends its own cycles | 13,994 | 140 | 261 | 2.5 GiB | 258 MiB | 4 ms |
-| one store, ended by checkpoints | 14,212 | 140 | 261 | 2.4 GiB | 254 MiB | 44 ms |
-| 20 tenants | 8,062 | 2,740 | 5,961 | 2.3 GiB | 261 MiB | 520 ms |
-| 60 tenants | 6,615 | 4,110 | 8,178 | 2.3 GiB | 298 MiB | 928 ms |
-| 200 tenants | 6,311 | 5,550 | 8,269 | 2.8 GiB | 394 MiB | 2,562 ms |
-| **60 tenants, tables of about 2 MiB** | 12,620 | 800 | 1,356 | 2.1 GiB | 299 MiB | 317 ms |
-| 60 tenants, the first with 80% of the data, and limits to match | 10,591 | 1,520 | 2,048 | 2.5 GiB | 283 MiB | 743 ms |
-| 60 tenants, the whole preset for each | 4,858 | 1,110 | 485 | 15.8 GiB | 250 MiB | 5,091 ms |
-
-The end of a cycle is `apply` and `publish` in all stores, on average. Nothing else can run then.
-
-- **Sixty stores need tables of a sensible size.** A sixtieth of the preset's 8 MiB makes
-  thousands of tables of 256 KiB, each with a sync. With 2 MiB, there are a fifth of the syncs,
-  and the load runs at 90% of the speed of one store. The time that cycles take to end accounts
-  for the rest.
-- **Compaction does not grow with the number of stores,** as long as their limits fit their data.
-  If each has the whole preset, everything stays in its first level, and is rewritten in every
-  cycle.
-- **Memory is no problem.** 60 stores need about 45 MiB more than one, and 200 need 140 MiB more.
-- **The end of a cycle is the problem.** At a steady 1,000 records a second, a record waits for 9
-  ms at most in one store, and for 392 ms with 60 tenants and tables of 2 MiB. With 200 tenants
-  and small tables it is 3 s. The record that ends the cycle writes 59 MiB with 60 tenants. One
-  store writes 13 MiB for its flush, so about three quarters is compaction that was left over.
-- **Limits that follow from shares break when shares change.** If one tenant of 60 suddenly gets
-  80% of the requests, its small memtable ends the cycle of the whole group: 124 times in the run,
-  not 11. The group writes 4 times as much, at 2,600 records a second. One store does 13,800 on
-  that load.
-
-So 60 tenants in a partition look affordable without the single tree, on the condition that the
-group sets the pace for all of its stores. That condition is a design, and *not measured*. We also
-have not measured 200 tenants with larger tables, and a group on EBS, where a sync costs much
-more.
-
-### What the engine lacks
-
-A group is more than several stores side by side. Each of these holds for one store today, and
-needs a rule for the group:
-
-- **Bounded work.** Each store has a budget of its own, so 200 stores could do 200 times the work in
-  one cycle. The group needs one budget, and an order in which stores use it: see
-  [Ending a cycle together](#ending-a-cycle-together). The same goes for the memory of running jobs,
-  indexes and caches.
-- **An end of the cycle that is not a checkpoint.** A store that fills its own cycle writes its
-  memtable over the first sixteenth of the next one. A checkpoint record writes it at once, and
-  today that is the only way to end the cycles of several stores at the same record. So every store
-  would write its flush table within one record, and that pause grows with the number of stores. See
-  [Ending a cycle together](#ending-a-cycle-together).
-- **Publishing and deleting.** A store publishes its root and then deletes old tables. If the group
-  is not published yet, a crash in between leaves a group that names missing files. So the stores'
-  manifests are written first, then the group's, and only then is anything deleted.
-- **Tables that arrive before the record that adopts them.** Opening a store deletes every file that
-  no root names. They need a hold that survives a restart.
-- **Who owns a tenant that moves.** The old group has to stop writing before it exports the store,
-  and the record in the new group names exactly that root.
-- **Snapshots and exports.** Both have to take all stores at the same record. If a reader took one
-  store, a record was applied, and then it took another, it would see a state that never existed.
-
-### Ending a cycle together
-
-Status: a design to decide on. Nothing of it is built. If stores only end their cycles side by side,
-that takes 317 ms with 60 tenants, and 4 ms in one store: see
-[What a group costs](#what-a-group-costs). There are three causes: compaction that was left over, a
-flush for each store at once, and a manifest for each store at once.
-
-**Proposal: the group has the cycle, and a store only has tables.** One count decides when the cycle
-ends and how far it is. All work of all stores stands in one queue, which each record moves on.
-
-1. **Count.** The group adds up the bytes of each record's writes, over all stores, and counts each
-   record once. Its limits are those of one store today: 32 MiB, or 65,536 records.
-2. **Pace.** The progress of the cycle is the larger of the two counts against its limit, as in
-   [DESIGN.md](DESIGN.md#pacing). A store no longer has a progress of its own. The stores' jobs
-   stand one behind the other, and a record does the part of the whole queue that is due. It makes
-   no difference which stores that record wrote to.
-3. **End.** The cycle ends for all stores at the first record that reaches a limit of the group, or
-   at a checkpoint record. No store can end it alone.
-4. **Publish.** One file has the manifests of all stores, and one sync makes it durable. Each store
-   still has a root, the hash of its own part, so it can be compared and adopted alone.
-
-| progress of the group's cycle | what the queue has | what happens at its end, for all stores at one record |
-|---|---|---|
-| the first sixteenth | the memtable of each store that got writes, on its way into tables | the roots of the stores are defined, and with them that of the group |
-| up to a half | the first half of each store's compaction | its results become visible |
-| up to the end | the second half of each store's compaction | its results become visible, and the memtables are frozen |
-
-A record that ends the cycle then has nothing left to compact and nothing to flush. A checkpoint
-record still does everything at once, for all stores, so Restate should need it only when a log goes
-quiet. **A store is at rest** if it got no writes in the last cycle and has no flush table. It then
-has no jobs, and keeps its root.
-
-#### Why it is the same on every replica
-
-- **The counts come from the log alone,** and the limits are in the group's manifest. So all
-  replicas end the cycle, define roots and show results at the same records.
-- **What a job writes depends only on the tables and the memtable that it starts from,** as today.
-  Those are the same at the same record.
-- **The order of the queue does not matter.** Neither does how much is done early, or on which
-  thread. Results stay invisible until their record, and a record that reaches it waits for them.
-- **A replica that restarts** opens a root of the group, which is always the end of a cycle for all
-  stores. It counts from zero again, and replays the same records.
-
-One thing changes: a store's root now depends on when its neighbours filled the cycle. The same
-tenant in two different groups has equal contents, but not equal roots. That is no loss, since only
-replicas of one partition compare them, and a tenant that moves takes its tables along.
-
-#### How large a store's levels and tables should be
-
-A store in a group can get a whole cycle's bytes, or almost none. The limits have to allow the
-first, and the preset's do. But if each store also *aims* for the preset, a small one keeps all of
-its data in level 1 and rewrites it in every cycle. That is the 15.8 GiB in the table above. Limits
-that follow from a store's size do not work either: see the tenant that gets busy.
-
-**So the limits stay those of the preset, and only the goal follows the load.** A store's goal for
-level 1 is the preset's 128 MiB times its share of the last cycle's bytes, but at least one table.
-The goals of deeper levels follow from it. The group's manifest says how many bytes each store got,
-so the plan stays a pure function of the manifest. A store that is alone has the whole share, so its
-goal is what it is now.
-
-**Tables of 2 MiB for each tenant's store.** With tables of 256 KiB, the load ran at half the speed.
-With 8 MiB, a small store rewrites too much for each flush. The size is part of a store's
-configuration, so a log record can raise it for a tenant that grows very large.
-
-What this writes is *estimated and not measured*, with
-[`compare/group_model.py`](compare/group_model.py). For the four cases that were measured, the model
-gives 1.2 to 1.9 times what was really written, and puts them in the same order:
-
-| | written for each byte: model | measured | read in a cycle, mean and most, in the model |
+| share of the store | tables kept as they are | tables that are cut | read from those |
 |---|---|---|---|
-| one store | 13.7 | 7.2 | 407 / 482 MiB |
-| 60 tenants, limits by size, tables of 2 MiB | 12.1 | 6.3 | 354 / 983 MiB |
-| the same with small tables, and one gets busy | 45 | 29 | 119 / 550 MiB, in 12 times as many cycles |
-| 60 tenants, the whole preset for each | 56 | 46 | 1,760 / 1,760 MiB |
-| **as proposed,** 60 tenants | 11.4 | | 333 / 1,990 MiB |
-| the same, one has 80% of the load | 14.0 | | 416 / 889 MiB |
-| the same, one gets 80% of the load suddenly | 10.4 | | 302 / 2,041 MiB |
-| the same, with tables of 8 MiB | 14.3 | | 427 / 2,617 MiB |
-| 200 tenants | 13.0 | | 383 / 2,481 MiB |
-| 200 tenants, one has 80% of the load | 21.3 | | 651 / 697 MiB |
+| 1/200: 4 MiB | 0.1 | 4.7 (6) | 4.3 MiB (4.4) |
+| 1/60: 14 MiB | 2.1 | 5.2 (7) | 6.2 MiB (11) |
+| 1/10: 87 MiB | 19 | 6.1 (7) | 11 MiB (14) |
+| 1/2: 434 MiB | 108 | 6.9 (8) | 14 MiB (21) |
 
-So a group should write about as much as one store. The exception is 200 tenants of which most are
-nearly idle: each flush of a few KiB rewrites a table of 2 MiB.
-
-#### Keeping the work of a cycle bounded
-
-Stores of equal size tend to fill their levels in the same cycle. That is the 2 GiB above. It is
-spread over the cycle, but needs a bound, which is that of one store: about 3.9 GiB with the preset.
-
-- The flush of each store is always merged.
-- Then levels above their *limit* shed. Each has the budget that it has today, so none can grow
-  without bound.
-- Then levels that are only above their *goal* shed, while the group's budget lasts. Those furthest
-  above it come first, and ties go to the older store. What is left waits for the next cycle, and
-  only costs space.
-
-The first two can together pass the group's budget, but only if many stores are at the preset's
-limits at once. With 60 stores, that is a level 1 of 128 MiB in each. The proof in `proof/` is about
-limits and not goals, so it should carry over. It has to be extended before this is built.
-
-#### Stores that come and go
-
-A record that creates, adopts, splits or drops a store takes effect when the cycle ends. Halfway
-through, a new store would have work whose time has already passed, and that one record would have
-to do all of it. A caller that cannot wait sends a checkpoint record. All stores in a group have the
-same limits, so a store from a group with other limits needs a record that changes its configuration
-first.
-
-#### What this does not solve
-
-- **Tenants share the pace.** A record from a quiet tenant also works for a busy one. Limits for
-  each tenant belong before the log, and the group's count of bytes for each store says whom to
-  limit.
-- **The flush is still one file and one sync for each store.** They now have a sixteenth of a cycle,
-  about 2,300 records of the measured load. Publishing 61 manifests one by one took 83 ms on this
-  NVMe disk, and as many small flush tables may take about as long. On EBS or with 200 stores, they
-  may need a larger part of the cycle, or a second thread. The fraction is a constant that every
-  replica has to share.
-- **A checkpoint record** is as slow as today's end of a cycle, unless the work was done early.
-
-#### What the engine would need
-
-- `apply` splits in two: write to a store, and move the group's queue on to a given progress. Today
-  one call does both.
-- The LSN, the cycle, the limits and the root that waits move from the store to the group.
-- `plan` takes the goal for level 1 as an argument. Its budget for goals comes from the group.
-- One directory, block cache and loan for the whole group. A store that is alone is a group of one,
-  and there is no second code path.
-
-The manifest changes, so this needs a new format version. `plan` for one store does not change what
-it writes.
+**Why the result is a valid store.** A table is replaced by at most one, which has no more entries
+or bytes. So each level stays sorted and within its limits, and the deepest one still has only
+values. For each key in the range, a read finds the same entries in the same order. A test would
+have to show that compaction starts well from any such cut.
 
 *Considered instead:*
 
-- **A flag for `apply` that ends the cycle without a checkpoint.** This spreads the flushes, but a
-  small tenant's store has hardly begun its compaction when the cycle ends. About three quarters of
-  what the end writes is that.
-- **Limits for each store that match its share of the writes,** so that all fill at about the same
-  time. But shares change. Measured, one tenant that gets busy makes it five times as slow as one
-  store.
-- **Each store works when a record writes to it.** No queue is needed, but a store with few writes
-  would do all of its work in a few records.
-- **One flush table for all stores.** It needs one sync in place of 60. But that file has the data
-  of all tenants, so none could move or be dropped until the next cycle has merged it. Reconsider
-  it if the syncs are too slow on EBS.
-- **Stores that keep a small memtable for several cycles.** It saves rewriting for idle tenants. But
-  a root would no longer cover every record before it, and the log could not be trimmed.
-- **A goal that follows the load more slowly,** to avoid work when shares go up and down. In the
-  model it wrote more: a store that was busy once kept a level 1 that was too large for it.
+- **Keep the whole file, and put bounds in the manifest.** Nothing is rewritten, but the file still
+  holds other tenants' data. Every read, scan and job would have to respect the bounds, and the
+  format would change.
+- **Import the whole snapshot, scan the range, and write it to the new store as records.** This
+  works with what we have. It copies the whole store, and writes the tenant's data again. It is also
+  the way into a partition that already has data.
 
-### Splitting the shared store
+### How it is checked
 
-Both sides start from the same root and name the same tables. Each side then ignores the rows that
-it does not own, and compaction drops them. So a split is a record that puts each side's bounds in
-its manifest. Tables with nothing for one side leave its manifest at once.
+**Every byte that is used is checked against the old root,** without reading the rest: the root is
+the hash of the manifest, the manifest names each table by the hash of its tail, and the tail has
+the hash and the bounds of every block. So it also shows that nothing in the range was left out.
 
-- **The bounds cannot be one range of keys.** Restate's keys start with their kind, and then have
-  the partition key. Blob keys have a time before it. So the caller says which side owns a key.
-- **The compaction filter cannot do this.** It is asked only about values, and only once operands
-  are merged. Bounds have to apply to every kind of entry, before the operators.
-- **Some tables would never be cleaned.** A table that moves down unread keeps the other side's
-  rows, and tables of blobs hold rows of both sides. So a cycle also rewrites some tables that cross
-  the bounds, within its budget.
+**The result has a root of its own.** It depends only on the old root, the range and the version of
+the format. Replicas that restore the same range on their own get the same root, and can compare it.
 
-### What this means for Restate
+**But the new root does not say where it came from.** So the first record of the new log should have
+the old root, the range and the new root. Anyone who has the snapshot can then repeat the cut. That
+reads only the tables that were cut, because the others have the same names in both manifests.
 
-- **A scope is the natural tenant.** The partition key of everything in a scope is the hash of the
-  scope's name, so a scope is always in one partition, and a split never divides it. It also cannot
-  outgrow a partition. Most keys hold only the partition key and not the scope, so that is what
-  Restate would choose a store by.
-- **Some rows with a tenant's data belong to the partition.** The outbox holds whole invocations,
-  with their arguments. Old timers do too. Their keys start with the partition's number and not
-  with the tenant. While that is so, they do not move with it. Restate has to change
-  this, whatever `xf` does.
-- **Restate cannot split a partition yet.** The outbox is one reason that its code gives.
-- **A scan over many partition keys** has to merge one scan for each store. Whether a hot path does
-  that has to be checked.
+### What it needs from Restate
+
+**A tenant's prefix in front of every key.** Today, keys start with their kind and then have the
+partition key, so a tenant is one range for each kind, and more:
+
+- Outbox and timer rows start with the partition's number, and blobs and secondary indexes have a
+  time before the partition key. Statistics are sums over all tenants. None of these can be cut out
+  by a range.
+- For the other kinds, a sixtieth of that store is in 27 tables that have to be cut, not 5, and
+  hardly any table is kept whole.
+
+The prefix has a price. A partition reads its timers and its outbox in order, over all tenants. With
+a prefix, that is one scan for each tenant. It should add little to the size of tables, because keys
+share prefixes within a block, but that is not measured.
+
+### How large the change is
+
+*Estimated:*
+
+| part | lines |
+|---|---|
+| Cut a table, and cut a manifest: a pure function over runs, with the readers and builders we have | 100 |
+| A range for `Store.import`. The order of its writes does not change. | 50 |
+| Tests: random stores and ranges against a sorted map, compaction afterwards, faults and crashes, and planted bugs | 300 |
+| The binding for Rust, beyond that for whole exports | 30 |
+
+The format of tables and manifests stays as it is, and so do `plan`, compaction and reads. So
+nothing that exists has to change its root, and waiting makes it no harder.
+
+**Recommendation: build it when Restate puts tenants that must be restored alone into one
+partition,** and decides on the prefix. While each has its own partition, a whole import does it.
 
 ## Encryption
 
@@ -330,7 +182,7 @@ What keeps this easy later:
   other metadata, a replica or object storage could still check them without a key. Sealing would
   have to give equal bytes on every replica, so the usual random salt for each file, as in
   SurrealKV, would not do.
-- **A tenant has a store of its own,** so its files hold nobody else's data.
+- **A tenant that has its own partition has its own store,** so its files hold nobody else's data.
 
 ## Large values
 
@@ -356,25 +208,14 @@ one, Restate has to split it over several records.
 **We have no evidence that this is needed.** The recorded session has values of up to about 1 KiB.
 The run beside RocksDB will show what sizes occur, so this waits for it.
 
-## What we took from other systems
+## What we looked at in other systems
 
-| | SurrealKV 1.4.0 | Egres, 2026-12-23 | `xf` |
-|---|---|---|---|
-| unit | one database, one active key | a tree for each table and index; a tenant is a database | a store in a group |
-| memtables | one database, one set | shared by all trees | shared by the group |
-| splitting | | a tree splits in place, and both sides name the same files | the same, for a store |
-| object storage | no | tables in S3, the log on local disk | planned |
-| compaction by replicas | not replicated | one compacts and the others adopt; a cluster is planned for the next release | each one, and tables are shared by name |
+Read in their code and documents on 2026-12-24.
 
-Egres's page describes caps on each tenant's CPU, memory and I/O. Its documents say that enforcing
-them, and counting memory for each tenant, are still to come. In `xf`, all tenants share a cycle's
-budget, so one that writes a lot makes the others wait. The caller can limit that before the log.
-The group should count bytes for each store, so that the caller knows whom to limit.
+- **SurrealKV 1.4.0** has one active key for a whole database, and a random salt for each file.
+- **Egres** has a tree for each table and index, and a tenant is a database. A tree splits in place,
+  and both sides name the same files. Its page describes caps on each tenant's CPU, memory and I/O,
+  but its documents say that enforcing them is still to come.
 
-## Questions to answer first
-
-| question | how | what the answer decides |
-|---|---|---|
-| What does a store for each tenant cost on EBS, and with 200 tenants and larger tables? | `compare/tenants.sh` again. The rest is [answered](#what-a-group-costs). | Up to how many tenants a group works, and whether we need the single tree. |
-| Does one pace for all stores remove the pause? | Build [Ending a cycle together](#ending-a-cycle-together) without splitting or moving, and run `compare/tenants.sh`, on NVMe and EBS. It is done when, with 60 tenants, a record waits at most twice as long as in one store at a steady 1,000 records a second, also when one tenant gets busy, and the load runs at 90% of the speed of one store. | Whether the design holds, and how long the flush needs. |
-| Can a group publish, adopt, split and drop, and still recover? | A model with crashes, a replica that is behind, a snapshot and a move between two groups, before any code. | The rules above. |
+With a partition for each tenant, they share a machine and nothing else. So limits for each belong
+in Restate, before the log.

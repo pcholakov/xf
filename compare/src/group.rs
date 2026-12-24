@@ -1,10 +1,9 @@
 //! One partition spread over many `xf` stores: one for each tenant, and one for the rows that
 //! belong to the partition itself.
 //!
-//! It is what TENANTS.md calls a group, as far as it can be built outside the engine. All cycles
-//! end at the same record, and stores that got no writes since the last end do nothing. What is
-//! missing is the manifest that names all roots, which would add one small file to each cycle, and
-//! one budget for the work of all stores.
+//! All cycles end at the same record, and stores that got no writes since the last end do nothing.
+//! We no longer plan to build this: TENANTS.md says why. It still shows what many stores in one
+//! process cost.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
