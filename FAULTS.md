@@ -42,6 +42,8 @@ breaks the rule, and the model catches it.
    covers for one that failed on the other thread. The thread that applies records learns of the
    failure when it next publishes, or takes the work back. Until then it only applies records in
    memory, which promises nothing (promise 1).
+   A sync that a signal interrupts counts as failed too. Blood's `std.os.sync` (0.0.22) would call
+   `fsync` again and not tell us, so `disk/sync_once.blood` calls it for us.
    (Tests: the simulator stops at the first change of files without the lock, and at the first one
    after a failure.)
 3. **Seeing a root does not make it durable.** After a failed directory sync and a restart, the new
@@ -177,11 +179,6 @@ import finds.
 | Someone edits the files on purpose | not covered | |
 
 ### Known gaps
-
-**An interrupted sync is retried.** An interrupted sync should count as failed, since rule 2 forbids
-a second one. But Blood's `std.os.sync` (0.0.22) calls `fsync` again after `EINTR` and does not tell
-us. Avoiding that takes a foreign function call of our own. We have not checked which file systems
-can be interrupted after they have dropped data.
 
 **The reserve can be lost to another program.** It is free for a moment while a manifest is written.
 If the process dies in that moment and something else fills the disk, the store does not open until

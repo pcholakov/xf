@@ -266,7 +266,7 @@ pub fn c_create(
         cache_bytes_max,
     }
     let log = log_range(trimmed, highest)
-    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+    provide { xf.disk.RealFiles, Host, HostOperators(context) } {
         start(path, log, .New { config: config_of(config) }, options, mut store, mut lock)
     }
 }
@@ -290,7 +290,7 @@ pub fn c_open(
         cache_bytes_max,
     }
     let log = log_range(trimmed, highest)
-    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+    provide { xf.disk.RealFiles, Host, HostOperators(context) } {
         start(path, log, .Directory, options, mut store, mut lock)
     }
 }
@@ -323,7 +323,7 @@ pub fn c_import(
         cache_bytes_max,
     }
     let log = log_range(trimmed, highest)
-    provide { std.sys.SystemFs, Host, HostOperators(context) } {
+    provide { xf.disk.RealFiles, Host, HostOperators(context) } {
         start(path, log, .Export { from: name, root }, options, mut store, mut lock)
     }
 }
@@ -332,7 +332,7 @@ pub fn c_import(
 @export("xf_close")
 pub fn c_close(store: u64) -> i32 {
     retire_box<xf.disk.Store>(store, STORE) { move held =>
-        provide { std.sys.SystemFs } { xf.disk.Store.close(move held) }
+        provide { xf.disk.RealFiles } { xf.disk.Store.close(move held) }
     }
 }
 
@@ -377,7 +377,7 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
         if held.is_record_waiting(record) {
             return WAITING
         }
-        provide { xf.disk.DiskLock.Real, std.sys.SystemFs, Host, HostOperators(context) } {
+        provide { xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context) } {
             try { held.apply_record(xf.Lsn { raw: lsn }, mut record)?; OK } catch {
                 xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
                 xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
@@ -416,7 +416,7 @@ pub fn c_lend(store: u64, mut loan: u64) -> i32 {
 pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
     with_box<xf.disk.Loan>(loan, LOAN) { held =>
         let is_over = provide {
-            xf.disk.DiskLock.Real, std.sys.SystemFs, Host, HostOperators(context),
+            xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context),
         } { held.advance(bytes) }
         if is_over { NONE } else { OK }
     }
@@ -443,7 +443,7 @@ pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
 @export("xf_publish")
 pub fn c_publish(store: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
-        provide { xf.disk.DiskLock.Real, std.sys.SystemFs } {
+        provide { xf.disk.DiskLock.Real, xf.disk.RealFiles } {
             try { held.publish()?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
         }
     }
@@ -521,7 +521,7 @@ pub fn c_progress(
 ) -> i32 {
     if root.len != 32 { return INVALID }
     with_box<xf.disk.Store>(store, STORE) { held =>
-        provide { xf.disk.DiskLock.Real, std.sys.SystemFs } { held.notice_published() }
+        provide { xf.disk.DiskLock.Real, xf.disk.RealFiles } { held.notice_published() }
         applied = held.applied().raw
         durable = held.lsn_durable().raw
         let defined = held.root_defined()
@@ -634,7 +634,7 @@ pub fn c_snapshot_get(
     lent: u64,
 ) -> i32 {
     with_box<HostSnapshot>(snapshot, SNAPSHOT) { held =>
-        provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        provide { xf.disk.RealFiles, Host, HostOperators(context) } {
             try {
                 let found = if in_memory != 0 {
                     held.snapshot.get_in_memory(key)?
@@ -719,7 +719,7 @@ pub fn c_scan_next(
     with_box<HostScan>(scan, SCAN) { held =>
         let pairs = std.mem.take(mut held.pairs)
         pairs.clear()
-        let status = provide { std.sys.SystemFs, Host, HostOperators(context) } {
+        let status = provide { xf.disk.RealFiles, Host, HostOperators(context) } {
             try {
                 let count = if in_memory != 0 {
                     held.scan.visit_in_memory(bytes_max) { key, value =>
@@ -793,7 +793,7 @@ pub fn c_export_copy_to(made: u64, to: [u8], mut count: [u64]) -> i32 {
     if count.len != 4 { return INVALID }
     let name = std.text.from_utf8_slice(to) catch { std.Malformed { .. } => return INVALID }
     with_box<xf.disk.Export>(made, EXPORT) { held =>
-        provide { std.sys.SystemFs } {
+        provide { xf.disk.RealFiles } {
             try {
                 let done = held.copy_to(name)?
                 count[0] = done.tables_copied
@@ -826,7 +826,7 @@ pub fn c_export_release(made: u64) -> i32 {
 @export("xf_exports_in")
 pub fn c_exports_in(path: [u8], mut out: [u8], mut len: u64) -> i32 {
     let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
-    provide { std.sys.SystemFs } {
+    provide { xf.disk.RealFiles } {
         let roots = xf.disk.exports_in(name) catch { std.sys.IoError { .. } => return IO }
         let bytes: Vec<u8> = []
         for root in roots {

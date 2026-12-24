@@ -91,7 +91,14 @@ priv fn run(args: Vec<str>)
 
 /// Runs one command. Exits with 1 if it fails.
 pub fn main() -> u8 {
-    provide { xf.disk.DiskLock.Real, std.sys.Host, std.tasks.PoolTasks, KeepLast } {
+    provide {
+        xf.disk.DiskLock.Real,
+        std.sys.Host,
+        xf.disk.SyncCall,
+        xf.disk.SyncOnce,
+        std.tasks.PoolTasks,
+        KeepLast,
+    } {
         try { run(std.os.args())?; 0u8 } catch {
             Failure { what } => {
                 std.sys.Stdio.eprintln(what)

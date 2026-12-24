@@ -1,0 +1,24 @@
+/// Files whose syncs are never repeated.
+namespace xf.disk
+
+/// The calls of the operating system that Blood's own library wraps too tightly for us.
+pub shareable extern service SyncCall {
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+}
+
+/// Lets a sync fail if a signal interrupts it. Blood would call it again, and that call can succeed
+/// although the first one lost data (rule 2 of FAULTS.md). Everything else goes on as it is.
+pub layer SyncOnce: std.sys.Fs needs { std.sys.Fs, SyncCall } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if !(how is .Stable && std.os.linux()) { return std.sys.Fs.sync(fd, how)? }
+        try {
+            let _ = SyncCall.fsync(fd.borrow().raw_fd())?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
+        }
+    }
+    ..
+}
+
+/// The files of this machine, as a store must use them.
+pub layer RealFiles = { std.sys.SystemFs, SyncCall, SyncOnce }
