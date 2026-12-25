@@ -76,10 +76,6 @@ pub enum ApplyError {
 @derive(Copy)
 pub struct WrongOperators {}
 
-/// A root's name, and the last record it covers.
-@derive(Eq, Copy)
-pub struct Root { pub id: ContentId, pub lsn: Lsn }
-
 /// Input bytes compaction has read. The bounds on these are what rule out write stalls.
 @derive(Copy)
 pub struct Work {

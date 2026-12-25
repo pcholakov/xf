@@ -114,6 +114,10 @@ pub struct Manifest {
     pub tables: TableSet,
 }
 
+/// A root's name, and the last record it covers.
+@derive(Eq, Copy)
+pub struct Root { pub id: ContentId, pub lsn: Lsn }
+
 priv fn push_table(mut out: Vec<u8>, t: TableInfo) {
     out.push_bytes(t.id.raw)
     out.push_u64_le(t.entry_bytes)

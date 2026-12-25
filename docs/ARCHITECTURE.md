@@ -59,7 +59,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 
 | Layer | File | Offers |
 |---:|---|---|
-| 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `TableSet`, level validation and growth |
+| 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `Root`, `TableSet`, level validation and growth |
 | 4 | `engine/table_files.blood` | `TableFiles` service, `Table.open`, `BlockPlace.read`, `table_write` |
 | 5 | `engine/read_state.blood` | `ReadState` and `ReadHandle` (mutex-shared view of memtables, tables, cache, snapshot pins) |
 | 6 | `engine/root_hold.blood` | `RootHold` — linear pin that keeps a published root's tables alive during export |
