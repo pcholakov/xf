@@ -6,7 +6,7 @@ for it. Each script says at its top how to run it and what it needs.
 | what breaks it | |
 |---|---|
 | `crash.sh` | Kills a store on LazyFS again and again, and drops what it had not synced. |
-| `replay.sh` | Checks what a store's disk held after every flush, on ext4, XFS or Btrfs. Needs root. |
+| `replay.sh` | Checks what a store's disk held after every flush, also during an import, on ext4, XFS or Btrfs. Needs root. |
 | `race.sh` | Lets processes fight over one store, and kills some of them. |
 | `flakey.sh` | Makes the syncs of those file systems fail. Needs root. |
 | `interrupt.sh` | Interrupts a store's calls to the system, as a signal does. |

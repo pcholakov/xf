@@ -1189,8 +1189,6 @@ repository on that day.
 | idea | why | worth it if |
 |---|---|---|
 | Run for days, with 50 to 100 GiB on 4 to 8 GiB of memory: writes, snapshots, scans, exports, waves of deletes and crashes | Our longest runs take hours, on small stores. Slow leaks of memory, open files or space need longer. | memory, files, space or the slowest reads still grow after the first day |
-| Syncs that fail on a real file system (`dm-flakey`), also with a helper thread | Our own faulty disk does it, but a real one may keep other data: step 5 of [FAULTS.md](FAULTS.md#what-a-lost-disk-holds) has lost power only. | a store opens with less than it had reported |
-| Lost power during an import, on a real file system | `trial/replay.sh` imports the newest export after every flush, but does not interrupt an import. The faulty disk does. | a file system passes without one of the syncs of an import |
 | Release what a store that trapped still holds. | It can be opened again. But its memory stays taken, and a trap during `create` or `open` leaves the directory locked. | a host has to restart because of it |
 | Counters for the host, and a tool that inspects and checks a store, and finds the first key at which two roots differ | The Rust binding tells only how far a store is. Different roots do not say which rows differ. | the next difference between replicas takes hours to find by hand |
 | Compare roots on ARM64 with `disk/golden/`, and again with each version of Blood | Roots were equal once, on emulated ARM64. A compiler could change that. | Restate mixes both, or Blood changes its code generation |

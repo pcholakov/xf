@@ -5,11 +5,12 @@
 /// - `crash-import DIR TRACE RECORDS HELPER FROM TRACE_FROM` does so with a store made from an
 ///   export.
 /// - `import-each FROM TRACE_FROM DIR` imports every export that was reported.
-/// - `crash-marked DIR TRACE RECORDS HELPER PIPES` is `crash` for `replay.sh`, which marks each
-///   promise of the store in a log of all that the disk got.
+/// - `crash-marked DIR TRACE RECORDS HELPER PIPES [FROM TRACE_FROM]` is one of these two for
+///   `replay.sh`, which marks each promise of the store in a log of all that the disk got.
 /// - `log-step LOG DISK STATE TRACE` plays such a log on another disk, up to the next flush.
 /// - `log-tear LOG DISK STATE SEED` plays only some of what comes next.
-/// - `check-loss DIR TRACE SOUND RECORDS SPARE` checks the store on a disk that lost power.
+/// - `check-loss DIR TRACE SOUND RECORDS SPARE [FROM TRACE_FROM]` checks the store on a disk that
+///   lost power.
 /// - `race DIR TRACE RECORDS NAME SEED` wants a store that others want too: see `race.sh`.
 /// - `workload MIB` writes a stream of records and reads. `workload.blood` describes it.
 /// - `measure DIR` runs such a stream against a new store, and prints times and sizes as Markdown.
@@ -42,6 +43,12 @@ priv fn log_paths(args: Vec<str>) -> LogPaths {
     LogPaths { log: args[1].clone(), disk: args[2].clone(), state: args[3].clone() }
 }
 
+/// The exports that a store is made from, if `args` go on with them at `at`.
+priv fn origin_at(args: Vec<str>, at: u64) -> Origin {
+    if args.len() < at + 2 { return .Empty }
+    .Exports { from: args[at].clone(), trace: args[at + 1].clone() }
+}
+
 priv fn run(args: Vec<str>)
     needs {
         xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators,
@@ -51,15 +58,16 @@ priv fn run(args: Vec<str>)
     if args.len() == 5 && args[0] == "crash" {
         live(args[1], .Empty, args[2], number(args, 3)?, number(args, 4)? != 0, .None)?
     } else if args.len() == 7 && args[0] == "crash-import" {
-        let origin = Origin.Exports { from: args[5].clone(), trace: args[6].clone() }
-        live(args[1], origin, args[2], number(args, 3)?, number(args, 4)? != 0, .None)?
+        live(args[1], origin_at(args, 5), args[2], number(args, 3)?, number(args, 4)? != 0, .None)?
     } else if args.len() == 4 && args[0] == "import-each" {
         say("${import_each(args[1], args[2], args[3])?}")
-    } else if args.len() == 6 && args[0] == "crash-marked" {
+    } else if (args.len() == 6 || args.len() == 8) && args[0] == "crash-marked" {
         let pipes: Option<str> = .Some(args[5].clone())
-        live(args[1], .Empty, args[2], number(args, 3)?, number(args, 4)? != 0, pipes)?
-    } else if args.len() == 6 && args[0] == "check-loss" {
-        say(check_loss(args[1], args[2], args[3], number(args, 4)?, args[5])?)
+        let has_helper = number(args, 4)? != 0
+        live(args[1], origin_at(args, 6), args[2], number(args, 3)?, has_helper, pipes)?
+    } else if (args.len() == 6 || args.len() == 8) && args[0] == "check-loss" {
+        let origin = origin_at(args, 6)
+        say(check_loss(args[1], origin, args[2], args[3], number(args, 4)?, args[5])?)
     } else if args.len() == 6 && args[0] == "race" {
         say("${race(args[1], args[2], number(args, 3)?, args[4], number(args, 5)?)?}")
     } else if args.len() == 5 && args[0] == "log-step" {
@@ -84,12 +92,13 @@ priv fn run(args: Vec<str>)
     } else {
         let crash = "crash DIR TRACE RECORDS HELPER"
         let crashes = "$crash | crash-import DIR TRACE RECORDS HELPER FROM TRACE_FROM"
-        let logs = "crash-marked DIR TRACE RECORDS HELPER PIPES | log-step LOG DISK STATE TRACE"
-        let losses = "log-tear LOG DISK STATE SEED | check-loss DIR TRACE SOUND RECORDS SPARE"
+        let marked = "crash-marked DIR TRACE RECORDS HELPER PIPES [FROM TRACE_FROM]"
+        let logs = "$marked | log-step LOG DISK STATE TRACE | log-tear LOG DISK STATE SEED"
+        let loss = "check-loss DIR TRACE SOUND RECORDS SPARE [FROM TRACE_FROM]"
+        let losses = "$loss | race DIR TRACE RECORDS NAME SEED"
         let streams = "workload MIB | measure DIR | export DIR TO MIB | import TO DIR ROOT"
         let others = "import-each FROM TRACE_FROM DIR | cost DIR CALL COUNT | phases SAMPLES"
-        let races = "race DIR TRACE RECORDS NAME SEED"
-        fail Failure { what: "usage: $crashes | $logs | $losses | $streams | $others | $races" }
+        fail Failure { what: "usage: $crashes | $logs | $losses | $streams | $others" }
     }
 }
 

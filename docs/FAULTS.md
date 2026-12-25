@@ -338,6 +338,26 @@ A helper thread can hide a missing sync, because its own syncs make other change
 one, XFS and Btrfs passed the first export without its sync, and failed only at a later one. So run
 it with and without a helper.
 
+With `import` as its last argument, the script logs a store that is being made from an export, and
+what that store does afterwards. Until the import is reported, the disk must hold either a whole
+store or none, and then the import must start again on the same disk. We made one import on each
+file system with a helper and one without, and each store applied 300 records after that. All 2,116
+flushes passed. On 337 of those disks there was no store yet.
+
+Here too we left out one sync at a time, now without a helper:
+
+| left out | ext4 | XFS | Btrfs |
+|---|---|---|---|
+| syncing the contents of tables | caught | caught | caught |
+| syncing the contents of small files: the mark, the manifest and the reserve | caught | caught | caught |
+| syncing the directory after the manifest has its name | caught | caught | caught |
+| syncing the directory after the mark has its name (rule 16) | missed | missed | missed |
+| syncing the directory above after making the new one (rule 8) | missed | missed | missed |
+| syncing the names of tables before the manifest (rule 1) | missed | missed | missed |
+
+The last three are missed because the next sync of anything also writes these names, in the order in
+which they were made. Our own faulty disk catches them.
+
 It needs root and the kernel module `dm-log-writes`. Its disks are files in memory, so that nothing
 else on the machine is touched.
 

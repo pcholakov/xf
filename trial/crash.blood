@@ -362,14 +362,23 @@ pub fn import_each(from: str, trace: str, dir: str) -> u64
 /// trace of a store that nobody disturbed. Returns what it found.
 ///
 /// The store in `dir` must open at one of the roots of the other, and not before any LSN that it
-/// called durable. Every pair in it is read. The newest export that was reported must be there, and
-/// is imported to `spare`. Then the store applies the rest, and must end like the other.
-pub fn check_loss(dir: str, trace: str, sound: str, records: u64, spare: str) -> str
+/// called durable, or before the export that it was made from. Every pair in it is read. The newest
+/// export that was reported must be there, and is imported to `spare`. Then the store applies the
+/// rest, after another import if there is no store yet, and must end like the other.
+pub fn check_loss(
+    dir: str,
+    origin: Origin,
+    trace: str,
+    sound: str,
+    records: u64,
+    spare: str,
+) -> str
     needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
 {
     let promises = read_trace(trace)?
     let expected = read_trace(sound)?
-    let opened = open_after_loss(dir, promises, expected, records)?
+    let first: u64 = if origin is .Exports { trace: from, .. } { newest_export(from)? } else { 0 }
+    let opened = open_after_loss(dir, first, promises, expected, records)?
     let exports = exports_of(promises) catch {
         std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
     }
@@ -380,7 +389,7 @@ pub fn check_loss(dir: str, trace: str, sound: str, records: u64, spare: str) ->
     std.sys.Fs.write(again, std.bytes.of_str("${promises}applying $records\n")) catch {
         std.sys.IoError { .. } => fail Failure { what: "no room for a trace" }
     }
-    live(dir, .Empty, again, records, false, .None)?
+    live(dir, origin, again, records, false, .None)?
     let lines = read_trace(again)?.lines()
     for line in lines {
         let is_known = !line.starts_with("root ") || line.starts_with("root 0 ")
@@ -392,8 +401,24 @@ pub fn check_loss(dir: str, trace: str, sound: str, records: u64, spare: str) ->
     "$opened, ${exports.len()} exports"
 }
 
-/// Opens the store after a loss, and reads all of it.
-priv fn open_after_loss(dir: str, promises: str, expected: str, records: u64) -> str
+/// The LSN of the newest export that `trace` reports.
+priv fn newest_export(trace: str) -> u64 needs { std.sys.Fs } fails { Failure } {
+    let text = read_trace(trace)?
+    let exports = exports_of(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
+    }
+    if exports.len() == 0 { fail Failure { what: "nothing was exported" } }
+    exports[exports.len() - 1].lsn.raw
+}
+
+/// Opens the store after a loss, and reads all of it. Its first root was that of LSN `first`.
+priv fn open_after_loss(
+    dir: str,
+    first: u64,
+    promises: str,
+    expected: str,
+    records: u64,
+) -> str
     needs { std.sys.Fs, xf.Operators } fails { Failure }
 {
     try {
@@ -404,6 +429,7 @@ priv fn open_after_loss(dir: str, promises: str, expected: str, records: u64) ->
         let s = xf.disk.Store.open(dir, range, local())?
         defer xf.disk.Store.close(move s)
         let root = s.root_defined()
+        if root.lsn.raw < first { fail Failure { what: "a root before the export" } }
         if root.lsn.raw > 0 && !expected.contains(root_line(root)) {
             fail Failure { what: "an unknown root at ${root.lsn.raw}" }
         }
