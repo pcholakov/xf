@@ -51,6 +51,7 @@ blood test .                                      # the tests and models of the 
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
+| [Survey](docs/SURVEY.md) | Which other systems could use `xf`, and what they would need from it. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |
