@@ -234,6 +234,11 @@ impl Applier {
             (_, opened) => shared.must("open", opened),
         };
         let progress = shared.must("progress", store.progress());
+        // A store that is lost from now on is a fault.
+        if args.text("import").is_some() {
+            let file = shared.state.join(format!("import-{}", shared.name));
+            std::fs::remove_file(file).expect("the state");
+        }
         say!(
             "opened {} in {} ms",
             progress.applied,

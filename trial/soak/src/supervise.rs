@@ -4,7 +4,7 @@ use crate::Args;
 use crate::model::{hash, is_checkpoint, records_to_fill};
 use crate::state::{append, now, read};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write as _};
+use std::io::{BufRead, BufReader, ErrorKind, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio, exit};
 use std::sync::{Arc, Mutex};
@@ -62,6 +62,13 @@ pub fn run(args: &Args) {
         state,
     };
     // Goes on where it was if the machine was started again.
+    for name in ["a", "b"] {
+        let file = soak.state.join(format!("roots-{name}"));
+        for line in std::fs::read_to_string(file).unwrap_or_default().lines() {
+            let (lsn, id) = line.split_once(' ').expect("an LSN and an ID");
+            soak.compare(name, lsn.parse().expect("an LSN"), id);
+        }
+    }
     let started_file = soak.state.join("started");
     let started = read(&started_file).unwrap_or_else(now);
     std::fs::write(&started_file, started.to_string()).expect("the state");
@@ -152,6 +159,11 @@ impl Replica {
         }
     }
 
+    /// The export that its store is to be made from, if there is one. `life` deletes it.
+    fn import_file(&self, soak: &Soak) -> PathBuf {
+        soak.state.join(format!("import-{}", self.name))
+    }
+
     /// Ends the life if it is time, and starts the next one.
     fn tend(&mut self, soak: &Soak, args: &Args) {
         if let Some(life) = &mut self.life {
@@ -164,17 +176,23 @@ impl Replica {
             let end = life.end;
             self.end_life(soak, args, end);
         }
-        if let Some((lsn, _)) = &self.import {
+        if let Some((lsn, id)) = self.import.take() {
             soak.log(&format!(
                 "{} is made again from the export of {lsn}",
                 self.name
             ));
-            std::fs::remove_dir_all(&self.dir).expect("its files go");
-            std::fs::write(
-                soak.state.join(format!("durable-{}", self.name)),
-                format!("{lsn:020}\n"),
-            )
-            .expect("the state");
+            if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+                // An import that was cut short may have made nothing yet.
+                assert_eq!(error.kind(), ErrorKind::NotFound, "its files go");
+            }
+            // The export can be older than what it had, or newer than all that its log has held.
+            let path = |what: &str| soak.state.join(format!("{what}-{}", self.name));
+            let highest = lsn.max(read(&path("reserved")).unwrap_or(0));
+            for (what, value) in [("durable", lsn), ("reserved", highest)] {
+                std::fs::write(path(what), format!("{value:020}\n")).expect("the state");
+            }
+            // Until a life has opened the copy. The next one may be too short for that.
+            std::fs::write(self.import_file(soak), format!("{lsn},{id}")).expect("the state");
         }
         self.start(soak, args, &[]);
     }
@@ -219,8 +237,8 @@ impl Replica {
         {
             words.push(format!("drop={lsn}"));
         }
-        if let Some((lsn, id)) = self.import.take() {
-            words.push(format!("import={},{lsn},{id}", args.need("export")));
+        if let Ok(root) = std::fs::read_to_string(self.import_file(soak)) {
+            words.push(format!("import={},{root}", args.need("export")));
         }
         words.extend_from_slice(more);
 
@@ -364,10 +382,10 @@ impl Soak {
     fn take_line(&self, name: &str, line: &str) {
         let words: Vec<&str> = line.split(' ').collect();
         match words[..] {
-            ["root", lsn, id] => self.compare(name, lsn.parse().expect("an LSN"), id),
+            ["root", lsn, id] => self.take_root(name, lsn.parse().expect("an LSN"), id),
             ["exported", lsn, id] => {
                 let lsn = lsn.parse().expect("an LSN");
-                self.compare(name, lsn, id);
+                self.take_root(name, lsn, id);
                 self.log(line);
                 self.roots.lock().expect("no panics").exported = Some((lsn, id.into()));
             }
@@ -390,7 +408,10 @@ impl Soak {
             *by = "ab".into();
             roots.both += 1;
         }
-        drop(roots);
+    }
+
+    fn take_root(&self, name: &str, lsn: u64, id: &str) {
+        self.compare(name, lsn, id);
         append(
             &self.state.join(format!("roots-{name}")),
             &format!("{lsn} {id}"),
