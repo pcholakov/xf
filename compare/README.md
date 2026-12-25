@@ -71,6 +71,26 @@ read a clock.
 
 Two runs of one commit differ by less than 0.001% in instructions, and by about 1% in cycles.
 
+## What three cycles look like
+
+[`cycles.tsv`](cycles.tsv) has a line for each record of three whole cycles, for charts. The store
+does all its work on one thread, and holds 74 MiB in three levels. Its limits are those of
+`Config.small_partition()` divided by 32, with blocks of 4 KiB, so that a cycle is about 500 records
+of `trial/workload.blood`. The columns, all as they are after the record:
+
+- **`progress`:** how far the cycle is, in steps of which 65,536 are a whole one. The first half of
+  compaction can start at 4,096, and readers see what it made from 32,768 on.
+- **`memtable_bytes`:** what the records of this cycle wrote, with writes that a later one replaced.
+- **`flush_done`, `first_half_done` and `second_half_done`:** the bytes that each part of the cycle's
+  work has read, and `flush_work` and so on are all that it has to. `-` is not planned yet.
+- **`work_record` and `flush_record`:** what this record read for compaction, and flushed.
+- **`flush_level_bytes` and `level_1_bytes` to `level_3_bytes`:** the tables that readers see.
+- **`root_defined_lsn` and `root_published_lsn`:** the last record of either root.
+
+A record that ends a cycle already shows the next one, with a `progress` of 0. Work runs ahead of the
+records, so that a checkpoint finds less to do. The engine does not offer all of this, so the trace
+is from [a patch][trace] of `c2744a1`, and is not updated with the engine.
+
 ## RocksDB's settings
 
 `src/rocks.rs` follows Restate's partition store at the same commit, with its default configuration.
@@ -101,3 +121,4 @@ that only runs partitions all databases wait for those 3. `split=2` does the sam
 - **Restate itself is not here:** no decoding, no other partitions' locks, no log.
 
 [results]: https://github.com/pcholakov/xf/tree/bench-results/compare/results
+[trace]: https://github.com/pcholakov/xf/blob/bench-results/compare/results/c2744a1/cycles/trace.patch
