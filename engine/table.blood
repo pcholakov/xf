@@ -85,6 +85,7 @@ pub struct TableBuilder {
     priv operands: u64,
     /// `filter_hash` of every key.
     priv hashes: Vec<u64>,
+    priv prefix: Vec<u8>,
     priv key_first: Vec<u8>,
 }
 
@@ -100,6 +101,7 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
         deletes: 0,
         operands: 0,
         hashes: [],
+        prefix: [],
         key_first: [],
     }
 }
@@ -116,6 +118,10 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
     t.entry_bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
     t.entries += 1
     t.hashes.push(filter_hash(key))
+    if key.len() >= PREFIX_BYTES && !std.bytes.eq(t.prefix, key[0..PREFIX_BYTES]) {
+        t.prefix = bytes_copy(key[0..PREFIX_BYTES])
+        t.hashes.push(filter_hash(t.prefix))
+    }
     if kind is .Delete { t.deletes += 1 }
     if kind is .Operand { t.operands += 1 }
     if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
@@ -188,7 +194,10 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     let index_bytes = footer.u64()?
     if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }
     let filter = tail[index_bytes..filter_end]
-    if filter.len() != filter_bytes(info.entries) { fail Corrupt.BadFormat }
+    // EXPERIMENT: how many prefixes there are is not stored. Each key has one at most.
+    let fits = filter.len() >= filter_bytes(info.entries) &&
+        filter.len() <= filter_bytes(2 * info.entries)
+    if !fits || filter.len() % 32 != 0 { fail Corrupt.BadFormat }
     let r = ByteReader.new(tail[0..index_bytes])
     let blocks: Vec<BlockInfo> = []
     let start: u64 = 0

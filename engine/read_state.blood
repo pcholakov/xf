@@ -443,11 +443,15 @@ pub fn ReadState.runs_between(
     let out: Vec<Vec<ContentId>> = []
     if to <= from { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
+    let hash = range_hash(from, to)
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
         let some: Vec<ContentId> = []
         for at in run_seek(run, from)..run.len() {
             if to <= run[at].key_first { break }
+            if hash is .Some(h) && s.tables.get_view(run[at].id) is .Some(t) {
+                if !filter_may_have(t.filter, h) { continue }
+            }
             some.push(run[at].id)
         }
         out.push(some)

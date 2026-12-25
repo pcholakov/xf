@@ -22,6 +22,21 @@ priv const SALTS: [u32; 8] = [
 /// The hash of a key, as filters take it. It is part of the table format.
 pub fn filter_hash(key: [u8]) -> u64 { std.hash.xxh64(key, 0) }
 
+/// EXPERIMENT: filters also have this many first bytes of each key that is at least as long.
+pub const PREFIX_BYTES: u64 = 26
+
+/// EXPERIMENT: the hash of the prefix that all keys in `from..to` share, if they share one.
+pub fn range_hash(from: [u8], to: [u8]) -> Option<u64> {
+    if from.len() < PREFIX_BYTES { return .None }
+    // The first key after all those with the prefix.
+    let after = from[0..PREFIX_BYTES].to_vec()
+    while after.len() > 0 && after[after.len() - 1] == 255 { after.truncate(after.len() - 1) }
+    if after.len() == 0 { return .None }
+    after[after.len() - 1] += 1
+    if std.bytes.cmp(to, after) is .Greater { return .None }
+    .Some(filter_hash(from[0..PREFIX_BYTES]))
+}
+
 /// Bytes of the filter of a table with this many entries.
 pub fn filter_bytes(entries: u64) -> u64 requires entries > 0 {
     let groups = entries / GROUP_KEYS + if entries % GROUP_KEYS == 0 { 0 } else { 1 }
