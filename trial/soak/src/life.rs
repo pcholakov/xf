@@ -371,6 +371,7 @@ impl Applier {
                 "end_record",
                 transaction.end_record(lsn, is_checkpoint(lsn)),
             );
+            assert!(!changes.is_empty(), "every record adds items to the queue");
             let at = usize::try_from(self.roll()).expect("64 bits") % changes.len();
             if lsn % 8 == 0 {
                 let (key, _) = &changes[at];
