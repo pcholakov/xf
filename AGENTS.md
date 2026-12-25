@@ -29,7 +29,7 @@ with `blood guide` and `blood map --sig` instead of relying on memory.
 ```sh
 gate/run.sh          # everything that must pass: run it before you push
 gate/run.sh quick    # rules for the source, types and lints, in seconds
-proof/run.sh         # the proof that compaction keeps up; the gate runs it after a change to a limit
+proof/run.sh         # the proof that compaction keeps up; the gate runs it if need be
 blood test .         # tests and models only
 ```
 

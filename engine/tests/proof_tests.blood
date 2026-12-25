@@ -18,8 +18,10 @@ priv fn limits_line(mut r: Random, c: Config) -> str {
     // Up to a few thousand times the planned size.
     let bytes = r.next() % (c.level_bytes_max(c.levels) << r.below(12))
     let grown = c.grown_for(bytes)
-    let out = "${config_text(0, c)} | $bytes | ${grown.level_growth} ${grown.table_bytes_max()}"
-    out.push(" ${grown.shed_bytes_max()} ${grown.level_work_max()}")
+    let steps = r.below(PROGRESS_FULL + 1)
+    let out = "${config_text(0, c)} | $bytes $steps | ${grown.level_growth}"
+    out.push(" ${grown.table_bytes_max()} ${grown.shed_bytes_max()} ${grown.level_work_max()}")
+    out.push(" ${grown.record_work_max(steps)}")
     for level in 1..c.levels + 1 { out.push(" ${grown.level_bytes_max(level)}") }
     for level in 1..c.levels + 1 { out.push(" ${grown.level_tables_max(level)}") }
     out
@@ -82,6 +84,18 @@ priv fn choose_line(mut r: Random, c: Config) -> str {
     "$out |${spaced(below)} |${spaced(marks)}"
 }
 
+/// Often near an edge of a half.
+priv fn due_line(mut r: Random) -> str {
+    let edges: [u64; 4] = [0, PROGRESS_FLUSH, PROGRESS_HALF, PROGRESS_FULL]
+    let near = edges[r.below(4)] + r.below(3)
+    let at = if r.below(2) == 0 { std.num.min(near, PROGRESS_FULL) } else { r.below(PROGRESS_FULL) }
+    let job = Job.new(tiny(), [])
+    job.work = r.below(1 << r.below(40))
+    let progress = Progress(at)
+    let (first, second) = (work_due(job, .First, progress), work_due(job, .Second, progress))
+    "3 ${job.work} $at | $first $second"
+}
+
 test "proof: every configuration has limits, goals and a choice, written when asked for" {
     provide { std.sys.Host } {
         let r = Random { state: 1 }
@@ -92,8 +106,9 @@ test "proof: every configuration has limits, goals and a choice, written when as
             c.level_1_bytes_max = c.memtable_bytes_max
             if r.below(2) == 0 { c.table_bytes_target = 32 + r.below(50) }
             out.push("${limits_line(mut r, c)}\n${goal_line(mut r, c)}\n${choose_line(mut r, c)}\n")
+            out.push("${due_line(mut r)}\n")
         }
-        assert out.lines().len() == 9000
+        assert out.lines().len() == 12_000
         if std.sys.Env.var("XF_PROOF") is .Some(path) { std.sys.write_text(path, out)? }
     }
 }

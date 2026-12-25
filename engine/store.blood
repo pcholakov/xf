@@ -123,6 +123,9 @@ pub linear struct Store {
     /// The cycle's progress when its compaction could start, from where it works ahead. Starting
     /// from zero after a late start would mean a burst of work.
     priv lead_from: Progress,
+    /// What the cycle's compaction was planned with, which bounds its work. If the two halves had
+    /// different growth factors, this has the larger one.
+    priv planned: Config,
 }
 
 /// Which work comes next, and who has it. Each cycle goes through the first three in this order.
@@ -164,6 +167,8 @@ priv fn Store.start(
     errdefer ReadHandle.release(move state)
     let divided = FlushShares.read(config, manifest.tables, state)?
     let job = Job.new(config, plan(config, .First, manifest.tables, divided.shares))
+    let planned = manifest.tables.grown(config)
+    assert job.work <= planned.cycle_work_max()
     Store {
         config,
         options,
@@ -180,6 +185,7 @@ priv fn Store.start(
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
         traffic: Traffic { received: 0, written: 0 },
         lead_from: 0,
+        planned,
     }
 }
 
@@ -239,9 +245,14 @@ pub fn Batch.bytes(b: Batch) -> u64 {
 /// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
 /// Depends only on the cycle's records.
 pub fn Store.progress_after(s: Store, bytes: u64) -> Progress {
+    s.config.progress_at(s.cycle_bytes + bytes, s.cycle_records + 1)
+}
+
+/// How far a cycle is whose `records` have written `bytes`.
+priv fn Config.progress_at(c: Config, bytes: u64, records: u64) -> Progress {
     // Both divisions round down.
-    let by_bytes = (s.cycle_bytes + bytes) * PROGRESS_FULL / s.config.memtable_bytes_max
-    let by_records = (s.cycle_records + 1) * PROGRESS_FULL / s.config.cycle_records_max
+    let by_bytes = bytes * PROGRESS_FULL / c.memtable_bytes_max
+    let by_records = records * PROGRESS_FULL / c.cycle_records_max
     Progress(std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL))
 }
 
@@ -272,6 +283,7 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let bytes = record.bytes
     let is_checkpoint = record.is_checkpoint
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+    let before = s.config.progress_at(s.cycle_bytes, s.cycle_records)
     let progress = s.progress_after(bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
     assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.
@@ -288,12 +300,10 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     s.traffic.received += bytes
     s.applied = lsn
     s.cycle_records += 1
-    if is_ending {
-        s.end_cycle()?
-        if is_checkpoint { s.finish_flush()? }
-    } else {
-        s.work_for(progress)?
-    }
+    if is_ending { s.end_cycle()? } else { s.work_for(progress)? }
+    let steps = if is_ending { PROGRESS_FULL - before } else { progress - before }
+    assert s.work.record <= s.planned.record_work_max(steps)
+    if is_checkpoint { s.finish_flush()? }
 }
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
@@ -406,6 +416,9 @@ pub fn Store.start_second(mut s: Store, move first: Job) {
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
     let job = Job.new(s.config, plan(s.config, .Second, set, []))
+    let planned = set.grown(s.config)
+    if s.planned.level_growth < planned.level_growth { s.planned = planned }
+    assert job.work <= s.planned.cycle_work_max()
     s.phase = .Second { job, halfway: .Some(set) }
 }
 
@@ -510,7 +523,8 @@ priv fn Store.finish_flush(mut s: Store)
     s.state.with { mut state => state.show_flush(s.visible, std.mem.take(mut added)) }
     s.drop_unused()
     let job = Job.new(s.config, plan(s.config, .First, s.visible, shares))
-    assert job.work <= s.visible.grown(s.config).cycle_work_max()
+    s.planned = s.visible.grown(s.config)
+    assert job.work <= s.planned.cycle_work_max()
     s.phase = .First(job)
 }
 

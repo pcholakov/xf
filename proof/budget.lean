@@ -4,7 +4,8 @@ The compaction budget suffices: no level of a store grows without limit, whateve
 The first part is a model of `groups_of` and `choose` in `engine/plan.blood`, and of the limits in
 `engine/config.blood`. It proves that a level above its limit gets back to it, or sheds at least
 what one cycle brings. The second part follows all levels from one half of a cycle to the next, with
-a growth factor that may change each time. The last part compares the model with what the code chose:
+a growth factor that may change each time. The third follows the records of one cycle, and shows how
+much compaction one of them does at most. The last part compares the model with what the code chose:
 
     proof/run.sh
 
@@ -746,6 +747,166 @@ theorem sheds_of_choose (c : Config) {parity growth : Nat} {held moved : Nat →
     rw [← c.limit_succ growth n, show n + 2 = c.levels from e]
     exact hd
 
+/-! ## The work of one record -/
+
+/-- `work_due`: how much of a half that reads `work` is due when the cycle is at `progress`. The half
+falls due from `start` on, over `steps`. -/
+def dueOf (start steps work progress : Nat) : Nat :=
+  (work * min (progress - start) steps + steps - 1) / steps
+
+/-- `Job.advance`, from `done` to `after`. It merges whole entries, so it can go beyond `wanted`, but
+by less than the two of `entries` bytes that it takes last. -/
+structure Advance (work entries wanted done after : Nat) : Prop where
+  within : after ≤ work
+  onward : done ≤ after
+  reaches : min wanted work ≤ after
+  stops : wanted ≤ done → after = done
+  over : after ≤ max done (wanted + entries)
+
+/-- The compaction of a cycle: what each half reads, and the steps of progress that it falls due
+over. The first one's begin at `flush`, and the second one's where those end. -/
+structure Halves where
+  flush : Nat
+  steps1 : Nat
+  steps2 : Nat
+  work1 : Nat
+  work2 : Nat
+
+def Halves.half (h : Halves) : Nat := h.flush + h.steps1
+def Halves.due1 (h : Halves) (progress : Nat) : Nat := dueOf h.flush h.steps1 h.work1 progress
+def Halves.due2 (h : Halves) (progress : Nat) : Nat := dueOf h.half h.steps2 h.work2 progress
+
+/-- One record's share: `Store.work_for`, or `Store.end_cycle` when `to` is the end of the cycle. It
+takes the halves from `x1` and `x2` bytes done to `y1` and `y2`. It may do `ahead` bytes before they
+are due, as far as what is due at some later progress, which is `lead1` and `lead2` here. -/
+structure Share (h : Halves) (entries ahead to x1 x2 y1 y2 : Nat) : Prop where
+  first : ∃ lead1, Advance h.work1 entries
+    (max (h.due1 to) (min lead1 (x1 + ahead))) x1 y1
+  second : ∃ lead2, y1 = h.work1 → Advance h.work2 entries
+    (max (h.due2 to) (min lead2 (x2 + (ahead - (y1 - x1))))) x2 y2
+  /-- The second half is planned on what the first one wrote. -/
+  waits : y1 ≠ h.work1 → y2 = x2
+
+/-- What can be done after a record that takes the cycle to `progress`. A loan is back before the
+store needs it, and then all of it is done, so it only adds to this. -/
+inductive Done (h : Halves) (entries ahead : Nat) : Nat → Nat → Nat → Prop where
+  | starts {progress} : progress ≤ h.flush → Done h entries ahead progress 0 0
+  | record {progress to x1 x2 y1 y2} : Done h entries ahead progress x1 x2 → progress ≤ to →
+      Share h entries ahead to x1 x2 y1 y2 → Done h entries ahead to y1 y2
+  | early {progress x1 x2 y1 y2} : Done h entries ahead progress x1 x2 → x1 ≤ y1 → x2 ≤ y2 →
+      Done h entries ahead progress y1 y2
+
+theorem due_before {start steps work progress : Nat} (hs : 0 < steps) (h : progress ≤ start) :
+    dueOf start steps work progress = 0 := by
+  simp only [dueOf, show progress - start = 0 by omega, Nat.zero_min, Nat.mul_zero, Nat.zero_add]
+  exact Nat.div_eq_of_lt (by omega)
+
+theorem due_after {start steps work progress : Nat} (hs : 0 < steps) (h : start + steps ≤ progress) :
+    dueOf start steps work progress = work := by
+  simp only [dueOf, show min (progress - start) steps = steps by omega]
+  rw [Nat.add_sub_assoc (by omega), Nat.mul_comm, Nat.mul_add_div hs, Nat.div_eq_of_lt (by omega)]
+  rfl
+
+/-- What falls due in a half between two records is in proportion to the progress between them. -/
+theorem due_grows {start steps work rate p q : Nat} (hs : 0 < steps) (hr : work ≤ rate * steps) :
+    dueOf start steps work q ≤ dueOf start steps work p +
+      rate * (min (q - start) steps - min (p - start) steps) := by
+  simp only [dueOf]
+  generalize min (q - start) steps = b
+  generalize min (p - start) steps = a
+  rw [← Nat.add_mul_div_left _ _ hs]
+  apply Nat.div_le_div_right
+  have h1 : work * b ≤ work * a + work * (b - a) := by
+    rw [← Nat.mul_add]; exact Nat.mul_le_mul_left _ (by omega)
+  have h2 : work * (b - a) ≤ steps * (rate * (b - a)) := by
+    calc _ ≤ rate * steps * (b - a) := Nat.mul_le_mul_right _ hr
+      _ = _ := by ac_rfl
+  omega
+
+/-- Work never falls behind the records. -/
+theorem Done.keeps_up {h : Halves} {entries ahead progress x1 x2 : Nat} (h1 : 0 < h.steps1)
+    (h2 : 0 < h.steps2) (hd : Done h entries ahead progress x1 x2) :
+    h.due1 progress ≤ x1 ∧ h.due2 progress ≤ x2 := by
+  have cap : ∀ {start steps work p}, 0 < steps → dueOf start steps work p ≤ work := by
+    intro start steps work p hs
+    have := due_grows (start := start) (p := start) (q := p) (rate := work) hs
+      (Nat.le_mul_of_pos_right work hs)
+    simp only [dueOf]
+    refine Nat.le_of_lt_succ ((Nat.div_lt_iff_lt_mul hs).mpr ?_)
+    have : work * min (p - start) steps ≤ work * steps := Nat.mul_le_mul_left _ (by omega)
+    rw [Nat.succ_mul]; omega
+  induction hd with
+  | starts hp =>
+    exact ⟨by rw [Halves.due1, due_before h1 hp]; omega,
+      by rw [Halves.due2, due_before h2 (by simp only [Halves.half]; omega)]; omega⟩
+  | early _ e1 e2 ih => omega
+  | @record progress to x1 x2 y1 y2 _ _ s ih =>
+    obtain ⟨⟨lead1, a1⟩, ⟨lead2, a2⟩, wait⟩ := s
+    have c1 : h.due1 to ≤ h.work1 := cap h1
+    have c2 : h.due2 to ≤ h.work2 := cap h2
+    have r1 := a1.reaches
+    refine ⟨by omega, ?_⟩
+    by_cases e : y1 = h.work1
+    · have := (a2 e).reaches; omega
+    · have : to < h.half := by
+        apply Decidable.byContradiction
+        intro hc
+        have : h.due1 to = h.work1 := due_after h1 (by simp only [Halves.half] at hc; omega)
+        have := a1.within
+        omega
+      rw [Halves.due2, due_before h2 (by omega)]; omega
+
+/-- **One record reads no more than what falls due with it,** or than it may do ahead if that is
+more, and the entries that it takes last. `rate` is for each step of progress. -/
+theorem record_bounded {h : Halves} {entries ahead rate progress to x1 x2 y1 y2 : Nat}
+    (h1 : 0 < h.steps1) (h2 : 0 < h.steps2) (r1 : h.work1 ≤ rate * h.steps1)
+    (r2 : h.work2 ≤ rate * h.steps2) (hd : Done h entries ahead progress x1 x2)
+    (hp : progress ≤ to) (s : Share h entries ahead to x1 x2 y1 y2) :
+    (y1 - x1) + (y2 - x2) ≤ max (rate * (to - progress)) ahead + entries := by
+  obtain ⟨k1, k2⟩ := hd.keeps_up h1 h2
+  have g1 : h.due1 to ≤ h.due1 progress + _ := due_grows (p := progress) h1 r1
+  have g2 : h.due2 to ≤ h.due2 progress + _ := due_grows (p := progress) h2 r2
+  have g3 : rate * (min (to - h.flush) h.steps1 - min (progress - h.flush) h.steps1) +
+      rate * (min (to - h.half) h.steps2 - min (progress - h.half) h.steps2) ≤
+        rate * (to - progress) := by
+    rw [← Nat.mul_add]
+    exact Nat.mul_le_mul_left _ (by simp only [Halves.half]; omega)
+  obtain ⟨⟨lead1, a1⟩, ⟨lead2, a2⟩, wait⟩ := s
+  have o1 := a1.over
+  have s1 := a1.stops
+  have n1 := a1.onward
+  by_cases e : y1 = h.work1
+  · have o2 := (a2 e).over
+    have s2 := (a2 e).stops
+    have n2 := (a2 e).onward
+    have w1 := a1.within
+    by_cases hc : h.half ≤ to
+    · have d1 : h.due1 to = h.work1 := due_after h1 (by simpa only [Halves.half] using hc)
+      omega
+    · have d2 : h.due2 to = 0 := due_before h2 (by omega)
+      omega
+  · have := wait e
+    omega
+
+def Config.flushWork (c : Config) : Nat := c.received + c.level1
+def Config.cycleWork (c : Config) (growth : Nat) : Nat :=
+  c.flushWork + (c.levels - 1) * c.work growth
+
+/-- `record_work_max`, for a record that takes the cycle `steps` further. -/
+def Config.recordWork (c : Config) (growth steps : Nat) : Nat :=
+  max ((c.cycleWork growth / 28672 + 1) * steps) (c.table / 8) + 2 * c.record
+
+/-- **No record reads more than `record_work_max`.** The numbers are `PROGRESS_FLUSH`, and what is
+left from there to `PROGRESS_HALF` and from there to `PROGRESS_FULL`. `Store` asserts that each half
+reads no more than the cycle may, which `pick_cost` shows of each level. -/
+theorem record_within (c : Config) {growth work1 work2 progress to x1 x2 y1 y2 : Nat}
+    (h1 : work1 ≤ c.cycleWork growth) (h2 : work2 ≤ c.cycleWork growth)
+    (hd : Done ⟨4096, 28672, 32768, work1, work2⟩ (2 * c.record) (c.table / 8) progress x1 x2)
+    (hp : progress ≤ to)
+    (s : Share ⟨4096, 28672, 32768, work1, work2⟩ (2 * c.record) (c.table / 8) to x1 x2 y1 y2) :
+    (y1 - x1) + (y2 - x2) ≤ c.recordWork growth (to - progress) := by
+  refine record_bounded (by simp) (by simp) ?_ ?_ hd hp s <;> simp only <;> omega
+
 /-! ## Goals, and growth factors -/
 
 /-- `level_bytes_goal`. `held` has the bytes of each level, from level 1 on. -/
@@ -800,10 +961,10 @@ def levelsOf (c : Config) : List Nat := (List.range c.levels).map (· + 1)
 /-- Whether the model agrees with what the code did. -/
 def agrees (line : String) : Bool :=
   match (line.splitOn "|").map numbers with
-  | [[0, m, r, t, l, g, n], [bytes], growth :: got] =>
+  | [[0, m, r, t, l, g, n], [bytes, steps], growth :: got] =>
     let c : Config := ⟨m, r, t, l, g, n⟩
     isGrown c bytes growth &&
-      got == [c.largest, c.shed, c.work growth] ++ (levelsOf c).map (c.limit growth) ++
+      got == [c.largest, c.shed, c.work growth, c.recordWork growth steps] ++ (levelsOf c).map (c.limit growth) ++
         (levelsOf c).map (c.tablesMax growth)
   | [[1, m, r, t, l, g, n], level :: held, [goal]] =>
     goalOf ⟨m, r, t, l, g, n⟩ g level held == goal
@@ -813,6 +974,8 @@ def agrees (line : String) : Bool :=
     let taken := choose (c.work g) goal (c.tablesMax g level) c.largest tables below
     inOrder 0 tables && tables.all (fun t => 0 < t.bytes && t.bytes ≤ c.largest) &&
       below.all (· ≤ c.largest) && chosenOf tables.length taken == chosen
+  | [[3, work, progress], [first, second]] =>
+    dueOf 4096 28672 work progress == first && dueOf 32768 32768 work progress == second
   | _ => false
 
 end Budget
@@ -827,3 +990,4 @@ def main (args : List String) : IO UInt32 := do
 #print axioms Budget.bounded_while_growing
 #print axioms Budget.bounded_always
 #print axioms Budget.sheds_of_choose
+#print axioms Budget.record_within

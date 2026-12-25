@@ -186,3 +186,17 @@ pub fn Config.cycle_work_max(c: Config) -> u64 {
 /// The most input bytes one record may merge before they are due, except that it finishes the
 /// entries it has begun.
 pub fn Config.record_ahead_max(c: Config) -> u64 { c.table_bytes_target / 8 }
+
+/// The most input bytes that compaction reads for a record which takes the cycle `steps` further. A
+/// checkpoint goes to the cycle's end. For a store that has outgrown its levels, take that of
+/// `Config.grown_for`.
+///
+/// `proof/` shows it. The first half has the least time for its work, since it starts once the last
+/// memtable is in tables, and either half can have most of the budget.
+pub fn Config.record_work_max(c: Config, steps: u64) -> u64 requires steps <= PROGRESS_FULL {
+    // Rounds up.
+    let for_each = c.cycle_work_max() / (PROGRESS_HALF - PROGRESS_FLUSH) + 1
+    let due = for_each.saturating_mul(steps)
+    // A merge that has begun is finished, with an entry from each side.
+    std.num.max(due, c.record_ahead_max()).saturating_add(2 * c.record_bytes_max)
+}

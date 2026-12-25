@@ -257,6 +257,12 @@ that `validate` accepts:
 - A store that outgrew its levels and then shrinks has lower limits than before, and gets down to
   them over time. Its levels stay below a bound that follows from the largest growth factor it had.
 
+The same file proves how much compaction one record waits for: `Config.record_work_max`. That is what
+falls due with the record, or what it may do ahead if that is more, and two entries. `apply` asserts
+it for every record. In the preset, a record of up to 3 KB reads 9.4 MB at most, of which 8.4 MB
+allow for two entries of the largest size. Beyond that, each byte adds up to 284 bytes. A checkpoint
+can have the rest of the cycle to do.
+
 Tests also find that no level ends a cycle over its limit by more than `Config.shed_bytes_max`. That
 is tighter than what is proved.
 
@@ -1034,7 +1040,7 @@ The third column no longer waits for production. Most of it is being built now, 
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | A transaction reads its own writes, and how records are grouped into transactions does not change a root | random tests against a sorted map, against a store without transactions, and against RocksDB; 13 planted bugs, all caught | same, on a recorded log of Restate's | logs of 6,000 records, up to 60 in a transaction, with nested save points |
 | Snapshots never change, and never change a root | random tests, a simulation of readers beside writers on a faulty disk, and a search for one order of all calls that explains what threads saw | same | snapshots held for the whole run; 40,000 simulated runs, and 14 planted bugs, all caught; 20 histories of three threads |
-| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the backlog by a proof in Lean of a model, `proof/budget.lean`, whose results `proof/run.sh` compares with the code's; both by random tests | the same | the proof takes from the code that tables are no larger than `table_bytes_max`, and that merging adds no bytes. The work of a single record rests on random tests: six key orders, with none, some or many checkpoints; random configurations with small records |
+| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the record's and the backlog by proofs in Lean of a model, `proof/budget.lean`, whose results `proof/run.sh` compares with the code's; the record's is asserted too; all by random tests | the same | the proof takes from the code that tables are no larger than `table_bytes_max`, that merging adds no bytes, and that a job stops within two entries of where it was told to. Tests: six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
 | Old formats stay readable | a kept store and export in `disk/golden/`, which open with a pinned root and reads, and which the code still writes byte for byte | same for every format version that is in use | one small store of the current format; a store of any other format is refused and left alone |
 
@@ -1114,7 +1120,7 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 | A simulator with one seed | **Done:** `disk/tests/simulation_tests.blood`, and `trial/simulate.sh` for many seeds. Two stores, the threads that work on what they lend out, their snapshots, scans and exports, and faults and power losses, take turns in an order that the seed decides. Turns change around each call to the disk and around the lock of a store, inside of it too, and only a thread that asks for a lock which is taken waits for it. A change of files without the lock, a deadlock, and threads that never end stop the run with its seed. `disk/tests/every_order_tests.blood` takes one publish of a store beside its helper, and tries every order with up to two forced changes of turn, without a fault and with a failure of each sync. Each snapshot sees exactly the records that were applied when it was taken, both stores reach the roots of an undisturbed one, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
 | Fuzzing | **Done:** what decodes bytes, which is manifests, tables with their filters, compressed blocks, names of roots, and batches from Rust, in `trial/fuzz.sh`; and any calls through the C interface, with operators that panic, in `trial/boundary.sh`. Two stores with different local settings, compaction schedules and faults get the same log in the simulator, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
 | Replay of `dm-log-writes` | **Done:** `trial/replay.sh`, by hand on a machine on which we are root. The store opens from what the disk held at each flush, on ext4, XFS and Btrfs. This is step 5 of [FAULTS.md](FAULTS.md#what-a-lost-disk-holds). | file systems that differ, which LazyFS cannot show |
-| A proof in Lean of the compaction budget | **Done:** `proof/run.sh`. For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. Limits, goals and chosen tables of the code are compared with the proof's model on 9,000 random cases. | the one bound that rests on random tests |
+| A proof in Lean of the compaction budget | **Done:** `proof/run.sh`. For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. So does the work of a single record. Limits, goals, chosen tables and what is due are compared between the code and the proof's model on 12,000 random cases. | the one bound that rests on random tests |
 
 **Do changes keep it so?**
 
