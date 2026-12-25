@@ -307,6 +307,11 @@ no loaded footguns lying around.
   the control plane without slowing the data plane.
 - **Give the CPU large, predictable chunks of work,** without data-dependent branches in hot
   loops.
+- **Respect the hardware cache.** Prefer contiguous arrays over pointer chasing. Keep one writer per
+  cache line where threads share data, and pad independent mutable fields or locks to separate cache
+  lines so cores do not fight over them.
+- **Decode in place.** Design wire and on-disk records so readers inspect fields directly over byte
+  slices instead of allocating intermediate objects.
 - **Be explicit rather than relying on the optimizer.**
   - Write hot loops as functions of plain values and slices, so the reader can see what they
     touch.
@@ -314,6 +319,9 @@ no loaded footguns lying around.
     inlining, check that it did.
 - **Measure before and after optimizing.** Every performance claim in a design note is either
   labelled an estimate or backed by a benchmark in the repository.
+- **Measure latency without coordinated omission.** Use open-loop arrival-to-completion loads and
+  fixed-memory logarithmic histograms through p99.9, p99.99 and max; averages and closed-loop loads
+  hide stalls.
 
 ### Red flags
 
@@ -346,6 +354,14 @@ Stop and redesign on any of these:
 - **Run at your own pace.** Components do not act directly in reaction to external events. They
   queue them, with a bound, and process them in batches on their own schedule. This keeps load
   predictable and makes batching natural.
+- **Separate work from waiting.** A background worker exposes a bounded step that returns how much
+  work it did, and never hides sleeps inside it. The runner chooses how to idle when a step finds no
+  work.
+- **Make lifecycles one-way state machines.** Transitions move monotonically (for example,
+  `Init` -> `Active` -> `Closing` -> `Closed` or `Stopped`) so a stopped component never wakes back
+  up.
+- **Use a monotonic clock for durations and timeouts** outside the deterministic core. Wall-clock
+  time jumps on adjustments and never belongs in a timeout or retry check.
 - **Bound everything that waits or grows:** queues, retries, timeouts, in-flight requests, message
   sizes.
 - **Wire and disk formats are contracts.**
@@ -675,6 +691,9 @@ Tests cover what proofs and checkers do not reach.
 
 - **Core logic returns events; it never logs or counts them itself.** The caller decides where they
   go, and core logic stays deterministic.
+- **Keep operational counters always on, wait-free and fixed in memory.** Counters outside the
+  deterministic core never allocate, never take a data-path lock and stay readable live even while a
+  component is stalled.
 - **Every bounded resource reports how full it is,** and every background task reports how far
   behind it is. Lost progress must show before it hurts.
 - **An error report names the operation, the position in the log and the object involved.**

@@ -49,7 +49,7 @@ Pure data structures with no state-machine logic and no I/O services.
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
 | 2 | `engine/block.blood` | Prefix-compressed 16 KiB `Block`, `BlockBuilder`, `BlockPosition` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
-| 3 | `engine/cache.blood` | Fixed-budget LRU `BlockCache` |
+| 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
 | 3 | `engine/memtable.blood` | Mutable LSN-tagged `Memtable` with forward and backward chunk reads |
 | 3 | `engine/table.blood` | `Table` (tail index + filter), `TableBuilder`, `TableInfo`, `BlockPlace` |
 
