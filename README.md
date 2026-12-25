@@ -10,6 +10,9 @@ file format that first compressed its blocks. In a directory:
 - `NAME.md` is what the driver and `trial/run.sh` printed. Its first line, or its second for RocksDB,
   has the settings.
 - `NAME.csv` is what happened in each second, if the run kept that.
+- `09c47fe` is the engine of 0.0.1. Its `one-DISK` has one partition. Its RocksDB
+  runs, except those in `many-ebs`, are from the driver at `11ba787`, which has the same RocksDB,
+  settings and workload.
 - `many-DISK` has 24 or 8 partitions in one process, and `large-DISK` a store of about ten times the
   memory.
 
