@@ -2,8 +2,12 @@
 name = "xf"
 version = "0.0.0"
 edition = "2024"
+# The oldest that we ran the tests with.
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/pcholakov/xf"
 publish = false
-description = "A deterministic key-value store that runs under a log of the caller, with merge operators written in Rust."
+description = "An embedded, ordered key-value store for programs that already have a log. Experimental: before 1.0, the interface and the files change without notice."
 readme = "README.md"
 
 # Restate's release build unwinds too. With `panic = "abort"`, a panic in an operator ends the process.
