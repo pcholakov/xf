@@ -1,7 +1,7 @@
 # Who else could use `xf`
 
-Status: survey of 2026-12-25, for design input. The [proposals](#what-we-propose) say which were
-accepted. None is built.
+Status: survey of 2026-12-25, for design input. The [proposals](#what-we-propose) say where each one
+stands. None is built.
 [DESIGN.md](DESIGN.md) is the design note.
 
 Restate is the first system that `xf` aims for, and the only one whose workload we have measured. To
@@ -190,7 +190,7 @@ In order of how many of these systems it would help for its cost:
 
 | | change | who has this need | when |
 |---|---|---|---|
-| 1 | **A watermark that the filter can read, raised by a log record** and kept in the manifest, such as a cutoff for expiry | Flink; TiKV in part | **accepted for M4:** see [the specification](DESIGN.md#a-watermark-for-the-filter) |
+| 1 | **A watermark that the filter can read, raised by a log record** and kept in the manifest, such as a cutoff for expiry | Flink; TiKV in part | **undecided** until a caller has a real use for it. The [specification](DESIGN.md#a-watermark-for-the-filter) is on paper. |
 | 2 | **Commit the oldest records of a transaction** and keep the rest | Zeebe, Kafka Streams, FoundationDB | **parked** until a caller needs it. It is only in the Rust binding, and changes no stored bytes. |
 | 3 | **Cut a root by key range,** for splitting a shard as well as for restoring a tenant | YugabyteDB, TiKV | **parked** until a caller splits shards. The design is on paper. |
 | 4 | **A limit for entries, apart from the one for records** | FoundationDB | with question 1 in DESIGN.md |
