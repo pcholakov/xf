@@ -58,7 +58,8 @@ seconds, what it wrote for each byte received, and what it read from the disk. I
 - **`fill`, `transaction`:** the same while the store was filled, with 128 records a transaction.
 
 The names of runs have `hard` for values that do not compress, `long` for 8,000,000 records at full
-speed, `p24` for 24 partitions, and a number for the records a second in each partition.
+speed, `p24` for 24 partitions, and a number for the records a second in each partition. Those in
+`cache-ebs` have 24 partitions and a limit on memory of 24 or 64 GiB.
 
 ## Every commit that could change the speed
 

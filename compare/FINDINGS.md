@@ -24,7 +24,8 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 - **With 24 partitions on 16 CPUs, `xf` does 206,000 records a second on NVMe,** and RocksDB 59,000
   in one database for all, which is Restate's default. With a database for each partition RocksDB
   does 196,000, so [most of that gap is the shared database](#why-the-shared-database-is-slow), and
-  not the engine. On EBS `xf` does 91,000, the shared database 57,000 and split ones 164,000.
+  not the engine. On EBS `xf` does 91,000, the shared database 57,000 and split ones 164,000,
+  [mostly for lack of memory](#why-ebs-is-slower).
 - **A store eight times as large as memory** is as fast in both engines on NVMe. On EBS `xf` is then
   22% slower, because its scans read more blocks one after another.
 - **Equal stores work,** which RocksDB cannot offer: a store imported from an export replays the log
@@ -153,10 +154,9 @@ From when a record arrives until it is committed, 99% / 99.9% / worst, in millis
 
 - **`xf` and split databases are close at full speed on NVMe.** RocksDB leaves more work for later,
   so the longer both run, the more that favours `xf`.
-- **On EBS split databases are 1.5 to 1.8 times as fast.** `xf` had the disk busy for 93% of the time
-  there. It wrote 4.2 bytes for each byte received, and RocksDB 3.3 with the rest counted. RocksDB
-  puts off more compaction when it is behind, so its lead should shrink in longer runs. We did not
-  measure how far. Filling the stores took 687 seconds in `xf`, and 345 in split databases.
+- **On EBS split databases are 1.8 times as fast,** and 1.5 times with the rest counted. [That is
+  mostly a lack of memory for files](#why-ebs-is-slower). Filling the stores took 687 seconds in
+  `xf`, and 345 in split databases.
 - **At 96,000 records a second in total, `xf` has the shortest waits.** At 24,000, split databases
   do.
 - **`xf` takes twice the memory.** A store has up to two memtables and a cache of its own, where
@@ -178,6 +178,56 @@ directories `many-DISK` of [the same commit][09c47fe]. Runs of [three][55f17e2] 
   waited for 88 to 134 ms in `xf`, and for 4.5 in RocksDB. The tables above are from runs with
   `stagger`, which spreads them out. Nodes whose partitions get the same load after a restart could
   see it.
+
+### Why EBS is slower
+
+24 stores of `xf` have 26 GiB of files and take 6 GiB of memory, so with a limit of 24 GiB a third
+of the files do not fit in Linux's cache. Split databases have 20 GiB and take 3, which just fits.
+They still read from the disk, probably because files that are being replaced need room too. We ran
+both again with 64 GiB, where everything fits, and once more with 24. Nothing else changed. At full
+speed on EBS, in thousands of records a second:
+
+| | `xf` | split | split, with the rest |
+|---|---|---|---|
+| 24 GiB | 91 and 93 | 164 and 178 | 136 and 138 |
+| 64 GiB | 133 | 196 | 142 |
+
+And what went over the disk each second after filling, in MiB, from the second set of runs:
+
+| | `xf`, read | `xf`, written | split, read | split, written |
+|---|---|---|---|---|
+| 24 GiB | 96 | 344 | 82 | 392 |
+| 64 GiB | 0 | 493 | 0 | 425 |
+
+- **With enough memory the gap mostly closes.** `xf` gains 45% and split databases 10 to 20%. They
+  are still 1.5 times as fast while the clock runs, but only 7% faster with the rest counted.
+- **The limit is the volume's 500 MiB/s,** and not its 16,000 requests a second: `xf` made about
+  3,400. Every byte that is read takes the place of one that could be written. With 64 GiB `xf`
+  writes at that limit, 4.2 bytes for each byte received, so it cannot be faster on this volume
+  without writing less.
+- **The rest of the gap is work that RocksDB puts off.** With 64 GiB it had written 2.5 bytes for
+  each byte received when the clock stopped, and 3.5 after it caught up. With one partition it
+  settles at 6.4, so longer runs may favour `xf`. That is *not measured* with 24.
+- **Smaller files or less memory would help here,** and hardly on NVMe, where reads are cheap.
+
+### What the memory is
+
+One store on another machine, with the allocator's own counters turned on. The process had 249 MB
+of memory in use near the end of its run, without the program's own code:
+
+| | MB |
+|---|---|
+| the cache, whose limit is 67 MB | 83 |
+| pieces of up to 14 KiB, by their sizes mostly entries of memtables | 58 |
+| larger pieces: indexes and filters, buffers, and 7 MB of the driver's | 47 |
+| memory that nobody uses, but that the allocator still holds | 61 |
+
+- **A quarter is held by the allocator,** jemalloc, which RocksDB brings along. Most of it is in
+  pages that are partly in use.
+- **The cache takes 23% more than its limit.** Its blocks are a little larger than 16 KiB, and
+  jemalloc then gives each 20 KiB.
+- **24 stores should be alike:** they took 6.2 GiB at most, which is 265 MiB each. That is an
+  *estimate*, since we counted only one store.
 
 ### Why the shared database is slow
 

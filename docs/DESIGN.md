@@ -1237,8 +1237,11 @@ final measurements of 0.0.1.
      checkpoints [write far more](#pauses). Or all replicas use a smaller `memtable_bytes_max`.
    - **The cache alone closes at most half of the gap.** 24 caches of 64 MiB are 1.5 GiB, and the gap
      is 2.9 to 3.2. That is *calculated*, for full caches and none in their place, so a shared cache
-     of a useful size gains less. Two memtables for each store are up to 1.5 GiB more. We have not
-     measured what the other 3.2 GiB are, so the first step is to find out.
+     of a useful size gains less. Two memtables for each store are up to 1.5 GiB more.
+   - **A quarter is memory that the allocator holds and nobody uses,** and blocks of the cache take
+     23% more than it counts: see [what the memory is](../compare/FINDINGS.md#what-the-memory-is).
+     Both may be cheaper to fix than sharing a cache. On EBS the memory also costs speed, because it
+     is missing for [Linux's cache of files](../compare/FINDINGS.md#why-ebs-is-slower).
 5. **Filters on key prefixes, for scans.** With a store eight times as large as memory, `xf` does
    1,850 records a second on EBS and RocksDB 2,390, which is 22% less for the whole workload: see
    [FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory). A scan takes 1.1 ms there,
