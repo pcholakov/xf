@@ -1,0 +1,177 @@
+/// Every file of a store, damaged in the ways that disks and people damage files.
+///
+/// A store with a damaged table or manifest refuses to open, or says so when it reads the damage.
+/// It never returns anything wrong. The other files hold nothing that a store needs, so whatever is
+/// in them must not keep it from opening.
+namespace xf.disk
+
+/// How much of a file is lost at once. A real disk loses 512 bytes or more, but our files are
+/// small.
+priv const LOST_BYTES: u64 = 64
+
+/// Puts `bytes` in the place of the file at `path`, on the disk too.
+priv fn replace_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    plant(path, bytes)?
+}
+
+/// What came of opening a damaged store and reading all that it holds.
+@derive(Copy, Eq)
+priv enum ReadOutcome { Refused, Damaged, Right, Wrong }
+
+priv fn read_all(r: Reference, whole: Whole) -> ReadOutcome
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError }
+{
+    let s = Store.open(STORE_PATH, whole_log(r), xf.local()) catch {
+        StoreRefused.Corrupt => return .Refused
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
+            | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.WrongOperators => {
+            return .Wrong
+        }
+    }
+    defer Store.close(move s)
+    if s.root_defined() != r.last { return .Wrong }
+    let outcome: ReadOutcome = .Right
+    for i in 0..whole.values.len() {
+        let value = s.get(xf.key_of(i)) catch {
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+                outcome = .Damaged
+                continue
+            }
+            e => fail e
+        }
+        if value != whole.values[i] { return .Wrong }
+    }
+    outcome
+}
+
+/// The store in `STORE_PATH` before anything was damaged.
+priv struct Whole {
+    priv tables: Vec<xf.ContentId>,
+    /// At its last root, so without the records after that.
+    priv values: Vec<Option<Vec<u8>>>,
+}
+
+/// Makes that store from the whole log, and closes it.
+priv fn make_whole(r: Reference) -> Whole
+    needs { DiskLock, std.sys.Fs, xf.Operators }
+    fails {
+        std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt,
+    }
+{
+    {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        apply_until(mut s, r, r.log.len())?
+    }
+    let s = Store.open(STORE_PATH, whole_log(r), xf.local())?
+    defer Store.close(move s)
+    let values = [s.get(xf.key_of(i))? for i in 0..r.values.len()]
+    Whole { tables: s.engine.manifest_published().tables.ids(), values }
+}
+
+test "a block of zeros in a table or the manifest never passes for data" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let whole = make_whole(r)?
+        let paths = [table_path(STORE_PATH, id) for id in whole.tables]
+        paths.push(std.path.join(STORE_PATH, MANIFEST_NAME))
+        let (refused, damaged): (u64, u64) = (0, 0)
+        for path in paths {
+            let sound = std.sys.Fs.read(path)?
+            for start in 0..(sound.len() - 1) / LOST_BYTES + 1 {
+                let harmed = sound.clone()
+                let end = std.num.min((start + 1) * LOST_BYTES, sound.len())
+                for i in start * LOST_BYTES..end { harmed[i] = 0 }
+                if harmed == sound { continue }
+                replace_file(path, harmed)?
+                let outcome = read_all(r, whole)?
+                assert outcome != .Wrong
+                // Not all that a table holds is read: another one may have a newer value.
+                if path == paths[paths.len() - 1] { assert outcome == .Refused }
+                if outcome == .Refused { refused += 1 }
+                if outcome == .Damaged { damaged += 1 }
+                replace_file(path, sound)?
+            }
+        }
+        assert read_all(r, whole)? == .Right
+        assert refused > 2
+        assert damaged > 0
+    }
+}
+
+test "tables that changed places are not read as each other" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let whole = make_whole(r)?
+        let tables = whole.tables.clone()
+        assert tables.len() > 1
+        for i in 0..tables.len() {
+            let a = table_path(STORE_PATH, tables[i])
+            let b = table_path(STORE_PATH, tables[(i + 1) % tables.len()])
+            let (in_a, in_b) = (std.sys.Fs.read(a)?, std.sys.Fs.read(b)?)
+            replace_file(a, in_b)?
+            replace_file(b, in_a)?
+            // The index of a table is read when the store is opened, and says which table it is.
+            assert read_all(r, whole)? == .Refused
+            replace_file(a, in_a)?
+            replace_file(b, in_b)?
+        }
+        assert read_all(r, whole)? == .Right
+    }
+}
+
+/// What can be in a file whose contents should not matter.
+priv fn odd_contents(sound: Vec<u8>) -> Vec<Vec<u8>> {
+    let long = sound.clone()
+    long.push_bytes([1u8 for _ in 0..200u64])
+    [[], sound[0..sound.len() / 2].to_vec(), long, [255u8 for _ in 0..sound.len()]]
+}
+
+test "whatever is in the lock, the reserve and leftovers, the store opens" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let whole = make_whole(r)?
+        let reserve = std.sys.Fs.read(std.path.join(STORE_PATH, RESERVE_NAME))?
+        assert reserve.len() > 0
+        for name in [
+            LOCK_NAME, RESERVE_NAME, UNFINISHED_NAME, UNFINISHED_NAME_NEW, FILE_NAME_NEW,
+            MANIFEST_NAME_NEW,
+        ] {
+            let path = std.path.join(STORE_PATH, name)
+            for bytes in odd_contents(Vec.zeroed_u8(100)) {
+                replace_file(path, bytes)?
+                assert read_all(r, whole)? == .Right
+                // The room for the next manifest is back, and nothing else stays.
+                let files = contents_of(STORE_PATH)?
+                let names = [f.0.clone() for f in files if table_named(f.0) is .None]
+                assert names == [LOCK_NAME, MANIFEST_NAME, RESERVE_NAME]
+                assert std.sys.Fs.read(std.path.join(STORE_PATH, RESERVE_NAME))? == reserve
+            }
+            std.sys.Fs.remove(path) catch { e => assert e.kind is .NotFound }
+            assert read_all(r, whole)? == .Right
+        }
+    }
+}
+
+/// The mark gets its name only once it is whole, so one that says anything else is not ours.
+test "tables next to a damaged mark are never deleted" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        apply_until(mut s, r, 100)?
+        let root = export_to(s, EXPORT_PATH)?.0
+        // An import that got as far as the tables.
+        die_importing(root, whole_log(r), 20)
+        assert use_of(COPY_PATH)? == .Unfinished
+        let path = std.path.join(COPY_PATH, UNFINISHED_NAME)
+        for bytes in odd_contents(std.sys.Fs.read(path)?) {
+            replace_file(path, bytes)?
+            assert_left_alone(s, root, COPY_PATH)?
+            assert creation_refusal(COPY_PATH, Caller.new()) == .Some(.Exists)
+            assert std.sys.Fs.read(path)? == bytes
+        }
+    }
+}
