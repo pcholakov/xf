@@ -244,3 +244,19 @@ pub fn log_of(seed: u64, keys: Keys, count: u64) -> Vec<(Lsn, Batch)> {
     }
     out
 }
+
+/// Does up to about `bytes` of the cycle's work early, which must never change a root. No caller of
+/// the store can stop work here: a record does its share, and a loan comes back only when done.
+///
+/// Does nothing while work is lent out.
+pub fn Store.compact_ahead(mut s: Store, bytes: u64)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    if s.is_lent() { return }
+    if s.phase is .Flush(flush) {
+        // Its root is defined at a fixed record, and compaction can start only then.
+        flush_until(mut s, flush.work_done.saturating_add(bytes))?
+    } else {
+        compact_until(mut s, 0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
+    }
+}

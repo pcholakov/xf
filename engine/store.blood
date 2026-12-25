@@ -5,8 +5,8 @@
 /// `mark_published`.
 ///
 /// Any call may fail with an `IoError`, or with `Corrupt` if a table's file is damaged or missing.
-/// A failed read can be tried again. After such a failure in `apply` or `compact_ahead`, the store
-/// can still be read, but takes no more records: open it again at the published root and replay.
+/// A failed read can be tried again. After such a failure in `apply`, the store can still be read,
+/// but takes no more records: open it again at the published root and replay.
 namespace xf
 
 /// One change to a key.
@@ -306,7 +306,7 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
         if progress < PROGRESS_FLUSH {
             // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
             let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
-            s.advance_flush(wanted)?
+            flush_until(mut s, wanted)?
             return
         }
         s.finish_flush()?
@@ -318,7 +318,7 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
     let ahead = if s.is_lending { 1 } else { LEAD }
     let far = s.lead_from + (progress - s.lead_from) * ahead
     let lead = Progress(std.num.min(far, PROGRESS_FULL))
-    s.compact(progress, lead, total_max)?
+    compact_until(mut s, progress, lead, total_max)?
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
@@ -336,23 +336,6 @@ pub fn Store.is_lent(s: Store) -> bool {
     s.phase is .FlushLent { .. } | .FirstLent { .. } | .SecondLent { .. }
 }
 
-/// Does up to about `bytes` of the cycle's work early. It never changes a root, which is what the
-/// tests use it for: they stop work where neither a record nor a loan would. Does nothing while
-/// work is lent out. The operators must be the ones that the store was opened with.
-pub fn Store.compact_ahead(mut s: Store, bytes: u64)
-    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
-{
-    assert !(s.phase is .Taken)
-    assert Operators.id() == s.defined.manifest.operators_id
-    if s.is_lent() { return }
-    if s.phase is .Flush(flush) {
-        // Its root is defined at a fixed record, and compaction can start only then.
-        s.advance_flush(flush.work_done.saturating_add(bytes))?
-    } else {
-        s.compact(0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
-    }
-}
-
 /// How much of `job` must be done when the cycle is at `progress`.
 priv fn work_due(job: Job, half: Half, progress: Progress) -> u64 {
     let (start, end): (u64, u64) = match half {
@@ -367,7 +350,9 @@ priv fn work_due(job: Job, half: Half, progress: Progress) -> u64 {
 
 /// Does all work that is due at `progress`. Goes on to what is due at `lead`, as long as
 /// `work.total` stays at or below `total_max`. Goes from the first half into the second.
-priv fn Store.compact(mut s: Store, progress: Progress, lead: Progress, total_max: u64)
+///
+/// Like `flush_until` it is no method, which only this file could call: tests stop the work here.
+priv fn compact_until(mut s: Store, progress: Progress, lead: Progress, total_max: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     if s.phase is .First(_) {
@@ -384,7 +369,7 @@ priv fn Store.compact(mut s: Store, progress: Progress, lead: Progress, total_ma
     s.phase = .Second { job, halfway }
 }
 
-/// The part of `compact` that is one job's.
+/// The part of `compact_until` that is one job's.
 priv fn Store.advance_due(
     mut s: Store,
     mut job: Job,
@@ -486,8 +471,9 @@ priv fn Store.end_cycle(mut s: Store)
     s.drop_unused()
 }
 
-/// Does nothing unless there is a flush here.
-priv fn Store.advance_flush(mut s: Store, work_wanted: u64)
+/// Writes the last cycle's memtable until `work_wanted` of it is done. Does nothing unless there is
+/// a flush here.
+priv fn flush_until(mut s: Store, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     if !(s.phase is .Flush(_)) { return }
@@ -504,7 +490,7 @@ priv fn Store.finish_flush(mut s: Store)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     if !(s.phase is .Flush(_)) { return }
-    s.advance_flush(std.u64.MAX)?
+    flush_until(mut s, std.u64.MAX)?
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
     let (added, shares) = Flush.finish(move flush)

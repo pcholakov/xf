@@ -65,8 +65,6 @@ engine/store.blood	Store.apply_record	assert !(s.phase is .Taken)		An assertion 
 engine/store.blood	Store.apply_record	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.apply_record	assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
-engine/store.blood	Store.compact_ahead	assert !(s.phase is .Taken)		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Store.compact_ahead	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	work_due	(job.work * done + steps - 1) / steps	(job.work * done + steps) / steps	Is due one byte earlier.
 engine/store.blood	Store.start_second	assert set.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.show_second	assert s.visible.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.

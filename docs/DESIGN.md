@@ -578,13 +578,14 @@ pub fn Store.import(from: str, root: Root, path: str, log: LogRange, options: Lo
 ```
 
 Every call that compacts or reads also `needs { TableFiles, Operators }`, and can fail with
-`IoError` or `Corrupt`. A read that failed can be tried again. After a failure in `apply` or
-`compact_ahead` the store takes no more records, and `xf.disk` turns it into `Stopped`.
+`IoError` or `Corrupt`. A read that failed can be tried again. After a failure in `apply` the store
+takes no more records, and `xf.disk` turns it into `Stopped`.
 
 - **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
 - **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
-- **When work happens never changes the result.** `compact_ahead` is there for tests of this: it
-  does any part of the work early, which a loan cannot, since it comes back only when it is done.
+- **When work happens never changes the result.** The tests do any part of the work early to check
+  this, with `compact_ahead` in `engine/tests/workload_tests.blood`. No caller can stop work in the
+  middle: a loan comes back only when it is done.
 - **`apply` can fail in different ways, and callers must not confuse them.**
   - `RecordTooLarge`: the record itself is invalid. Every replica rejects it the same way, and the
     store is unchanged. The caller must then apply an empty batch at the same LSN. Skipping it
@@ -821,8 +822,8 @@ The store decides when to call these, so each has a law to obey:
 could own them. But Blood 0.0.19 refused each way we tried to call Rust from a trait: a layer inside
 the method, an exported function, and `needs` on the method. So operators written in Rust need a
 service. This has two costs. Purity becomes a law like the others, for operators written in Blood
-too. And a caller could pass other operators than the store was opened with: `apply` and
-`compact_ahead` trap if the identifier differs, but reads do not check it.
+too. And a caller could pass other operators than the store was opened with: `apply`
+traps if the identifier differs, but reads do not check it.
 
 The store traps on a result that breaks either size rule. `operators_obey` checks the laws, except
 for the record size limit, for given inputs. Test every operator with it, on generated
