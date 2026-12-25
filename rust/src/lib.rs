@@ -35,7 +35,7 @@ pub use error::{Error, Stop};
 pub use export::{Export, ExportCount, Root, exports_in};
 use ffi::Wait;
 use helper::Helper;
-pub use operators::{Operators, Output};
+pub use operators::{NoOperators, Operators, Output};
 pub use scan::{Batch, PairRef, Scan};
 pub use transaction::{SavePoint, Transaction, TransactionScan};
 
@@ -85,18 +85,19 @@ pub struct LocalOptions {
     pub open_files_max: u64,
 }
 
-impl Config {
-    /// For partitions of up to roughly 600 GiB, with a memtable of 32 MiB.
-    pub fn small_partition() -> Config {
-        ffi::small_partition().0
+impl Default for Config {
+    /// Default configuration: 32 MiB memtable, 8 MiB tables, and five levels, sized for stores up
+    /// to roughly 600 GiB.
+    fn default() -> Config {
+        ffi::defaults().0
     }
 }
 
-impl LocalOptions {
-    /// What goes with [`Config::small_partition`]: 32 GiB on disk and 256 MiB of memory for all
-    /// snapshots, and 64 MiB of cache.
-    pub fn small_partition() -> LocalOptions {
-        ffi::small_partition().1
+impl Default for LocalOptions {
+    /// What goes with [`Config::default`]: 32 GiB on disk and 256 MiB of memory for all snapshots,
+    /// and 64 MiB of cache.
+    fn default() -> LocalOptions {
+        ffi::defaults().1
     }
 }
 

@@ -142,8 +142,8 @@ fn main() -> Result<(), Error> {
     let mut store = Store::create(
         Path::new(dir),
         LogRange::default(),
-        Config::small_partition(),
-        LocalOptions::small_partition(),
+        Config::default(),
+        LocalOptions::default(),
         Replace,
     )?;
     let mut lsn = 0;

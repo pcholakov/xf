@@ -106,7 +106,7 @@ unsafe extern "C" {
     ) -> i32;
     fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, in_memory: u32, lent: u64) -> i32;
     fn xf_scan_close(scan: u64) -> i32;
-    fn xf_small_partition(
+    fn xf_defaults(
         config: *mut u64,
         config_len: usize,
         options: *mut u64,
@@ -272,11 +272,11 @@ fn path_bytes(path: &Path) -> Result<&[u8], Error> {
     path.to_str().map(str::as_bytes).ok_or(Error::BadPath)
 }
 
-/// `Config::small_partition` and `LocalOptions::small_partition`.
-pub fn small_partition() -> (Config, LocalOptions) {
+/// `Config::default` and `LocalOptions::default`.
+pub fn defaults() -> (Config, LocalOptions) {
     let (mut c, mut o) = ([0; 8], [0; 4]);
     // SAFETY: the pointers cover the two arrays.
-    let status = unsafe { xf_small_partition(c.as_mut_ptr(), c.len(), o.as_mut_ptr(), o.len()) };
+    let status = unsafe { xf_defaults(c.as_mut_ptr(), c.len(), o.as_mut_ptr(), o.len()) };
     assert_eq!(status, OK, "it only copies constants");
     let config = Config {
         memtable_bytes_max: c[0],

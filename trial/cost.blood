@@ -107,7 +107,7 @@ pub fn cost(dir: str, what: str, count: u64)
 {
     provide { Replace } {
         let none = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
-        let (config, options) = (xf.Config.small_partition(), xf.LocalOptions.small_partition())
+        let (config, options) = (xf.Config.default(), xf.LocalOptions.default())
         let store = xf.disk.Store.create(dir, none, config, options) catch {
             _ => fail Failure { what: "cannot make a store in $dir" }
         }

@@ -107,7 +107,7 @@ test "limits derived from any valid configuration can be computed" (seed: u64) {
 }
 
 test "a configuration whose limits would overflow is refused" {
-    let c = Config.small_partition()
+    let c = Config.default()
     c.level_1_bytes_max = 1_099_511_627_776
     c.level_growth = 16
     c.validate()?
@@ -191,7 +191,7 @@ priv fn set_of(bytes: [u64]) -> TableSet {
 }
 
 test "a level should hold its share of the deepest one's bytes" {
-    let c = Config.small_partition()
+    let c = Config.default()
     let mib: u64 = 1 << 20
     // Nothing lies deeper, so only the limit applies.
     assert level_bytes_goal(c, set_of([0, 900 * mib, 0, 0, 0]), 2) == 1024 * mib
@@ -207,7 +207,7 @@ test "a level should hold its share of the deepest one's bytes" {
 }
 
 test "a store that has outgrown its levels is planned with the smallest growth that fits" {
-    let c = Config.small_partition()
+    let c = Config.default()
     let gib: u64 = 1 << 30
     assert c.grown_for(0).level_growth == 8
     assert c.grown_for(512 * gib).level_growth == 8

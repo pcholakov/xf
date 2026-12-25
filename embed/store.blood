@@ -176,13 +176,13 @@ priv fn put_config(config: xf.Config, mut fields: [u64]) {
     fields[7] = config.levels.to_u64()
 }
 
-/// The fields of `xf.Config.small_partition` and of `xf.LocalOptions.small_partition`, in order.
-@export("xf_small_partition")
-pub fn c_small_partition(mut config: [u64], mut options: [u64]) -> i32 {
+/// The fields of `xf.Config.default` and of `xf.LocalOptions.default`, in order.
+@export("xf_defaults")
+pub fn c_defaults(mut config: [u64], mut options: [u64]) -> i32 {
     if config.len != 8 { return INVALID }
     if options.len != 4 { return INVALID }
-    put_config(xf.Config.small_partition(), mut config)
-    let local = xf.LocalOptions.small_partition()
+    put_config(xf.Config.default(), mut config)
+    let local = xf.LocalOptions.default()
     options[0] = local.snapshot_disk_bytes_max
     options[1] = local.snapshot_memory_bytes_max
     options[2] = local.cache_bytes_max

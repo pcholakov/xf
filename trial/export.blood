@@ -79,8 +79,8 @@ priv fn export_during(dir: str, to: str, interval: u64) -> Vec<ExportLine>
     }
 {
     let log = xf.disk.LogRange { trimmed: LSN_ZERO, highest: LSN_ZERO }
-    let options = xf.LocalOptions.small_partition()
-    let s = xf.disk.Store.create(dir, log, xf.Config.small_partition(), options)?
+    let options = xf.LocalOptions.default()
+    let s = xf.disk.Store.create(dir, log, xf.Config.default(), options)?
     defer xf.disk.Store.close(move s)
     let jobs: std.sync.Channel<xf.disk.Export> = std.sync.Channel.new(1)
     defer std.sync.Channel.close_drain(move jobs) { move x => xf.disk.Export.release(move x) }
@@ -146,7 +146,7 @@ pub fn import_midway(from: str, dir: str, expected: str)
         let root = roots[roots.len() / 2]
         let log = xf.disk.LogRange { trimmed: LSN_ZERO, highest: root.lsn }
         let timer = std.time.Timer.start()
-        let options = xf.LocalOptions.small_partition()
+        let options = xf.LocalOptions.default()
         let s = xf.disk.Store.import(from, root, dir, log, options)?
         defer xf.disk.Store.close(move s)
         say("imported LSN ${root.lsn.raw}, ${mib(bytes_in(dir)?)}, in ${ms(timer.elapsed_ns())} ms")

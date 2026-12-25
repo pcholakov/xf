@@ -207,7 +207,7 @@ impl Applier {
             trimmed: durable.value,
             highest: reserved.value,
         };
-        let mut options = LocalOptions::small_partition();
+        let mut options = LocalOptions::default();
         options.cache_bytes_max = args.number("cache_mib", 64) << 20;
         options.snapshot_disk_bytes_max = args.number("snapshot_mib", 32 << 10) << 20;
 
@@ -229,7 +229,7 @@ impl Applier {
             }
             (None, Err(Error::NoManifest)) if durable.value == 0 => shared.must(
                 "create",
-                Store::create(&path, log, Config::small_partition(), options, Affine),
+                Store::create(&path, log, Config::default(), options, Affine),
             ),
             (_, opened) => shared.must("open", opened),
         };

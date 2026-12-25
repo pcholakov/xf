@@ -19,6 +19,25 @@ pub trait Operators: Send + Sync + 'static {
     fn keep(&self, key: &[u8], value: &[u8]) -> bool;
 }
 
+/// Default operators for plain key-value stores: overwrite on merge and keep every value.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoOperators;
+
+impl Operators for NoOperators {
+    fn id(&self) -> u64 {
+        0
+    }
+    fn apply(&self, _key: &[u8], _value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(operand);
+    }
+    fn combine(&self, _key: &[u8], _older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(newer);
+    }
+    fn keep(&self, _key: &[u8], _value: &[u8]) -> bool {
+        true
+    }
+}
+
 /// Where an operator writes its result. This is the store's own memory, so nothing is copied after.
 ///
 /// It has room for as many bytes as the two inputs have together. The store stops if a result is
@@ -71,7 +90,7 @@ impl<'a> Output<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::Output;
+    use super::{NoOperators, Operators, Output};
 
     /// It would take an operator 2^64 bytes to get here, so the test begins just before.
     #[test]
@@ -83,5 +102,19 @@ mod tests {
         out.push(b'c');
         assert_eq!(out.len(), usize::MAX);
         assert_eq!(out.as_mut_slice(), [0; 4]);
+    }
+
+    #[test]
+    fn no_operators_overwrites_and_keeps() {
+        let ops = NoOperators;
+        assert_eq!(ops.id(), 0);
+        assert!(ops.keep(b"k", b"v"));
+        let mut room = [0; 8];
+        let mut out = Output::new(&mut room);
+        ops.apply(b"k", Some(b"old"), b"new", &mut out);
+        assert_eq!(out.as_mut_slice(), b"new");
+        let mut out2 = Output::new(&mut room);
+        ops.combine(b"k", b"old", b"new", &mut out2);
+        assert_eq!(out2.as_mut_slice(), b"new");
     }
 }

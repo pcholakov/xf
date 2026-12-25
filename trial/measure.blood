@@ -67,8 +67,8 @@ priv fn apply_all(dir: str) -> Seen
     }
 {
     let log = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
-    let options = xf.LocalOptions.small_partition()
-    let config = xf.Config.small_partition()
+    let options = xf.LocalOptions.default()
+    let config = xf.Config.default()
     let s = xf.disk.Store.create(dir, log, config, options)?
     defer xf.disk.Store.close(move s)
     let ordinary: Vec<u64> = []

@@ -28,8 +28,8 @@ impl Operators for Add {
 }
 
 fn run(dir: &Path) -> Result<(), Error> {
-    let options = LocalOptions::small_partition();
-    let config = Config::small_partition();
+    let options = LocalOptions::default();
+    let config = Config::default();
     // The log is empty.
     let log = LogRange::default();
     let mut store = Store::create(&dir.join("one"), log, config, options, Add)?;

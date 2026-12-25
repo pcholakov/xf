@@ -90,7 +90,7 @@ Two runs of one commit differ by less than 0.001% in instructions, and by about 
 
 [`cycles.tsv`](cycles.tsv) has a line for each record of three whole cycles, for charts. The store
 does all its work on one thread, and holds 74 MiB in three levels. Its limits are those of
-`Config.small_partition()` divided by 32, with blocks of 4 KiB, so that a cycle is about 500 records
+`Config.default()` divided by 32, with blocks of 4 KiB, so that a cycle is about 500 records
 of `trial/workload.blood`. The columns, all as they are after the record:
 
 - **`progress`:** how far the cycle is, in steps of which 65,536 are a whole one. The first half of
@@ -139,7 +139,7 @@ And for the store:
 
 `src/rocks.rs` follows Restate's partition store at the same commit, with its default configuration.
 By default it gets the memory that the partitions would have on a node with 2 GiB for 24 partitions:
-85 MiB each, of which 36 MiB for memtables. `xf` uses `Config.small_partition()`, with up to 64 MiB
+85 MiB each, of which 36 MiB for memtables. `xf` uses `Config.default()`, with up to 64 MiB
 of memtables and 64 MiB of cache. `memory=128` gives RocksDB as much.
 
 All partitions share one database, as they do in Restate unless `use_multi_db_layout` is on.

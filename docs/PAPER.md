@@ -85,7 +85,7 @@ Writing a storage engine in a pre-alpha language is a deliberate trade. We chose
 
 Writes accumulate in an active memtable until one of three deterministic triggers fires:
 
-- the cycle receives `memtable_bytes_max` logical bytes (32 MiB in `Config.small_partition()`),
+- the cycle receives `memtable_bytes_max` logical bytes (32 MiB in `Config.default()`),
 - the cycle reaches `cycle_records_max` records (65,536), or
 - a record sets `is_checkpoint = true`.
 

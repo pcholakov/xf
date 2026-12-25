@@ -277,7 +277,11 @@ test "a refused record leaves the store unchanged" {
 
 test "presets are valid" {
     tiny().validate()?
-    Config.small_partition().validate()?
+    Config.default().validate()?
+    provide { NoOperators } {
+        assert operators_obey([1], [2], [3], [4], [5])
+        assert operators_obey([], [], [], [1], [])
+    }
 }
 
 /// Appends a byte that no input accounts for.

@@ -913,7 +913,7 @@ built, it needs the same as tests of the engine, and `operators_obey` has to che
 
 Figures are estimates unless marked as measured.
 
-Preset `Config.small_partition()`:
+Preset `Config.default()`:
 
 | parameter | value | why |
 |---|---|---|

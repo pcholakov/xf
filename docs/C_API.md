@@ -78,7 +78,7 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 
 ## 6. Exported Functions Summary
 
-- **Lifecycle:** `xf_small_partition`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
+- **Lifecycle:** `xf_defaults`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
 - **Reads:** `xf_snapshot`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`

@@ -58,9 +58,9 @@ pub struct LocalOptions {
     pub open_files_max: u64,
 }
 
-/// What goes with `Config.small_partition`: 32 GiB on disk and 256 MiB of memory for all snapshots,
-/// and 64 MiB of cache.
-pub fn LocalOptions.small_partition() -> LocalOptions {
+/// What goes with `Config.default`: 32 GiB on disk and 256 MiB of memory for all snapshots, and
+/// 64 MiB of cache.
+pub fn LocalOptions.default() -> LocalOptions {
     LocalOptions {
         snapshot_disk_bytes_max: 34_359_738_368,
         snapshot_memory_bytes_max: 268_435_456,
@@ -73,8 +73,9 @@ pub fn LocalOptions.small_partition() -> LocalOptions {
 @derive(Copy)
 pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }
 
-/// For partitions of up to roughly 600 GiB. DESIGN.md "Sizing" explains the values.
-pub fn Config.small_partition() -> Config {
+/// Default configuration: 32 MiB memtable, 8 MiB tables, and five levels, sized for stores up to
+/// roughly 600 GiB. DESIGN.md "Sizing" explains the values.
+pub fn Config.default() -> Config {
     Config {
         memtable_bytes_max: 33_554_432,
         cycle_records_max: 65_536,

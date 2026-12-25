@@ -44,6 +44,14 @@ pub shareable service Operators {
     fn keep(key: [u8], value: [u8]) -> bool
 }
 
+/// Default operators for plain key-value stores: overwrite on merge and keep every value.
+pub layer NoOperators: Operators {
+    fn id() -> u64 { 0 }
+    fn apply(_key: [u8], _value: Option<[u8]>, operand: [u8]) -> Vec<u8> { operand.to_vec() }
+    fn combine(_key: [u8], _older: [u8], newer: [u8]) -> Vec<u8> { newer.to_vec() }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
 /// The single entry that has the effect of `older` followed by `newer`.
 pub fn entry_combine(older: Entry, move newer: Entry) -> Entry needs { Operators } {
     assert older.key == newer.key

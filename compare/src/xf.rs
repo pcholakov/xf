@@ -13,7 +13,7 @@ use crate::script::Kind;
 
 pub const MIB: u64 = 1 << 20;
 
-/// `Config.small_partition()`.
+/// `Config.default()`.
 pub const CONFIG: Config = Config {
     memtable_bytes_max: 32 * MIB,
     cycle_records_max: 65_536,
