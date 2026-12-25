@@ -91,6 +91,35 @@ A record that ends a cycle already shows the next one, with a `progress` of 0. W
 records, so that a checkpoint finds less to do. The engine does not offer all of this, so the trace
 is from [a patch][trace] of `c2744a1`, and is not updated with the engine.
 
+## What a failed sync does
+
+[`crash.tsv`](crash.tsv) has a line for each step of publishing one root, for a drawing that one can
+step through. It comes from the model in
+[`publish_order_tests.blood`](../engine/tests/publish_order_tests.blood), which the real store is
+held to. Root 1 is durable, and root 2 needs one new table. There are three runs:
+
+- **`publish`:** nothing goes wrong.
+- **`failed_sync`:** the last sync fails. The store stops, opens again and writes the manifest once
+  more, so that a power loss does no harm.
+- **`sync_again`:** a store that breaks rule 2 of [FAULTS.md](../docs/FAULTS.md) syncs again instead.
+  That succeeds without writing anything. The store reports root 2 and deletes the old tables. After
+  the power loss neither root is there.
+
+Each line has the state after its step. For the table and the manifest:
+
+- **`table_file`, `manifest_file`:** `new` while the file has its temporary name, then `final`.
+- **`table_bytes`, `manifest_bytes`:** where the newest contents are. `cache` is only in memory,
+  `cache_clean` is only in memory and no later sync will write it, and `disk` is safe.
+- **`table_name`, `manifest_name`:** the same for the final name in the directory.
+
+And for the store:
+
+- **`old_tables`:** those that only root 1 needs.
+- **`root_seen`:** the root that opening would find now.
+- **`root_on_disk`:** the root that it would find after a power loss that saves nothing unsynced.
+- **`root_reported`:** the newest root that the caller was told is durable.
+- **`store`:** the root whose records it has, or why it has none.
+
 ## RocksDB's settings
 
 `src/rocks.rs` follows Restate's partition store at the same commit, with its default configuration.

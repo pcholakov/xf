@@ -1,0 +1,42 @@
+trace	step	op	call	result	table_file	table_bytes	table_name	manifest_file	manifest_bytes	manifest_name	old_tables	root_seen	root_on_disk	root_reported	store
+publish	0	start	-	ok	-	-	-	-	-	-	kept	1	1	1	serves_1
+publish	1	write_table	write new	ok	new	cache	-	-	-	-	kept	1	1	1	serves_1
+publish	2	sync_table	fsync new	ok	new	disk	-	-	-	-	kept	1	1	1	serves_1
+publish	3	rename_table	rename new to the table	ok	final	disk	cache	-	-	-	kept	1	1	1	serves_1
+publish	4	sync_table_name	fsync directory	ok	final	disk	disk	-	-	-	kept	1	1	1	serves_1
+publish	5	write_manifest	write manifest.new	ok	final	disk	disk	new	cache	-	kept	1	1	1	serves_1
+publish	6	sync_manifest	fsync manifest.new	ok	final	disk	disk	new	disk	-	kept	1	1	1	serves_1
+publish	7	rename_manifest	rename manifest.new to manifest	ok	final	disk	disk	final	disk	cache	kept	2	1	1	serves_1
+publish	8	sync_manifest_name	fsync directory	ok	final	disk	disk	final	disk	disk	kept	2	2	1	serves_1
+publish	9	report	-	ok	final	disk	disk	final	disk	disk	kept	2	2	2	serves_2
+publish	10	delete_old	unlink old tables	ok	final	disk	disk	final	disk	disk	deleted	2	2	2	serves_2
+failed_sync	0	start	-	ok	-	-	-	-	-	-	kept	1	1	1	serves_1
+failed_sync	1	write_table	write new	ok	new	cache	-	-	-	-	kept	1	1	1	serves_1
+failed_sync	2	sync_table	fsync new	ok	new	disk	-	-	-	-	kept	1	1	1	serves_1
+failed_sync	3	rename_table	rename new to the table	ok	final	disk	cache	-	-	-	kept	1	1	1	serves_1
+failed_sync	4	sync_table_name	fsync directory	ok	final	disk	disk	-	-	-	kept	1	1	1	serves_1
+failed_sync	5	write_manifest	write manifest.new	ok	final	disk	disk	new	cache	-	kept	1	1	1	serves_1
+failed_sync	6	sync_manifest	fsync manifest.new	ok	final	disk	disk	new	disk	-	kept	1	1	1	serves_1
+failed_sync	7	rename_manifest	rename manifest.new to manifest	ok	final	disk	disk	final	disk	cache	kept	2	1	1	serves_1
+failed_sync	8	sync_manifest_name	fsync directory	fails	final	disk	disk	final	disk	cache_clean	kept	2	1	1	stopped
+failed_sync	9	restart	-	ok	final	disk	disk	final	disk	cache_clean	kept	2	1	1	serves_2
+failed_sync	10	write_manifest	write manifest.new	ok	final	disk	disk	new	cache	cache_clean	kept	2	1	1	serves_2
+failed_sync	11	sync_manifest	fsync manifest.new	ok	final	disk	disk	new	disk	cache_clean	kept	2	1	1	serves_2
+failed_sync	12	rename_manifest	rename manifest.new to manifest	ok	final	disk	disk	final	disk	cache	kept	2	1	1	serves_2
+failed_sync	13	sync_manifest_name	fsync directory	ok	final	disk	disk	final	disk	disk	kept	2	2	1	serves_2
+failed_sync	14	delete_old	unlink old tables	ok	final	disk	disk	final	disk	disk	deleted	2	2	1	serves_2
+failed_sync	15	report	-	ok	final	disk	disk	final	disk	disk	deleted	2	2	2	serves_2
+failed_sync	16	power_loss	-	ok	final	disk	disk	final	disk	disk	deleted	2	2	2	serves_2
+sync_again	0	start	-	ok	-	-	-	-	-	-	kept	1	1	1	serves_1
+sync_again	1	write_table	write new	ok	new	cache	-	-	-	-	kept	1	1	1	serves_1
+sync_again	2	sync_table	fsync new	ok	new	disk	-	-	-	-	kept	1	1	1	serves_1
+sync_again	3	rename_table	rename new to the table	ok	final	disk	cache	-	-	-	kept	1	1	1	serves_1
+sync_again	4	sync_table_name	fsync directory	ok	final	disk	disk	-	-	-	kept	1	1	1	serves_1
+sync_again	5	write_manifest	write manifest.new	ok	final	disk	disk	new	cache	-	kept	1	1	1	serves_1
+sync_again	6	sync_manifest	fsync manifest.new	ok	final	disk	disk	new	disk	-	kept	1	1	1	serves_1
+sync_again	7	rename_manifest	rename manifest.new to manifest	ok	final	disk	disk	final	disk	cache	kept	2	1	1	serves_1
+sync_again	8	sync_manifest_name	fsync directory	fails	final	disk	disk	final	disk	cache_clean	kept	2	1	1	serves_1
+sync_again	9	sync_manifest_name	fsync directory	ok	final	disk	disk	final	disk	cache_clean	kept	2	1	1	serves_1
+sync_again	10	report	-	ok	final	disk	disk	final	disk	cache_clean	kept	2	1	2	serves_2
+sync_again	11	delete_old	unlink old tables	ok	final	disk	disk	final	disk	cache_clean	deleted	2	none	2	serves_2
+sync_again	12	power_loss	-	ok	final	disk	disk	-	-	-	deleted	none	none	2	refuses_to_open
