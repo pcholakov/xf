@@ -98,7 +98,19 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 | Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
 | Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
 
-- **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*calculated*: ~75 instead of 65 MiB for tiny keys, ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most.
+- **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*measured*: 75 instead of 65 MiB for tiny keys; *calculated*: ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most.
+- **Measured for the whole store after Step 2** (`trial measure` in memory on the development machine, the median of 3 runs, before / after). The files are identical:
+
+| metric | Restate | random, 1 GiB | tiny (1,000 writes per record) |
+|---|---:|---:|---:|
+| Memory at most | 108 / **58 MiB** | 150 / **134 MiB** | 928 / **122 MiB** |
+| Allocations per ordinary record, mean | 25 / **6** | 17 / **6** | 2,075 / **5** |
+| Processor time of the run | 2.95 / **2.07 s** | 13.7 / **12.0 s** | 27.3 / **10.9 s** |
+| `apply`, half within | 0.003 / **0.002 ms** | 0.005 / **0.003 ms** | 2.4 / **1.0 ms** |
+| `apply`, worst | 2.1 / **1.4 ms** | 1.5 / **1.4 ms** | 39 / **8.6 ms** |
+| `apply` of a checkpoint, half within | | **34** / 40 ms | |
+
+  Two things are slower. A `get` that merges 64 operands from the memtable takes 3.3 instead of 2.1 µs. And a checkpoint reads the entries in the order of their keys, but they lie in the order of their arrival, so half of them take 40 instead of 34 ms; the longest did not change (290 ms).
 
 - **Separate memtable cost (Option A in Step 2, Option B in Step 6):**
   - `Entry.bytes_len` (9 B header) also decides `record_bytes_max`, table cuts, level limits, and compaction work. Raising its header from 9 to 26 bytes would change all of those and refuse records that are valid today—so **`Entry.bytes_len` must not change.**
