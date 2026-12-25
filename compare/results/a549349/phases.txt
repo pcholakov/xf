@@ -1,0 +1,50 @@
+compare/phases.sh on perf-box's NVMe: samples of the processor, then the time in system calls.
+
+| phase | of 17687 samples |
+|---|---|
+| the caller, and everything else | 28.7% |
+| memtable | 17.9% |
+| gets and scans | 16.7% |
+| BLAKE3 | 9.8% |
+| the rest of applying | 6.9% |
+| read for compaction | 5.7% |
+| merge | 5.2% |
+| write | 4.7% |
+| encode blocks and tables | 3.7% |
+| sync | 0.7% |
+| publish | 0.1% |
+ new-debug (622234), 316532 events, 3.1%
+   syscall            calls  errors  total       min       avg       max       stddev
+                                     (msec)    (msec)    (msec)    (msec)        (%)
+   futex                  4      0 114565.166     0.003 28641.291 57716.926     57.74%
+   pread64            52250      0   726.973     0.001     0.014     0.550      1.69%
+   openat             52284      0   186.420     0.001     0.004     0.052      0.14%
+   close              52294      0    64.132     0.001     0.001     0.020      0.20%
+   madvise             1032      0     2.657     0.002     0.003     0.015      1.09%
+ new-debug (622235), 4411737 events, 42.8%
+   syscall            calls  errors  total       min       avg       max       stddev
+                                     (msec)    (msec)    (msec)    (msec)        (%)
+   fsync               5867      0  6148.150     0.063     1.048     1.947      0.35%
+   pread64           721964      0  2757.734     0.001     0.004     0.520      0.28%
+   openat            729413      0  2509.377     0.001     0.003     0.101      0.04%
+   pwrite64            5603      0  2416.005     0.013     0.431     0.718      0.39%
+   close             729449      0   890.517     0.001     0.001     0.047      0.06%
+   unlink              2912   1517   421.822     0.003     0.145     0.972      2.14%
+   madvise             3239      0    51.863     0.001     0.016     0.655      6.48%
+   rename              1523      0    30.815     0.013     0.020     0.228      0.88%
+   fcntl               5602      0     7.227     0.001     0.001     0.016      0.69%
+   getdents64           132      0     2.452     0.001     0.019     0.057      8.77%
+   write                132      0     1.171     0.003     0.009     0.033      4.02%
+ new-debug (622461), 5567136 events, 54.1%
+   syscall            calls  errors  total       min       avg       max       stddev
+                                     (msec)    (msec)    (msec)    (msec)        (%)
+   pread64           919504      0 11587.878     0.001     0.013     0.580      0.36%
+   fsync               3209      0  3440.000     0.055     1.072     2.019      0.54%
+   openat            923823      0  3089.552     0.001     0.003     0.173      0.04%
+   pwrite64            3089      0  1425.374     0.015     0.461     1.083      0.58%
+   close             923851      0  1104.236     0.001     0.001     0.098      0.06%
+   unlink              1775    885   266.391     0.004     0.150     2.260      2.73%
+   madvise             4327      0    37.463     0.001     0.009     0.534      6.86%
+   rename               890      0    20.032     0.012     0.023     0.053      0.68%
+   fcntl               3089      0     4.169     0.001     0.001     0.011      0.51%
+   getdents64            60      0     1.797     0.001     0.030     0.076     12.22%
