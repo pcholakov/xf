@@ -23,3 +23,5 @@ a4cd7a3	proof	a level sheds what it receives although records are far larger tha
 9c2f72b	review	a_result_that_is_far_too_long_stays_too_long	The length of a result that did not fit could wrap around, and pass for a short one.
 8a7b167	review	a_helper_publishes_without_being_asked	The helper got new work only just before a record, so the last root before a quiet log was never published.
 b99cfcf	review	no operator runs while the lock that apply needs is held	Reads and the flush combined all versions of a key under the lock, so `apply` waited for the host's code: up to 0.7 seconds with 60,000 operands on one key.
+d94eb1c	review	while a helper keeps up, applying a record deletes one file at most	The record that finished a flush began the compaction after it, and so read tables although a helper was there for that.
+e4b8183	review	while a helper keeps up, applying a record deletes one file at most	The first record after a root was published listed the directory, to find the files that nothing needs any more.
