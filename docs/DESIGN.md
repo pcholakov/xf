@@ -1187,6 +1187,7 @@ repository on that day.
 |---|---|---|
 | Large values in files of their own, named by content | Compaction then stops rewriting them: see [TENANTS.md](TENANTS.md#large-values). | M3 shows many values of more than a few KiB |
 | Replicas adopt each other's compaction results | It saves CPU time. But a wrong result that all adopt leaves their roots equal, so two others must agree first: see [Object storage and sharing](#object-storage-and-sharing). | compaction is a large part of a node's CPU time |
+| Let several readers use one open file at once, with a count of who does | A reader takes the descriptor out of `disk/open_files.blood` and puts it back. If another one wants the same table meanwhile, it opens the file again and closes it afterwards. | a profile with several reading threads shows time in `open` and `close` |
 
 ### M2.5: can Restate use it?
 
