@@ -175,24 +175,29 @@ partition,** and decides on the prefix. While each has its own partition, a whol
 
 ## Encryption
 
-**Decided on 2026-12-24:** a key for each tenant is designed in Restate, from end to end, and not in
-`xf`. Restate's log has the same data as the store, and so do its snapshots. If only `xf` encrypted,
-destroying a key would erase nothing until the log is trimmed.
+**Encryption should be possible, and is mainly the job of the layers above `xf`.** The caller's log
+holds the same data as the store, and so do its snapshots and backups. If only `xf` encrypted,
+destroying a key would erase nothing until the log is trimmed. The caller also knows whose data a
+value is, and which key belongs to it.
 
-If Restate seals a payload before it enters the log, every replica stores the same sealed bytes. So
-equal roots cost nothing extra, and `xf` needs no keys.
+So the caller seals a value before it enters the log. Every replica then stores the same sealed
+bytes, equal roots cost nothing extra, and `xf` needs no keys. For a disk that is lost or stolen,
+encryption by the disk or the file system is enough.
 
-What keeps this easy later:
+What `xf` does to keep this easy:
 
-- **`xf` treats values as bytes.** Operators and filters should need only a small header, and never
-  the payload.
-- **Sealed bytes do not compress,** so Restate has to compress a payload before it seals it. `xf`
-  can still compress keys and metadata, a block at a time.
-- **Names are hashes of the bytes in the file.** Should `xf` ever seal its own files, for names and
+- **It treats values as bytes.** Operators and filters should need only a small header, and never
+  the sealed part.
+- **It can still compress keys and metadata,** a block at a time. Sealed bytes do not compress, so
+  the caller compresses a value before sealing it.
+- **It names files by the hash of their bytes.** Should `xf` ever seal its own files, for keys and
   other metadata, a replica or object storage could still check them without a key. Sealing would
   have to give equal bytes on every replica, so the usual random salt for each file, as in
   SurrealKV, would not do.
 - **A tenant that has its own partition has its own store,** so its files hold nobody else's data.
+
+Keys stay readable to `xf`, because it sorts by them. A caller that cannot accept that has to encode
+them in a way that keeps the order it needs.
 
 ## Large values
 

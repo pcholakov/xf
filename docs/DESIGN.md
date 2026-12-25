@@ -52,8 +52,8 @@ One store holds one partition: one ordered key space, one writer, any number of 
 **Out of scope for v1:** transactions in the engine (the Rust binding has [its
 own](#transactions)), several key spaces in one store, range deletes, values stored
 apart from keys, compression, custom key order, and any write that is not in the log.
-[TENANTS.md](TENANTS.md) says how tenants and large values could come later, and why encryption
-belongs in Restate.
+[TENANTS.md](TENANTS.md) says how tenants and large values could come later, and why encryption is
+mainly the job of the layers above.
 
 ## Guarantees
 
