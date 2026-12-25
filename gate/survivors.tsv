@@ -42,3 +42,64 @@ engine/compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadForma
 engine/filter.blood	group_start	assert groups > 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/filter.blood	group_start	assert groups <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
 engine/filter.blood	filter_add	assert hashes.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
+disk/directory.blood	publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
+disk/store.blood	Store.at_root	assert engine.unpublished() is .None		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.at_root	assert engine.root_defined() == engine.root_published()		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.at_root	assert engine.applied() == engine.root_published().lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.open	assert engine.root_published().lsn == manifest.lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.apply_record	assert s.applied() == lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.apply_record	assert s.engine.root_defined().lsn <= lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.apply_record	assert s.lsn_durable() >= durable		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.publish	assert s.engine.unpublished() is .None		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.notice_published	assert root.lsn >= s.lsn_durable()		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.notice_published	assert s.engine.root_published() == root		An assertion about the caller, or about the engine. No test can see a trap.
+disk/export.blood	Export.copy_to	assert count.tables_copied + count.tables_kept == manifest.tables.files().len()		An assertion about the caller, or about the engine. No test can see a trap.
+disk/export.blood	Store.import	assert engine.root_published() == root		An assertion about the caller, or about the engine. No test can see a trap.
+disk/loan.blood	Store.lend	assert manifest.lsn == root.lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/loan.blood	Store.take_back	assert waiting is .None // Or nobody would publish that root.		An assertion about the caller, or about the engine. No test can see a trap.
+engine/snapshot.blood	Scan.skip_key	assert first < s.memtables.len() + s.runs.len()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/snapshot.blood	Scan.merge_next	assert s.source_kind(first) is .Operand // Anything else is lent, not merged.		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Record.push	assert !(kind is .Delete) || body.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.close	assert !s.is_lent() // The loan would find that everything is gone.		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.apply_record	assert !(s.phase is .Taken)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.apply_record	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.apply_record	assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
+engine/store.blood	Store.compact_ahead	assert !(s.phase is .Taken)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.compact_ahead	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	work_due	(job.work * done + steps - 1) / steps	(job.work * done + steps) / steps	Is due one byte earlier.
+engine/store.blood	Store.start_second	assert set.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.show_second	assert s.visible.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.end_cycle	assert s.published.root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.end_cycle	assert s.visible.flush.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.finish_flush	assert s.visible.is_valid_root(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.finish_flush	assert job.work <= s.visible.grown(s.config).cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.drop_unused	for id in s.defined.manifest.tables.ids() { roots.push(id) }	for id in s.defined.manifest.tables.ids() {}	Every caller has just published that root, or made its tables visible. This is there for the next caller.
+engine/store.blood	Store.mark_published	assert root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
+engine/read_state.blood	ReadState.write	assert false		An assertion about the caller, or about the engine. No test can see a trap.
+engine/read_state.blood	ReadState.next_cycle	assert s.now.cycle_oldest == s.now.cycle		An assertion about the caller, or about the engine. No test can see a trap.
+engine/read_state.blood	ReadState.hold_root	for id in tables { assert s.tables.contains(id) }	for id in tables {}	An assertion about the caller, or about the engine. No test can see a trap.
+engine/read_state.blood	ReadState.runs_between	if to <= run[at].key_first { break }	if to < run[at].key_first { break }	Goes on to a table that begins where the range ends, and finds nothing there.
+engine/job.blood	Cutter.push	assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Cutter.cut	} else if cutter.builder.finished().len() >= target / TABLE_PIECES {	} else if cutter.builder.finished().len() > target / TABLE_PIECES {	Only decides when a piece of a table is written. The table is the same.
+engine/job.blood	Job.advance	while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {	while !j.is_done() && (j.work_done <= work_wanted || work_wanted >= j.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Job.install	assert j.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Job.outputs	assert j.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done <= work_wanted || work_wanted >= f.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted > f.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Flush.finish	assert f.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/memtable.blood	Memtable.shrink	while left > 0 {	while left >= 0 {	With nothing left to free, it takes the last key out and puts it back.
+engine/memtable.blood	Memtable.push_back	let start = end - 1	let start = end	The loop below compares the last entry with itself first, and gets to the same place.
+engine/entry_list.blood	EntryList.bytes_between	assert from <= to		An assertion about the caller, or about the engine. No test can see a trap.
+engine/entry_list.blood	EntryList.drop_front	assert count <= l.len()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/entry_list.blood	EntryList.drop_front	if gone < l.bytes.len() - gone { return }	if gone <= l.bytes.len() - gone { return }	Only decides when memory is used again.
+engine/entry_list.blood	EntryList.combine_versions	if std.bytes.eq(l.key(i - 1), l.key(i)) { break }	if std.bytes.eq(l.key(i), l.key(i)) { break }	Copies the entries although no key is there twice. They are the same.
+engine/entry_list.blood	EntryList.combine_versions	let end = at + 1	let end = at	The loop below compares the entry with itself first, and gets to the same place.
+engine/entry_list.blood	EntryList.combine_versions	if end == at + 1 {	if end == at {	Copies a single entry in the way that suits several. It is the same.
+engine/table_files.blood	Table.open	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A table has at least one block before its tail, so the two are never equal.
+engine/table_files.blood	table_file	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A table has at least one block before its tail, so the two are never equal.
+engine/entry.blood	entry_combine	assert older.key == newer.key		An assertion about the caller, or about the engine. No test can see a trap.
+engine/entry.blood	entry_combine	assert combined.body.len() <= older.body.len() + operand.len()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/entry.blood	entry_resolve	assert applied.len() <= body.len()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/cache.blood	BlockCache.add	if size > c.bytes_max { return }	if size >= c.bytes_max { return }	Keeps no block that would fill the whole cache by itself.
+engine/cache.blood	BlockCache.add	while c.gone.len() > c.blocks.len() {	while c.gone.len() >= c.blocks.len() {	Remembers one name less of the blocks that it let go.

@@ -248,11 +248,11 @@ priv fn remove_tables(mut level: Vec<TableInfo>, gone: Vec<TableInfo>) {
     }
 }
 
-/// The tables the job has written so far. None is visible before `install`.
+/// The tables that a finished job has written. None is visible before `install`.
 pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
+    assert j.is_done()
     let out: Vec<TableInfo> = []
     for tables in j.outputs { for table in tables { out.push(table.info.clone()) } }
-    for table in j.cutter.tables { out.push(table.info.clone()) }
     out
 }
 
