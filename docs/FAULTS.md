@@ -396,6 +396,32 @@ contents were right. Without the lock of the store, or without that of the direc
 fails within five rounds. It does not notice if a process forgets to check that the file it locked
 still has its name (rule 7). Our own faulty disk does.
 
+### Days with more data than memory
+
+`trial/soak` keeps two replicas of a store going for a day with far more data than memory, kills
+them again and again, and compares every byte that they return with what the log says. Its
+[README](../trial/soak/README.md) says how.
+
+The first run took 24 hours on ext4 with Linux 7.0, and the engine as of `721945b`. Each replica
+applied 48.7 million records and ended with 78 GiB in 14,300 tables. The two shared 16 GiB of
+memory.
+
+- They were killed 94 times, and 108 power cuts were played to one of them. Each time, the store
+  came back with all that it had called durable.
+- One replica was deleted five times and made again from an export of the other, 53 to 72 GB each.
+- The replicas had 13,747 roots in common, and all were equal.
+- 536 million reads of a key and 178 million scans were right. So were 218 scans over all of the
+  data.
+- Neither process ever had more than 14 files open. From the sixth hour to the last, 99 % of the
+  records took about 6 ms or less.
+- The slowest records took 10 to 11 seconds. These carry a checkpoint, which has to finish the
+  compaction of the whole cycle first.
+- The memory of one process grew from 3.2 to 4.1 GB within six hours, and less with every hour. We
+  have not explained that yet.
+
+The run stopped once, after four hours, because of a mistake in the soak itself: it handed an import
+a position of the log that was too old, and the store refused it.
+
 ## Open question
 
 **Should the store survive losing its newest root?** It could keep the previous root and report
