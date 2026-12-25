@@ -1,14 +1,16 @@
 /// Paths that run for every entry, and must not allocate once their buffers have grown.
 ///
-/// Each function with a budget traps when it allocates more than that. A path gets one here when it
-/// is optimized, so that no later change brings its copies back unseen.
+/// Each function with a budget traps when it allocates, copies or does more than that. A path gets
+/// one here when it is optimized, so that no later change brings its copies back unseen. Steps are
+/// what Blood counts, the same on every machine. Their limits are about one and a half times what
+/// the code takes now, so they notice a slower algorithm, not a small change.
 namespace xf
 
 priv const ENTRIES: u64 = 200
 
 priv fn entry_keys() -> Vec<Vec<u8>> { [key_of(i) for i in 0..ENTRIES] }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 700_000)
 priv fn write_block(mut b: BlockBuilder, keys: Vec<Vec<u8>>, body: [u8]) -> u64 {
     for key in keys { b.push(key, .Value, body) }
     let bytes = b.bytes_len()
@@ -17,7 +19,7 @@ priv fn write_block(mut b: BlockBuilder, keys: Vec<Vec<u8>>, body: [u8]) -> u64 
     bytes
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 150_000)
 priv fn walk(b: Block, mut p: BlockPosition) -> u64 {
     let bytes: u64 = 0
     while !p.is_end() {
@@ -27,7 +29,7 @@ priv fn walk(b: Block, mut p: BlockPosition) -> u64 {
     bytes
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)
 priv fn copy_through(mut l: EntryList, b: Block, mut p: BlockPosition) -> u64 {
     while !p.is_end() {
         l.push(p.key(), p.kind(), b.body(p))
@@ -38,30 +40,31 @@ priv fn copy_through(mut l: EntryList, b: Block, mut p: BlockPosition) -> u64 {
     count
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 500_000)
 priv fn search(l: EntryList, keys: Vec<Vec<u8>>) -> u64 {
     let sum: u64 = 0
     for key in keys { sum += l.seek_after(0, key) }
     sum
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 350_000)
 priv fn compress(mut c: Compressor, input: [u8], mut out: Vec<u8>) { c.add(input, mut out) }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)
 priv fn decompress_into(packed: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
     decompress(packed, bytes, mut out)?
 }
 
-@budget(max_heap_allocs: 0)
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 160_000)
 priv fn ask(filter: [u8], hashes: [u64]) -> u64 {
     let passed: u64 = 0
     for hash in hashes { if filter_may_have(filter, hash) { passed += 1 } }
     passed
 }
 
-/// A few for each block, and none for a pair: there are 2,000.
-@budget(max_heap_allocs: 100)
+/// A few for each block, and none for a pair: there are 2,000. The copies are of the keys that end
+/// a block or a table.
+@budget(max_heap_allocs: 100, max_buffer_copies: 16, max_steps: 9_000_000)
 priv fn visit_all(mut s: Scan) -> u64
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
@@ -72,8 +75,24 @@ priv fn visit_all(mut s: Scan) -> u64
 }
 
 /// Only the key of the position that it returns takes memory: one allocation, or more if it grows.
-@budget(max_heap_allocs: 1)
+@budget(max_heap_allocs: 1, max_buffer_copies: 0, max_steps: 20_000)
 priv fn seek_once(b: Block, key: [u8]) -> BlockPosition { b.seek(key) }
+
+/// One write. It allocates where the memtable grows, and no block or body is copied.
+@budget(max_heap_allocs: 8, max_buffer_copies: 0, max_steps: 15_000)
+priv fn apply_one(mut s: Store, lsn: Lsn, mut record: Record)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    s.apply_record(lsn, mut record)?
+}
+
+/// The same for 32 writes, which allocate less than twice each.
+@budget(max_heap_allocs: 60, max_buffer_copies: 0, max_steps: 350_000)
+priv fn apply_many(mut s: Store, lsn: Lsn, mut record: Record)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    s.apply_record(lsn, mut record)?
+}
 
 test "blocks are written without allocating, once the first has made room" {
     let keys = entry_keys()
@@ -147,5 +166,30 @@ test "a scan lends the pairs of a table without allocating for each" {
         let scan = snapshot.scan(key_of(0), key_of(2000))?
         defer Scan.close(move scan)
         assert visit_all(mut scan)? == 2000 * (key_of(0).len() + 30)
+    }
+}
+
+test "a record that finds nothing to compact copies nothing, and does little for each write" {
+    provide { MemoryTables, Tail } {
+        for count in [1u64, 32] {
+            let s = Store.create(Config.small_partition(), local())?
+            defer Store.close(move s)
+            // The first record plans the second half, although both are empty.
+            apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: false })?
+            let r = Random { state: 7 }
+            for i in 2..1000u64 {
+                let record = Record.new(false)
+                // Mostly new keys, which cost more than those that are there.
+                for _ in 0..count { record.push(key_of(r.below(1 << 30)), .Value, [7u8; 100]) }
+                let lsn = Lsn { raw: i }
+                if count == 1 {
+                    apply_one(mut s, lsn, mut record)?
+                } else {
+                    apply_many(mut s, lsn, mut record)?
+                }
+            }
+            assert s.applied() == Lsn { raw: 999 }
+            assert s.work().total == 0
+        }
     }
 }

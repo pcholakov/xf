@@ -58,7 +58,7 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
 | Integers with limits | `type Progress = u64 where self <= PROGRESS_FULL`. A value that the compiler cannot prove to be one is refused, unless `Progress(x)` checks it at runtime. Two such types with the same limits are still interchangeable, so different quantities need structs. |
 | Compile-time checks | A `const` whose initializer asserts. `blood check` does not evaluate it. `blood test` and `blood build` do, if what they reach uses it, so put the assertion into a constant that is in use. |
-| No allocation | A private test wrapper with `@budget(max_heap_allocs: 0)`, in `engine/tests/allocation_tests.blood`. It traps when the budget is exceeded. |
+| No allocation, no copies, few steps | A private test wrapper with `@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: ..)`, in `engine/tests/allocation_tests.blood`. It traps when the budget is exceeded. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
 | Unreachable code | `assert false`, which never returns since Blood 0.0.22: `let .Some(x) = y else { assert false }`. No exit after it, because nothing could test that. In tests, let the failure out with `?`. |
@@ -146,7 +146,7 @@ Breaking any other rule needs a fix, not an entry here.
 | deferred rule | today | applies from |
 |---|---|---|
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
-| Tests check for allocation on hot paths | `engine/tests/allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, and copying entries | the same: the change that optimizes a path adds its budget |
+| Tests check for allocation on hot paths | `engine/tests/allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, copying entries, and applying a record that finds nothing to compact | the same: the change that optimizes a path adds its budget |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
 
 ## Golden stores
