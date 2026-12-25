@@ -7,6 +7,7 @@
 mod engine;
 mod gauge;
 mod group;
+mod reads;
 mod report;
 mod rocks;
 mod script;
@@ -29,12 +30,13 @@ use script::Kind;
 use workload::{Record, Shape, Workload};
 
 const USAGE: &str = "\
-usage: xf-compare xf|group|rocksdb|steps DIR [NAME=VALUE]...
+usage: xf-compare xf|group|rocksdb|steps|reads DIR [NAME=VALUE]...
 
 `group` is `xf` with a store for each tenant. With `steps`, DIR gets a file of records for each
-partition, which trial/ can apply.
+partition, which trial/ can apply. `reads` repeats the reads that end a request's retention, for
+`records` requests, on what a run of `xf` with the same settings and records=`filled` left in DIR.
 
-DIR must not exist, and belongs on the disk to measure.
+Otherwise DIR must not exist, and belongs on the disk to measure.
 
   records=1000000      records to measure, in each partition
   batch=2              records in a transaction, at most
@@ -62,6 +64,8 @@ DIR must not exist, and belongs on the disk to measure.
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
   timeline=            a file for what happened in each second
   statistics=          a file for what RocksDB counted (rocksdb)
+  together=0           1 starts all scans of a record before it reads anything (reads)
+  filled=0             records that the run measured which made the store (reads)
   summary=             a file for the figures of the steady phase that ledger.sh keeps
   perf=                the named pipe of `perf stat --control`, to count in the steady phase only";
 
@@ -83,6 +87,8 @@ struct Options {
     open_files_max: u64,
     has_helper: bool,
     checkpoint: u64,
+    filled: u64,
+    is_together: bool,
     memory_mib: usize,
     timeline: Option<PathBuf>,
     statistics: Option<PathBuf>,
@@ -119,6 +125,8 @@ fn options(args: &[String]) -> Option<Options> {
         open_files_max: 64,
         has_helper: false,
         checkpoint: 0,
+        filled: 0,
+        is_together: false,
         memory_mib: 0,
         timeline: None,
         statistics: None,
@@ -156,6 +164,8 @@ fn options(args: &[String]) -> Option<Options> {
             "files" => o.open_files_max = number()?,
             "helper" => o.has_helper = number()? != 0,
             "checkpoint" => o.checkpoint = number()?,
+            "together" => o.is_together = number()? != 0,
+            "filled" => o.filled = number()?,
             "memory" => o.memory_mib = number()? as usize,
             "timeline" => o.timeline = Some(value.into()),
             "statistics" => o.statistics = Some(value.into()),
@@ -164,8 +174,15 @@ fn options(args: &[String]) -> Option<Options> {
             _ => return None,
         }
     }
-    matches!(engine.as_str(), "xf" | "group" | "rocksdb" | "steps").then_some(o)
+    matches!(
+        engine.as_str(),
+        "xf" | "group" | "rocksdb" | "steps" | "reads"
+    )
+    .then_some(o)
 }
+
+/// Records in a transaction while a store is filled.
+const FILL_BATCH: usize = 128;
 
 /// What the timeline needs to know while partitions run.
 #[derive(Default)]
@@ -322,15 +339,14 @@ impl<E: Engine> Partition<E> {
     }
 
     fn fill(&mut self) -> Result<Tally, Failure> {
-        const BATCH: usize = 128;
         let mut tally = Tally::default();
         let started = Instant::now();
         while !self.workload.is_full() {
-            self.transaction(BATCH, started, &mut tally)?;
+            self.transaction(FILL_BATCH, started, &mut tally)?;
         }
         self.engine.settle()?;
-        for _ in 0..self.head_start / BATCH as u64 {
-            self.transaction(BATCH, started, &mut tally)?;
+        for _ in 0..self.head_start / FILL_BATCH as u64 {
+            self.transaction(FILL_BATCH, started, &mut tally)?;
         }
         tally.in_engine = self.engine.take_times();
         Ok(tally)
@@ -423,6 +439,8 @@ fn run<E: Engine + Send>(
     let mut partitions: Vec<_> = partitions.collect();
 
     let fill = phase(&mut partitions, Partition::fill)?;
+    // For a script that limits the memory only from here on.
+    eprintln!("filled");
     live.is_measuring.store(true, Ordering::Relaxed);
     for partition in &mut partitions {
         partition.workload.burst();
@@ -655,8 +673,38 @@ fn summarize(o: &Options, outcome: &Outcome, path: &Path) -> Result<(), Failure>
     Ok(fs::write(path, text)?)
 }
 
+fn reads(o: &Options) -> Result<(), Failure> {
+    let mut workload = Workload::new(script::session(o.has_indexes), o.shape, 0);
+    let mut record = Record::default();
+    // As `Partition::fill` does it.
+    while !workload.is_full() {
+        (0..FILL_BATCH).for_each(|_| workload.next(&mut record));
+    }
+    (0..o.filled).for_each(|_| workload.next(&mut record));
+    let options = ::xf::LocalOptions {
+        snapshot_disk_bytes_max: 32 << 30,
+        snapshot_memory_bytes_max: 256 << 20,
+        cache_bytes_max: (if o.memory_mib == 0 {
+            64
+        } else {
+            o.memory_mib as u64
+        }) << 20,
+        open_files_max: o.open_files_max,
+    };
+    reads::run(
+        &o.dir.join("0"),
+        options,
+        &workload,
+        o.records,
+        o.is_together,
+    )
+}
+
 fn compare(o: &Options) -> Result<(), Failure> {
     const MIB: usize = 1 << 20;
+    if o.engine == "reads" {
+        return reads(o);
+    }
     let live = Arc::new(Live::default());
     if fs::exists(&o.dir)? {
         return Err(format!("{} exists", o.dir.display()).into());
