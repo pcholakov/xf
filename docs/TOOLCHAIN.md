@@ -109,6 +109,11 @@ An `expect` in Rust is an assertion if its message names what must hold, so it s
 **Assertions** may not become rarer. The gate prints how many each package has for each function that
 is not trivial, and fails below the number in [`gate/density.tsv`](../gate/density.tsv).
 
+**Allocating functions** in `engine/` may not grow unseen. `gate/run.sh allocs` runs
+`blood profile --alloc` and fails on any `engine/` function with an allocator relocation that is not
+listed in [`gate/allocating.tsv`](../gate/allocating.tsv). Remove lines as
+[STATIC_MEMORY.md](STATIC_MEMORY.md) shrinks the list.
+
 **The proof** in `proof/` is checked when `engine/plan.blood`, `engine/config.blood` or the proof
 itself changes.
 

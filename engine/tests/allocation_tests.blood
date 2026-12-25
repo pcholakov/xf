@@ -193,3 +193,92 @@ test "a record that finds nothing to compact copies nothing, and does little for
         }
     }
 }
+
+priv fn tiny_key(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(n.to_u32()) // Fits: n is below 4,000.
+    out
+}
+
+/// Applies `records` of four writes each under `is_rising` (ascending keys) or tiny 4-byte keys
+/// with empty values, and returns heap allocations made inside `apply_record`.
+priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
+    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    provide { MemoryTables, Tail } {
+        let s = Store.create(Config.small_partition(), local())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: false })?
+        let r = Random { state: 17 }
+        let allocs: u64 = 0
+        for i in 0..records {
+            let record = Record.new(false)
+            for j in 0..4u64 {
+                if is_rising {
+                    record.push(key_of(i * 4 + j), .Value, [7u8; 32])
+                } else {
+                    record.push(tiny_key(r.below(4000)), .Value, [])
+                }
+            }
+            let before = std.perf.heap_allocs()
+            s.apply_record(Lsn { raw: i + 2 }, mut record)?
+            allocs += std.perf.heap_allocs() - before
+        }
+        assert s.applied() == Lsn { raw: records + 1 }
+        allocs
+    }
+}
+
+test "tiny keys and rising keys stay within their allocation ceiling" {
+    let tiny = measure_apply_allocs(500, false)?
+    let rising = measure_apply_allocs(500, true)?
+    // Ratchet down as STATIC_MEMORY.md step 2 (arena B+ tree memtable) lands.
+    assert tiny <= 1_850
+    assert rising <= 2_350
+}
+
+test "multi-cycle apply and lent compaction stay within their allocation ceiling" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        let log = log_of(7, .Hot, 300)
+        let allocs: u64 = 0
+        for entry in log {
+            let before = std.perf.heap_allocs()
+            h.work(mut s, entry.1, 4096)?
+            apply(mut s, entry.0, entry.1)?
+            allocs += std.perf.heap_allocs() - before
+        }
+        assert h.loans > 0
+        assert s.root_defined().lsn.raw > 0
+        // Ratchet down as STATIC_MEMORY.md steps 2 to 4 land.
+        assert allocs <= 7_000
+    }
+}
+
+test "cloning a large table set stays within its allocation ceiling" {
+    let set = TableSet.new(4)
+    let id = ContentId.of([1u8])
+    for i in 0..2000u64 {
+        let k = key_of(i)
+        set.levels[3].push(TableInfo {
+            id,
+            entry_bytes: 1024,
+            entries: 8,
+            deletes: 0,
+            operands: 0,
+            file_bytes: 512,
+            tail_bytes: 64,
+            key_first: k.clone(),
+            key_last: k,
+        })
+    }
+    let before = std.perf.heap_allocs()
+    let copy = set.clone()
+    let allocs = std.perf.heap_allocs() - before
+    assert copy.levels[3].len() == 2000
+    // Today cloning 2,000 tables allocates ~2 per table (4,000+). Step 3 drops this to O(1).
+    assert allocs <= 4_050
+}

@@ -226,6 +226,15 @@ Each step delivers value on its own and changes **no stored bytes** through Step
 
 **Measure every step** on `trial cost`, `trial measure`, and `compare/` (1 store and 24 stores, NVMe and EBS). Any step that regresses `compare/` throughput by more than 2% or raises 24-store RSS requires an explicit decision before landing.
 
+### Fast-follow queue right after tagging
+
+Once the `0.0.1` tag is cut, execute these four zero-format-change code wins in order (ordered by payoff-to-effort):
+
+1. **Single-buffer table indexes + shared immutable table records** (`engine/table.blood`, `engine/manifest.blood`, `engine/read_state.blood`): pack each table's ~500 per-block lowest-key allocations into one contiguous `Vec<u8>`, and store 4-byte record IDs in `TableSet`. Eliminates the 7–11 ms / 150,002-allocation copy pause at 75,000 tables with zero API churn.
+2. **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`): ~25–40 lines to advance `cycle_oldest` once the prior cycle's flush table becomes visible, so snapshots taken during `[0, 1/16)` never pin two memtables when one is already on disk.
+3. **`Env` + shared sharded S3-FIFO block cache** (`engine/cache.blood`, `engine/read_state.blood`): 64–128 shards keyed by `ContentId` prefix. Reclaims ~1+ GiB across 24 stores, removes cross-core cache lock contention, and lifts 24-store EBS throughput immediately.
+4. **Arena B+ tree memtable + `SlabPool`** (`engine/memtable.blood`, `engine/read_state.blood`): integrate the single-block B+ tree prototype into uniform node slabs—eliminating the 746 MiB tiny-key blowup, cutting memtable write latency in half (`484 → 240 ns`), and dropping `retired`, incremental `shrink`, and backward-scan fences.
+
 ---
 
 ## 9. Open Decisions Before Step 1

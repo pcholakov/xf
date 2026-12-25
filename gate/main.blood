@@ -6,6 +6,7 @@
 /// - `sizes LIST` checks what Git keeps. LIST has the paths, with a zero byte after each.
 /// - `lints REPORT` reads what `blood lint --json` printed.
 /// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
+/// - `allocating REPORT` checks `blood profile --alloc --json` against `gate/allocating.tsv`.
 /// - `structure MAP CALLERS LIST` checks which file uses which, and that a README names each. The
 ///   first two are what `blood map --all --json` and `blood show --callers --json` printed about
 ///   everything of ours. LIST has the path of every file.
@@ -83,6 +84,7 @@ priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
 
 /// What runs of `compare` printed are no documents.
 priv const RESULTS: str = "compare/results/"
+priv const ALLOCATING_PATH: str = "gate/allocating.tsv"
 
 priv fn check_documents(list: str) -> Vec<Finding>
     needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
@@ -146,6 +148,13 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         check_lints(std.sys.Fs.read_text(args[1])?, mut found)?
     } else if command == "calls" && args.len() == 2 {
         check_recursion(std.sys.Fs.read_text(args[1])?, mut found)?
+    } else if command == "allocating" && args.len() == 2 {
+        let report = std.sys.Fs.read_text(args[1])?
+        let allowed = std.sys.Fs.read_text(ALLOCATING_PATH)?
+        let removable = check_allocating(report, allowed, mut found)?
+        if removable > 0 {
+            say("allocating: $removable entries in $ALLOCATING_PATH were not seen")
+        }
     } else if command == "commit" && args.len() == 5 {
         let message = std.sys.Fs.read_text(args[3])?
         // A diff may hold any bytes.

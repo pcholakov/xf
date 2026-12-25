@@ -4,6 +4,7 @@
 #   gate/run.sh            everything: what `quick` does, the tests, Rust, the commits that
 #                          `origin/main` does not have, and the proof if they change what it covers
 #   gate/run.sh quick      the source files, `blood check` and `blood lint`; a few seconds
+#   gate/run.sh allocs     engine functions with allocator relocations against `gate/allocating.tsv`
 #   gate/run.sh map        what each file of the store uses and offers, as Markdown
 #   gate/run.sh commits [RANGE]    the messages and changes of these commits, by default those that
 #                          `origin/main` does not have
@@ -177,6 +178,14 @@ dependent() {
         { cat "$scratch/dependent"; fail "the store as a dependency"; }
 }
 
+# Checks that no new `engine/` function introduces an allocator relocation.
+allocs() {
+    blood profile --alloc --json --runs 1 --warmup 0 --allow-exit 0,1 --limit 1000 \
+        xf.trial.main -- phases /dev/null > "$scratch/alloc" ||
+        { cat "$scratch/alloc"; fail "blood profile --alloc"; return; }
+    "$scratch/gate" allocating "$scratch/alloc" || fail allocating
+}
+
 install() { git config --local core.hooksPath gate/hooks; }
 
 if ! git config --local core.hooksPath > "$scratch/hooks"; then
@@ -188,6 +197,7 @@ case ${1:-all} in
     all)
         build
         quick
+        allocs
         commits origin/main..HEAD
         # The default of 30 seconds for a case is too little when other builds use the machine.
         BLOOD_TEST_TIMEOUT_MS=120000 blood test . > "$scratch/tests" ||
@@ -199,6 +209,7 @@ case ${1:-all} in
         ledger
         ;;
     quick) build; quick ;;
+    allocs) build; allocs ;;
     map)
         build
         list_uses

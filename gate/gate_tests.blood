@@ -389,3 +389,21 @@ test "build output and large files stay out of Git" {
     let broken = [ "${f.rule} ${f.path}" for f in found ]
     assert broken == ["build-output target/a", "build-output b/target/c", "large-file e"]
 }
+
+test "no unlisted engine function may call the allocator" {
+    let report = """
+{"alloc":{"sites":[
+    {"fn_name":"xf.ok","file":"engine/a.blood","alloc_relocs":2},
+    {"fn_name":"xf.zero","file":"engine/a.blood","alloc_relocs":0},
+    {"fn_name":"xf.disk.other","file":"disk/a.blood","alloc_relocs":3},
+    {"fn_name":"xf.surprise","file":"engine/b.blood","alloc_relocs":1},
+    {"fn_name":"xf.surprise","file":"engine/b.blood","alloc_relocs":4}
+]}}
+"""
+    let allowed = "# Comment.\nxf.ok\nxf.gone\n"
+    let found: Vec<Finding> = []
+    let removable = check_allocating(report, allowed, mut found)?
+    assert removable == 1
+    assert [ "${f.rule} ${f.path} ${f.item}" for f in found ] ==
+        ["allocating engine/b.blood xf.surprise"]
+}
