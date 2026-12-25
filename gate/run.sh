@@ -150,7 +150,8 @@ examples() {
         name=$(basename "$path" .rs) args=()
         # It measures single calls, so it has to be told which.
         [ "$name" != cost ] || args=("$scratch/cost" table 100)
-        (cd rust && timeout 60 cargo run --quiet --release --example "$name" -- "${args[@]}") \
+        (cd rust && timeout 60 cargo run --quiet --release --example "$name" -- \
+            ${args[@]+"${args[@]}"}) \
             > "$scratch/example" 2>&1 || { cat "$scratch/example"; fail "example $name"; }
     done
 }

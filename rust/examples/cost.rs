@@ -61,7 +61,7 @@ fn key(i: u64) -> [u8; 16] {
 
 fn value(i: u64) -> [u8; 104] {
     let mut out = [0; 104];
-    for part in out.chunks_exact_mut(8) {
+    for part in out.as_chunks_mut::<8>().0 {
         part.copy_from_slice(&i.to_le_bytes());
     }
     out
