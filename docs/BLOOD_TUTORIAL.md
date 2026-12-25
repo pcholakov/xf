@@ -8,6 +8,16 @@ Notice two Blood rules throughout every step:
 1. **Your log decides what is stored.** Local choices—helper threads, caches, readers—never change a root hash.
 2. **Capabilities and lifetimes are explicit.** Effects flow through `needs` / `provide`, and `linear` handles (`Store`, `Snapshot`, `Scan`, `Loan`, `Export`) cannot be forgotten or leaked.
 
+**To run the steps,** put them in the `main.blood` of a new project, after `namespace demo`. Use the
+version of Blood that [`workspace.blood`](../workspace.blood) names: [Try it](../README.md#try-it)
+says how to install it. `COMMIT` is the full id of a commit of `xf`:
+
+```sh
+blood new demo && cd demo
+blood pkg add github:pcholakov/xf@COMMIT --name xf --path engine
+blood pkg add github:pcholakov/xf@COMMIT --name xf.disk --path disk --caps Fs --allow-ffi
+```
+
 ---
 
 ## Step 1: Pure Engine Without a Disk (`xf`)

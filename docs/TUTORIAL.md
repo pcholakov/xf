@@ -15,6 +15,7 @@ use std::path::Path;
 use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Write};
 
 /// A store with no merge logic still supplies an `Operators` implementation.
+#[derive(Clone)]
 struct Plain;
 
 impl Operators for Plain {
@@ -84,10 +85,11 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
         false,
     )?;
 
-    // Hand a `Reader` to another thread.
+    // Pin the state after record 1, and hand it to another thread. A `Reader` can move there, too,
+    // and take newer snapshots.
     let reader = store.reader()?;
+    let mut snap = reader.snapshot()?;
     let handle = thread::spawn(move || -> Result<(), Error> {
-        let mut snap = reader.snapshot()?;
         assert_eq!(snap.lsn(), 1);
 
         // Zero-copy point read: copy only if the bytes must outlive the next call.

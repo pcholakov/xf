@@ -17,12 +17,27 @@ This is an experiment. The interface and the files change without notice.
 
 ## Try it
 
-It takes Blood 0.0.22, Rust and `clang` 16 or newer, on Linux on x86-64.
+It takes Linux on x86-64, Git, Rust, `clang` 16 or newer, and the version of
+[Blood](https://github.com/anomalyco/blood) that [`workspace.blood`](workspace.blood) names. Newer
+versions of Blood may refuse this repository, so install that one:
 
 ```sh
-blood test .                                      # run all Blood tests, models, and fault simulations
-cd rust && cargo run --release --example words    # run the Rust embedding example
+git clone https://github.com/pcholakov/xf && cd xf
+curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o /tmp/blood.sh
+sh /tmp/blood.sh --version "$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)"
+export PATH="$HOME/.blood/bin:$PATH"
 ```
+
+This also makes it your default Blood. To keep another one, add `--no-default`, and set
+`BLOOD_TOOLCHAIN` to this version when you build `xf` or a program that uses it. Then:
+
+```sh
+(cd rust && cargo run --release --example words)  # run the Rust embedding example
+blood pkg fetch                                   # get the package that only the tests use
+blood test .                                      # run all Blood tests, models, and fault simulations
+```
+
+The tests take about ten minutes the first time, and print nothing until they are done.
 
 ## Find your way
 

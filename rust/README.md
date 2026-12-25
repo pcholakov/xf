@@ -9,19 +9,21 @@ This is an experiment. The interface and the files change without notice.
 
 ## Build
 
-It takes Rust, `clang` 16 or newer, and [Blood](https://github.com/anomalyco/blood) 0.0.22 with
-`blood` on the path. It is only tested on Linux on x86-64. Then, in this directory:
+It takes Rust, `clang` 16 or newer, and the version of [Blood](https://github.com/anomalyco/blood)
+that `workspace.blood` names, with `blood` on the path. [Try it](../README.md#try-it) says how to
+install that version. The crate is only tested on Linux on x86-64. Then, in this directory:
 
 ```sh
 cargo run --release --example words
 ```
 
 This builds the store too, and links it into the program. The first build downloads one package,
-which only the tests of the store use. To use the crate elsewhere, add it by path or by Git:
+which only the tests of the store use. To use the crate elsewhere, add it by Git, or by path if you
+have a clone:
 
 ```toml
 [dependencies]
-xf = { path = "../xf/rust" }
+xf = { git = "https://github.com/pcholakov/xf" }
 
 # An operator that panics can only stop its store if panics unwind, which is the default.
 [profile.release]
