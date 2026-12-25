@@ -158,31 +158,31 @@
   </div>
 
   <div class="card" style="margin-top: 16px;">
-    <h2>Measured Numbers vs. RocksDB (compare/FINDINGS.md · 8M recorded Restate records, i7i.4xlarge, 1 GiB cgroup)</h2>
+    <h2>Measured Numbers vs. RocksDB 11.14 (compare/FINDINGS.md · Engine 09c47fe, i7i.4xlarge, ext4)</h2>
     <div class="bench-grid">
       <div class="metric">
-        <div class="k">Settled throughput (NVMe / EBS)</div>
-        <div class="v" style="color: var(--green);">21.6k / 11.1k</div>
-        <div class="d">RocksDB: 20.8k / 9.6k rec/s</div>
+        <div class="k">1 Store settled (8M rec, NVMe / EBS)</div>
+        <div class="v" style="color: var(--green);">20.0k / 11.3k</div>
+        <div class="d">RocksDB: 18.2k / 9.1k rec/s</div>
       </div>
       <div class="metric">
-        <div class="k">Worst full-speed pause (6M rec)</div>
-        <div class="v" style="color: var(--accent);">15 ms / 39 ms</div>
-        <div class="d">Down from 751 / 1,133 ms · 0s &gt;200ms</div>
+        <div class="k">Worst full-speed tx (4M tx, NVMe / EBS)</div>
+        <div class="v" style="color: var(--accent);">6.9 ms / 18 ms</div>
+        <div class="d">RocksDB: 3.1 ms / 19 ms · fill max 45 ms</div>
       </div>
       <div class="metric">
-        <div class="k">Write amplification</div>
-        <div class="v" style="color: var(--green);">4.2× / 4.2×</div>
-        <div class="d">RocksDB: 5.7× NVMe / 6.3× EBS</div>
+        <div class="k">24 Stores NVMe / EBS (with comp.)</div>
+        <div class="v" style="color: var(--green);">206k / 91k</div>
+        <div class="d">RocksDB split: 164k / 136k (164k raw EBS)</div>
       </div>
       <div class="metric">
-        <div class="k">Disk reads &amp; CPU (8M rec)</div>
-        <div class="v" style="color: var(--purple);">15 GiB · 454 s</div>
-        <div class="d">RocksDB: 42 GiB · 625 s CPU</div>
+        <div class="k">1 Store CPU &amp; disk reads (8M NVMe)</div>
+        <div class="v" style="color: var(--purple);">492 s · 14 GiB</div>
+        <div class="d">RocksDB: 714 s CPU · 43 GiB reads</div>
       </div>
     </div>
     <p class="note">
-      <strong>Where RocksDB still wins:</strong> initial bulk fill is ~2× faster (55 s vs. 107 s NVMe) because RocksDB defers compaction into background debt, while <code>xf</code> pays every cycle on time. Back-to-back checkpoints also pay remaining cycle work synchronously.
+      <strong>Downsides:</strong> Split RocksDB is 1.5–1.8× faster on 24 stores over EBS (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores use 2× the memory (6.2 vs. 3.1 GiB) and 26 vs. 20 GiB of files. RocksDB also fills an empty store ~2× faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and back-to-back checkpoints pay remaining cycle work synchronously.
     </p>
   </div>
 </div>

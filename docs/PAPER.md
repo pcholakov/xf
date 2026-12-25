@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Store Without a Write-Ahead Log
 
-*Draft for `v0.0.1` · Based on `xf` at `12773a8` · Multi-day soak and final `0.0.1` percentile refresh in progress.*
+*Draft for `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Multi-day soak summary pending.*
 
 ## 1. Design Objectives and Thesis
 
@@ -218,53 +218,54 @@ Measured on `trial/cost.sh` (all data in memory, devbox):
 
 ## 7. Evaluation
 
-To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload from Restate's partition store (`compare/`): ~900 bytes per log record, 200,000 retained entries (~1 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. We compare `xf` against RocksDB (configured with LZ4 on upper levels and Zstd on the bottom level) on an AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS) under a 1 GiB cgroup memory limit (including Linux page cache). In every pair of runs, both engines return identical reads and end with identical contents.
+To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload from Restate's partition store (`compare/`): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
 
-### Settled throughput and resource cost (8,000,000 records, 2 records/tx)
+### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
 | Metric | NVMe (`xf`) | NVMe (RocksDB) | EBS (`xf`) | EBS (RocksDB) |
 |---|---:|---:|---:|---:|
-| Throughput (rec/s) | **21,600** | 20,800 | **11,100** | 9,600 |
-| Throughput, incompressible values (rec/s) | **17,200** | 15,200 | 6,000 | **6,200** |
-| CPU time, all threads (s) | **454** | 625 | **486** | 692 |
-| Write amplification (bytes written / received) | **4.2×** | 5.7× | **4.2×** | 6.3× |
-| Disk reads (GiB) | **15** | 42 | **15** | 40 |
-| Peak disk files (GiB) | **1.2** | 1.7 | **1.2** | 1.6 |
-| Peak process RSS (MiB) | 306 | **295** | 308 | **272** |
+| Throughput, all 8M records (rec/s) | **20,000** | 18,200 | **11,300** | 9,100 |
+| Throughput, incompressible values (rec/s) | **15,400** | 13,700 | **6,100** | 5,100 |
+| CPU time after fill, all threads (s) | **492** | 714 | **533** | 771 |
+| Write amplification (bytes written / received) | **4.3×** | 5.8× | **4.3×** | 6.4× |
+| Disk reads (GiB) | **14** | 43 | **14** | 41 |
+| Files on disk, average / peak (GiB) | **1.1 / 1.2** | 1.3 / 1.7 | **1.1 / 1.2** | 1.1 / 1.6 |
+| Peak process RSS (MiB) | 307 | **282** | 308 | **264** |
+| Initial store fill time (s) | 122 | **66** | 174 | **71** |
 
-### Tail latency and pauses
+`xf` reads faster (scans: 166 s vs. 209 s on NVMe; gets: 71 s vs. 137 s) and commits more slowly (141 s vs. 60 s) because `apply` paces to its helper thread instead of building compaction debt. After fill, `xf` uses 31% less CPU and reads a third as much from disk.
 
-At full speed over 6,000,000 records (32 records/tx, `3afcea8` with helper publishing and paced waiting):
+### Single store: arrival-to-commit latency (`09c47fe`, p99 / p99.9 / max, ms)
 
-- **Worst transaction pause:** **13–15 ms** on NVMe (down from 751 ms before paced waiting) and **36–39 ms** on EBS (down from 1,133 ms), with **0 seconds** exceeding 200 ms.
-- **Open-loop paced arrival (`1,000 rec/s`, arrival-to-commit p99 / p99.9 / max):**
-  - NVMe: `xf` **0.9 / 1.7 / 3.0 ms** vs. RocksDB **0.7 / 0.8 / 1.6 ms**
-  - EBS: `xf` **3.2 / 9.4 / 22 ms** vs. RocksDB **2.4 / 6.4 / 36 ms**
+| Open-loop arrival rate | NVMe (`xf`) | NVMe (RocksDB) | EBS (`xf`) | EBS (RocksDB) |
+|---|---:|---:|---:|---:|
+| 1,000 rec/s | 0.7 / 1.4 / 3.8 | **0.7 / 1.1 / 1.9** | 1.9 / 4.7 / 20 | **2.0 / 3.5 / 13** |
+| 1,000 rec/s, incompressible values | 1.1 / 1.9 / 4.5 | **0.9 / 1.5 / 3.4** | 4.8 / 12 / 39 | **2.6 / 5.8 / 30** |
+| 4,000 rec/s | **0.9 / 2.0** / 14 | 1.2 / 2.2 / **6.3** | **5.4** / 134 / 164 | 36 / **64 / 84** |
 
-### Where RocksDB still wins
+At full speed over 4,000,000 transactions (2 records/tx), the slowest transaction took **6.9 ms** in `xf` vs. **3.1 ms** in RocksDB on NVMe, and **18 ms** vs. **19 ms** on EBS (and at most 45 ms during fill). On EBS at 4,000 rec/s, all ten slowest `xf` transactions landed in the first second after fill while the disk was still busy; RocksDB's waits spread across the run, raising its p99 to 36 ms vs. `xf`'s 5.4 ms.
 
-1. **Initial bulk fill:** RocksDB fills the initial store roughly **2× faster** (55 s vs. 107 s on NVMe; 70 s vs. 160 s on EBS). `xf` finishes every cycle's compaction on schedule and compresses short-lived upper-level tables immediately, whereas RocksDB defers compaction and merges multiple memtables into L1.
-2. **Young-store throughput and tight tail under moderate rate:** Right after filling (400k records), RocksDB leads by 5–9% on NVMe and 16–27% on EBS, and has lower p99.9 latency at 1,000 rec/s on NVMe (0.8 ms vs. 1.7 ms).
-3. **Back-to-back checkpoints:** A checkpoint arriving immediately after another must finish remaining cycle compaction synchronously—hundreds of milliseconds on large cycles—because there was no time to work ahead.
+### Multi-store contention: 24 partitions on 16 CPUs, 24 GiB RAM (`09c47fe`, staggered)
 
-### Multi-store contention (24 partitions on 16 CPUs, 24 GiB RAM)
-
-Modeling a multi-shard node, 24 staggered stores share 16 CPUs and 24 GiB of memory (including Linux page cache) at 2 records/tx ([compare/FINDINGS.md](../compare/FINDINGS.md#many-partitions), single runs):
+Modeling a multi-shard node, 24 staggered stores share 16 CPUs and 24 GiB of RAM including Linux page cache ([compare/FINDINGS.md](../compare/FINDINGS.md#many-partitions), 2 records/tx at full speed, 32 records/tx paced):
 
 | Metric | `xf` | RocksDB (shared DB) | RocksDB (split DBs) |
 |---|---:|---:|---:|
-| NVMe throughput, 48M rec (k rec/s, raw / with deferred compaction) | **191 / 191** | 56 / 55 | 193 / 162 |
-| EBS throughput, 12M rec (k rec/s, raw / with deferred compaction) | 103 / 103 | 59 / 46 | **194** / 106 |
-| NVMe latency at 96k rec/s total (p99 / p99.9 / max, ms) | **0.6 / 2.0 / 24** | falls behind by seconds | 5.4 / 12 / 32 |
-| NVMe latency at 24k rec/s total (p99 / p99.9 / max, ms) | 0.5 / 0.7 / 3.7 | 0.5 / 1.2 / 5.8 | **0.4 / 0.5 / 2.0** |
-| Peak process memory, 24 stores (GiB) | 6.2 | **3.0** | 3.3 |
+| NVMe throughput, 48M rec (k rec/s, raw / with deferred compaction) | **206 / 206** | 59 / 53 | 196 / 164 |
+| EBS throughput, 24M rec (k rec/s, raw / with deferred compaction) | 91 / 91 | 57 / 48 | **164 / 136** |
+| NVMe fill time (s) / CPU after fill (s) | 292 / **3,670** | 696 / 5,760 | **285** / 3,780 |
+| NVMe peak process memory (GiB) / files at end (GiB) | 6.2 / 26 | **2.9 / 19** | 3.1 / 20 |
+| NVMe latency @ 96k rec/s total (p99 / p99.9 / max, ms) | **0.6 / 1.5 / 11** | falls behind by 5 s | 4.6 / 10 / 35 |
+| NVMe latency @ 24k rec/s total (p99 / p99.9 / max, ms) | 0.5 / 0.7 / 3.8 | 0.5 / 1.4 / 7.8 | **0.4 / 0.5 / 1.8** |
+| EBS latency @ 24k rec/s total (p99 / p99.9 / max, ms) | 1.1 / 2.1 / 15 | 0.5 / 1.3 / 7.3 | **0.4 / 0.5 / 8.1** |
 
-- **Contention finding:** RocksDB's shared-DB layout serializes batches that contain merge operands through one writer queue (~56–59k rec/s). Split RocksDB databases match `xf` on raw throughput, but defer compaction debt (dropping from 193k to 162k on NVMe and 194k to 106k on EBS once compaction catches up, or 94k with Restate's 3-thread multi-DB default).
-- **Memory and lockstep cost:** Each `xf` store holds its own memtables and block cache, using roughly **2× the memory** of RocksDB's shared budget (6.2 GiB vs. 3.0–3.3 GiB). And if all 24 stores start in lockstep rather than staggered, synchronized cycle ends raise EBS p99.9 to 88–134 ms.
+- **On NVMe, `xf` leads once deferred compaction counts** (206k vs. 164k split and 53k shared) and delivers the lowest tail latency at 96k rec/s (**0.6 / 1.5 / 11 ms** vs. **4.6 / 10 / 35 ms** for split RocksDB; shared RocksDB serializes batches containing merge operands through one writer queue and falls 5 seconds behind).
+- **On EBS, 24 partitions is `xf`'s weakest result (91k vs. 164k raw / 136k with deferred compaction).** `xf` saturated the EBS volume (93% disk busy) for two compounding reasons: (1) each `xf` store keeps its own memtables and block cache (6.2 GiB RSS vs. 3.1 GiB in split RocksDB) and uses LZ4 on all levels (26 GiB files vs. 20 GiB with bottom-level Zstd), pushing ~8 GiB of `xf`'s working set out of the 24 GiB Linux page cache onto gp3 EBS while split RocksDB fits inside page cache; and (2) over 1M records per partition, RocksDB still defers deeper compaction (3.3× write amp vs. `xf`'s steady-state 4.2×).
+- **Lockstep cycles:** Running all 24 stores in lockstep rather than staggered causes synchronized cycle ends on EBS, raising `xf` p99.9 to 88–134 ms (`55f17e2`).
 
 ### Large store (>RAM: 8–9 GiB on disk, 1 GiB cgroup RAM)
 
-With 2,000,000 retained entries—eight times larger than total memory including page cache ([compare/FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory)):
+Measured on earlier commits (`55f17e2` for 10M/4M records, `f820499` for 25M records) with 2,000,000 retained entries—eight times larger than total memory including page cache ([compare/FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory)):
 
 | Metric | NVMe (`xf`) | NVMe (RocksDB) | EBS (`xf`) | EBS (RocksDB) |
 |---|---:|---:|---:|---:|
@@ -276,9 +277,16 @@ With 2,000,000 retained entries—eight times larger than total memory including
 
 On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplification by 44%, and disk reads by 42%. On EBS, `xf` trails by 22% (and waits 3× longer at 1,000 rec/s) because `xf`'s whole-key Bloom filters cannot yet skip empty prefix scans (1.1 ms vs. 0.6 ms per scan).
 
-### Final `0.0.1` percentiles and multi-day >RAM soak
+### Where RocksDB wins (and post-`0.0.1` targets)
 
-- **Final `0.0.1` percentile refresh & multi-day >RAM soak (`trial/soak/`):** `[PENDING: final-code repeat of xf percentiles + multi-day two-replica soak summary (duration, total records, kills/imports survived, resource drift, and root hash agreement)]`
+1. **24 partitions on EBS:** Split RocksDB is 1.5–1.8× faster (136k–164k vs. 91k rec/s) and uses half the RAM (3.1 vs. 6.2 GiB). **Post-`0.0.1` Target 1:** share cache memory across stores in one process without letting local memory pressure end a cycle.
+2. **Initial bulk fill:** RocksDB fills an empty store roughly **2× faster** (66 s vs. 122 s on NVMe; 71 s vs. 174 s on EBS; 345 s vs. 687 s for 24 stores on EBS) because it defers compaction into background debt, while `xf` finishes every cycle on schedule.
+3. **8×-RAM EBS scans and low-rate tail:** Whole-key Bloom filters cannot skip empty prefix scans on EBS, and at 1,000 rec/s single-store p99.9 is slightly tighter in RocksDB (1.1 vs. 1.4 ms NVMe; 3.5 vs. 4.7 ms EBS). **Post-`0.0.1` Target 2:** configurable prefix Bloom filters.
+4. **Back-to-back checkpoints:** A checkpoint arriving immediately after another must finish remaining cycle compaction synchronously because there was no time to work ahead.
+
+### Multi-day >RAM soak
+
+- **Multi-day >RAM soak (`trial/soak/`):** `[PENDING: two-replica soak summary (duration, total records applied, dataset size vs. RAM, kills/imports survived, memory/fd/latency drift, and root hash agreement)]`
 
 ---
 
