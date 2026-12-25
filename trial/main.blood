@@ -10,6 +10,7 @@
 /// - `log-step LOG DISK STATE TRACE` plays such a log on another disk, up to the next flush.
 /// - `log-tear LOG DISK STATE SEED` plays only some of what comes next.
 /// - `check-loss DIR TRACE SOUND RECORDS SPARE` checks the store on a disk that lost power.
+/// - `race DIR TRACE RECORDS NAME SEED` wants a store that others want too: see `race.sh`.
 /// - `workload MIB` writes a stream of records and reads. `workload.blood` describes it.
 /// - `measure DIR` runs such a stream against a new store, and prints times and sizes as Markdown.
 /// - `export DIR TO MIB` does the same, and exports the store to TO after every MIB of writes.
@@ -59,6 +60,8 @@ priv fn run(args: Vec<str>)
         live(args[1], .Empty, args[2], number(args, 3)?, number(args, 4)? != 0, pipes)?
     } else if args.len() == 6 && args[0] == "check-loss" {
         say(check_loss(args[1], args[2], args[3], number(args, 4)?, args[5])?)
+    } else if args.len() == 6 && args[0] == "race" {
+        say("${race(args[1], args[2], number(args, 3)?, args[4], number(args, 5)?)?}")
     } else if args.len() == 5 && args[0] == "log-step" {
         say(step_log(log_paths(args), args[4])?)
     } else if args.len() == 5 && args[0] == "log-tear" {
@@ -85,7 +88,8 @@ priv fn run(args: Vec<str>)
         let losses = "log-tear LOG DISK STATE SEED | check-loss DIR TRACE SOUND RECORDS SPARE"
         let streams = "workload MIB | measure DIR | export DIR TO MIB | import TO DIR ROOT"
         let others = "import-each FROM TRACE_FROM DIR | cost DIR CALL COUNT | phases SAMPLES"
-        fail Failure { what: "usage: $crashes | $logs | $losses | $streams | $others" }
+        let races = "race DIR TRACE RECORDS NAME SEED"
+        fail Failure { what: "usage: $crashes | $logs | $losses | $streams | $others | $races" }
     }
 }
 

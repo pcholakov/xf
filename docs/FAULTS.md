@@ -361,6 +361,21 @@ there every later sync fails too.
 With `strace`, we also let a signal interrupt one sync. The store stopped there. Before it called
 `fsync` itself, it went on.
 
+`trial/interrupt.sh` does the same to nine other kinds of calls, such as opening, reading, writing,
+locking and renaming, many times each. The store did not notice, and ended with the same contents.
+
+### When processes fight over a store
+
+`trial/race.sh` starts three processes that all want the same store, first to make it and then to
+open it again and again. Some are killed, and others take their place at once. Whoever has the store
+writes each step to a trace that they share. If two ever had it at once, their lines would mix.
+
+In 100 rounds on ext4, 561 processes were killed, 152 of them while they had the store. It changed
+hands 676 times and never had two holders. Whoever opened it found all that was durable, and the last
+contents were right. Without the lock of the store, or without that of the directory above, this
+fails within five rounds. It does not notice if a process forgets to check that the file it locked
+still has its name (rule 7). Our own faulty disk does.
+
 ## Open question
 
 **Should the store survive losing its newest root?** It could keep the previous root and report

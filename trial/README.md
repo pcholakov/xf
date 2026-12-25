@@ -7,7 +7,9 @@ for it. Each script says at its top how to run it and what it needs.
 |---|---|
 | `crash.sh` | Kills a store on LazyFS again and again, and drops what it had not synced. |
 | `replay.sh` | Checks what a store's disk held after every flush, on ext4, XFS or Btrfs. Needs root. |
+| `race.sh` | Lets processes fight over one store, and kills some of them. |
 | `flakey.sh` | Makes the syncs of those file systems fail. Needs root. |
+| `interrupt.sh` | Interrupts a store's calls to the system, as a signal does. |
 | `simulate.sh` | Runs two stores, their readers and their exports on a faulty disk, in orders that seeds decide. |
 | `fuzz.sh` | Fuzzes everything that decodes bytes, guided by coverage. |
 | `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |
@@ -25,6 +27,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `main.blood` | Its commands. |
 | `workload.blood`, `measure.blood`, `phases.blood` | A stream of work, the times it takes, and which phase they go to. |
 | `crash.blood`, `block_log.blood` | One life of a store that may be killed, and the disk as it was at some moment. |
+| `race.blood` | One of the processes that `race.sh` lets fight. |
 | `export.blood`, `helper.blood`, `cost.blood` | Exports, work on another thread, and what single calls cost. |
 
 To measure a store:

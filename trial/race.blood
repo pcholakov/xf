@@ -1,0 +1,118 @@
+/// One of several processes that all want the same store.
+///
+/// Each takes the store when it can, applies some records and gives it up, until all records are
+/// applied. Whoever has the store says so in a trace that all share, and writes each step there
+/// too. A line is one append, so lines stand in the order in which they were written. If two ever
+/// had the store at once, their lines would mix. `race.sh` checks that, and kills some of them.
+namespace xf.trial
+
+/// More than one cycle has at times, so some turns publish and some do not.
+priv const TURN_RECORDS_MAX: u64 = 400
+
+/// Opens the store in `dir`, or makes it. `None` if another process has it, or came first.
+priv fn try_wake(dir: str, records: u64) -> Option<xf.disk.Store>
+    needs { std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, xf.disk.StoreRefused, xf.ConfigError }
+{
+    // Every process has the same log, which holds all records already.
+    let log = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: records } }
+    let s = wake(dir, log) catch {
+        xf.disk.StoreRefused.Locked | xf.disk.StoreRefused.Exists => return .None
+        e => fail e
+    }
+    .Some(s)
+}
+
+/// The highest LSN that any process was told is durable.
+priv fn durable_of(trace: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let out: u64 = 0
+    for line in trace.lines() {
+        let words = line.split(" ")
+        if words.len() == 3 && words[1] == "durable" {
+            out = std.num.max(out, std.num.parse_u64(words[2])?)
+        }
+    }
+    out
+}
+
+/// Has the store for a while. Returns whether all records are applied.
+priv fn hold(
+    mut s: xf.disk.Store,
+    trace: std.os.Fd,
+    trace_path: str,
+    name: str,
+    records: u64,
+    mut r: Random,
+) -> bool
+    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators }
+    fails {
+        std.sys.IoError, std.Malformed, std.Overflow, xf.Corrupt, xf.SnapshotTooOld,
+        xf.disk.RecordRefused, xf.disk.Stopped, Failure,
+    }
+{
+    say_in(trace, "$name holds ${s.applied().raw}")?
+    let promised = durable_of(std.sys.Fs.read_text(trace_path)?)?
+    if s.lsn_durable().raw < promised {
+        fail Failure { what: "opened at ${s.lsn_durable().raw}, but $promised was durable" }
+    }
+    let durable = s.lsn_durable()
+    let last = std.num.min(records, s.applied().raw + r.below(TURN_RECORDS_MAX))
+    for lsn in s.applied().raw + 1..=last {
+        say_in(trace, "$name applying $lsn")?
+        s.apply(xf.Lsn { raw: lsn }, record_at(lsn))?
+        if lsn % 3 == 0 || lsn == records { s.publish()? }
+        if durable < s.lsn_durable() {
+            durable = s.lsn_durable()
+            say_in(trace, "$name durable ${durable.raw}")?
+        }
+    }
+    let is_done = last == records
+    if is_done { say_in(trace, "$name contents ${hex(contents(s)?)}")? }
+    // Before the store is closed, since another process can have it right after that.
+    say_in(trace, "$name leaves $last")?
+    is_done
+}
+
+priv fn say_in(trace: std.os.Fd, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(trace, std.bytes.of_str("$line\n"))?
+}
+
+/// Takes the store in `dir` again and again, until all records are applied. `name` stands before
+/// every line in the trace. Returns how often another process had the store.
+pub fn race(dir: str, trace_path: str, records: u64, name: str, seed: u64) -> u64
+    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators } fails { Failure }
+{
+    try {
+        let trace: std.os.Fd = std.sys.Fs.open(trace_path, .Append)?
+        defer std.sys.Fs.close_quiet(move trace)
+        let r = Random.of(seed)
+        let refused: u64 = 0
+        loop {
+            let taken = try_wake(dir, records)?
+            let .Some(s) = move taken else {
+                refused += 1
+                continue
+            }
+            defer xf.disk.Store.close(move s)
+            if hold(mut s, trace, trace_path, name, records, mut r)? { return refused }
+        }
+    } catch {
+        Failure { what } => fail Failure { what }
+        std.sys.IoError { kind, path } => {
+            fail Failure { what: "I/O error at '$path': ${std.text.show(kind)}" }
+        }
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
+            fail Failure { what: "bad configuration" }
+        }
+        std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
+        xf.disk.Stopped { .. } => fail Failure { what: "the store stopped" }
+        xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
+            fail Failure { what: "a record was refused" }
+        }
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+            fail Failure { what: "a damaged table" }
+        }
+        xf.SnapshotTooOld {} => fail Failure { what: "a snapshot expired" }
+        why => fail Failure { what: "the store refused to open: ${std.text.show(why)}" }
+    }
+}
