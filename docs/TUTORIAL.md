@@ -1,0 +1,288 @@
+# Transfusion (`xf`) Tutorial
+
+This guide teaches `xf` in five steps, from a single-threaded store to a fault-tolerant replicated state machine.
+
+`xf` is built for distributed databases and replicated systems, where **correctness and predictability come first**. Notice one rule running through every step: **your log decides what is stored; local choices never change a root hash.**
+
+---
+
+## Step 1: Records, LSNs, and Crash Recovery
+
+`xf` has no write-ahead log. Every write arrives with a strictly increasing `u64` Log Sequence Number (LSN) from your log. `apply` puts records into memory and returns before they reach disk. `publish` makes the newest defined root durable.
+
+```rust
+use std::path::Path;
+use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Write};
+
+/// A store with no merge logic still supplies an `Operators` implementation.
+struct Plain;
+
+impl Operators for Plain {
+    fn id(&self) -> u64 { 0 }
+    fn apply(&self, _: &[u8], _: Option<&[u8]>, op: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(op);
+    }
+    fn combine(&self, _: &[u8], _: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        out.extend_from_slice(newer);
+    }
+    fn keep(&self, _: &[u8], _: &[u8]) -> bool { true }
+}
+
+fn step_one(dir: &Path) -> Result<(), Error> {
+    let config = Config::small_partition();
+    let options = LocalOptions::small_partition();
+
+    // 1. Create a store under an empty log.
+    {
+        let mut store = Store::create(dir, LogRange::default(), config, options, Plain)?;
+        // Record 1: ordinary write (not durable yet).
+        store.apply(1, &[Write::Put { key: b"k1", value: b"v1" }], false)?;
+        // Record 2: checkpoint ends the cycle so root 2 can be published.
+        store.apply(2, &[Write::Put { key: b"k2", value: b"v2" }], true)?;
+        store.publish()?;
+        assert_eq!(store.progress()?.durable, 2);
+
+        // Record 3: applied in memory, then we "crash" (drop without checkpoint/publish).
+        store.apply(3, &[Write::Put { key: b"k3", value: b"v3" }], false)?;
+    }
+
+    // 2. Reopen and replay everything after `progress().durable`.
+    let log = LogRange { trimmed: 0, highest: 3 };
+    let mut store = Store::open(dir, log, options, Plain)?;
+    assert_eq!(store.progress()?.durable, 2);
+    assert_eq!(store.snapshot()?.get(b"k3")?, None);
+
+    // Replay LSN 3 from your log.
+    store.apply(3, &[Write::Put { key: b"k3", value: b"v3" }], false)?;
+    assert_eq!(store.snapshot()?.get(b"k3")?, Some(&b"v3"[..]));
+    Ok(())
+}
+```
+
+**Takeaway:** `progress().durable` is the only safe point to trim your log. Anything after it comes back via replay.
+
+---
+
+## Step 2: Zero-Copy Snapshots, Scans, and Concurrent Readers
+
+One thread writes through `&mut Store`. Any number of threads read through a cloned `Reader`, which creates immutable `Snapshot` handles pinned to the latest applied LSN.
+
+Reads **lend** memory owned by the store instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
+
+```rust
+use std::thread;
+use xf::{Error, Store, Write};
+
+fn step_two(store: &mut Store) -> Result<(), Error> {
+    store.apply(
+        1,
+        &[
+            Write::Put { key: b"user:1", value: b"ada" },
+            Write::Put { key: b"user:2", value: b"grace" },
+            Write::Put { key: b"user:3", value: b"linus" },
+        ],
+        false,
+    )?;
+
+    // Hand a `Reader` to another thread.
+    let reader = store.reader()?;
+    let handle = thread::spawn(move || -> Result<(), Error> {
+        let mut snap = reader.snapshot()?;
+        assert_eq!(snap.lsn(), 1);
+
+        // Zero-copy point read: copy only if the bytes must outlive the next call.
+        let name: Vec<u8> = snap.get(b"user:2")?.expect("present").to_vec();
+        assert_eq!(name, b"grace");
+
+        // Forward scan in `[from, to)`.
+        let mut scan = snap.scan(b"user:", b"user;")?;
+        let mut keys = Vec::new();
+        while let Some((k, _v)) = scan.next()? {
+            keys.push(k.to_vec());
+        }
+        assert_eq!(keys, vec![b"user:1", b"user:2", b"user:3"]);
+
+        // Backward scan / last key in range.
+        assert_eq!(
+            snap.last(b"user:", b"user;")?,
+            Some((b"user:3".to_vec(), b"linus".to_vec()))
+        );
+
+        // Non-blocking read for async executors: fails with `WouldBlock` instead of doing disk I/O.
+        match snap.get_in_memory(b"user:1") {
+            Ok(val) => assert_eq!(val, Some(&b"ada"[..])),
+            Err(Error::WouldBlock) => {
+                // Dispatch `snap.get(b"user:1")` on a blocking thread pool.
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    });
+
+    // Writes proceed concurrently; the spawned thread's snapshot still sees LSN 1.
+    store.apply(2, &[Write::Delete { key: b"user:2" }], false)?;
+    handle.join().expect("reader thread")?;
+    Ok(())
+}
+```
+
+**Takeaway:** `Snapshot` and `Scan` cost zero allocations in Rust per point read or scanned pair, and `get_in_memory` / `next_batch_in_memory` keep async runtimes free of blocking disk reads.
+
+---
+
+## Step 3: Merge Operators, Compaction Filters, and Transactions
+
+Merge operators let you update counters, sets, or state machines without a read-modify-write. Compaction filters (`keep`) drop dead values lazily at the bottom level and hide them immediately on reads.
+
+A `Transaction` buffers one or more records over a snapshot so later records can read earlier uncommitted writes, with savepoints for rollback. Every write still commits as its original log record so replicas stay identical.
+
+```rust
+use xf::{Error, Operators, Output, Store};
+
+/// 8-byte wrapping counter; zero values disappear.
+struct Counter;
+
+fn u64_of(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes.try_into().expect("8-byte counter"))
+}
+
+impl Operators for Counter {
+    fn id(&self) -> u64 { 1 }
+
+    fn apply(&self, _key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        let sum = value.map_or(0, u64_of).wrapping_add(u64_of(operand));
+        // Result is 8 bytes <= older.len() + operand.len() (obeys the length law).
+        out.extend_from_slice(&sum.to_le_bytes());
+    }
+
+    fn combine(&self, key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        self.apply(key, Some(older), newer, out);
+    }
+
+    fn keep(&self, _key: &[u8], value: &[u8]) -> bool {
+        u64_of(value) != 0
+    }
+}
+
+fn step_three(store: &mut Store) -> Result<(), Error> {
+    let mut tx = store.begin()?;
+
+    // Record 1: increment "hits" by 2, then try and roll back a speculative write.
+    tx.merge(b"hits", &2u64.to_le_bytes());
+    let sp = tx.save_point();
+    tx.merge(b"hits", &100u64.to_le_bytes());
+    tx.roll_back_to(sp);
+    tx.end_record(1, false)?;
+
+    // Record 2 reads record 1's uncommitted write, then adds 3.
+    assert_eq!(tx.get_ref(b"hits")?.map(u64_of), Some(2));
+    tx.merge(b"hits", &3u64.to_le_bytes());
+    tx.end_record(2, true)?;
+
+    // Commit applies records 1 and 2 separately so every replica defines the same roots.
+    tx.commit(store)?;
+    assert_eq!(store.snapshot()?.get(b"hits")?.map(u64_of), Some(5));
+    Ok(())
+}
+```
+
+**Takeaway:** Operators write straight into `Output<'_>` (store memory) and must never outgrow their inputs together. Never collapse multiple log records into one `end_record`.
+
+---
+
+## Step 4: Background Helper Thread and Fault Handling
+
+Calling `store.start_helper()?` moves flushing, compaction, and root publishing onto a dedicated thread. `apply` keeps working in memory, paces incoming records smoothly if the helper falls behind, and publishes the last root automatically even if the log goes quiet after a checkpoint.
+
+When a disk fails or fills up, `xf` stops taking writes (`Error::Stopped`) rather than retrying an `fsync` whose fate is unknown.
+
+```rust
+use std::path::Path;
+use xf::{Error, LocalOptions, LogRange, Operators, Stop, Store, Write};
+
+fn apply_safely<O: Operators + Clone>(
+    dir: &Path,
+    store: &mut Option<Store>,
+    lsn: u64,
+    writes: &[Write],
+    is_checkpoint: bool,
+    log: LogRange,
+    options: LocalOptions,
+    ops: O,
+) -> Result<(), Error> {
+    let s = store.as_mut().expect("open store");
+    match s.apply(lsn, writes, is_checkpoint) {
+        Ok(()) => Ok(()),
+        // Deterministic refusal: every replica applies an empty batch at the same LSN.
+        Err(Error::RecordTooLarge) => s.apply(lsn, &[], is_checkpoint),
+        // Local machine failure: drop, reopen, and replay from `progress().durable`.
+        Err(Error::Stopped(Stop::DiskFull | Stop::DiskFailed(_))) => {
+            *store = None; // Releases the directory lock.
+            let mut reopened = Store::open(dir, log, options, ops)?;
+            reopened.start_helper().expect("helper thread");
+            *store = Some(reopened);
+            // Caller now replays records from `reopened.progress()?.durable + 1..=lsn`.
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+```
+
+**Takeaway:** Never skip a record on `Stopped`, and never skip an LSN on `RecordTooLarge`.
+
+---
+
+## Step 5: Live Exports, Imports, and Byte-Identical Replicas
+
+Because tables are immutable and named by BLAKE3 hash, moving a shard or bootstrapping a follower needs no write pause:
+
+1. `store.export()` pins the published root in memory and returns immediately.
+2. `export.copy_to(&export_dir)` runs on another thread while `store` keeps taking writes, copying only tables the newest export in `export_dir` lacks.
+3. A second node calls `Store::import(&export_dir, root, &new_dir, ...)`—verifying every byte against the trusted `Root` hash—and replays the remaining log records.
+
+```rust
+use std::path::Path;
+use std::thread;
+use xf::{Error, LocalOptions, LogRange, Operators, Store, Write};
+
+fn step_five<O: Operators>(
+    primary: &mut Store,
+    exports_dir: &Path,
+    replica_dir: &Path,
+    options: LocalOptions,
+    ops: O,
+) -> Result<(), Error> {
+    // Pin the published root and export on a background thread while writes continue.
+    let mut export = primary.export()?;
+    let exported_root = export.root();
+
+    thread::scope(|s| -> Result<(), Error> {
+        let exporter = s.spawn(|| export.copy_to(exports_dir));
+        // Primary keeps applying records 101..=110 during the copy.
+        for lsn in 101..=110 {
+            primary.apply(lsn, &[Write::Put { key: b"k", value: &lsn.to_le_bytes() }], lsn == 110)?;
+        }
+        primary.publish()?;
+        exporter.join().expect("export thread")?;
+        Ok(())
+    })?;
+
+    // Drop `export` so `primary` can reclaim tables from `exported_root` once unused.
+    drop(export);
+
+    // Bootstrap replica from the verified export, then replay 101..=110.
+    let log = LogRange { trimmed: exported_root.lsn, highest: 110 };
+    let mut replica = Store::import(exports_dir, exported_root, replica_dir, log, options, ops)?;
+    for lsn in (replica.progress()?.durable + 1)..=110 {
+        replica.apply(lsn, &[Write::Put { key: b"k", value: &lsn.to_le_bytes() }], lsn == 110)?;
+    }
+    replica.publish()?;
+
+    // Both replicas hold byte-identical tables and equal root hashes.
+    assert_eq!(primary.progress()?.root, replica.progress()?.root);
+    Ok(())
+}
+```
+
+**Next:** Read [INTEGRATING.md](INTEGRATING.md) for the complete caller checklist, or [PAPER.md](PAPER.md) for the compaction proof, storage format, and RocksDB comparison.

@@ -1,0 +1,92 @@
+# Integrating Transfusion (`xf`)
+
+`xf` is an embedded, ordered key-value store built for **distributed databases and replicated systems**. It places **correctness and predictability above all else**. It writes no write-ahead log (WAL), uses no wall clock, and never runs background work that alters stored bytes.
+
+Read this page before embedding `xf`. If your caller obeys these six duties, every replica reaches byte-identical roots and survives crashes without silent data loss.
+
+---
+
+## The Six Caller Duties
+
+1. **Make each record durable in your log before calling `apply`.**
+   `xf` has no WAL. If power fails after `apply` publishes a root but before your log persists the record, `xf` wakes up ahead of your log and `Store::open` refuses with `Error::LogBehind`.
+
+2. **Pass records one by one, in strictly increasing LSN order.**
+   LSNs start above `0` and may have gaps. Never merge multiple log records into one `apply` call; batching belongs inside a `Transaction`, which still ends and applies each record separately. Otherwise replicas that group commits differently end cycles at different records and diverge.
+
+3. **Trim your log only up to `progress().durable`, never `progress().applied`.**
+   `apply` returns before a record reaches disk. On restart, `Store::open` returns the newest durable root; replay every record with `lsn > progress().durable`. If your log trimmed past that root, `Store::open` refuses with `Error::LogTrimmed`.
+
+4. **Replace a rejected `Error::RecordTooLarge` with an empty record at the same LSN.**
+   Every replica rejects the same oversized record and leaves the store unchanged. Do not skip its LSN—record counts advance cycles, so skipping changes when cycles end. Apply `&[]` at that LSN instead (with the same `is_checkpoint` flag).
+
+5. **Write periodic checkpoint records (`is_checkpoint = true`) into the log.**
+   A quiet log never fills `memtable_bytes_max` or `cycle_records_max`, so its tail stays unpublished and cannot be trimmed. A checkpoint record ends the cycle deterministically on every replica. Never trigger local flushes on a wall clock.
+
+6. **Keep all replicated state in the log, and keep `Operators` deterministic and non-expanding.**
+   - Backfills, migrations, and index cursors that must stay consistent with replicated state belong in log records. Keep node-local state (locks, metrics, local metadata) in a separate local store.
+   - `Operators::apply`, `combine`, and `keep` must depend only on their arguments, satisfy associativity (`apply(apply(v, a), b) == apply(v, combine(a, b))`), treat filtered values as absent (`!keep(k, v) => apply(v, a) == apply(None, a)`), and never write more bytes than their inputs together (`older.len() + operand.len()`).
+   - Bump `Operators::id()` whenever operator behavior changes; never deploy different operator logic under the same `id`.
+
+---
+
+## Startup and Recovery Recipe
+
+Always keep two durable numbers on the log side:
+- `trimmed`: the highest LSN your log has trimmed (`0` if none).
+- `highest`: the highest LSN your log has ever held (`0` for a brand-new log).
+
+```rust
+let log = LogRange { trimmed, highest };
+let mut store = match Store::open(&dir, log, options, MyOps) {
+    Ok(store) => store,
+    Err(Error::NoManifest) if trimmed == 0 => {
+        Store::create(&dir, log, config, options, MyOps)?
+    }
+    Err(err) => return Err(err),
+};
+
+// Optional: move table builds, compaction, and root publishing off the writer thread.
+// (`start_helper` returns `std::io::Result<()>`.)
+store.start_helper().expect("helper thread");
+
+// Replay everything after the last durable root.
+let start = store.progress()?.durable;
+for record in log_records_after(start) {
+    match store.apply(record.lsn, &record.writes, record.is_checkpoint) {
+        Ok(()) => {}
+        Err(Error::RecordTooLarge) => store.apply(record.lsn, &[], record.is_checkpoint)?,
+        Err(err) => return Err(err),
+    }
+}
+```
+
+---
+
+## Error Handling Matrix
+
+| Error | What happened | What the caller must do |
+|---|---|---|
+| `Error::RecordTooLarge` | Record exceeded `Config::record_bytes_max`. Store unchanged. | Apply an empty batch (`&[]`) at the same LSN on every replica. |
+| `Error::OutOfOrder` | `lsn <= applied`. Store unchanged. | Bug in caller replay logic; verify cursor starts at `progress().durable + 1`. |
+| `Error::Outdated` | `Store` applied records after `Transaction::begin`. | Re-run transaction from a fresh `store.begin()`. |
+| `Error::WouldBlock` | `get_in_memory` / `next_batch_in_memory` needs disk I/O. | Dispatch the same read on a blocking thread with `get` / `next_batch`. |
+| `Error::SnapshotTooOld` | Snapshot exceeded `LocalOptions` retention caps or store closed. | Drop snapshot/scan and retry from a fresh `reader.snapshot()`. |
+| `Error::Io` | Disk read failed. Store still healthy. | Retry the read (scans skip nothing on error). |
+| `Error::Stopped(Stop::DiskFull)` | `ENOSPC` during write or publish. Reads still work. | Drop `Store`, free disk space, reopen via `Store::open`, and replay. |
+| `Error::Stopped(Stop::DiskFailed(_))` | Write, rename, or `fsync` failed (including `EINTR`). Reads still work. | Never retry in place. Drop `Store`, reopen via `Store::open`, and replay. |
+| `Error::Stopped(Stop::Damaged(_))` | Table missing or BLAKE3 hash mismatch. | Reopening cannot fix disk corruption. Rebuild from a verified `Export` (`Store::import`) or another replica. |
+| `Error::Stopped(Stop::OperatorPanicked(_) \| Stop::Trapped(_))` | Host operator panicked or internal assertion tripped. All handles on this store return `Stopped`. | Drop `Store` (closes directory lock). Fix the bug or reopen and replay. Other stores in the same process keep running. |
+| `Error::LogTrimmed` / `Error::LogBehind` | Store root does not match `LogRange`. | `LogTrimmed`: import a newer root from a peer. `LogBehind`: investigate log truncation or mismatched directory. |
+| `Error::Locked` | Another `Store` or process holds the directory lock. | Wait for the other holder to drop or exit, then retry. |
+
+---
+
+## Build Requirement for Rust Hosts
+
+Keep unwind enabled in release builds so a panicking `Operators` implementation stops only its own store instead of aborting the process:
+
+```toml
+[profile.release]
+panic = "unwind"
+```

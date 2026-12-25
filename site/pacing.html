@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Transfusion (xf) — Cycle &amp; Compaction Pacing Explorer</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --border: #232c3d;
+    --text: #e6edf3;
+    --muted: #8b98ad;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.45;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
+  .crumb { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 0; }
+  .badge { font-family: var(--mono); font-size: 12px; color: var(--accent); border: 1px solid #264266; background: #102033; padding: 3px 9px; border-radius: 999px; }
+
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 18px;
+  }
+  button {
+    font-family: var(--mono); font-size: 12.5px; cursor: pointer;
+    background: #1b2333; color: var(--text); border: 1px solid var(--border);
+    padding: 7px 12px; border-radius: 7px; transition: border-color .15s, background .15s;
+  }
+  button:hover { border-color: var(--accent); background: #202c40; }
+  button.primary { background: #1c3a5e; border-color: var(--accent); }
+  button.warn { background: #362712; border-color: var(--amber); color: #f2cc60; }
+  label.toggle {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted);
+    padding: 4px 8px; border-radius: 6px; cursor: pointer; user-select: none;
+  }
+  label.toggle input { accent-color: var(--accent); }
+  .spacer { flex: 1; }
+  .stat-pill { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  .stat-pill strong { color: var(--text); }
+
+  .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-family: var(--mono); }
+
+  .phase-bar {
+    position: relative; height: 34px; border-radius: 7px; overflow: hidden;
+    background: #0d121b; border: 1px solid var(--border); display: flex; margin-bottom: 10px;
+  }
+  .seg { display: flex; align-items: center; justify-content: center; font-family: var(--mono); font-size: 11px; color: #dbe7f5; border-right: 1px solid var(--border); }
+  .seg.flush { width: 6.25%; background: #263a5c; min-width: 44px; }
+  .seg.first { width: 43.75%; background: #193129; }
+  .seg.second { width: 50%; background: #292040; border-right: none; }
+  .cursor {
+    position: absolute; top: 0; bottom: 0; width: 3px; background: #fff;
+    box-shadow: 0 0 10px #fff; transition: left 0.06s linear;
+  }
+
+  .levels { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+  .lvl-row { display: grid; grid-template-columns: 96px 1fr 84px; gap: 10px; align-items: center; font-family: var(--mono); font-size: 12px; }
+  .lvl-name { color: var(--muted); }
+  .lvl-track { height: 22px; background: #0d121b; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; position: relative; }
+  .lvl-fill { height: 100%; transition: width 0.08s linear, background 0.15s; }
+  .lvl-limit { position: absolute; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,0.35); }
+  .lvl-val { text-align: right; color: var(--text); }
+  .arrow-tag {
+    position: absolute; right: 6px; top: 2px; font-size: 10.5px; color: #fff;
+    text-shadow: 0 1px 2px #000;
+  }
+
+  canvas { width: 100%; height: 190px; display: block; background: #0d121b; border: 1px solid var(--border); border-radius: 7px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 8px; font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+
+  .bench-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 16px; }
+  @media (max-width: 720px) { .bench-grid { grid-template-columns: repeat(2, 1fr); } }
+  .metric { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 11px 12px; }
+  .metric .k { font-size: 11.5px; color: var(--muted); }
+  .metric .v { font-family: var(--mono); font-size: 18px; font-weight: 650; margin-top: 3px; }
+  .metric .d { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .note { margin-top: 14px; font-size: 13px; color: var(--muted); }
+  .note code { font-family: var(--mono); color: var(--text); background: #0d121b; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="crumb"><a href="index.html">← Transfusion (xf)</a> · <a href="crash.html">Crash Stepper</a></div>
+  <header>
+    <div>
+      <h1>Transfusion (<code>xf</code>) — Cycle &amp; Compaction Pacing Explorer</h1>
+      <p class="subtitle">Built for distributed databases: deterministic odd/even cycle compaction with a Lean-proved backlog bound and no write stalls.</p>
+    </div>
+    <span class="badge">XFM5 / XFT3</span>
+  </header>
+
+  <div class="controls">
+    <button id="playBtn" class="primary">▶ Run</button>
+    <button id="stepBtn">+1 Record</button>
+    <button id="ckptBtn" class="warn">⚡ Checkpoint Record</button>
+    <button id="resetBtn">↺ Reset</button>
+    <label class="toggle"><input id="helperToggle" type="checkbox" checked /> Helper thread (offloads I/O)</label>
+    <label class="toggle"><input id="rocksToggle" type="checkbox" checked /> Overlay bursty LSM stalls</label>
+    <span class="spacer"></span>
+    <span class="stat-pill">Cycle <strong id="cycleNum">1</strong> · LSN <strong id="lsnNum">0</strong> · Progress <strong id="progNum">0</strong>/65536</span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Deterministic Cycle Pipeline</h2>
+      <div class="phase-bar" title="Cycle progress from 0 to 65,536">
+        <div class="seg flush">1/16</div>
+        <div class="seg first">First Half: Flush→L1, L2→L3, L4→L5</div>
+        <div class="seg second">Second Half: L1→L2, L3→L4</div>
+        <div id="cursor" class="cursor" style="left: 0%"></div>
+      </div>
+      <div id="phaseDesc" class="note" style="margin: 0 0 12px;"></div>
+
+      <div class="levels" id="levels"></div>
+      <p class="note">
+        White vertical ticks mark each level's target limit. Because odd and even levels alternate halves, no level is both source and target at once. In <code>proof/budget.lean</code>, grouping small neighbors to ≥ <code>table_bytes_max / 2</code> bounds shared-boundary overlap to <code>2 × level_bytes</code> so every level drains faster than cycles fill it.
+      </p>
+    </div>
+
+    <div class="card">
+      <h2>Per-Record Apply Pause (ms, Simulated)</h2>
+      <canvas id="chart" width="460" height="190"></canvas>
+      <div class="legend">
+        <span><i class="dot" style="background: var(--accent);"></i>xf apply (helper=<span id="helperState">on</span>)</span>
+        <span><i class="dot" style="background: var(--red);"></i>Unpaced LSM (L0 stall cliff)</span>
+        <span><i class="dot" style="background: var(--amber);"></i>Checkpoint spike</span>
+      </div>
+      <div class="note" id="pauseSummary"></div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top: 16px;">
+    <h2>Measured Numbers vs. RocksDB (compare/FINDINGS.md · 8M recorded Restate records, i7i.4xlarge, 1 GiB cgroup)</h2>
+    <div class="bench-grid">
+      <div class="metric">
+        <div class="k">Settled throughput (NVMe / EBS)</div>
+        <div class="v" style="color: var(--green);">21.6k / 11.1k</div>
+        <div class="d">RocksDB: 20.8k / 9.6k rec/s</div>
+      </div>
+      <div class="metric">
+        <div class="k">Worst full-speed pause (6M rec)</div>
+        <div class="v" style="color: var(--accent);">15 ms / 39 ms</div>
+        <div class="d">Down from 751 / 1,133 ms · 0s &gt;200ms</div>
+      </div>
+      <div class="metric">
+        <div class="k">Write amplification</div>
+        <div class="v" style="color: var(--green);">4.2× / 4.2×</div>
+        <div class="d">RocksDB: 5.7× NVMe / 6.3× EBS</div>
+      </div>
+      <div class="metric">
+        <div class="k">Disk reads &amp; CPU (8M rec)</div>
+        <div class="v" style="color: var(--purple);">15 GiB · 454 s</div>
+        <div class="d">RocksDB: 42 GiB · 625 s CPU</div>
+      </div>
+    </div>
+    <p class="note">
+      <strong>Where RocksDB still wins:</strong> initial bulk fill is ~2× faster (55 s vs. 107 s NVMe) because RocksDB defers compaction into background debt, while <code>xf</code> pays every cycle on time. Back-to-back checkpoints also pay remaining cycle work synchronously.
+    </p>
+  </div>
+</div>
+
+<script>
+const PROGRESS_FULL = 65536;
+const PROGRESS_FLUSH = 4096;
+const PROGRESS_HALF = 32768;
+const STEP_PROGRESS = 1024;
+
+let state = {};
+let timer = null;
+
+function reset() {
+  state = {
+    cycle: 1,
+    lsn: 0,
+    progress: 0,
+    memActive: 0,
+    memFrozen: 16,
+    flushTable: 16,
+    levels: [72, 420, 2100, 9600],
+    limits: [128, 1024, 8192, 65536],
+    xfPauses: [],
+    rocksPauses: [],
+    ckpts: [],
+    rocksDebt: 0,
+  };
+  render();
+}
+
+function step(isCheckpoint = false) {
+  const helper = document.getElementById('helperToggle').checked;
+  state.lsn += 1;
+  const nextProg = isCheckpoint ? PROGRESS_FULL : Math.min(PROGRESS_FULL, state.progress + STEP_PROGRESS);
+  const delta = nextProg - state.progress;
+  state.progress = nextProg;
+  state.memActive = Math.min(32, state.memActive + (delta / PROGRESS_FULL) * 32);
+
+  let xfMs = helper ? 0.08 + Math.random() * 0.14 : 0.35 + Math.random() * 0.45;
+  if (state.progress <= PROGRESS_FLUSH) {
+    const frac = state.progress / PROGRESS_FLUSH;
+    state.memFrozen = Math.max(0, 32 * (1 - frac));
+    state.flushTable = 32 * frac;
+    if (!helper) xfMs += 0.5;
+  } else if (state.progress <= PROGRESS_HALF) {
+    const drain = (delta / (PROGRESS_HALF - PROGRESS_FLUSH));
+    state.flushTable = Math.max(0, state.flushTable - 32 * drain);
+    state.levels[0] = Math.min(148, state.levels[0] + 18 * drain);
+    if (state.levels[1] > 400) {
+      state.levels[1] -= 24 * drain;
+      state.levels[2] += 22 * drain;
+    }
+    if (!helper) xfMs += 0.6;
+  } else {
+    const drain = (delta / (PROGRESS_FULL - PROGRESS_HALF));
+    if (state.levels[0] > 64) {
+      const moved = 26 * drain;
+      state.levels[0] -= moved;
+      state.levels[1] += moved * 0.92;
+    }
+    if (state.levels[2] > 1800) {
+      const moved = 45 * drain;
+      state.levels[2] -= moved;
+      state.levels[3] += moved * 0.9;
+    }
+    if (!helper) xfMs += 0.7;
+  }
+
+  if (isCheckpoint) {
+    const remainingFrac = 1 - (state.progress - delta) / PROGRESS_FULL;
+    xfMs = (helper ? 12 : 24) + remainingFrac * (helper ? 38 : 95);
+  }
+
+  state.rocksDebt += 1.0;
+  let rocksMs = 0.06 + Math.random() * 0.10;
+  if (state.rocksDebt > 38) {
+    rocksMs = 18 + Math.random() * 68;
+    state.rocksDebt -= 14;
+  }
+
+  state.xfPauses.push(xfMs);
+  state.rocksPauses.push(rocksMs);
+  state.ckpts.push(isCheckpoint);
+  if (state.xfPauses.length > 140) {
+    state.xfPauses.shift();
+    state.rocksPauses.shift();
+    state.ckpts.shift();
+  }
+
+  if (state.progress >= PROGRESS_FULL) {
+    state.cycle += 1;
+    state.progress = 0;
+    state.memFrozen = Math.max(4, state.memActive);
+    state.memActive = 0;
+  }
+  render();
+}
+
+function render() {
+  const helper = document.getElementById('helperToggle').checked;
+  const showRocks = document.getElementById('rocksToggle').checked;
+  document.getElementById('cycleNum').textContent = state.cycle;
+  document.getElementById('lsnNum').textContent = state.lsn;
+  document.getElementById('progNum').textContent = state.progress;
+  document.getElementById('helperState').textContent = helper ? 'on' : 'off';
+  document.getElementById('cursor').style.left = ((state.progress / PROGRESS_FULL) * 100) + '%';
+
+  let phase = '';
+  let activeArrows = {};
+  if (state.progress < PROGRESS_FLUSH) {
+    phase = 'Phase: <strong>Flush slice (0 .. 1/16)</strong> — turning frozen memtable into flush table to define the prior cycle\'s root.';
+    activeArrows.frozen = '→ flush table';
+  } else if (state.progress < PROGRESS_HALF) {
+    phase = 'Phase: <strong>First Half (1/16 .. 1/2)</strong> — merging Flush → L1 and even levels (L2 → L3). Outputs stay hidden until progress 32,768.';
+    activeArrows.l1 = '← Flush';
+    activeArrows.l3 = '← L2';
+  } else {
+    phase = 'Phase: <strong>Second Half (1/2 .. 1)</strong> — merging odd levels (L1 → L2, L3 → L4). Helper works ahead so checkpoints find less left.';
+    activeArrows.l2 = '← L1';
+    activeArrows.l4 = '← L3';
+  }
+  document.getElementById('phaseDesc').innerHTML = phase;
+
+  const rows = [
+    { name: 'Active mem', val: state.memActive, max: 40, limit: 32, color: '#58a6ff', tag: 'writes' },
+    { name: 'Frozen mem', val: state.memFrozen, max: 40, limit: 32, color: '#388bfd', tag: activeArrows.frozen || '' },
+    { name: 'Flush tbl', val: state.flushTable, max: 40, limit: 32, color: '#bc8cff', tag: '' },
+    { name: 'Level 1', val: state.levels[0], max: 180, limit: 128, color: '#3fb950', tag: activeArrows.l1 || '' },
+    { name: 'Level 2', val: state.levels[1], max: 1280, limit: 1024, color: '#2ea043', tag: activeArrows.l2 || '' },
+    { name: 'Level 3', val: state.levels[2], max: 10240, limit: 8192, color: '#238636', tag: activeArrows.l3 || '' },
+    { name: 'Level 4', val: state.levels[3], max: 20000, limit: 16384, color: '#196c2e', tag: activeArrows.l4 || '' },
+  ];
+
+  const container = document.getElementById('levels');
+  container.innerHTML = rows.map(r => {
+    const pct = Math.min(100, (r.val / r.max) * 100).toFixed(1);
+    const limPct = Math.min(98, (r.limit / r.max) * 100).toFixed(1);
+    return `<div class="lvl-row">
+      <div class="lvl-name">${r.name}</div>
+      <div class="lvl-track">
+        <div class="lvl-fill" style="width:${pct}%;background:${r.color};"></div>
+        <div class="lvl-limit" style="left:${limPct}%;"></div>
+        ${r.tag ? `<span class="arrow-tag">${r.tag}</span>` : ''}
+      </div>
+      <div class="lvl-val">${r.val.toFixed(0)} MiB</div>
+    </div>`;
+  }).join('');
+
+  const canvas = document.getElementById('chart');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const maxY = 100;
+  ctx.strokeStyle = '#1f2938';
+  ctx.lineWidth = 1;
+  [25, 50, 75].forEach(yVal => {
+    const y = H - (yVal / maxY) * (H - 16) - 8;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+    ctx.fillStyle = '#5c6b82'; ctx.font = '10px monospace';
+    ctx.fillText(yVal + 'ms', 4, y - 3);
+  });
+
+  const drawSeries = (arr, color, isCkptAware) => {
+    if (arr.length < 2) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    arr.forEach((v, i) => {
+      const x = (i / 139) * (W - 20) + 10;
+      const y = H - Math.min(1, v / maxY) * (H - 16) - 8;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    if (isCkptAware) {
+      arr.forEach((v, i) => {
+        if (!state.ckpts[i]) return;
+        const x = (i / 139) * (W - 20) + 10;
+        const y = H - Math.min(1, v / maxY) * (H - 16) - 8;
+        ctx.fillStyle = '#d29922';
+        ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+  };
+
+  if (showRocks) drawSeries(state.rocksPauses, 'rgba(248,81,73,0.75)', false);
+  drawSeries(state.xfPauses, '#58a6ff', true);
+
+  const lastXf = state.xfPauses.length ? state.xfPauses[state.xfPauses.length - 1] : 0;
+  const maxXf = state.xfPauses.length ? Math.max(...state.xfPauses) : 0;
+  document.getElementById('pauseSummary').innerHTML =
+    `Latest apply: <code>${lastXf.toFixed(2)} ms</code> · Window peak: <code>${maxXf.toFixed(1)} ms</code>. ` +
+    `Click <strong>Checkpoint Record</strong> mid-cycle to see why back-to-back checkpoints spike while ordinary records stay flat.`;
+}
+
+document.getElementById('playBtn').onclick = () => {
+  if (timer) {
+    clearInterval(timer); timer = null;
+    document.getElementById('playBtn').textContent = '▶ Run';
+  } else {
+    timer = setInterval(() => step(false), 90);
+    document.getElementById('playBtn').textContent = '⏸ Pause';
+  }
+};
+document.getElementById('stepBtn').onclick = () => step(false);
+document.getElementById('ckptBtn').onclick = () => step(true);
+document.getElementById('resetBtn').onclick = () => { if (timer) { clearInterval(timer); timer = null; document.getElementById('playBtn').textContent = '▶ Run'; } reset(); };
+document.getElementById('helperToggle').onchange = render;
+document.getElementById('rocksToggle').onchange = render;
+
+reset();
+</script>
+</body>
+</html>

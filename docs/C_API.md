@@ -1,0 +1,84 @@
+# Transfusion (`xf`) C Interface Reference
+
+`embed/store.blood` and `embed/operators.blood` export a stable C ABI compiled into a static library by `blood`. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
+
+---
+
+## 1. Handles and Concurrency
+
+Every live object is an opaque `u64` handle: **store**, **loan**, **reader**, **snapshot**, **scan**, or **export**.
+
+- **Cross-handle concurrency is safe.** Calls on *different* handles may run concurrently on any OS threads.
+- **Same-handle concurrency is refused.** Two simultaneous calls on the same handle do not race; the second immediately returns `XF_BUSY` (`-1`).
+- **Invalid or retired handles** return `XF_INVALID` (`-2`).
+- **One `context` per store.** Every call that may invoke host operators accepts a `u64 context` pointer. Pass the same `context` for a store and all loans, snapshots, and scans derived from it, and keep what it points to alive until all calls return.
+
+---
+
+## 2. Status Codes
+
+Positive codes report outcomes; `0` reports a trap; negative codes report errors.
+
+| Constant | Value | Meaning |
+|---|---:|---|
+| `XF_OK` | `1` | Call succeeded. |
+| `XF_NONE` | `2` | Key absent (`xf_snapshot_get`), scan ended (`xf_scan_next`), no loan available (`xf_lend`), or loan finished (`xf_loan_advance`). |
+| `XF_TOO_SMALL` | `3` | Caller buffer too small; `*len` holds required byte count. Retry with a larger buffer. |
+| `XF_TRAPPED` | `0` | Blood assertion or runtime trap fired. Call `blood_last_trap_msg()` on the same thread for details. |
+| `XF_BUSY` | `-1` | Handle is in use on another thread or was lost to a trap. |
+| `XF_INVALID` | `-2` | Unknown, closed, or wrong-type handle, or malformed argument/encoding. |
+| `XF_IO` | `-3` | Disk read/stat error; safe to retry. |
+| `XF_CORRUPT` | `-4` | Checksum mismatch, malformed format, or missing table file. |
+| `XF_CONFIG` | `-5` | `Config` failed validation. |
+| `XF_LOCKED` .. `XF_WRONG_OPERATORS` | `-6` .. `-11` | `StoreRefused`: directory locked (`-6`), no manifest (`-7`), exists (`-8`), log trimmed (`-9`), log behind (`-10`), wrong operators (`-11`). |
+| `XF_OUT_OF_ORDER` | `-12` | `lsn <= applied`. Store unchanged. |
+| `XF_RECORD_TOO_LARGE` | `-13` | Record exceeded `record_bytes_max`. Store unchanged; apply empty batch at same LSN. |
+| `XF_STOPPED` | `-14` | Store stopped on a disk or corruption error. Call `xf_stop_cause` for details. |
+| `XF_SNAPSHOT_TOO_OLD` | `-15` | Snapshot expired or store closed. |
+| `XF_TOO_MANY` | `-16` | Handle table full. |
+| `XF_WOULD_BLOCK` | `-17` | `in_memory != 0` read needed disk I/O; retry with `in_memory = 0`. |
+| `XF_STORE_CLOSED` | `-18` | Parent store of `reader` or `export` closed. |
+| `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced. |
+| `XF_TAKEN` / `XF_TARGET_DAMAGED` / `XF_EXPORT_UNDERWAY` | `-20` .. `-22` | Export directory has non-export files (`-20`), newest export corrupt (`-21`), or another export already holds the store's root (`-22`). |
+
+---
+
+## 3. Trap Containment and Directory Lock Recovery
+
+- Blood catches traps inside every `xf_*` entry point and returns `XF_TRAPPED` (`0`) without unwinding across C.
+- A trapped handle stays `XF_BUSY` and its Blood memory remains allocated until process exit.
+- `xf_create`, `xf_open`, and `xf_import` write the directory's lock file descriptor into `*lock`. If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay.
+
+---
+
+## 4. Required Host Callbacks (`embed/operators.blood`)
+
+The host links five C symbols that Blood invokes during writes, compaction, and reads. **None may unwind into Blood.**
+
+| Symbol | Purpose |
+|---|---|
+| `uint64_t xf_host_id(uint64_t context)` | Returns the operator version ID stored in the manifest. |
+| `int32_t xf_host_apply(context, key, key_len, has_value, val, val_len, op, op_len, out, out_len, *len)` | Writes merged value into zeroed `out[0..out_len]` and total length into `*len`. Returns `0` on success, `-1` on panic/failure. |
+| `int32_t xf_host_combine(context, key, key_len, older, older_len, newer, newer_len, out, out_len, *len)` | Combines two operands into `out`, setting `*len`. Returns `0` or `-1`. |
+| `int32_t xf_host_keep(context, key, key_len, val, val_len)` | Returns `1` to keep, `0` to drop, `-1` on panic/failure. |
+| `void xf_host_lend(uint64_t lent, const uint8_t *at, size_t len)` | Records a zero-copy borrow of Blood-owned bytes during `xf_snapshot_get` or `xf_scan_next`. |
+
+### Zero-copy lending lifetime
+
+When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to `xf_host_lend` stays valid **until the next call on that same snapshot or scan handle** (including `xf_snapshot_release` / `xf_scan_close`). Calling `xf_snapshot_get` or `xf_scan_next` again overwrites or frees the lent buffer. Do not dereference lent bytes if the call returned anything other than `XF_OK` (or if the host stopped the store concurrently).
+
+---
+
+## 5. Binary Record and Scan-Batch Wire Formats
+
+- **Writes passed to `xf_apply`:** concatenated entries of `[kind: u8][key_len: u32 LE][body_len: u32 LE][key][body]` where `kind` is `0` (Put), `1` (Delete, `body_len` must be `0`), or `2` (Merge). Each entry adds 9 header bytes, matching `ENTRY_HEADER_BYTES`.
+- **Pairs lent by `xf_scan_next`:** concatenated entries of `[packed_lens: u64 LE][key][value]` where `key_len = packed_lens & 0xffff_ffff` and `value_len = packed_lens >> 32`.
+
+---
+
+## 6. Exported Functions Summary
+
+- **Lifecycle:** `xf_small_partition`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
+- **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
+- **Reads:** `xf_snapshot`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_close`
+- **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`

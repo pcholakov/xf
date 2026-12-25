@@ -161,3 +161,20 @@ write the same log again to compare every byte. If one fails, stored bytes have 
   named after both, with `XF_GOLDEN=write blood test disk/tests/golden_tests.blood -k 'new
   directory'`, and commit it. The directories of older formats stay: they check that those stores
   are refused and left alone.
+
+## Periodic upkeep (planned after 0.0.1)
+
+Like compaction in `xf`, codebase upkeep should run in small, scheduled slices instead of rare
+all-hands cleanups. After 0.0.1, `gate/` will add a rotating upkeep ratchet backed by
+`gate/upkeep.tsv`:
+
+- **Trigger:** every 8 commits or 1,000 changed lines since the last upkeep commit opens one slot.
+- **Rotation:** six fixed slots cycle in order — (1) redundant or slow tests, (2) `gate/layers.tsv`
+  and `gate/run.sh map` dependency hygiene, (3) comments and prose clarity, (4) `gate/exceptions.tsv`
+  and `gate/survivors.tsv` audit, (5) `docs/` and README drift against code, and (6) dead code and
+  over-complex helpers.
+- **Backpressure:** like `RootWaiting`, at most one upkeep slot may stay open. A warning fires when
+  a slot opens; the gate blocks further feature commits if a second slot opens before the first
+  closes.
+- **Verification:** each upkeep commit names its slot and either removes debt or records why nothing
+  needed work. Judgment slots (tests, prose, modularity) require a second-model review pass.
