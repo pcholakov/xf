@@ -25,6 +25,7 @@ mod operators;
 mod scan;
 mod transaction;
 
+use std::any::Any;
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -445,13 +446,16 @@ impl Shared {
         let caught = catch_unwind(AssertUnwindSafe(f));
         caught
             .map_err(|payload| {
-                let message = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "(no message)".into());
+                let message = message_of(&*payload);
                 let _ = self.stop.set(Stop::OperatorPanicked(message));
             })
             .ok()
     }
+}
+
+/// What a panic said.
+fn message_of(payload: &(dyn Any + Send)) -> String {
+    let text = payload.downcast_ref::<&str>().copied();
+    let text = text.or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    text.unwrap_or("(no message)").to_string()
 }
