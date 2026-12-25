@@ -105,6 +105,7 @@ unsafe extern "C" {
         scan: *mut u64,
     ) -> i32;
     fn xf_scan_next(scan: u64, context: u64, bytes_max: u64, in_memory: u32, lent: u64) -> i32;
+    fn xf_scan_expect(scan: u64) -> i32;
     fn xf_scan_close(scan: u64) -> i32;
     fn xf_defaults(
         config: *mut u64,
@@ -497,6 +498,11 @@ pub fn snapshot_release(shared: &Shared, snapshot: u64) {
 pub fn reader_release(shared: &Shared, reader: u64) {
     // SAFETY: takes no pointers.
     let _ = call(shared, || unsafe { xf_reader_release(reader) });
+}
+
+pub fn scan_expect(shared: &Shared, scan: u64) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    call(shared, || unsafe { xf_scan_expect(scan) }).map(drop)
 }
 
 pub fn scan_close(shared: &Shared, scan: u64) {

@@ -1,0 +1,14 @@
+/// What tests put in the place of the call that starts reads.
+namespace xf.disk
+
+/// Reads at once what it is asked to start on, and drops it. So a hint for a file that was closed,
+/// or for bytes that no file has, does not go unnoticed, and other threads get a turn meanwhile.
+pub layer ReadAhead.AtOnce: ReadAhead needs { std.sys.Fs } {
+    fn start(fd: i32, at: u64, len: u64) {
+        let file = std.os.from_raw(fd)
+        try { let _ = std.sys.Fs.read_exact_at(file, at, len)? } catch {
+            e => { assert e.kind != std.sys.io_of(std.os.EBADF, "").kind }
+        }
+        let _ = std.os.into_raw(move file)
+    }
+}

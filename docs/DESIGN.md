@@ -313,6 +313,13 @@ even after a table was deleted and built again. The policy is S3-FIFO: blocks us
 a scan, leave soon and do not push out the ones that are used often. Compaction leaves the cache
 alone.
 
+A scan needs a block of every level before it can return the first pair. So before it reads, it looks
+up the next two blocks of each level in the cache, and tells the disk which of them are missing
+(`TableFiles.expect`). The disk then works on all of them while the scan waits for the first. This
+is only a hint. The scan still reads and checks every block itself, so a hint that is lost or fails
+costs time and nothing else. A point read asks for nothing ahead, since it often ends at the first
+level that has the key.
+
 *Considered instead:* a cache below `TableFiles`, which the engine would not know about. It would be
 simpler, but it would hold bytes before anyone checked them, so one bad read would keep coming back.
 
@@ -564,6 +571,7 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     fails { SnapshotTooOld }
 pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     fails { SnapshotTooOld }
+pub fn Scan.expect(mut s: Scan) fails { SnapshotTooOld }
 pub fn Scan.close(move s: Scan)
 pub fn Snapshot.release(move s: Snapshot)
 pub fn Store.close(move s: Store)
@@ -649,6 +657,9 @@ One thread applies records. Any number of others read, each through its own `Sna
   pairs to a function instead, so a pair that needs no merge is not copied at all.
 - **`scan_back` goes from the last key to the first.** So its first pair is the last one in the
   range, and there is no other call for that.
+- **`Scan.expect` asks the disk for the first blocks and returns at once.** A caller that needs
+  several scans can call it on each before it reads the first, so that the disk works on all of them
+  together.
 - **`get_in_memory` and `visit_in_memory` never use the disk.** They answer from the memtable and
   the cache, or fail with `WouldBlock`. The caller can then make the same read on a thread that may
   wait. A scan goes on from where it was, with either call. They can still wait for the lock, which

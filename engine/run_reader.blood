@@ -9,7 +9,7 @@ pub enum Direction { Forward, Backward }
 ///
 /// Every call takes the same `state`, which must hold each table of the run.
 pub struct RunReader {
-    priv run: Vec<TableInfo>,
+    priv run: Vec<ContentId>,
     priv direction: Direction,
     /// The tables that were not opened yet: `tables_low..tables_high`.
     priv tables_low: u64,
@@ -18,6 +18,8 @@ pub struct RunReader {
     priv table: u64,
     priv blocks_low: u64,
     priv blocks_high: u64,
+    /// The place of the next block, if `next_blocks` has just looked it up.
+    priv place: Option<BlockPlace>,
     /// The last block read, and the position in it. Empty before the first.
     priv block: Block,
     priv position: BlockPosition,
@@ -36,13 +38,14 @@ pub fn RunReader.new(run: [TableInfo]) -> RunReader { RunReader.starting_at(run,
 /// The same, at the first entry whose key is at or after `from`.
 pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     RunReader {
-        run: run.to_vec(),
+        run: [info.id for info in run],
         direction: .Forward,
         tables_low: run_seek(run, from),
         tables_high: run.len(),
         table: 0,
         blocks_low: 0,
         blocks_high: 0,
+        place: .None,
         block: Block.empty(),
         position: BlockPosition.end(),
         from: from.clone(),
@@ -54,12 +57,14 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
 /// A reader for a scan of the keys `from..to`, which goes through the cache. No table of the run
 /// may be wholly outside that range.
 pub fn RunReader.between(
-    run: [TableInfo],
+    move run: Vec<ContentId>,
     from: Vec<u8>,
     to: Vec<u8>,
     direction: Direction,
 ) -> RunReader {
-    let r = RunReader.starting_at(run, from)
+    let r = RunReader.starting_at([], from)
+    r.tables_high = run.len()
+    r.run = run
     r.to = .Some(to.clone())
     r.direction = direction
     r.is_cached = true
@@ -76,18 +81,48 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
         if r.blocks_low < r.blocks_high {
             r.load_block(state)?
         } else if r.tables_low < r.tables_high {
-            r.open_table(state)?
+            let opened: Result<(), Corrupt> = state.with { mut s => try r.open_table(s) }
+            if opened is .Err(e) { fail e }
         } else {
             return
         }
     }
 }
 
+/// Adds the blocks that `load` will read next to `out`, unless the reader has an entry in memory:
+/// at most `count`, all of one table and in the range.
+pub fn RunReader.next_blocks(
+    mut r: RunReader,
+    state: ReadState,
+    count: u64,
+    mut out: Vec<BlockBytes>,
+)
+    fails { Corrupt }
+{
+    r.place = .None
+    if !r.position.is_end() { return }
+    if r.blocks_low == r.blocks_high {
+        if r.tables_low == r.tables_high { return }
+        r.open_table(state)?
+    }
+    let is_forward = r.direction is .Forward
+    for i in 0..std.num.min(count, r.blocks_high - r.blocks_low) {
+        let next = if is_forward { r.blocks_low + i } else { r.blocks_high - 1 - i }
+        let .Some(place) = state.place(r.run[r.table], next) else { fail Corrupt.Missing }
+        let is_past = if r.to is .Some(to) { !is_key_before(place.block.lower, to) } else { false }
+        if !is_past { out.push(place.bytes()) }
+        // Which end of the range a bound is past tells whether more can follow.
+        let is_last = if is_forward { is_past } else { !is_key_before(r.from, place.block.lower) }
+        if i == 0 { r.place = .Some(place) }
+        if is_last { return }
+    }
+}
+
 /// Finds which blocks of the next table may have keys in the range. Reads none of them.
-priv fn RunReader.open_table(mut r: RunReader, state: ReadHandle) fails { Corrupt } {
+priv fn RunReader.open_table(mut r: RunReader, state: ReadState) fails { Corrupt } {
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.tables_low } else { r.tables_high - 1 }
-    let id = r.run[next].id
+    let id = r.run[next]
     // Only the first table opened can have keys on the near side of the range. For the others, this
     // takes all blocks.
     if is_forward {
@@ -112,13 +147,19 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle)
 {
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.blocks_low } else { r.blocks_high - 1 }
-    let .Some(place) = state.place(r.run[r.table].id, next) else { fail Corrupt.Missing }
+    let found = std.mem.take(mut r.place)
+    if found is .None { found = state.place(r.run[r.table], next) }
+    let .Some(place) = found else { fail Corrupt.Missing }
     if r.to is .Some(to) && !is_key_before(place.block.lower, to) {
         // So are the blocks after it.
         r.blocks_high = next
         return
     }
-    let block = if r.is_cached { state.block(place)? } else { place.read()? }
+    let block = if r.is_cached {
+        state.block_between(place, r.from, r.to ?? [])?
+    } else {
+        place.read()?
+    }
     if is_forward {
         r.position = block.seek(r.from)
         r.blocks_low = next + 1

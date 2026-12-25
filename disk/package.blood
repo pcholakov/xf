@@ -3,7 +3,10 @@ Package {
     name: "xf.disk"
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
-    ffi: Ffi { symbols: ["fsync"] }
+    ffi: Ffi {
+        symbols: ["fsync", "xf_read_ahead"],
+        common: Link { c_sources: ["read_ahead.c"] },
+    }
     deps: [Dep { name: "xf" }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

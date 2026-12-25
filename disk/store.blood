@@ -409,6 +409,7 @@ priv layer MemoryOnly: xf.TableFiles {
     fn read(_id: xf.ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
         fail std.sys.io(std.sys.IoKind.WouldBlock, "")
     }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
 }
 
 /// The same as `get`, if that takes no file: only memtables and cached blocks. It may still wait
@@ -451,16 +452,22 @@ pub linear struct Scan { priv inner: xf.Scan, priv files: OpenFiles }
 
 /// See `xf.Scan.next`. It may read files.
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    needs { ReadAhead, std.sys.Fs, xf.Operators }
+    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
-    provide { OpenTables(s.files.dir, s.files.held) } { s.inner.next(bytes_max)? }
+    provide {
+        OpenTables(s.files.dir, s.files.held), TablesAhead(s.files.dir, s.files.held)
+    } { s.inner.next(bytes_max)? }
 }
 
 /// See `xf.Scan.visit`. It may read files.
 pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
-    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    needs { ReadAhead, std.sys.Fs, xf.Operators }
+    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
-    provide { OpenTables(s.files.dir, s.files.held) } { s.inner.visit(bytes_max, f)? }
+    provide {
+        OpenTables(s.files.dir, s.files.held), TablesAhead(s.files.dir, s.files.held)
+    } { s.inner.visit(bytes_max, f)? }
 }
 
 /// The same as `visit`, as far as that takes no file: see `Snapshot.get_in_memory`. After
@@ -474,6 +481,15 @@ pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) 
             e => fail e
         }
     }
+}
+
+/// See `xf.Scan.expect`.
+pub fn Scan.expect(mut s: Scan)
+    needs { ReadAhead, std.sys.Fs } fails { xf.SnapshotTooOld, xf.Corrupt }
+{
+    provide {
+        OpenTables(s.files.dir, s.files.held), TablesAhead(s.files.dir, s.files.held)
+    } { s.inner.expect()? }
 }
 
 /// Gives the scan back, before or after its end.
