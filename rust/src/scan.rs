@@ -47,6 +47,12 @@ impl Scan {
         }
     }
 
+    /// Asks the disk for the first blocks of the scan, and returns without waiting for them. For a
+    /// caller that has something else to do before it calls `next`, such as starting another scan.
+    pub fn expect(&mut self) -> Result<(), Error> {
+        ffi::scan_expect(&self.shared, self.raw)
+    }
+
     /// Moves to the next pair and returns it, or `None` at the end. After an error, call it again:
     /// nothing was skipped.
     #[allow(clippy::should_implement_trait)] // An iterator could not lend what it returns.

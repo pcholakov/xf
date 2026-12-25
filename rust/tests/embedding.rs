@@ -197,6 +197,9 @@ fn write(store: &mut Store, lsn: u64, changes: &[Change]) -> Result<(), Error> {
 
 fn scanned(snapshot: &mut Snapshot, bytes_max: u64) -> Result<Model, Error> {
     let mut scan = snapshot.scan(b"", b"\xff")?;
+    if bytes_max.is_multiple_of(2) {
+        scan.expect()?; // It changes nothing.
+    }
     let mut all = Model::new();
     loop {
         let pairs = scan.next_batch(bytes_max)?;

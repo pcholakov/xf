@@ -581,6 +581,7 @@ priv layer CountedTables(
         std.sync.Shared.with_mutex(count) { mut c => { c += end - start } }
         TableFiles.read(id, start, end)?
     }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
 }
 
 test "compaction reads each input once, even a block that many parts need" {
@@ -618,6 +619,74 @@ test "compaction reads each input once, even a block that many parts need" {
     }
 }
 
+/// What a store asked of its tables: where each block starts that was expected, and that was read.
+priv struct Asked {
+    priv expected: Vec<(ContentId, u64)>,
+    priv read: Vec<(ContentId, u64)>,
+}
+
+priv layer WatchedTables(asked: std.sync.Shared<std.sync.Mutex<Asked>>): TableFiles
+    needs { TableFiles }
+{
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(asked) { mut a => a.read.push((id, start)) }
+        TableFiles.read(id, start, end)?
+    }
+    fn expect(id: ContentId, start: u64, _end: u64) {
+        std.sync.Shared.with_mutex(asked) { mut a => a.expected.push((id, start)) }
+    }
+    ..
+}
+
+test "a scan asks for blocks of several runs at once, and for none that it does not read"
+    (seed: u64)
+{
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let options = local()
+        options.cache_bytes_max = 0
+        let s = Store.create(tiny(), options)?
+        defer Store.close(move s)
+        for record in log_of(r.next(), .Uniform, 300) { apply(mut s, record.0, record.1)? }
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let nothing = Asked { expected: [], read: [] }
+        let shared = std.sync.Shared.new_mutex(nothing.clone())
+        defer std.sync.Shared.release_mutex(move shared)
+        let most: u64 = 0
+        for i in 0..40u64 {
+            let is_early = i % 2 == 0
+            let (from, to) = (key_of(r.below(KEY_SPACE)), key_of(KEY_SPACE))
+            let is_forward = i % 4 < 2
+            let scan = if is_forward {
+                snapshot.scan(from, to)?
+            } else {
+                snapshot.scan_back(from, to)?
+            }
+            defer Scan.close(move scan)
+            provide { WatchedTables(shared) } {
+                if is_early { scan.expect()? }
+                let before = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
+                assert before.read.is_empty()
+                let _ = scan.next(1)?
+                let first = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
+                if is_early {
+                    assert first.expected[0..before.expected.len()].to_vec() == before.expected
+                    if !first.read.is_empty() { assert before.expected.contains(first.read[0]) }
+                } else {
+                    most = std.num.max(most, first.expected.len())
+                }
+                while scan.next(1000)?.len() > 0 {}
+            }
+            let all = std.sync.Shared.with_mutex(shared) { mut a =>
+                std.mem.replace(mut a, nothing.clone())
+            }
+            for at in all.expected { assert all.read.contains(at) }
+        }
+        assert most >= 3 // More than the two that one run gives.
+    }
+}
+
 /// The files are gone by the time a read asks for them, because every snapshot has just expired.
 priv layer ExpiringTables(
     state: std.sync.Shared<std.sync.Mutex<ReadState>>,
@@ -629,6 +698,7 @@ priv layer ExpiringTables(
         std.sync.Shared.with_mutex(state) { mut s => { s.pins = Map.new() } }
         fail std.sys.io(std.sys.IoKind.NotFound, "")
     }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
 }
 
 test "a read that loses its file to expiry says that the snapshot is too old" {

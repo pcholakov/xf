@@ -99,6 +99,32 @@ pub fn read_file(
     bytes
 }
 
+/// Asks the disk for these bytes without waiting for them. A failure is left for `read_file`.
+pub fn expect_read(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+    id: xf.ContentId,
+    start: u64,
+    end: u64,
+)
+    needs { ReadAhead, std.sys.Fs }
+{
+    assert start < end
+    let found: Option<HeldFile> = .None
+    let forgotten: u64 = 0
+    std.sync.Shared.with_mutex(held) { mut h =>
+        found = h.take(id)
+        forgotten = h.forgotten
+    }
+    let file = found ?? (HeldFile.open(dir, id) catch { std.sys.IoError { .. } => return })
+    ReadAhead.start(file.raw, start, end - start)
+    let extra: Option<HeldFile> = .Some(file)
+    std.sync.Shared.with_mutex(held) { mut h =>
+        if h.forgotten == forgotten { extra = h.put(file) }
+    }
+    if extra is .Some(unwanted) { unwanted.close() }
+}
+
 priv fn HeldFile.open(dir: str, id: xf.ContentId) -> HeldFile
     needs { std.sys.Fs } fails { std.sys.IoError }
 {

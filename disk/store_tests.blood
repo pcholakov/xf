@@ -595,7 +595,9 @@ test "a table that is written again before its old file is deleted stays" {
 }
 
 test "the tables of a snapshot keep their files until its last share is released" {
-    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide {
+        DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
+    } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?
@@ -645,7 +647,9 @@ test "a block that was read stays in memory, unless it was damaged" {
 
 test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
     let r = Reference.new(seed, 200)?
-    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide {
+        DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
+    } {
         let c = Caller.new()
         let options = xf.local()
         options.cache_bytes_max = 0
@@ -678,7 +682,9 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
 
 test "a read in memory gives what the others give, or says that it needs a file" (seed: u64) {
     let r = Reference.new(seed, 200)?
-    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide {
+        DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
+    } {
         let c = Caller.new()
         // Room for every block.
         let options = xf.local()
@@ -720,7 +726,9 @@ test "a read in memory gives what the others give, or says that it needs a file"
 }
 
 test "a scan of an empty range reads no table" {
-    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+    provide {
+        DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
+    } {
         let s = wake(Caller.new())?
         defer Store.close(move s)
         // One table, with keys on both sides of every bound below.

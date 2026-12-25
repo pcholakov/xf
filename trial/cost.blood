@@ -61,7 +61,7 @@ priv fn cost_fill(mut s: xf.disk.Store)
 }
 
 priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
-    needs { std.sys.Fs, xf.Operators }
+    needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
     fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     let scan = s.scan(cost_key(from), cost_key(to))?
@@ -76,7 +76,7 @@ priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
 }
 
 priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
-    needs { std.sys.Fs, xf.Operators }
+    needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
     fails { Failure, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     let sum: u64 = 0
@@ -103,7 +103,7 @@ priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
 
 /// Makes a store in `dir`, and then does one kind of call `count` times.
 pub fn cost(dir: str, what: str, count: u64)
-    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Stdio } fails { Failure }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.sys.Stdio } fails { Failure }
 {
     provide { Replace } {
         let none = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }

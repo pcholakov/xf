@@ -24,6 +24,7 @@ engine/job.blood	8
 engine/store.blood	9
 engine/loan.blood	10
 # The disk.
+disk/read_ahead.blood	10
 disk/sync_once.blood	11
 disk/table_names.blood	11
 disk/open_files.blood	12

@@ -10,6 +10,7 @@ says what it promises about files. This is where to find things, from the outsid
 | The steps that change files, and the lock on a directory | `directory.blood` |
 | Table files that stay open, and their names | `open_files.blood`, `table_names.blood` |
 | Syncs that are never repeated | `sync_once.blood` |
+| Asking the disk to start on blocks before a scan reads them | `read_ahead.blood`, `read_ahead.c` |
 
 A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, the faulty
 disk and the simulation. `golden/` has the stores that pin the format.

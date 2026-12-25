@@ -44,7 +44,7 @@ priv fn hold(
     records: u64,
     mut r: Random,
 ) -> bool
-    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
     fails {
         std.sys.IoError, std.Malformed, std.Overflow, xf.Corrupt, xf.SnapshotTooOld,
         xf.disk.RecordRefused, xf.disk.Stopped, Failure,
@@ -80,7 +80,7 @@ priv fn say_in(trace: std.os.Fd, line: str) needs { std.sys.Fs } fails { std.sys
 /// Takes the store in `dir` again and again, until all records are applied. `name` stands before
 /// every line in the trace. Returns how often another process had the store.
 pub fn race(dir: str, trace_path: str, records: u64, name: str, seed: u64) -> u64
-    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, xf.Operators } fails { Failure }
 {
     try {
         let trace: std.os.Fd = std.sys.Fs.open(trace_path, .Append)?

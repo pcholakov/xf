@@ -161,6 +161,7 @@ pub layer MemoryTables: TableFiles {
         let .Some(bytes) = found else { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "") }
         bytes
     }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
 }
 
 /// Makes the defined root the published one, as if it had been stored.

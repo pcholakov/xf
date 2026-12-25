@@ -364,6 +364,7 @@ pub layer TablesToRead(dir: str): xf.TableFiles needs { std.sys.Fs } {
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.read_exact_at(fd, start, end - start)?
     }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
 }
 
 /// The same as `TablesToRead`, but keeps files open between reads.
@@ -377,6 +378,16 @@ pub layer OpenTables(
     fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
         read_file(dir, held, id, start, end)?
     }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
+}
+
+/// Adds to `OpenTables` that the disk may start on the blocks which a scan will need.
+pub layer TablesAhead(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+): xf.TableFiles needs { ReadAhead, std.sys.Fs, xf.TableFiles } {
+    fn expect(id: xf.ContentId, start: u64, end: u64) { expect_read(dir, held, id, start, end) }
+    ..
 }
 
 /// The same as `OpenTables`, for a thread that also writes tables. It takes a turn for each change.
@@ -404,6 +415,7 @@ pub layer SharedTables(
     fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
         read_file(dir, held, id, start, end)?
     }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
 }
 
 /// There is one unfinished file at most, so all have the same number.
