@@ -371,6 +371,7 @@ test "an unfinished copy is emptied, except for its lock and its mark" {
         let d = Directory.create(STORE_DIR)?
         defer Directory.close(move d)
         let left = [ e.name.clone() for e in std.sys.Fs.list(STORE_DIR)? ]
+        left.sort()
         assert left == [LOCK_NAME, UNFINISHED_NAME]
         assert is_locked_out(STORE_DIR)?
     }

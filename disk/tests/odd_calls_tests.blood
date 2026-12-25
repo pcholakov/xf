@@ -1,0 +1,114 @@
+/// Calls that fail for want of something, or do only a part of what was asked.
+///
+/// The sweeps in `store_tests.blood` and `export_tests.blood` try each of these failures at every
+/// call. Here is what a caller sees of them.
+namespace xf.disk
+
+/// What a disk says that has no more descriptors, or takes no more changes.
+priv fn code_of(fault: Fault) -> i32 {
+    if fault == .TooManyFiles { std.os.EMFILE } else { std.os.EROFS }
+}
+
+/// Applies the log until the store stops, and returns why. `None` if it never does.
+priv fn apply_until_stop(mut s: Store, r: Reference) -> Option<StopCause>
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused }
+{
+    for record in r.log {
+        if record.0 <= s.applied() { continue }
+        s.apply(record.0, record.1) catch {
+            Stopped { cause } => return .Some(cause)
+            e => fail e
+        }
+    }
+    s.publish() catch { Stopped { cause } => return .Some(cause) }
+    .None
+}
+
+/// The first failure stops the store for good (rule 2), and says what it was. After that it leaves
+/// the disk alone, and still answers. Once it is opened again, it ends in the same roots.
+test "without descriptors, or on a disk that takes no changes, a store stops and says why" (
+    seed: u64,
+) {
+    let r = Reference.new(seed, 160)?
+    for fault in [Fault.TooManyFiles, .TurnsReadOnly] {
+        let stops: u64 = 0
+        for nth in 1..2000u64 {
+            let is_over = false
+            provide { DiskLock.Real, Nemesis.Fresh(nth), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let c = Caller.new()
+                {
+                    let s = wake(c)?
+                    defer Store.close(move s)
+                    Nemesis.inject(fault, nth)
+                    if apply_until_stop(mut s, r)? is .Some(cause) {
+                        stops += 1
+                        let kind = std.sys.IoKind.Other { code: code_of(fault) }
+                        let .Failed { error } = cause else { fail Stopped { cause } }
+                        assert error.kind == kind
+                        assert !takes_more_counted(mut s)
+                        // The rest of the machine may have freed some descriptors by now.
+                        let key = xf.key_of(1)
+                        let _ = s.get(key)?
+                    }
+                    c.log = LogRange { trimmed: s.lsn_durable(), highest: s.applied() }
+                    is_over = Nemesis.fired().len() == 0
+                }
+                Nemesis.restart()
+                assert live_on(mut c, r) == .Finished
+            }
+            if is_over { break }
+        }
+        assert stops > 50
+    }
+}
+
+/// Whether the store takes a record or a root after all, or touches the disk to find out.
+priv fn takes_more_counted(mut s: Store) -> bool needs { DiskLock, std.sim.Disk, xf.Operators } {
+    let calls = std.sync.Shared.new_mutex<DiskCalls>(DiskCalls.zero())
+    defer std.sync.Shared.release_mutex(move calls)
+    let is_more = provide { CountedDisk(calls), std.sys.SimFs } { takes_more(mut s) }
+    is_more || std.sync.Shared.with_mutex(calls) { mut c => c } != DiskCalls.zero()
+}
+
+/// Reads and writes of a file at a place do some of what was asked, as the system may let them.
+priv layer PartialCalls(random: std.sync.Shared<std.sync.Mutex<xf.Random>>): std.sys.Fs
+    needs { std.sys.Fs }
+{
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64
+        fails { std.sys.IoError }
+    {
+        std.sys.Fs.read_at(fd, at, some_of(random, len), mut into)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, bytes[0..some_of(random, bytes.len())])?
+    }
+    ..
+}
+
+/// At least one of `count`, unless there are none.
+priv fn some_of(random: std.sync.Shared<std.sync.Mutex<xf.Random>>, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    std.sync.Shared.with_mutex(random) { mut r => 1 + r.below(count) }
+}
+
+test "reads and writes that do only a part change nothing" (seed: u64) {
+    let r = Reference.new(seed, 200)?
+    let random = std.sync.Shared.new_mutex<xf.Random>(xf.Random { state: seed })
+    defer std.sync.Shared.release_mutex(move random)
+    for i in 0..10u64 {
+        let fresh = seed * 100 + i
+        provide { DiskLock.Real, Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            provide { PartialCalls(random) } {
+                let c = Caller.new()
+                c.is_lending = i % 2 == 0
+                if i % 3 == 0 { Nemesis.inject(.Halts, 1 + i * 20) }
+                assert live_on(mut c, r) == .Finished
+                Nemesis.power_loss()
+                let s = wake(c)?
+                defer Store.close(move s)
+                let root = export_to(s, EXPORT_PATH)?.0
+                assert_importable(root, r)?
+            }
+        }
+    }
+}

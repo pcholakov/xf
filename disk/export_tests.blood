@@ -318,7 +318,7 @@ test "exports and imports survive many faults" (seed: u64) {
     let struck: u64 = 0
     for i in 0..60u64 {
         let faults: Vec<(Fault, u64)> = []
-        for _ in 0..3 { faults.push((HONEST[random.below(6)], 1 + random.below(20))) }
+        for _ in 0..3 { faults.push((HONEST[random.below(HONEST.len())], 1 + random.below(20))) }
         struck += export_through(faults, seed * 1000 + i, r)?
         struck += import_through(faults, seed * 1000 + i, r)?
     }
@@ -608,7 +608,7 @@ test "an import refuses what does not fit, and leaves nothing behind" {
     }
 }
 
-/// The name of everything in `path`, with the bytes of the files.
+/// The name of everything in `path`, sorted, with the bytes of the files.
 priv fn contents_of(path: str) -> Vec<(str, Vec<u8>)>
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
@@ -618,6 +618,7 @@ priv fn contents_of(path: str) -> Vec<(str, Vec<u8>)>
         let bytes = if is_file { std.sys.Fs.read("$path/${entry.name}")? } else { [] }
         out.push((entry.name.clone(), bytes))
     }
+    out.sort()
     out
 }
 

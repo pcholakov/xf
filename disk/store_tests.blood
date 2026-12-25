@@ -44,12 +44,15 @@ pub struct Caller {
     priv reached: xf.Lsn,
     /// Whether it lends the store's work out, and does a part of it before each record.
     priv is_lending: bool,
+    /// Whether listing the files can fail. The store then finds those it no longer needs only with
+    /// the next root.
+    priv can_waste: bool,
 }
 
 pub fn Caller.new() -> Caller {
     let zero = xf.Lsn { raw: 0 }
     let log = LogRange { trimmed: zero, highest: zero }
-    Caller { log, lives: 0, reached: zero, is_lending: false }
+    Caller { log, lives: 0, reached: zero, is_lending: false, can_waste: false }
 }
 
 @derive(Copy, Eq, Show)
@@ -133,7 +136,7 @@ priv fn replay_lending(mut s: Store, mut lent: Vec<Loan>, mut c: Caller, r: Refe
     s.publish()?
     c.log.trimmed = s.lsn_durable()
     while lent.len_linear() > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
-    assert_no_waste(s)?
+    if !c.can_waste { assert_no_waste(s)? }
     assert s.root_defined() == r.last
     assert s.lsn_durable() == r.last.lsn
     for i in 0..r.values.len() { assert s.get(xf.key_of(i))? == r.values[i] }
@@ -198,8 +201,9 @@ priv fn live_on(mut c: Caller, r: Reference) -> LifeEnd
 }
 
 /// The faults that an honest disk can have.
-priv const HONEST: [Fault; 7] = [
+priv const HONEST: [Fault; 10] = [
     .SyncFails, .WriteFails, .WriteShort, .NameFails, .RemoveFails, .ReadFails, .Halts,
+    .TooManyFiles, .Interrupted, .TurnsReadOnly,
 ]
 
 /// How often `fault` struck a store when it was injected at one step after another.
@@ -216,6 +220,7 @@ priv fn strikes(fault: Fault, seed: u64, r: Reference, is_lending: bool) -> u64
         } {
             let c = Caller.new()
             c.is_lending = is_lending
+            c.can_waste = fault.point() is .Open | .Wait
             if needs_death { Nemesis.inject(.Halts, 60) }
             Nemesis.inject(fault, nth)
             assert live_on(mut c, r) == .Finished
@@ -249,7 +254,11 @@ test "many honest faults end in the same roots" (seed: u64) {
         } {
             let c = Caller.new()
             c.is_lending = random.below(2) == 0
-            for _ in 0..6 { Nemesis.inject(HONEST[random.below(7)], 1 + random.below(150)) }
+            for _ in 0..6 {
+                let fault = HONEST[random.below(HONEST.len())]
+                if fault.point() is .Open | .Wait { c.can_waste = true }
+                Nemesis.inject(fault, 1 + random.below(150))
+            }
             assert live_on(mut c, r) == .Finished
             Nemesis.power_loss()
             assert live_on(mut c, r) == .Finished
@@ -380,7 +389,7 @@ test "a store refuses a log that does not fit, and changes nothing" {
         assert live(mut c, r) == .Finished
         // Something for a careless open to delete.
         plant("/store/manifest.new", [1])?
-        let before = std.sys.Fs.list(STORE_PATH)?
+        let before = contents_of(STORE_PATH)?
 
         let ahead = c
         ahead.log.trimmed = xf.Lsn { raw: r.last.lsn.raw + 1 }
@@ -392,7 +401,7 @@ test "a store refuses a log that does not fit, and changes nothing" {
         assert refusal(behind) == .Some(.LogBehind)
         let other = provide { xf.Counter } { refusal(c) }
         assert other == .Some(.WrongOperators)
-        assert std.sys.Fs.list(STORE_PATH)? == before
+        assert contents_of(STORE_PATH)? == before
 
         // Both ends exactly at the root are fine.
         c.log.trimmed = r.last.lsn
@@ -402,9 +411,11 @@ test "a store refuses a log that does not fit, and changes nothing" {
     }
 }
 
-priv fn creation_refusal(c: Caller) -> Option<StoreRefused> needs { std.sys.Fs, xf.Operators } {
+priv fn creation_refusal(path: str, c: Caller) -> Option<StoreRefused>
+    needs { std.sys.Fs, xf.Operators }
+{
     try {
-        let s = Store.create(STORE_PATH, c.log, xf.tiny(), xf.local())?
+        let s = Store.create(path, c.log, xf.tiny(), xf.local())?
         Store.close(move s)
         .None
     } catch {
@@ -419,7 +430,7 @@ test "creating a store never replaces one or hides a loss" {
         let c = Caller.new()
         // A stranger's file may have the name.
         plant(STORE_PATH, [1])?
-        assert creation_refusal(c) == .Some(.Exists)
+        assert creation_refusal(STORE_PATH, c) == .Some(.Exists)
         std.sys.Fs.remove(STORE_PATH)?
         // Nothing is made for a configuration that no store can have.
         let bad = xf.Config { levels: 0, ..xf.tiny() }
@@ -430,7 +441,7 @@ test "creating a store never replaces one or hides a loss" {
         assert !std.sys.Fs.exists(STORE_PATH)?
         let created = wake(c)?
         Store.close(move created)
-        assert creation_refusal(c) == .Some(.Exists)
+        assert creation_refusal(STORE_PATH, c) == .Some(.Exists)
         // The manifest is lost, but the log was trimmed, so an empty store would hide the loss.
         std.sys.Fs.remove("/store/manifest")?
         c.log.trimmed = xf.Lsn { raw: 5 }

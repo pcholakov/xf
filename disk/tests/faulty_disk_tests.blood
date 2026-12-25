@@ -42,6 +42,13 @@ pub enum Fault {
     /// The call fails, but the file may be gone all the same.
     RemoveFails,
     ReadFails,
+    /// The process or the machine has too many files open, so the call fails and changes nothing.
+    TooManyFiles,
+    /// A signal ends the call before it did anything. Not for syncs, for which `SyncFails` stands.
+    Interrupted,
+    /// The file system allows no more changes, as ext4 does after an error, until `restart` or
+    /// `power_loss`. Whoever starts the process again has mounted it anew.
+    TurnsReadOnly,
     /// The read returns what the name held before, or zeros if it is new.
     ReadStale,
     /// The read returns another file's contents.
@@ -67,6 +74,10 @@ pub enum FaultPoint {
     /// Removing one file. Removing a tree does not count.
     Remove,
     Read,
+    /// A call that needs a descriptor of its own.
+    Open,
+    /// A call that can wait, and is not a sync.
+    Wait,
     /// Any call that changes something, syncs included.
     Step,
     Lock,
@@ -79,7 +90,9 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
         .NameFails => .Name
         .RemoveFails => .Remove
         .ReadFails | .ReadStale | .ReadMisplaced | .BitFlips => .Read
-        .Halts => .Step
+        .TooManyFiles => .Open
+        .Interrupted => .Wait
+        .Halts | .TurnsReadOnly => .Step
         .LockReplaced | .DirectoryUsed => .Lock
     }
 }
@@ -127,6 +140,7 @@ pub struct FaultyDisk {
     pub injections: Vec<Injection>,
     pub fired: Vec<Fault>,
     pub is_halted: bool,
+    pub is_read_only: bool,
     /// How many bytes all files may have together.
     pub capacity: Option<u64>,
     pub random: xf.Random,
@@ -217,6 +231,7 @@ pub fn FaultyDisk.new(seed: u64) -> FaultyDisk {
         injections: [],
         fired: [],
         is_halted: false,
+        is_read_only: false,
         capacity: .None,
         random: xf.Random { state: seed },
     }
@@ -250,9 +265,29 @@ priv fn eio(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EIO, path) }
 
 /// Counts one call that changes something.
 priv fn FaultyDisk.step(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
-    if d.strike(.Step) is .Some(_) {
-        d.is_halted = true
-        fail eio(path)
+    match d.strike(.Step) {
+        .Some(.TurnsReadOnly) => { d.is_read_only = true }
+        .Some(_) => {
+            d.is_halted = true
+            fail eio(path)
+        }
+        .None => {}
+    }
+    if d.is_read_only { fail std.sys.io_of(std.os.EROFS, path) }
+}
+
+/// Counts one call that opens something.
+priv fn FaultyDisk.count_open(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
+    if d.strike(.Open) is .Some(_) { fail std.sys.io_of(std.os.EMFILE, path) }
+}
+
+/// Whether a signal can end the call early.
+priv fn can_wait(op: std.sim.SimOp) -> bool {
+    match op {
+        .Read { .. } | .List { .. } | .Open { .. } | .Lock { .. } => true
+        .ReadSome { .. } | .ReadSomeMax { .. } | .ReadAt { .. } => true
+        .WriteFd { .. } | .WriteAt { .. } => true
+        _ => false
     }
 }
 
@@ -289,6 +324,7 @@ priv fn FaultyDisk.create(mut d: FaultyDisk, path: str, is_dir: bool) -> u64
 priv fn FaultyDisk.open(mut d: FaultyDisk, path: str, how: std.sys.OpenHow) -> u64
     fails { std.sys.IoError }
 {
+    d.count_open(path)?
     if path == "/" {
         // The root has no inode of its own. Only syncs and locks use this handle.
         d.handles.push(.Some(Handle {
@@ -307,6 +343,7 @@ priv fn FaultyDisk.open(mut d: FaultyDisk, path: str, how: std.sys.OpenHow) -> u
         _ => { fail std.sys.io_of(std.os.ENOTSUP, path) }
     }
     let can_write = !(how is .Read)
+    if can_write && d.is_read_only { fail std.sys.io_of(std.os.EROFS, path) }
     if can_write && d.files[file].is_dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
     d.handles.push(.Some(Handle { file, path: path.clone(), at: 0, can_write, is_locked: false }))
     d.handles.len() - 1
@@ -593,9 +630,11 @@ priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     d.handles[handle_index(fd)] = .Some(Handle { is_locked, ..h })
 }
 
-priv fn FaultyDisk.list(d: FaultyDisk, dir: str) -> Vec<std.sys.DirEntry>
+/// In any order, since POSIX promises none.
+priv fn FaultyDisk.list(mut d: FaultyDisk, dir: str) -> Vec<std.sys.DirEntry>
     fails { std.sys.IoError }
 {
+    d.count_open(dir)?
     if !d.is_dir(dir) { fail std.sys.io(std.sys.IoKind.NotFound, dir) }
     let prefix = if dir == "/" { "/" } else { "$dir/" }
     let out: Vec<std.sys.DirEntry> = []
@@ -605,6 +644,7 @@ priv fn FaultyDisk.list(d: FaultyDisk, dir: str) -> Vec<std.sys.DirEntry>
         let kind: std.sys.FileKind = if d.files[pair.1].is_dir { .Dir } else { .File }
         out.push(std.sys.DirEntry { name, kind })
     }
+    for i in 1..out.len() { out.swap(i, d.random.below(i + 1)) }
     out
 }
 
@@ -629,8 +669,10 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
         return .Done
     }
     if d.is_halted { fail eio("") }
+    if can_wait(op) && d.strike(.Wait) is .Some(_) { fail std.sys.io_of(std.os.EINTR, "") }
     match op {
         .Read { path } => {
+            d.count_open(path)?
             let file = d.find(path)?
             .Bytes { bytes: d.contents(file, path)? }
         }
@@ -673,6 +715,7 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
 
 pub fn FaultyDisk.restart(mut d: FaultyDisk) {
     d.is_halted = false
+    d.is_read_only = false
     for i in 0..d.handles.len() { d.handles[i] = .None }
 }
 
