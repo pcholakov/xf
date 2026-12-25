@@ -35,6 +35,8 @@ tests() {
     grep -q "^listed=.* failed=0 .* refused=$fuzzed\\b" <<< "$said"
 }
 
+# Runs that share a store wait for each other, so each copy gets its own.
+export BLOOD_DB=$copies/store
 blood build xf.gate.main -o "$copies/gate" > /dev/null
 # So that the first run of each copy finds its verdicts, and to be sure that the tests pass at all.
 tests > "$out/logs/clean" 2>&1 || { cat "$out/logs/clean"; exit 1; }
@@ -63,7 +65,7 @@ try() {
 
 work() {
     cd "$copies/$1"
-    export TMPDIR="$copies/tmp$1"
+    export TMPDIR="$copies/tmp$1" BLOOD_DB="$copies/store$1"
     mkdir "$TMPDIR"
     local number
     while number=$(flock "$copies/lock" sh -c "head -n 1 $out/left; sed -i 1d $out/left"); do
@@ -80,7 +82,7 @@ for job in $(seq "${JOBS:-4}"); do
     git ls-files --cached --others --exclude-standard | rsync -a --files-from=- . "$copies/$job/"
     (cd "$copies/$job" && git add -A && git -c user.name=mutate -c user.email=mutate@invalid \
         -c core.hooksPath=/dev/null commit --quiet --allow-empty -m "What is being tested")
-    cp -r .blood "$copies/$job/"
+    cp -r "$copies/store" "$copies/store$job"
     work "$job" &
 done
 wait
