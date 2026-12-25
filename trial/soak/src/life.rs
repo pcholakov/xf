@@ -207,9 +207,11 @@ impl Applier {
             trimmed: durable.value,
             highest: reserved.value,
         };
-        let mut options = LocalOptions::default();
-        options.cache_bytes_max = args.number("cache_mib", 64) << 20;
-        options.snapshot_disk_bytes_max = args.number("snapshot_mib", 32 << 10) << 20;
+        let options = LocalOptions {
+            cache_bytes_max: args.number("cache_mib", 64) << 20,
+            snapshot_disk_bytes_max: args.number("snapshot_mib", 32 << 10) << 20,
+            ..LocalOptions::default()
+        };
 
         let began = Instant::now();
         let mut store = match (
