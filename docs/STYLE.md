@@ -292,6 +292,8 @@ no loaded footguns lying around.
 
 ### Performance by design
 
+- **Prefer steady performance over peak performance.** Never trade predictable latency and sustained
+  throughput for higher burst or peak numbers. High variance is a defect.
 - **Sketch first.**
   - Estimate the four resources: network, disk, memory and CPU, each for both bandwidth and
     latency.

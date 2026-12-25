@@ -4,7 +4,7 @@
 
 ## 1. Design Objectives and Thesis
 
-**`xf` is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
+**`xf` is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. We never trade consistent latency and sustained throughput for higher burst or peak numbers. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
 
 Most embedded key-value stores assume they own durability. RocksDB, Pebble, and Badger write a write-ahead log (WAL), flush memtables on wall-clock or memory thresholds, and schedule compaction on background threads whose timing varies from node to node.
 

@@ -2,7 +2,7 @@
 
 **Status: a proposal for review. Nothing here is built, and 0.0.1 does not change.**
 
-`xf` puts **correctness first, availability second, and peak performance third**. This proposal defines the memory management model that lets an operator size a server node once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or opening too many partitions—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` evicts, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
+`xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines the memory management model that lets an operator size a server node once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or opening too many partitions—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` evicts, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
 Words in *italics* such as *measured*, *calculated*, and *estimate* show where each figure comes from. [DESIGN.md](DESIGN.md) explains cycles, memtables, levels, and roots. All store limits named here live in [`engine/config.blood`](../engine/config.blood).
 
@@ -17,13 +17,13 @@ An earlier draft tried to pre-allocate all worst-case memory statically inside e
 
 Instead, `xf` lifts memory ownership one level up—from each `Store` to a shared **node `Env`** configured at boot (and optionally resized at runtime):
 
-1. **One hard ceiling per node (`Env`).** The operator gives `xf` a memory budget divided into five explicit, accounted pools shared across every store in the process:
+1. **Explicit `Env` budgets, never a hidden global.** An `Env` is a value, not a process singleton. A host can place every store in one shared `Env` or create separate `Env`s for distinct workloads in the same process—for example, isolating latency-sensitive replicated partitions from a bulk or local metadata subsystem so one cannot evict the other's cache or steal its slabs. Either way, total memory is the exact sum of the configured `Env` budgets, divided into five accounted pools:
    - **Shared block cache** (fixed byte cap, sharded S3-FIFO).
    - **Shared memtable and snapshot slab pool** (uniform slabs drawn on demand and returned in O(1) on flush).
    - **Shared worker buffer pool** (sized to `max_workers`—CPU/helper concurrency—not partition count).
    - **Shared read and scan pool** (sized to `max_concurrent_scans`, not partition count).
    - **Accounted table metadata budget** (indexes and Bloom filters, ~20 MiB per GiB on disk, admitted explicitly on `open`/`import` and compaction).
-2. **Pre-allocate what concurrency fixes; pool in uniform slabs what partition count varies.** Worker buffers, scan slots, and the block cache have sizes fixed by node throughput and concurrency—pre-allocate them at boot. Memtables vary across busy and quiet partitions—serve them from a capped node slab pool (optionally pre-allocated and page-faulted at boot if the operator wants hard startup reservation).
+2. **Pre-allocate what the node spec fixes; pool in uniform slabs across partitions.** In practice, operators pick a node's partition density alongside its memory budget and colocated components rather than letting partitions fluctuate at random. Pre-allocating the block cache, worker buffers, scan slots, and slab pool at boot (sized to planned partition count and concurrency) gives zero runtime allocation surprise, while sharing them through `Env` avoids multiplying worst-case spikes across every store. Loud admission failure (`MemoryFull` on `open`/`import`) then acts as a guardrail during failover storms or misconfiguration so an overloaded cluster cannot OOM-kill healthy partitions already running on the node.
 3. **Account *real* bytes, never optimistic logical bytes.** Three *measurements* prove why logical-byte limits and naive heap layouts fail under stress:
    - **Today's memtable memory is unbounded in practice.** `Config.memtable_bytes_max` (32 MiB) counts 9 header bytes per entry. With 4-byte keys and empty values, one "32 MiB" `BTreeMap` memtable took **746 MiB** and **951 ms** to free. In a contiguous arena B+ tree, the same entries take **65 MiB** and reset in O(1).
    - **Arena memtables are also twice as fast.** On the recorded Restate workload, writes to a prototype arena B+ tree take half the time (`240 ns` vs. `484 ns`) and half the memory (`36 MiB` vs. `67 MiB`).
