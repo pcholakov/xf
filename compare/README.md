@@ -46,6 +46,20 @@ same time, and that does not happen on a real node.
 run, and the branch [`bench-results`][results] has all that they printed, by the commit of `xf` that
 ran. `summary.sh` makes the one from the other.
 
+[`waits.tsv`](waits.tsv) has the distribution of times for the engine of 0.0.1, `xf` at `09c47fe`,
+and RocksDB 11.14.0, for charts. A run has the same name in `summary.tsv`, which has its CPU
+seconds, what it wrote for each byte received, and what it read from the disk. In microseconds:
+
+- **`steady`, `arrival`:** from when a record arrives until it is committed. Only runs with `rate`
+  have it. Records there arrive on time whether or not the engine is ready, so a pause counts for
+  every record that it holds up.
+- **`steady`, `transaction`:** from the first read of a transaction to the end of its commit. In a
+  run without `rate` the next one starts when the last has ended, so a pause counts only once.
+- **`fill`, `transaction`:** the same while the store was filled, with 128 records a transaction.
+
+The names of runs have `hard` for values that do not compress, `long` for 8,000,000 records at full
+speed, `p24` for 24 partitions, and a number for the records a second in each partition.
+
 ## Every commit that could change the speed
 
 `ledger.sh` runs two workloads that never change and adds a line for each to

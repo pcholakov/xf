@@ -1,0 +1,92 @@
+run	engine	disk	settings	phase	what	count	mean	p50	p90	p99	p999	p9999	max
+09c47fe/many-ebs/p24-1000-rocksdb-split1	rocksdb	ebs	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4799968	42.3	15.1	100.4	352.3	466.9	1114.1	8141.3
+09c47fe/many-ebs/p24-1000-rocksdb-split1	rocksdb	ebs	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	99.1	73.7	159.7	409.6	540.7	1179.6	8148.6
+09c47fe/many-ebs/p24-1000-rocksdb-split1	rocksdb	ebs	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	7767.5	1671.2	2424.8	6160.4	1509949.4	1644167.2	1810252.4
+09c47fe/many-ebs/p24-1000-rocksdb	rocksdb	ebs	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4799754	65.5	29.7	151.6	376.8	1179.6	1769.5	4693.8
+09c47fe/many-ebs/p24-1000-rocksdb	rocksdb	ebs	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	123.8	88.1	213.0	450.6	1278.0	1900.5	7338.0
+09c47fe/many-ebs/p24-1000-rocksdb	rocksdb	ebs	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	18456.1	18350.1	22544.4	28311.6	34603.0	39845.9	48470.8
+09c47fe/many-ebs/p24-1000-xf	xf	ebs	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4794649	61.3	15.1	61.4	950.3	1933.3	2949.1	8085.9
+09c47fe/many-ebs/p24-1000-xf	xf	ebs	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	124.3	73.7	127.0	1081.3	2097.2	3538.9	15263.8
+09c47fe/many-ebs/p24-1000-xf	xf	ebs	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	18554.5	2949.1	75497.5	134217.7	176160.8	255852.5	652700.4
+09c47fe/many-ebs/p24-full-rocksdb-split1	rocksdb	ebs	partitions=24 retained=200000 split=1 stagger=140000 batch=2 records=1000000	steady	transaction	12000000	227.7	34.8	368.6	5374.0	13631.5	26214.4	66175.2
+09c47fe/many-ebs/p24-full-rocksdb-split1	rocksdb	ebs	partitions=24 retained=200000 split=1 stagger=140000 batch=2 records=1000000	fill	transaction	875213	7536.3	1802.2	2752.5	12058.6	1543503.9	1644167.2	1808440.8
+09c47fe/many-ebs/p24-full-rocksdb	rocksdb	ebs	partitions=24 retained=200000 stagger=140000 batch=2 records=1000000	steady	transaction	12000000	803.7	737.3	1212.4	2424.8	8126.5	14942.2	57450.0
+09c47fe/many-ebs/p24-full-rocksdb	rocksdb	ebs	partitions=24 retained=200000 stagger=140000 batch=2 records=1000000	fill	transaction	875213	18489.1	18350.1	22544.4	28835.8	34603.0	39845.9	48563.6
+09c47fe/many-ebs/p24-full-xf	xf	ebs	partitions=24 retained=200000 helper=1 stagger=140000 batch=2 records=1000000	steady	transaction	12000000	420.5	34.8	278.5	11010.0	28835.8	58720.3	117929.2
+09c47fe/many-ebs/p24-full-xf	xf	ebs	partitions=24 retained=200000 helper=1 stagger=140000 batch=2 records=1000000	fill	transaction	875213	18535.2	2883.6	75497.5	132120.6	176160.8	222298.1	471475.3
+09c47fe/many-nvme/p24-1000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4800000	42.0	15.1	100.4	344.1	450.6	1032.2	1723.5
+09c47fe/many-nvme/p24-1000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	98.2	73.7	159.7	401.4	516.1	1081.3	1785.7
+09c47fe/many-nvme/p24-1000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	6221.5	2228.2	8650.8	21495.8	1207959.6	1610612.7	1872702.5
+09c47fe/many-nvme/p24-1000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4799014	60.9	27.1	139.3	393.2	1212.4	1900.5	5786.2
+09c47fe/many-nvme/p24-1000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	120.4	86.0	200.7	466.9	1409.0	2949.1	7821.7
+09c47fe/many-nvme/p24-1000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	19090.7	18874.4	23593.0	30408.7	36700.2	41943.0	49921.0
+09c47fe/many-nvme/p24-1000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	steady	transaction	4799959	39.8	15.6	63.5	385.0	606.2	933.9	3776.6
+09c47fe/many-nvme/p24-1000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	steady	arrival	4800000	97.9	73.7	124.9	450.6	671.7	1015.8	3837.4
+09c47fe/many-nvme/p24-1000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=1000 records=200000	fill	transaction	875213	7806.7	5636.1	17825.8	31457.3	45088.8	59768.8	88800.6
+09c47fe/many-nvme/p24-4000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=4000 records=800000	steady	transaction	15059988	82.3	20.5	200.7	966.7	3014.7	6160.4	20586.5
+09c47fe/many-nvme/p24-4000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=4000 records=800000	steady	arrival	19200000	447.5	102.4	1179.6	4587.5	9961.5	16515.1	34755.3
+09c47fe/many-nvme/p24-4000-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=32 rate=4000 records=800000	fill	transaction	875213	6196.7	2228.2	8650.8	22544.4	1174405.1	1610612.7	1901980.4
+09c47fe/many-nvme/p24-4000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=4000 records=800000	steady	transaction	748453	6393.8	6553.6	9699.3	13893.6	17825.8	21495.8	25875.6
+09c47fe/many-nvme/p24-4000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=4000 records=800000	steady	arrival	19200000	980369.7	394264.6	3087007.7	4831838.2	5368709.1	5502926.8	5518530.5
+09c47fe/many-nvme/p24-4000-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=32 rate=4000 records=800000	fill	transaction	875213	18895.5	18874.4	23068.7	29884.4	36700.2	41943.0	53373.0
+09c47fe/many-nvme/p24-4000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=4000 records=800000	steady	transaction	18951626	46.3	18.9	73.7	434.2	720.9	1441.8	6654.7
+09c47fe/many-nvme/p24-4000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=4000 records=800000	steady	arrival	19200000	113.1	77.8	221.2	557.1	1540.1	4849.7	11038.4
+09c47fe/many-nvme/p24-4000-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=32 rate=4000 records=800000	fill	transaction	875213	7785.1	5636.1	17825.8	31457.3	45088.8	59768.8	80350.9
+09c47fe/many-nvme/p24-full-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=2 records=2000000	steady	transaction	24000000	233.7	35.8	401.4	4980.7	12845.1	23593.0	66555.5
+09c47fe/many-nvme/p24-full-rocksdb-split1	rocksdb	nvme	partitions=24 retained=200000 split=1 stagger=140000 batch=2 records=2000000	fill	transaction	875213	6216.5	2162.7	8650.8	21495.8	1207959.6	1610612.7	1915409.1
+09c47fe/many-nvme/p24-full-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=2 records=2000000	steady	transaction	24000000	814.1	786.4	1212.4	1933.3	3407.9	4980.7	10033.7
+09c47fe/many-nvme/p24-full-rocksdb	rocksdb	nvme	partitions=24 retained=200000 stagger=140000 batch=2 records=2000000	fill	transaction	875213	18667.8	18350.1	23068.7	29884.4	36700.2	41943.0	51021.8
+09c47fe/many-nvme/p24-full-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=2 records=2000000	steady	transaction	24000000	226.3	35.8	327.7	4128.8	8126.5	12845.1	39071.5
+09c47fe/many-nvme/p24-full-xf	xf	nvme	partitions=24 retained=200000 helper=1 stagger=140000 batch=2 records=2000000	fill	transaction	875213	7793.3	5636.1	17825.8	31457.3	45088.8	59768.8	83856.6
+09c47fe/one-ebs/hard-paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	steady	transaction	294656	129.9	13.6	88.1	2228.2	3604.5	6160.4	15506.4
+09c47fe/one-ebs/hard-paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	steady	arrival	300000	245.9	71.7	573.4	2621.4	5767.2	17301.5	30257.0
+09c47fe/one-ebs/hard-paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	fill	transaction	35944	2092.7	1540.1	3407.9	11272.2	18350.1	22544.4	24392.7
+09c47fe/one-ebs/hard-paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	steady	transaction	281593	199.8	28.2	86.0	3276.8	5636.1	9437.2	21950.1
+09c47fe/one-ebs/hard-paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	steady	arrival	300000	461.2	102.4	1507.3	4849.7	11796.5	28835.8	38727.4
+09c47fe/one-ebs/hard-paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	fill	transaction	35944	5274.3	2424.8	12582.9	22020.1	30933.0	35651.6	42185.9
+09c47fe/one-ebs/long-hard-rocksdb	rocksdb	ebs	partitions=1 retained=200000 random=100 batch=2 records=8000000	steady	transaction	4000000	387.1	28.2	1376.3	4128.8	6422.5	8912.9	16775.9
+09c47fe/one-ebs/long-hard-rocksdb	rocksdb	ebs	partitions=1 retained=200000 random=100 batch=2 records=8000000	fill	transaction	35944	2186.3	1507.3	4128.8	12320.8	18874.4	28311.6	31180.9
+09c47fe/one-ebs/long-hard-xf	xf	ebs	partitions=1 retained=200000 helper=1 random=100 batch=2 records=8000000	steady	transaction	4000000	323.6	28.7	1376.3	3604.5	5767.2	8126.5	19505.0
+09c47fe/one-ebs/long-hard-xf	xf	ebs	partitions=1 retained=200000 helper=1 random=100 batch=2 records=8000000	fill	transaction	35944	5386.8	2490.4	12845.1	22544.4	30408.7	35651.6	45240.7
+09c47fe/one-ebs/long-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=2 records=8000000	steady	transaction	4000000	218.4	26.6	1015.8	2359.3	3866.6	5898.2	18787.3
+09c47fe/one-ebs/long-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=2 records=8000000	fill	transaction	35944	1573.3	1507.3	1867.8	3801.1	12320.8	17825.8	19590.0
+09c47fe/one-ebs/long-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=2 records=8000000	steady	transaction	4000000	175.4	28.2	311.3	2162.7	6291.5	10223.6	18247.6
+09c47fe/one-ebs/long-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=2 records=8000000	fill	transaction	35944	4775.4	2228.2	12845.1	20447.2	26738.7	31457.3	33780.4
+09c47fe/one-ebs/paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=1000 records=300000	steady	transaction	297520	102.8	15.9	124.9	1605.6	2555.9	4587.5	7830.2
+09c47fe/one-ebs/paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=1000 records=300000	steady	arrival	300000	186.5	75.8	360.4	1998.8	3473.4	6946.8	13074.4
+09c47fe/one-ebs/paced-1000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=1000 records=300000	fill	transaction	35944	1570.4	1507.3	1835.0	3604.5	13107.2	23593.0	28362.8
+09c47fe/one-ebs/paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	steady	transaction	297839	80.5	13.1	69.6	1703.9	3342.3	5505.0	10543.2
+09c47fe/one-ebs/paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	steady	arrival	300000	164.7	71.7	225.3	1900.5	4718.6	11010.0	19907.4
+09c47fe/one-ebs/paced-1000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	fill	transaction	35944	4782.9	2228.2	12845.1	20971.5	27263.0	33030.1	35488.0
+09c47fe/one-ebs/paced-4000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	steady	transaction	902007	131.7	14.1	180.2	2064.4	7209.0	13631.5	23391.4
+09c47fe/one-ebs/paced-4000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	steady	arrival	1200000	1605.5	86.0	2621.4	35651.6	63963.1	75497.5	84025.6
+09c47fe/one-ebs/paced-4000-rocksdb	rocksdb	ebs	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	fill	transaction	35944	1585.8	1507.3	1900.5	3211.3	12320.8	17825.8	20677.2
+09c47fe/one-ebs/paced-4000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	steady	transaction	996862	89.4	11.8	106.5	1769.5	3342.3	7733.2	31044.6
+09c47fe/one-ebs/paced-4000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	steady	arrival	1200000	806.3	73.7	1245.2	5374.0	134217.7	159383.6	164295.4
+09c47fe/one-ebs/paced-4000-xf	xf	ebs	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	fill	transaction	35944	4736.0	2228.2	12582.9	20447.2	26738.7	30933.0	33733.0
+09c47fe/one-nvme/hard-paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	steady	transaction	299958	78.3	32.8	124.9	770.0	1441.8	1998.8	2557.0
+09c47fe/one-nvme/hard-paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	steady	arrival	300000	144.3	100.4	196.6	852.0	1540.1	2228.2	3379.8
+09c47fe/one-nvme/hard-paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 random=100 batch=32 rate=1000 records=300000	fill	transaction	35944	1676.5	1507.3	2424.8	4325.4	6291.5	7864.3	9960.3
+09c47fe/one-nvme/hard-paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	steady	transaction	299831	85.8	30.2	84.0	1015.8	1736.7	2424.8	3292.8
+09c47fe/one-nvme/hard-paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	steady	arrival	300000	156.0	98.3	159.7	1114.1	1867.8	2818.0	4546.2
+09c47fe/one-nvme/hard-paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 random=100 batch=32 rate=1000 records=300000	fill	transaction	35944	2955.7	1736.7	6422.5	11010.0	17301.5	19922.9	21393.6
+09c47fe/one-nvme/long-hard-rocksdb	rocksdb	nvme	partitions=1 retained=200000 random=100 batch=2 records=8000000	steady	transaction	4000000	144.2	26.6	540.7	1245.2	1867.8	2490.4	4164.5
+09c47fe/one-nvme/long-hard-rocksdb	rocksdb	nvme	partitions=1 retained=200000 random=100 batch=2 records=8000000	fill	transaction	35944	1714.3	1507.3	2490.4	4587.5	6684.7	9961.5	10459.1
+09c47fe/one-nvme/long-hard-xf	xf	nvme	partitions=1 retained=200000 helper=1 random=100 batch=2 records=8000000	steady	transaction	4000000	127.5	27.6	475.1	1310.7	2031.6	2949.1	6132.6
+09c47fe/one-nvme/long-hard-xf	xf	nvme	partitions=1 retained=200000 helper=1 random=100 batch=2 records=8000000	fill	transaction	35944	2944.7	1736.7	6422.5	11010.0	16515.1	19922.9	22211.6
+09c47fe/one-nvme/long-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=2 records=8000000	steady	transaction	4000000	108.0	25.6	393.2	901.1	1409.0	1933.3	3125.9
+09c47fe/one-nvme/long-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=2 records=8000000	fill	transaction	35944	1543.4	1507.3	1867.8	3145.7	6422.5	8912.9	12293.9
+09c47fe/one-nvme/long-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=2 records=8000000	steady	transaction	4000000	97.7	26.1	278.5	1015.8	2359.3	4128.8	6885.3
+09c47fe/one-nvme/long-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=2 records=8000000	fill	transaction	35944	3347.2	1835.0	7340.0	12058.6	17825.8	20447.2	22529.9
+09c47fe/one-nvme/paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=1000 records=300000	steady	transaction	300000	73.9	33.8	151.6	639.0	999.4	1376.3	1812.9
+09c47fe/one-nvme/paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=1000 records=300000	steady	arrival	300000	139.7	102.4	221.2	704.5	1081.3	1441.8	1870.6
+09c47fe/one-nvme/paced-1000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=1000 records=300000	fill	transaction	35944	1535.5	1474.6	1867.8	3080.2	5242.9	6815.7	7342.9
+09c47fe/one-nvme/paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	steady	transaction	299959	62.9	29.7	88.1	639.0	1278.0	1998.8	2743.1
+09c47fe/one-nvme/paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	steady	arrival	300000	129.3	96.3	159.7	720.9	1376.3	2097.2	3781.2
+09c47fe/one-nvme/paced-1000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=1000 records=300000	fill	transaction	35944	3395.1	1867.8	7471.1	12320.8	17301.5	20971.5	21845.4
+09c47fe/one-nvme/paced-4000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	steady	transaction	1116240	62.3	12.3	108.5	786.4	1212.4	1802.2	4007.9
+09c47fe/one-nvme/paced-4000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	steady	arrival	1200000	164.5	71.7	434.2	1212.4	2162.7	3538.9	6317.8
+09c47fe/one-nvme/paced-4000-rocksdb	rocksdb	nvme	partitions=1 retained=200000 batch=32 rate=4000 records=1200000	fill	transaction	35944	1553.4	1507.3	1933.3	3145.7	5505.0	6815.7	7430.0
+09c47fe/one-nvme/paced-4000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	steady	transaction	1155735	44.0	11.3	54.3	639.0	1146.9	1802.2	8851.9
+09c47fe/one-nvme/paced-4000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	steady	arrival	1200000	123.8	69.6	249.9	933.9	1998.8	4456.4	14037.7
+09c47fe/one-nvme/paced-4000-xf	xf	nvme	partitions=1 retained=200000 helper=1 batch=32 rate=4000 records=1200000	fill	transaction	35944	3352.3	1835.0	7340.0	12058.6	17825.8	22020.1	23606.8
