@@ -375,15 +375,18 @@ impl Applier {
             if lsn % 8 == 0 {
                 let (key, _) = &changes[at];
                 let (area, index) = Area::of(key);
-                match transaction.get(key) {
-                    Ok(found) if found.as_deref() == area.value_after(index, lsn).as_deref() => {
-                        shared.gets.fetch_add(1, Relaxed);
+                let expected = area.value_after(index, lsn);
+                let read = match transaction.get(key) {
+                    Ok(found) if found.as_deref() == expected.as_deref() => {
+                        Ok(found.map_or(0, |value| value.len() as u64))
                     }
-                    Ok(_) => {
-                        shared.fail(&format!("a transaction at LSN {lsn} misreads {key:02x?}"))
-                    }
-                    Err(Error::SnapshotTooOld) => drop(shared.expired.fetch_add(1, Relaxed)),
-                    Err(e) => shared.fail(&format!("a read in a transaction failed: {e}")),
+                    Ok(_) => Err(Problem::Wrong(format!(
+                        "a transaction at LSN {lsn} misreads {key:02x?}"
+                    ))),
+                    Err(e) => Err(Problem::Failed(e)),
+                };
+                if shared.note(read).is_some() {
+                    shared.gets.fetch_add(1, Relaxed);
                 }
             }
         }

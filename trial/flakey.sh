@@ -90,7 +90,7 @@ for ((round = 1; round <= rounds; round++)); do
     sleep "$((RANDOM % 3)).$((RANDOM % 10))"
     fails
     if [ $((RANDOM % 2)) = 0 ]; then
-        sleep "0.0$((RANDOM % 100))"
+        sleep "$(printf '0.%03d' $((RANDOM % 100)))"
         works
     fi
     status=0
