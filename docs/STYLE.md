@@ -611,6 +611,26 @@ retry_count += 1
 assert offset_in_segment < SEGMENT_SIZE_MAX
 ```
 
+### Prose clarity
+
+This holds for everything that people read about the system: each README, the documents in `docs/`,
+the documentation of public interfaces, and any paper.
+
+- **State the design objective plainly where it matters.** `xf` is built for embedding in distributed
+  databases and replicated systems. It puts correctness and predictability above all.
+- **Use the simplest word that is accurate:** "use", not "utilize"; "shows", not "demonstrates".
+- **Prefer the active voice, and name who or what acts.** "The store deletes the table", not "the
+  table is deleted".
+- **Cut what carries no information:** filler, and adjectives that sell, such as "robust", "seamless"
+  or "blazing".
+- **Keep sentences short and direct.** One idea in each.
+- **Put the evidence beside the claim:** a measurement, a test, a proof or a link to one.
+
+*The Elements of Style* and *On Writing* explain the reasons. A machine cannot check any of this by
+rule. So before a new or heavily changed document lands, have a language model read all of it for
+clarity alone, against this list. Fix what it finds, or decide not to, and say in the commit message
+that this was done.
+
 ## Language use
 
 - **Prefer concrete types; use generics where they remove duplication.** Use dynamic dispatch at

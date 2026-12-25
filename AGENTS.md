@@ -64,5 +64,10 @@ The [README](README.md#find-your-way) has a map. Keep the root of the repository
 - When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one,
   to `regressions_tests.blood` of its package. Once the fix is on `main`, where a push may give it a
   new name, add a line to `gate/bugs.tsv` in a commit of its own.
+- What people read (`README.md`, `docs/*.md`, `*/README.md`, rustdoc and any paper) follows
+  [Prose clarity](docs/STYLE.md#prose-clarity). Before you land a new or heavily changed document,
+  do a pass for clarity alone, and say so in the commit message.
+- A new `.blood` file gets a line in the README of its package. In `engine/`, `disk/` and `embed/` it
+  also gets a layer in `gate/layers.tsv`. `gate/run.sh map` prints what uses what.
 - Report a check as passing only if you ran it.
 - Record design decisions in the repository, not only in a conversation.
