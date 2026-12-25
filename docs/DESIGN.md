@@ -1149,6 +1149,35 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
+**The first two targets after 0.0.1,** in this order. Neither is started, and both come after the
+final measurements of 0.0.1.
+
+4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0
+   to 3.3: see [FINDINGS.md](../compare/FINDINGS.md#many-partitions). The stores should share one
+   budget, but only what is local may depend on it:
+   - **Share the cache.** That is safe. Blocks go by their hash, and what is held never changes a
+     root. The branch `tenant-groups` has such a cache.
+   - **Never let the budget end a cycle.** RocksDB flushes a memtable when all databases together
+     hold too much. Here the record at which a cycle ends decides the bytes of the root. The other
+     stores on a node, and how far each of them is, differ between replicas. So replicas would end
+     cycles at different records. Reads would stay right, but equal logs would no longer give equal
+     roots, and comparing replicas, sharing tables by name and adopting results rest on that.
+   - **Memtables can shrink only through the log or the configuration.** A leader that is short of
+     memory can log a checkpoint record, which ends the cycle at the same record everywhere. Early
+     checkpoints [write far more](#pauses). Or all replicas use a smaller `memtable_bytes_max`.
+   - **The cache alone closes at most half of the gap.** 24 caches of 64 MiB are 1.5 GiB, and the gap
+     is 2.9 to 3.2. That is *calculated*, for full caches and none in their place, so a shared cache
+     of a useful size gains less. Two memtables for each store are up to 1.5 GiB more. We have not
+     measured what the other 3.2 GiB are, so the first step is to find out.
+5. **Filters on key prefixes, for scans.** With a store eight times as large as memory, `xf` does
+   1,850 records a second on EBS and RocksDB 2,390, which is 22% less for the whole workload: see
+   [FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory). A scan takes 1.1 ms there,
+   against 0.6. For each transaction, scans take 0.35 ms longer than in RocksDB, and all of it takes
+   0.24 ms longer. So scans are more than the whole gap, but that filters are the reason is only
+   *probable*. They would help each scan that can skip a table, not only those that find nothing.
+   They change stored bytes, so they need a new format version, and every replica has to take the
+   same prefix of a key. They also stay in memory, which works against target 4.
+
 ### Speculative near future
 
 **Ideas, not commitments.** Nobody works on these, and each may turn out not to be worth it. Most
@@ -1172,11 +1201,9 @@ repository on that day.
 | idea | why | worth it if |
 |---|---|---|
 | Change the format through a log record, as M4 does for the configuration and the operators | A new version refuses stores of an older format, so an upgrade needs a new store. | a store must outlive a change of format: before production |
-| Filters on key prefixes, for scans | On EBS, reads make up 93% of what a transaction takes longer than on NVMe, and three quarters of that is scans. A quarter of the scans that precede a removal find nothing. [FINDINGS.md](../compare/FINDINGS.md#unfinished-work) has both. | such filters avoid most of those scans, and cost little memory |
 | Delete a range: in slices that are logged, or with one entry that covers it | Restate deletes ranges in six places. Slices need nothing from `xf`. | slices make a migration too slow: see [question 4](#open-questions) |
 | Check tables that nobody reads, in the background, and repair them from a replica or an export | Damage there shows only when an export copies the table. M6 repairs tables, but only once something notices. | stores have data that is read less than once a month |
 | Scans that jump to a key, and reads of many keys at once | Restate does both. Today each jump is a new scan, and each key a call. | they show up in a profile of M3 |
-| One memory budget for all partitions of a process | Each store has its own cache and limits: see [TENANTS.md](TENANTS.md#one-partition-for-each-tenant). M5 needs a part of this. | a node with many partitions wastes memory on quiet ones |
 
 **Experiments**
 
