@@ -17,6 +17,9 @@ pub shareable service TableFiles {
     /// The bytes `start..end` of a table's file. Fails with `NotFound` if there is no such file,
     /// and with `UnexpectedEof` if it ends too early.
     fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError }
+    /// Says that `read` will soon be asked for the bytes `start..end` of a table's file, so that
+    /// the disk can start on them. It does not wait for them, and may do nothing.
+    fn expect(id: ContentId, start: u64, end: u64)
 }
 
 /// Keeps `bytes` as the whole file of table `id`.

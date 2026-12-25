@@ -84,7 +84,8 @@ priv fn log_from(text: str) -> Vec<(xf.Lsn, xf.Batch)>
 
 /// The root, and everything that a scan of the store returns.
 priv fn reads_text(s: Store) -> str
-    needs { std.sys.Fs, xf.Operators } fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    needs { ReadAhead, std.sys.Fs, xf.Operators }
+    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     let root = s.root_defined()
     let out = "root ${root.lsn.raw} ${hex_text(root.id.raw)}\n"
@@ -121,7 +122,7 @@ priv fn copy_files(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoEr
 
 /// Writes the store and its export for a log into a directory, and returns the text of its reads.
 priv fn write_golden(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> str
-    needs { DiskLock, std.sys.Fs, xf.Operators, std.test.Asserts }
+    needs { DiskLock, ReadAhead, std.sys.Fs, xf.Operators, std.test.Asserts }
     fails {
         std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt,
         xf.SnapshotTooOld, ExportUnderway, ExportRefused,
@@ -168,7 +169,7 @@ priv fn golden_log() -> Vec<(xf.Lsn, xf.Batch)> {
 }
 
 test "golden: a new directory is written when asked for" {
-    provide { DiskLock.Real, std.sys.Host, xf.Tail } {
+    provide { DiskLock.Real, std.sys.Host, AheadCall, AheadOfReads, xf.Tail } {
         let path = std.path.join(GOLDEN_PATH, golden_name())
         if std.sys.Env.var("XF_GOLDEN") != .Some("write") || std.sys.Fs.exists(path)? { return }
         std.sys.Fs.make_dir_all(path)?
@@ -181,7 +182,7 @@ test "golden: a new directory is written when asked for" {
 /// If this fails, stored bytes have changed. If that was the purpose, change the magic number and
 /// add a directory. Never change the one that is there.
 test "golden: this version writes the same bytes as when its format was new" {
-    provide { DiskLock.Real, std.sys.Host, xf.Tail } {
+    provide { DiskLock.Real, std.sys.Host, AheadCall, AheadOfReads, xf.Tail } {
         let golden = std.path.join(GOLDEN_PATH, golden_name())
         let t = std.r#test.TempDir.with_prefix("xf-golden")?
         defer std.r#test.TempDir.close(move t)?
@@ -197,7 +198,7 @@ test "golden: this version writes the same bytes as when its format was new" {
 }
 
 test "golden: the kept store and its export open with the pinned root and reads" {
-    provide { std.sys.Host, xf.Tail } {
+    provide { std.sys.Host, AheadCall, AheadOfReads, xf.Tail } {
         let golden = std.path.join(GOLDEN_PATH, golden_name())
         let t = std.r#test.TempDir.with_prefix("xf-golden")?
         defer std.r#test.TempDir.close(move t)?
@@ -219,7 +220,7 @@ test "golden: the kept store and its export open with the pinned root and reads"
 
 /// Nothing reads older formats. The store has to say so, and leave the files as they are.
 test "golden: a store of another format is refused, and stays as it was" {
-    provide { std.sys.Host, xf.Tail } {
+    provide { std.sys.Host, AheadCall, AheadOfReads, xf.Tail } {
         let t = std.r#test.TempDir.with_prefix("xf-golden")?
         defer std.r#test.TempDir.close(move t)?
         for entry in std.sys.Fs.list(GOLDEN_PATH)? {

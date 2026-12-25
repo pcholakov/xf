@@ -21,4 +21,4 @@ pub layer SyncOnce: std.sys.Fs needs { std.sys.Fs, SyncCall } {
 }
 
 /// The files of this machine, as a store must use them.
-pub layer RealFiles = { std.sys.SystemFs, SyncCall, SyncOnce }
+pub layer RealFiles = { std.sys.SystemFs, SyncCall, SyncOnce, AheadCall, AheadOfReads }

@@ -1,0 +1,22 @@
+/// Asks the disk to start on what will be read soon.
+namespace xf.disk
+
+/// Tells the operating system what will be read next. It is only a hint: whatever becomes of it,
+/// a read returns the same bytes.
+pub shareable service ReadAhead {
+    /// Starts to read `len` bytes of a file from `at` on, without waiting for them.
+    fn start(fd: i32, at: u64, len: u64)
+}
+
+/// The call in `read_ahead.c`, since each operating system has its own.
+pub shareable extern service AheadCall {
+    fn start(fd: i32, at: i64, len: i64) -> i32 = "xf_read_ahead"
+}
+
+/// Reads into the cache that the operating system keeps of files.
+pub layer AheadOfReads: ReadAhead needs { AheadCall } {
+    fn start(fd: i32, at: u64, len: u64) {
+        // If the system refuses, the read itself waits a little longer.
+        let _ = AheadCall.start(fd, at.to_i64(), len.to_i64())
+    }
+}

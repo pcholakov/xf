@@ -275,18 +275,45 @@ priv fn Block.enter(b: Block, mut p: BlockPosition, start: u64) {
     p.at = .Some(e)
 }
 
+/// The key of a restart's entry, which shares nothing with the one before.
+priv fn Block.restart_key(b: Block, i: u64) -> [u8] {
+    let e = entry_layout(b.bytes[0..b.entries_end], b.restart(i)) catch {
+        // `check` has read this entry.
+        Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => assert false
+    }
+    b.bytes[e.key_start..e.body_start]
+}
+
+/// The first restart after number `low` whose key is not before `key`, or `restarts`.
+priv fn Block.restart_after(b: Block, low: u64, key: [u8]) -> u64 {
+    loop (before: u64 = low, after: u64 = b.restarts()) {
+        if after - before <= 1 { break after }
+        let middle = before + (after - before) / 2 // Rounds down, and is above `before`.
+        if is_key_before(b.restart_key(middle), key) { continue(middle, after) }
+        continue(before, middle)
+    }
+}
+
+/// A smaller block with all entries of this one that are in `from..to`, and some around them. It
+/// also has the last entry before that range, if this one does.
+pub fn Block.between(b: Block, from: [u8], to: [u8]) -> Block {
+    let first = b.restart_after(0, from) - 1
+    let last = b.restart_after(first, to)
+    assert first < last
+    let start = b.restart(first)
+    let end = if last == b.restarts() { b.entries_end } else { b.restart(last) }
+    let bytes = Vec.with_capacity<u8>(end - start + 4 * (last - first + 1))
+    bytes.push_bytes(b.bytes[start..end])
+    for i in first..last { bytes.push_u32_le((b.restart(i) - start).to_u32()) } // Fits: it did.
+    bytes.push_u32_le((last - first).to_u32()) // Fits: `b` has a count that is as large.
+    Block { bytes, entries_end: end - start }
+}
+
 /// The first entry whose key is at or after `key`.
 pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
     let p = BlockPosition { at: .None, key: [] }
     // The last restart before `key`, or the first one.
-    let low: u64 = 0
-    let high = b.restarts()
-    while high - low > 1 {
-        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
-        b.enter(mut p, b.restart(middle))
-        if is_key_before(p.key, key) { low = middle } else { high = middle }
-    }
-    b.enter(mut p, b.restart(low))
+    b.enter(mut p, b.restart(b.restart_after(0, key) - 1))
     while p.at is .Some(_) && is_key_before(p.key, key) { b.advance(mut p) }
     p
 }

@@ -147,7 +147,8 @@ priv fn wake_import(dir: str, from: str, exports: Vec<xf.Root>, log: xf.disk.Log
 
 /// A hash of every pair that the store holds.
 priv fn contents(s: xf.disk.Store) -> xf.ContentId
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld }
+    needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld }
 {
     let snapshot = s.snapshot()
     defer xf.disk.Snapshot.release(move snapshot)
@@ -199,7 +200,7 @@ priv fn replay(
     exports: Option<str>,
     has_helper: bool,
 )
-    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.tasks.Tasks, xf.Operators }
     fails {
         std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped,
         xf.disk.ExportRefused, xf.disk.ExportUnderway,
@@ -276,7 +277,8 @@ pub fn live(
     has_helper: bool,
     pipes: Option<str>,
 )
-    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.tasks.Tasks, xf.Operators }
+    fails { Failure }
 {
     try {
         let trace = Trace {
@@ -373,7 +375,8 @@ pub fn check_loss(
     records: u64,
     spare: str,
 ) -> str
-    needs { xf.disk.DiskLock, std.sys.Fs, std.tasks.Tasks, xf.Operators } fails { Failure }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.tasks.Tasks, xf.Operators }
+    fails { Failure }
 {
     let promises = read_trace(trace)?
     let expected = read_trace(sound)?
@@ -419,7 +422,7 @@ priv fn open_after_loss(
     expected: str,
     records: u64,
 ) -> str
-    needs { std.sys.Fs, xf.Operators } fails { Failure }
+    needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators } fails { Failure }
 {
     try {
         let range = xf.disk.LogRange {

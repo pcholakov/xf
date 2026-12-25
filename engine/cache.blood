@@ -54,6 +54,9 @@ pub fn BlockCache.new(bytes_max: u64) -> BlockCache {
 /// What the cache takes now, counting `CACHE_BLOCK_OVERHEAD` for each block.
 pub fn BlockCache.bytes(c: BlockCache) -> u64 { c.new_bytes + c.proven_bytes }
 
+/// Whether the block is held. This does not count as a use.
+pub fn BlockCache.contains(c: BlockCache, id: ContentId) -> bool { c.blocks.contains(id) }
+
 /// The block, if it is held. This counts as a use.
 pub fn BlockCache.find(mut c: BlockCache, id: ContentId) -> Option<view Block> {
     let is_held = c.blocks.modify(id) { mut held =>
