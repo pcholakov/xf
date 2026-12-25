@@ -137,7 +137,8 @@ Translates engine roots into crash-safe files under the ten rules in [FAULTS.md]
 | If you want to… | Start here |
 |---|---|
 | Understand the thesis, trade-offs, and benchmarks | [PAPER.md](PAPER.md) and [DESIGN.md](DESIGN.md) |
-| Embed `xf` in a Rust service | [TUTORIAL.md](TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
+| Embed `xf` from Blood | [BLOOD_TUTORIAL.md](BLOOD_TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
+| Embed `xf` from Rust | [TUTORIAL.md](TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
 | Call `xf` from C or another language | [C_API.md](C_API.md) and [`embed/store.blood`](../embed/store.blood) |
 | Audit crash safety and `fsync` rules | [FAULTS.md](FAULTS.md), [`disk/directory.blood`](../disk/directory.blood), [`disk/sync_once.blood`](../disk/sync_once.blood) |
 | Check the compaction backlog proof | [`engine/plan.blood`](../engine/plan.blood) and [`proof/budget.lean`](../proof/budget.lean) |

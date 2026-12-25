@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Store Without a Write-Ahead Log
 
-*Draft for `v0.0.1` · Based on `xf` at `09c47fe` · Multi-day soak and final `0.0.1` percentile refresh in progress.*
+*Draft for `v0.0.1` · Based on `xf` at `1e5deb7` · Multi-day soak and final `0.0.1` percentile refresh in progress.*
 
 ## 1. Design Objectives and Thesis
 
@@ -55,6 +55,28 @@ Inside `engine/`, three design choices keep local state from leaking into stored
 2. **Snapshots pin old tables instead of embedding MVCC versions in tables.** Keeping old versions inside SSTables (as RocksDB does) lets local reader timing change compaction output. In `xf`, snapshots hold references in `ReadState` (`engine/read_state.blood`), bounded by local memory and disk caps (`LocalOptions`); old snapshots expire with `SnapshotTooOld` rather than altering any table.
 3. **One canonical encoding.** `TableBuilder`, `BlockBuilder`, and the LZ4 compressor (`engine/compress.blood`) live inside `engine/` with no external C compression library. Every block has one valid encoding—even the LZ4 decoder rejects a non-zero match-length nibble in the final token (`9ded860`).
 
+### Why Blood: Correctness Features That Replace Runtime Discipline
+
+Writing a storage engine in a pre-alpha language is a deliberate trade. We chose Blood because six language features turn error-prone systems invariants into compiler checks—with no runtime overhead or mock plumbing:
+
+1. **Capability-enforced determinism (`caps: []` + `needs`).** `engine/` cannot read a clock, draw random bytes, or open a file; any attempt fails compilation.
+2. **Surgical effect layers (`SyncOnce`, `MemoryOnly`, and fault simulation).** `disk/sync_once.blood` overrides *only* `Fs.sync` in ten lines (forwarding the rest with `..`) so Linux `fsync` never retries `EINTR`. `disk/store.blood` implements non-blocking `get_in_memory` and `visit_in_memory` without asking for `std.sys.Fs` in `needs`, running the exact same engine read path under a `MemoryOnly` layer that returns `WouldBlock`. And deterministic crash/fault tests run the exact same `xf.disk.Store` over `Turns.Disk` and `Nemesis`—no `#ifdef` or trait-object mocks.
+3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`); from that point on, `take_turn` lends a non-copyable `DiskPermit` only while holding `DiskLock` and before any I/O failure—turning FAULTS.md Rule 2 into a compile-time proof:
+
+   ```blood
+   pub linear struct DiskPermit { priv dir: str }
+
+   pub fn Directory.share(move d: Directory) -> (SharedDirectory, DiskTurn) {
+       let Directory { path, lock, permit } = move d
+       DiskPermit.drop(move permit) // Exclusive startup permit gone for good.
+       (SharedDirectory { path, lock }, DiskTurn.new(path))
+   }
+   ```
+
+4. **Refinement types, contracts, and trapping arithmetic.** Cycle progress is `type Progress = u64 where self <= PROGRESS_FULL` (`engine/config.blood`); free functions carry `requires`/`ensures` contracts; assertions stay active in release builds; and plain integer arithmetic traps on overflow instead of wrapping silently in offset or budget math.
+5. **Deterministic `@budget` annotations.** `engine/tests/allocation_tests.blood` pins allocations, buffer copies, and machine-independent instruction steps directly on hot-path functions (`@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)`), catching accidental copies or algorithmic regressions without noisy timing benchmarks.
+6. **In-language model checking and refinement (`pkg/verify`).** Bounded state-space exploration (`explore`), code-to-model refinement (`refine`), and concurrent linearizability checks (`linearizable`) live in Blood beside the production code (`disk/tests/publish_conformance_tests.blood`, `disk/tests/lifecycle_conformance_tests.blood`), so protocol models cannot silently drift from the implementation.
+
 ---
 
 ## 3. Cycle-Scheduled Compaction and the Backlog Proof
@@ -69,11 +91,13 @@ Writes accumulate in an active memtable until one of three deterministic trigger
 
 When a cycle ends, its memtable freezes and the next cycle begins immediately. At most one unpublished root may wait; a record that would end the *next* cycle before the prior root is durable publishes that root first.
 
-```text
-Cycle n      records ──► active memtable n ──► (cycle ends) ──► frozen memtable n
-Cycle n+1    [0 .. 1/16)   frozen memtable n ──► flush table n (defines root n)
-             [1/16 .. 1/2) First half:  flush n ──► L1,  L2 ──► L3,  L4 ──► L5
-             [1/2 .. 1]    Second half: L1 ──► L2,       L3 ──► L4
+```mermaid
+flowchart LR
+    R["Cycle n: records"] --> AM["Active memtable n"]
+    AM -->|"cycle ends"| FM["Frozen memtable n"]
+    FM -->|"Cycle n+1: 0 to 1/16"| FL["Flush table n (defines root n)"]
+    FL -->|"1/16 to 1/2 (First half)"| H1["flush n -> L1, L2 -> L3, L4 -> L5"]
+    H1 -->|"1/2 to 1 (Second half)"| H2["L1 -> L2, L3 -> L4"]
 ```
 
 Splitting each cycle into odd and even halves ensures no level acts as both source and target in the same half. All jobs in a half are independent and depend only on the prior root.
@@ -110,13 +134,13 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 A table (`XFT3`, `engine/table.blood`) is one immutable file:
 
-```text
-┌───────────────────┬───────────────┬────────────────────────────┬────────┐
-│ compressed blocks │  block index  │ split-block Bloom filter   │ footer │
-│  block₀ .. blockₙ │ (id,end,low)* │ 10 bits/key (Parquet 32B)  │ 12 B   │
-└───────────────────┴───────────────┴────────────────────────────┴────────┘
-                    ◄────────────── hashed by BLAKE3 ─────────────────────►
-                                    = table filename (<64 hex>.table)
+```mermaid
+flowchart LR
+    B["Compressed blocks (block 0 .. block n)"] --- IDX
+    subgraph TAIL["Table tail (BLAKE3 hash = 64-hex.table filename)"]
+        direction LR
+        IDX["Block index: (block hash, end, low key)*"] --- BF["Split-block Bloom filter (10 bits/key, 32 B blocks)"] --- FT["Footer (12 B)"]
+    end
 ```
 
 - **Tail-hashed naming.** The filename is the BLAKE3 hash of the tail (index + filter + footer). Because the index stores the 32-byte BLAKE3 hash of each compressed block, the filename cryptographically commits to every byte of the file—yet a point read fetches and verifies **one block** without reading the rest. Unlike a short per-block CRC, this catches a valid block read from the wrong offset or a stale table.
@@ -150,7 +174,7 @@ Every layer catches bugs the layers below it miss:
 | 3. Bounded models + conformance | `pkg/verify` (`publish_order`, `export_order`, `log_contract`, `root_lifecycle`, `adoption`) + code replay | Protocol state machines (223–11,111 states) and code-to-model conformance |
 | 4. Deterministic simulation | Seeded single-thread turn scheduler (`Turns.Lock`, `Turns.Disk`, `Nemesis` with `fsync` amnesia, `EMFILE`, `EROFS`, `EINTR`, short reads/writes, random `readdir` order, zeroed/swapped/truncated files, and hung syncs) + bounded exhaustive `every_order_tests` | 60,000+ multi-thread fault/crash/export seeds; linearizable reader histories; in-memory reads during hung `fsync` |
 | 5. Mutation + fuzzing | 1,034+ mutants across every `engine/` and `disk/` file (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); 40,000 ASan/UBSan C-boundary seeds (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite blindness, untrusted input decoding, FFI safety |
-| 6. Real Linux filesystems | LazyFS kills (180 lives, 842 exports); `dm-log-writes` flush-by-flush + sector-tear replay (6,065 flushes across ext4/XFS/Btrfs); `dm-flakey` failed syncs (270 failures across ext4/XFS/Btrfs); multi-day two-replica soak (`trial/soak/`) | Kernel page-cache, journal, and `EIO` behavior |
+| 6. Real Linux filesystems | LazyFS kills (180 lives, 842 exports); `dm-log-writes` flush-by-flush + sector-tear replay on stores and imports (`9e75691`) across ext4/XFS/Btrfs; `dm-flakey` failed syncs (270 failures across ext4/XFS/Btrfs); multi-day two-replica soak (`trial/soak/`) | Kernel page-cache, journal, and `EIO` behavior |
 
 ### Real bugs caught along the way (`gate/bugs.tsv`)
 

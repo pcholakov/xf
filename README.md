@@ -20,8 +20,8 @@ This is an experiment. The interface and the files change without notice.
 It takes Blood 0.0.22, Rust and `clang` 16 or newer, on Linux on x86-64.
 
 ```sh
-cd rust && cargo run --release --example words    # a store in a Rust program
-blood test .                                      # the tests and models of the store
+blood test .                                      # run all Blood tests, models, and fault simulations
+cd rust && cargo run --release --example words    # run the Rust embedding example
 ```
 
 ## Find your way
@@ -43,9 +43,10 @@ blood test .                                      # the tests and models of the 
 
 | what to read | |
 |---|---|
-| [Paper](docs/PAPER.md) | Concise overview for systems engineers: design, Lean proof, fault ladder, and benchmarks. **Start here.** |
+| [Paper](docs/PAPER.md) | Concise overview for systems engineers: design, Blood's guarantees, Lean proof, fault ladder, and benchmarks. **Start here.** |
+| [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
+| [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
 | [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18-layer dependency DAG, and write/read/loan/export data flows. |
-| [Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
