@@ -1,0 +1,36 @@
+# The layer of each file: path, number. A file may only use files with a lower number, so no two files
+# can need each other. To see what uses what: gate/run.sh map
+# The engine: stored bytes, and the limits on them.
+engine/bytes.blood	0
+engine/config.blood	0
+engine/filter.blood	0
+engine/compress.blood	1
+engine/entry.blood	1
+engine/block.blood	2
+engine/entry_list.blood	2
+engine/cache.blood	3
+engine/memtable.blood	3
+engine/table.blood	3
+# Tables in files, and roots.
+engine/manifest.blood	4
+engine/table_files.blood	4
+engine/read_state.blood	5
+engine/root_hold.blood	6
+engine/run_reader.blood	6
+# Reads and compaction.
+engine/plan.blood	7
+engine/snapshot.blood	7
+engine/job.blood	8
+engine/store.blood	9
+engine/loan.blood	10
+# The disk.
+disk/sync_once.blood	11
+disk/table_names.blood	11
+disk/open_files.blood	12
+disk/directory.blood	13
+disk/store.blood	14
+disk/export.blood	15
+disk/loan.blood	15
+# The C interface.
+embed/operators.blood	16
+embed/store.blood	17

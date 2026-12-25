@@ -6,6 +6,10 @@
 /// - `sizes LIST` checks what Git keeps. LIST has the paths, with a zero byte after each.
 /// - `lints REPORT` reads what `blood lint --json` printed.
 /// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
+/// - `structure MAP CALLERS LIST` checks which file uses which, and that a README names each. The
+///   first two are what `blood map --all --json` and `blood show --callers --json` printed about
+///   everything of ours. LIST has the path of every file.
+/// - `map MAP CALLERS LIST` prints what each file uses and offers.
 /// - `links LIST` checks the links in the documents among the files named in LIST.
 /// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
 /// - `mutants` lists the bugs that can be planted, one on each line, with its number first.
@@ -58,6 +62,23 @@ priv fn check_files(list: str, commits: str) -> Vec<Finding>
     let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
     exceptions.retain { e => e.rule != "large-file" } // Those are for `sizes`.
     without_exceptions(found, exceptions)
+}
+
+priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let found: Vec<Finding> = []
+    let files = [ path.clone() for path in std.sys.Fs.read_text(list)?.lines() ]
+    let modules = modules_of(std.sys.Fs.read_text(map)?, std.sys.Fs.read_text(callers)?)?
+    let layers = layers_of(std.sys.Fs.read_text(LAYERS_PATH)?, files, mut found)
+    check_layers(modules, layers, mut found)
+    let readmes: Map<str, str> = Map.new()
+    for path in files {
+        if path != "${package_of(path)}/README.md" { continue }
+        readmes.insert(package_of(path), std.sys.Fs.read_text(path)?)
+    }
+    check_readmes(files, readmes, mut found)
+    found
 }
 
 /// What runs of `compare` printed are no documents.
@@ -142,6 +163,13 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
         exceptions.retain { e => e.rule == "large-file" }
         return without_exceptions(found, exceptions)
+    } else if command == "structure" && args.len() == 4 {
+        return check_structure(args[1], args[2], args[3])?
+    } else if command == "map" && args.len() == 4 {
+        let modules = modules_of(std.sys.Fs.read_text(args[1])?, std.sys.Fs.read_text(args[2])?)?
+        let files = [ path.clone() for path in std.sys.Fs.read_text(args[3])?.lines() ]
+        let layers = layers_of(std.sys.Fs.read_text(LAYERS_PATH)?, files, mut found)
+        for line in described(modules, layers) { say(line) }
     } else if command == "links" && args.len() == 2 {
         return check_documents(args[1])?
     } else if command == "mutants" && args.len() == 1 {

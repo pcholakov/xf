@@ -1,0 +1,15 @@
+# On a disk
+
+The package `xf.disk`: keeps the [engine](../engine) on a file system. [FAULTS.md](../docs/FAULTS.md)
+says what it promises about files. This is where to find things, from the outside in:
+
+| part | files |
+|---|---|
+| A store in a directory | `store.blood` |
+| Its work on another thread, and copies of a root | `loan.blood`, `export.blood` |
+| The steps that change files, and the lock on a directory | `directory.blood` |
+| Table files that stay open, and their names | `open_files.blood`, `table_names.blood` |
+| Syncs that are never repeated | `sync_once.blood` |
+
+A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, the faulty
+disk and the simulation. `golden/` has the stores that pin the format.

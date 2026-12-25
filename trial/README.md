@@ -20,6 +20,13 @@ for it. Each script says at its top how to run it and what it needs.
 | `export.sh` | Exports a store while it runs, and compares what a new process makes from an export. |
 | `cost.sh` | Compares what calls cost from Blood and from Rust. |
 
+| the program | |
+|---|---|
+| `main.blood` | Its commands. |
+| `workload.blood`, `measure.blood`, `phases.blood` | A stream of work, the times it takes, and which phase they go to. |
+| `crash.blood`, `block_log.blood` | One life of a store that may be killed, and the disk as it was at some moment. |
+| `export.blood`, `helper.blood`, `cost.blood` | Exports, work on another thread, and what single calls cost. |
+
 To measure a store:
 
 ```sh

@@ -1,0 +1,158 @@
+/// Which file uses which, and whether each keeps to its layer.
+namespace xf.gate
+
+/// The list of layers, from the root of the repository. Each line has the path of a file and the
+/// number of its layer, with a tab between them. A file may only use files of lower layers.
+pub const LAYERS_PATH: str = "gate/layers.tsv"
+
+/// The packages whose files have layers.
+priv const LAYERED: [str; 3] = ["engine", "disk", "embed"]
+
+/// A file, with what it offers and what it uses. Tests are left out on both sides.
+pub struct Module {
+    pub path: str,
+    /// The signatures of what it declares `pub`, in the order of their names.
+    pub offers: Vec<str>,
+    pub uses: Vec<Use>,
+}
+
+/// That a file uses another one, with one of the places.
+pub struct Use {
+    pub path: str,
+    /// What is used, and by what.
+    pub item: str,
+    pub user: str,
+}
+
+priv fn module_at(mut all: Vec<Module>, path: str) -> u64 {
+    let at = all.find_index { m => m.path == path } ?? all.len()
+    if at == all.len() { all.push(Module { path: path.clone(), offers: [], uses: [] }) }
+    at
+}
+
+/// Reads what `blood map --all --json` prints about everything of ours, and what
+/// `blood show --callers --json` prints for the same names. Calls through a service are not seen.
+pub fn modules_of(map: str, callers: str) -> Vec<Module> fails { std.json.Bad } {
+    let all: Vec<Module> = []
+    let homes: Map<str, str> = Map.new()
+    let definitions = std.json.Cursor.new(map)
+    while definitions.next_elem()? is .Some(d) {
+        let path = d.str_or("file", "")?
+        if path.is_empty() || is_test_path(path) { continue }
+        homes.insert(d.field("name")?.as_str()?, path.clone())
+        let at = module_at(mut all, path)
+        let signature = d.str_or("sig", "")?
+        if signature.starts_with("pub ") { all[at].offers.push(signature) }
+    }
+    let items = std.json.Cursor.new(callers).field("items")?
+    while items.next_elem()? is .Some(item) {
+        let name = item.field("binding")?.as_str()?
+        let home = homes.get_cloned(name) ?? continue
+        let users = item.field("callers")?
+        while users.next_elem()? is .Some(user) {
+            let path = user.str_or("file", "")?
+            if path.is_empty() || is_test_path(path) || path == home { continue }
+            let at = module_at(mut all, path)
+            if (all[at].uses.any { u => u.path == home }) { continue }
+            let by = user.field("binding")?.as_str()?
+            all[at].uses.push(Use { path: home.clone(), item: name.clone(), user: by })
+        }
+    }
+    for m in mut all { m.uses.sort_by_key { u => u.path.clone() } }
+    all.sort_by_key { m => m.path.clone() }
+    all
+}
+
+/// Whether the file must have a layer, and a line in the README of its package.
+priv fn is_module(path: str) -> bool {
+    path.ends_with(".blood") && !is_test_path(path) && !path.ends_with("/package.blood")
+}
+
+priv fn layer_finding(path: str, line: u64, item: str, what: str) -> Finding {
+    Finding { rule: "layers", path: path.clone(), line, item: item.clone(), what: what.clone() }
+}
+
+/// Reads the list. Reports lines that do not say what they should, and files that have no line.
+pub fn layers_of(list: str, files: Vec<str>, mut out: Vec<Finding>) -> Map<str, u64> {
+    let layers: Map<str, u64> = Map.new()
+    let line: u64 = 0
+    for row in list.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        let layer = std.num.parse_u64(parts[parts.len() - 1]) catch {
+            std.Malformed { .. } => std.u64.MAX
+            std.Overflow { .. } => std.u64.MAX
+        }
+        let what = if parts.len() != 2 || layer == std.u64.MAX {
+            "not a path and the number of a layer"
+        } else if !files.contains(parts[0]) {
+            "there is no such file"
+        } else if layers.contains(parts[0]) {
+            "is there already"
+        } else {
+            layers.insert(parts[0].clone(), layer)
+            continue
+        }
+        out.push(layer_finding(LAYERS_PATH, line, parts[0], what))
+    }
+    for path in files {
+        let has_layer = LAYERED.to_vec().contains(package_of(path))
+        if !is_module(path) || !has_layer { continue }
+        if !layers.contains(path) {
+            out.push(layer_finding(path, 0, "", "has no layer in $LAYERS_PATH"))
+        }
+    }
+    layers
+}
+
+/// Reports each file that uses one which is not in a lower layer. So no two files can need each
+/// other, however long the way.
+pub fn check_layers(modules: Vec<Module>, layers: Map<str, u64>, mut out: Vec<Finding>) {
+    for m in modules {
+        let own = layers.get(m.path) ?? continue
+        for u in m.uses {
+            let used = layers.get(u.path) ?? continue
+            if used < own { continue }
+            let what = "layer $own uses `${u.item}` of ${u.path}, which is in layer $used"
+            out.push(layer_finding(m.path, 0, u.user, what))
+        }
+    }
+}
+
+/// Reports files that the README of their package does not name. `readmes` has the text of each,
+/// by package.
+pub fn check_readmes(files: Vec<str>, readmes: Map<str, str>, mut out: Vec<Finding>) {
+    for path in files {
+        if !is_module(path) || !path.contains("/") { continue }
+        let package = package_of(path)
+        let text = readmes.get(package) ?? ""
+        if text.contains("`${after(path, "/")}`") { continue }
+        let what = "$package/README.md does not name it"
+        out.push(Finding { rule: "readme", path: path.clone(), line: 0, item: "", what })
+    }
+}
+
+/// The files that have layers from the lowest up, each with what it uses and offers, as Markdown.
+pub fn described(modules: Vec<Module>, layers: Map<str, u64>) -> Vec<str> {
+    let out: Vec<str> = ["# What uses what", "", "| layer | file | uses |", "|---|---|---|"]
+    let sorted = [ m.clone() for m in modules if layers.contains(m.path) ]
+    // Stable, so files of one layer stay in the order of their paths.
+    sorted.sort_by_key { m => layers.get(m.path) ?? 0 }
+    for m in sorted {
+        let used = ""
+        for u in m.uses { used = if used.is_empty() { u.path.clone() } else { "$used, ${u.path}" } }
+        out.push("| ${layers.get(m.path) ?? 0} | ${m.path} | $used |")
+    }
+    out.push("")
+    out.push("# What each file offers")
+    for m in sorted {
+        out.push("")
+        out.push("## ${m.path}")
+        out.push("")
+        out.push("```text")
+        for signature in m.offers { out.push(signature.clone()) }
+        out.push("```")
+    }
+    out
+}

@@ -4,6 +4,7 @@
 #   gate/run.sh            everything: what `quick` does, the tests, Rust, the commits that
 #                          `origin/main` does not have, and the proof if they change what it covers
 #   gate/run.sh quick      the source files, `blood check` and `blood lint`; a few seconds
+#   gate/run.sh map        what each file of the store uses and offers, as Markdown
 #   gate/run.sh commits [RANGE]    the messages and changes of these commits, by default those that
 #                          `origin/main` does not have
 #   gate/run.sh message FILE       the commit about to be made, with its message in FILE
@@ -43,9 +44,19 @@ list_all() {
     done > "$scratch/all"
 }
 
+# Which definition of ours uses which.
+list_uses() {
+    list_all
+    blood map 'xf.*' --all --json > "$scratch/map"
+    # The titles of tests have spaces, and nobody uses a test.
+    # shellcheck disable=SC2046 # The names are words.
+    blood show --callers --json $(blood map 'xf.*' --all --names | grep -v ' ') > "$scratch/uses"
+}
+
 quick() {
     blood check || { fail "blood check"; exit 1; }
-    list_all
+    list_uses
+    "$scratch/gate" structure "$scratch/map" "$scratch/uses" "$scratch/all" || fail structure
     "$scratch/gate" links "$scratch/all" || fail links
     while read -r path; do
         case $path in *.blood | *.rs | *.sh | trial/bench-lock | gate/hooks/*) echo "$path" ;; esac
@@ -165,6 +176,12 @@ case ${1:-all} in
         ledger
         ;;
     quick) build; quick ;;
+    map)
+        build
+        list_uses
+        "$scratch/gate" map "$scratch/map" "$scratch/uses" "$scratch/all"
+        exit
+        ;;
     commits) build; commits "${2:-origin/main..HEAD}" ;;
     message) file=$(realpath "$2"); build; message "$file" ;;
     install) install ;;
@@ -177,7 +194,7 @@ case ${1:-all} in
         git push origin HEAD:main
         exit
         ;;
-    *) sed -n '3,18p' "$0" >&2; exit 2 ;;
+    *) sed -n '3,19p' "$0" >&2; exit 2 ;;
 esac
 [ $status = 0 ] && echo "gate: passed"
 exit $status

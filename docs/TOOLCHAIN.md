@@ -89,6 +89,8 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | `pub` or `priv` on every item and field | the gate | |
 | `// Fits: ` or an assertion above a narrowing `to_*` | the gate | Clippy |
 | No recursion, however long the cycle | the call graph of `blood show --callers`. It does not see calls through a service. | |
+| A file uses only files of lower layers, by [`gate/layers.tsv`](../gate/layers.tsv) | the gate, for `engine`, `disk` and `embed`, from `blood show --callers`. It does not see calls through a service. | |
+| The README of a package names each of its files, except tests | the gate | |
 | One condition in each assertion | the gate | |
 | `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
@@ -118,6 +120,10 @@ was weakened in some other way does not.
 each one, what found it, its cause, and the test that would catch it again. The gate fails if that
 test is gone, if the commit is not in the history, or if a line is there twice. Bugs without a short
 test of their own get one in `regressions_tests.blood` of their package.
+
+**Layers** keep files from needing each other in a circle, so that each can be read with only those
+below it in mind. `gate/run.sh map` prints what each file of the store uses and offers. If a file
+needs one that is not below it, move what they share down before you change a number.
 
 **Links** from one of our documents to a file or a heading must lead there. The gate does not follow
 links to other sites, and does not read what `compare` printed.

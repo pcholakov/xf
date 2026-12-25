@@ -253,6 +253,57 @@ test "only tests can be named as the test of a bug" {
     assert [ item.name.clone() for item in s.items if s.is_test_item(item) ] == ["a", "b"]
 }
 
+/// What the structure of a program with these files and uses breaks: each use is a file and the
+/// one it uses.
+priv fn broken_layers(uses: Vec<(str, str)>, list: str) -> Vec<str> fails { std.json.Bad } {
+    let files = ["engine/a.blood", "engine/b.blood", "engine/tests/c_tests.blood"]
+    let map = ""
+    let callers = ""
+    for path in files {
+        let comma = if map.is_empty() { "" } else { "," }
+        map.push("$comma{\"name\":\"$path\",\"file\":\"$path\",\"sig\":\"pub fn f()\"}")
+        let users = ""
+        for u in uses {
+            if u.1 != path { continue }
+            if !users.is_empty() { users.push(",") }
+            users.push("{\"binding\":\"f\",\"file\":\"${u.0}\"}")
+        }
+        callers.push("$comma{\"binding\":\"$path\",\"callers\":[$users]}")
+    }
+    let found: Vec<Finding> = []
+    let modules = modules_of("[$map]", "{\"items\":[$callers]}")?
+    let layers = layers_of(list, files.to_vec(), mut found)
+    check_layers(modules, layers, mut found)
+    [ "${f.path}:${f.line}" for f in found ]
+}
+
+test "a file uses only files of lower layers" {
+    let (a, b): (str, str) = ("engine/a.blood", "engine/b.blood")
+    let list = "# Comment.\n$a\t1\n$b\t2\n"
+    let downwards: Vec<(str, str)> = [(b.clone(), a.clone()), (a.clone(), a.clone())]
+    assert broken_layers(downwards, list)? == []
+    // A test may use anything.
+    assert broken_layers([("engine/tests/c_tests.blood", b.clone())], list)? == []
+    assert broken_layers([(a.clone(), b.clone())], list)? == ["$a:0"]
+    // Nor files of its own layer, so there is no way around.
+    assert broken_layers(downwards, "$a\t1\n$b\t1\n")? == ["$b:0"]
+}
+
+test "every file has one layer and a line in the README of its package" {
+    let a = "engine/a.blood"
+    let list = "$a\t1\n$a\t2\nengine/gone.blood\t1\nengine/b.blood\tx\n"
+    let broken = broken_layers([], list)?
+    assert broken[0..3].to_vec() == [ "$LAYERS_PATH:$line" for line in [2u64, 3, 4] ]
+    assert broken[3..broken.len()].to_vec() == ["engine/b.blood:0"]
+    let readmes: Map<str, str> = Map.new()
+    readmes.insert("p", "`a.blood` and b.blood")
+    let found: Vec<Finding> = []
+    let files: Vec<str> =
+        ["p/a.blood", "p/b.blood", "p/b_tests.blood", "p/package.blood", "q/a.blood"]
+    check_readmes(files, readmes, mut found)
+    assert [ f.path.clone() for f in found ] == ["p/b.blood", "q/a.blood"]
+}
+
 test "links lead to files and headings that are there" {
     let readme = """
 # The *first* one: `a_b`, [c](d.md)!
