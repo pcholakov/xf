@@ -313,15 +313,15 @@ pub layer Turns.By(habit: Habit, seed: u64, name: str): Turns needs { Alarm } {
 /// waits, and all others go on.
 pub layer Turns.Lock: DiskLock needs { Turns } {
     fn hold(
-        lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
-        f: |mut Option<std.sys.IoError>| -> (),
+        lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
+        f: |mut TurnState| -> (),
     ) {
         Turns.pass()
         // Nobody else runs, so the answer stays right until the lock is taken.
         while lock.with({ m => m.is_locked() }) { Turns.block() }
-        std.sync.Shared.with_mutex(lock) { mut failure =>
+        std.sync.Shared.with_mutex(lock) { mut state =>
             Turns.pass()
-            f(mut failure)
+            f(mut state)
             Turns.pass()
         }
         Turns.free()
@@ -347,7 +347,7 @@ priv fn is_change(op: std.sim.SimOp) -> bool {
 ///
 /// Not for opening and closing a store, when no other thread has it.
 pub layer Turns.Owned(
-    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
     dir: str,
 ): std.sim.Disk needs { std.sim.Disk, Turns } {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
@@ -471,19 +471,19 @@ priv fn add_slowly(sum: std.sync.Shared<std.sync.Mutex<u64>>) needs { Turns } {
 /// Adds to `sum` with the lock, many times.
 priv fn add_locked(
     who: u64,
-    lock: std.sync.Shared<std.sync.Mutex<Option<std.sys.IoError>>>,
+    lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
     sum: std.sync.Shared<std.sync.Mutex<u64>>,
 )
     needs { DiskLock, Turns }
 {
     Turns.begin(who)
     defer Turns.end()
-    for _ in 0..20 { DiskLock.hold(lock) { mut _failure => add_slowly(sum) } }
+    for _ in 0..20 { DiskLock.hold(lock) { mut _state => add_slowly(sum) } }
 }
 
 test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
-        let lock = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(.None)
+        let lock = std.sync.Shared.new_mutex(TurnState { dir: "", failure: .None })
         defer std.sync.Shared.release_mutex(move lock)
         let sum = std.sync.Shared.new_mutex<u64>(0)
         defer std.sync.Shared.release_mutex(move sum)

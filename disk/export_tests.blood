@@ -504,10 +504,10 @@ priv fn Harm.strike(h: Harm, path: str) needs { std.sys.Fs } fails { std.sys.IoE
     std.sys.Fs.remove(path)?
     match h {
         .Gone => {}
-        .Short => write_new(path, bytes[0..bytes.len() - 1])?
+        .Short => plant(path, bytes[0..bytes.len() - 1])?
         .Long => {
             bytes.push(0)
-            write_new(path, bytes)?
+            plant(path, bytes)?
         }
     }
 }
@@ -603,7 +603,7 @@ test "an import refuses what does not fit, and leaves nothing behind" {
         Store.close(move copy)
         // Not even one that somebody copied a manifest to.
         let file = std.sys.Fs.read("$EXPORT_PATH/${root_name(root)}")?
-        write_new("$COPY_PATH/${root_name(root)}", file)?
+        plant("$COPY_PATH/${root_name(root)}", file)?
         for path in [STORE_PATH, COPY_PATH] { assert_left_alone(s, root, path)? }
     }
 }
@@ -664,8 +664,8 @@ test "a stranger's directory is left alone, even if its files have names like ou
         for i in 0..strangers.len() {
             let path = "/stranger$i"
             std.sys.Fs.create_dir(path)?
-            for name in strangers[i].0 { write_new("$path/$name", [1])? }
-            if strangers[i].1 { write_new("$path/$UNFINISHED_NAME", mark)? }
+            for name in strangers[i].0 { plant("$path/$name", [1])? }
+            if strangers[i].1 { plant("$path/$UNFINISHED_NAME", mark)? }
             assert_left_alone(s, root, path)?
         }
         // A directory is never ours.
@@ -673,7 +673,7 @@ test "a stranger's directory is left alone, even if its files have names like ou
             let path = "/nested-$name"
             std.sys.Fs.create_dir(path)?
             std.sys.Fs.create_dir("$path/$name")?
-            write_new("$path/$UNFINISHED_NAME", mark)?
+            plant("$path/$UNFINISHED_NAME", mark)?
             assert_left_alone(s, root, path)?
         }
     }
@@ -693,7 +693,7 @@ test "an export of another store at the same LSN is not imported by mistake" {
         assert roots[0] != roots[1]
         let other = std.sys.Fs.read("$EXPORT_PATH/${root_name(roots[1])}")?
         std.sys.Fs.remove("$EXPORT_PATH/${root_name(roots[0])}")?
-        write_new("$EXPORT_PATH/${root_name(roots[0])}", other)?
+        plant("$EXPORT_PATH/${root_name(roots[0])}", other)?
         let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: roots[0].lsn }
         assert import_refusal(roots[0], log)? == .Some(.Corrupt)
         assert import_refusal(roots[1], log)? is .None

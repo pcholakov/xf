@@ -458,7 +458,7 @@ priv fn apply_log(
 {
     let turn = s.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Owned(turn.failure, s.directory.path.clone()), std.sys.SimFs } {
+    provide { Turns.Owned(turn.state, s.directory.path.clone()), std.sys.SimFs } {
         let is_lent = false
         // The store cannot be closed without it.
         defer give_up_lent(mut s, is_lent, back)
@@ -577,7 +577,7 @@ priv fn apply_lending(
         // The caller may trim whatever is durable.
         std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
         if r.below(6) == 0 {
-            provide { SharedTables(s.files.dir, s.files.held, s.turn.failure) } {
+            provide { SharedTables(s.files.dir, s.files.held, s.turn.state) } {
                 s.engine.compact_ahead(r.below(4000))?
             }
         }
@@ -669,7 +669,7 @@ priv fn keep_helping(
         }
         let turn = loan.turn.share()
         defer DiskTurn.release(move turn)
-        provide { Turns.Owned(turn.failure, loan.files.dir.clone()), std.sys.SimFs } {
+        provide { Turns.Owned(turn.state, loan.files.dir.clone()), std.sys.SimFs } {
             work_on(mut loan, store, board, mut r)
         }
         hand_over(back, move loan)

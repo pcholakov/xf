@@ -92,6 +92,7 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | A file uses only files of lower layers, by [`gate/layers.tsv`](../gate/layers.tsv) | the gate, for `engine`, `disk` and `embed`, from `blood show --callers`. It does not see calls through a service. | |
 | The README of a package names each of its files, except tests | the gate | |
 | One condition in each assertion | the gate | |
+| Whoever changes a store's files has a `DiskPermit`, which only `Directory.open` and `take_turn` make | the compiler, for whoever calls a function of `disk/directory.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
 | `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
 | A check that is removed, changed or lowered is explained | the gate | the gate |

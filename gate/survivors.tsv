@@ -42,7 +42,7 @@ engine/compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadForma
 engine/filter.blood	group_start	assert groups > 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/filter.blood	group_start	assert groups <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
 engine/filter.blood	filter_add	assert hashes.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
-disk/directory.blood	publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
+disk/directory.blood	DiskPermit.publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
 disk/store.blood	Store.at_root	assert engine.unpublished() is .None		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.at_root	assert engine.root_defined() == engine.root_published()		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.at_root	assert engine.applied() == engine.root_published().lsn		An assertion about the caller, or about the engine. No test can see a trap.

@@ -69,6 +69,9 @@ test "each rule for source files catches what breaks it" {
     assert broken_in("a.blood", "let a = \"$${b.to_u32()}\"") == []
     assert broken_in("a.blood", "assert a && b") == ["compound-assert:1"]
     assert broken_in("a.blood", "assert f(a && b)") == []
+    assert broken_in("disk/store.blood", "f(DiskPermit { dir })") == ["minting:1"]
+    assert broken_in("disk/store.blood", "f(TurnState { dir })") == ["minting:1"]
+    assert broken_in("disk/directory.blood", "f(DiskPermit { dir })") == []
 }
 
 test "a function may have 70 lines that run, and any number of others" {

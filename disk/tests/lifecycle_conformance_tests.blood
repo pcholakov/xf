@@ -195,7 +195,9 @@ priv fn cycle_life(
             let next = s.applied().raw + 1
             s.apply(xf.Lsn { raw: next }, cycle_record(next))?
         } else if choice < 6 {
-            provide { DirectoryTables(STORE_PATH) } { s.engine.compact_ahead(r.below(60))? }
+            provide { SharedTables(STORE_PATH, s.files.held, s.turn.state) } {
+                s.engine.compact_ahead(r.below(60))?
+            }
         } else if choice < 7 {
             publish_or_not(mut s, misdeed)?
         } else if crashes < xf.CRASHES_MAX {
@@ -204,7 +206,7 @@ priv fn cycle_life(
         }
         if misdeed is .DeleteOnDefine && s.engine.unpublished() is .Some(_) {
             let published = root_at(names, s.lsn_durable()).to_u64()
-            s.directory.delete_table(names[published].flush)?
+            take_turn(s.turn.state) { p => try p.delete_table(names[published].flush) }?
         }
     }
 }

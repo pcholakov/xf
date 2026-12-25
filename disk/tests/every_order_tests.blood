@@ -63,7 +63,7 @@ priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
     let .Ok(loan) = move got else { return }
     let turn = loan.turn.share()
     defer DiskTurn.release(move turn)
-    provide { Turns.Owned(turn.failure, loan.files.dir.clone()), std.sys.SimFs } {
+    provide { Turns.Owned(turn.state, loan.files.dir.clone()), std.sys.SimFs } {
         while !loan.advance(std.u64.MAX) {}
     }
     hand_over(back, move loan)
@@ -88,7 +88,7 @@ priv fn work_beside(mut s: Store) -> bool
         let helper = fork { help_once(lent, back) }
         errdefer std.tasks.Task.cancel(move helper)
         Turns.begin(0)
-        provide { Turns.Owned(turn.failure, s.directory.path.clone()), std.sys.SimFs } {
+        provide { Turns.Owned(turn.state, s.directory.path.clone()), std.sys.SimFs } {
             has_stopped = go_on(mut s)
         }
         Turns.end()

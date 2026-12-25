@@ -79,6 +79,7 @@ pub fn check_blood(s: Source, mut out: Vec<Finding>) {
         check_indent(s, at, mut out)
         check_narrowing(s, at, mut out)
         check_compound(s, at, mut out)
+        check_minting(s, at, mut out)
     }
     for item in s.items {
         check_visibility(s, item, mut out)
@@ -139,6 +140,19 @@ priv fn check_compound(s: Source, at: u64, mut out: Vec<Finding>) {
         }
     }
     if has_and { out.push(s.finding("compound-assert", at, "two assertions in one")) }
+}
+
+/// The only file that may make a `DiskPermit`, or the state that `take_turn` lends one for.
+priv const MINT: str = "disk/directory.blood"
+
+/// Blood refuses this in other packages, but not in the other files of `xf.disk`. Tests may plant
+/// what the store must not do.
+priv fn check_minting(s: Source, at: u64, mut out: Vec<Finding>) {
+    if s.path == MINT || s.is_test() { return }
+    for literal in ["DiskPermit {", "TurnState {"] {
+        if !s.lines[at].code.contains(literal) { continue }
+        out.push(s.finding("minting", at, "`$literal` outside $MINT"))
+    }
 }
 
 /// Blood takes an item that says nothing for a public one.

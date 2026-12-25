@@ -42,9 +42,9 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
     if l.failure is .Some(_) { return true }
     try {
         if std.mem.take(mut l.waiting) is .Some(next) {
-            publish_root(l.files.dir, l.turn, next.0, next.1)?
+            publish_root(l.turn, next.0, next.1)?
         } else if !l.inner.is_done() {
-            provide { SharedTables(l.files.dir, l.files.held, l.turn.failure) } {
+            provide { SharedTables(l.files.dir, l.files.held, l.turn.state) } {
                 l.inner.advance(bytes)?
             }
         }

@@ -71,7 +71,7 @@ pub enum StoreRefused {
 /// An `xf.Store` in a directory that it has locked. Close it when done.
 pub linear struct Store {
     priv engine: xf.Store,
-    priv directory: Directory,
+    priv directory: SharedDirectory,
     priv files: OpenFiles,
     /// Taken for each change to a file, since a loan makes them too.
     priv turn: DiskTurn,
@@ -103,7 +103,7 @@ pub fn Store.create(
         e => fail e
     }
     errdefer Directory.close(move directory)
-    let engine = provide { DirectoryTables(path) } {
+    let engine = provide { TablesToRead(path) } {
         xf.Store.create(config, options) catch {
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
                 fail StoreRefused.Corrupt
@@ -112,9 +112,9 @@ pub fn Store.create(
         }
     }
     errdefer xf.Store.close(move engine)
-    directory.write_manifest(engine.manifest_defined())?
+    directory.permit.write_manifest(engine.manifest_defined())?
     // An import may have left the directory.
-    directory.unmark()?
+    directory.permit.unmark()?
     Store.at_root(move engine, move directory, options)
 }
 
@@ -128,7 +128,8 @@ pub fn Store.at_root(
     assert engine.root_defined() == engine.root_published()
     assert engine.applied() == engine.root_published().lsn
     let files = OpenFiles.new(directory.path, options.open_files_max)
-    Store { engine, directory, files, turn: DiskTurn.new(), stopped: .None, leftovers: [] }
+    let (shared, turn) = Directory.share(move directory)
+    Store { engine, directory: shared, files, turn, stopped: .None, leftovers: [] }
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -161,7 +162,7 @@ pub fn Store.open(
 
     let engine = try {
         // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
-        provide { DirectoryTables(path) } {
+        provide { TablesToRead(path) } {
             xf.Store.open(manifest.clone(), options)?
         }
     } catch {
@@ -173,12 +174,12 @@ pub fn Store.open(
     errdefer xf.Store.close(move engine)
 
     // The root can be visible and yet not durable, so write its name again before relying on it.
-    directory.write_manifest_again(manifest)?
-    directory.unmark()?
+    directory.permit.write_manifest_again(manifest)?
+    directory.permit.unmark()?
     // Leftovers may be what filled the disk, so they go before the reserve needs room.
-    directory.delete_unfinished()?
-    for id in directory.leftovers(engine.held())? { directory.delete_table(id)? }
-    directory.reserve_again(manifest)?
+    directory.permit.delete_unfinished()?
+    for id in leftovers_in(path, engine.held())? { directory.permit.delete_table(id)? }
+    directory.permit.reserve_again(manifest)?
     assert engine.root_published().lsn == manifest.lsn
     Store.at_root(move engine, move directory, options)
 }
@@ -199,7 +200,7 @@ pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     DiskTurn.release(move turn)
     files.close()
     OpenFiles.release(move files)
-    Directory.close(move directory)
+    SharedDirectory.close(move directory)
 }
 
 /// Applies the record at `lsn`. If it ends a cycle while the last root is not durable yet, this
@@ -240,7 +241,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bo
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
-        provide { SharedTables(s.files.dir, s.files.held, s.turn.failure) } {
+        provide { SharedTables(s.files.dir, s.files.held, s.turn.state) } {
             s.engine.apply_record(lsn, mut record)?
         }
         true
@@ -269,7 +270,7 @@ pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
 pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let .Some(manifest) = s.engine.unpublished() else { return }
-    publish_root(s.directory.path, s.turn, s.engine.root_defined(), manifest) catch {
+    publish_root(s.turn, s.engine.root_defined(), manifest) catch {
         error => fail s.stop(StopCause.of(error))
     }
     s.notice_published()
@@ -288,7 +289,9 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
     assert s.engine.root_published() == root
     // Files must not build up, however few records a cycle has.
     while s.delete_leftover() {}
-    s.leftovers = s.directory.leftovers(s.engine.held()) catch { std.sys.IoError { .. } => [] }
+    s.leftovers = leftovers_in(s.files.dir, s.engine.held()) catch {
+        std.sys.IoError { .. } => []
+    }
 }
 
 /// Deletes a file that nothing needs, if there is one. Returns whether it is gone: a failure costs
@@ -296,10 +299,10 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
 priv fn Store.delete_leftover(mut s: Store) -> bool needs { DiskLock, std.sys.Fs } {
     let id = s.leftovers.pop() catch { std.NotFound => return false }
     let is_gone = true
-    take_turn(s.turn.failure) { => {
+    take_turn(s.turn.state) { permit => {
         // The same table may have been written again. Nobody can begin to do so before this ends.
         if !s.engine.is_held(id) {
-            s.directory.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
+            permit.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
             forget_file(s.files.held, id)
         }
         .Ok(())

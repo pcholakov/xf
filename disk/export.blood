@@ -92,17 +92,17 @@ pub fn Export.copy_to(e: Export, to: str) -> ExportCount
             count.bytes_kept += info.file_bytes
         } else {
             let file = e.table_file(info)?
-            target.write_renamed(FILE_NAME_NEW, table_name(info.id), file)?
+            target.permit.write_renamed(FILE_NAME_NEW, table_name(info.id), file)?
             count.tables_copied += 1
             count.bytes_copied += info.file_bytes
         }
     }
     assert count.tables_copied + count.tables_kept == manifest.tables.files().len()
-    sync_names(to)?
+    target.permit.sync_names()?
     // Also when it is there: it can be visible and yet lost to a failed sync.
-    target.write_renamed(FILE_NAME_NEW, root_name(e.root()), manifest_file(manifest))?
-    sync_names(to)?
-    target.unmark()?
+    target.permit.write_renamed(FILE_NAME_NEW, root_name(e.root()), manifest_file(manifest))?
+    target.permit.sync_names()?
+    target.permit.unmark()?
     count
 }
 
@@ -124,7 +124,7 @@ priv fn read_table(dir: str, info: xf.TableInfo) -> Vec<u8>
 {
     let len = table_len(dir, info.id)? ?? { fail xf.Corrupt.Missing }
     if len != info.file_bytes { fail xf.Corrupt.BadFormat }
-    provide { DirectoryTables(dir) } { xf.table_file(info)? }
+    provide { TablesToRead(dir) } { xf.table_file(info)? }
 }
 
 /// Locks the directory for exports at `path`, and makes it if there is none.
@@ -266,18 +266,18 @@ pub fn Store.import(
     let engine = try {
         for info in manifest.tables.files() {
             let file = read_table(from, info)?
-            provide { DirectoryTables(path) } { xf.table_write(info.id, file)? }
+            directory.permit.write_table(info.id, file)?
         }
-        provide { DirectoryTables(path) } { xf.Store.open(manifest.clone(), options)? }
+        provide { TablesToRead(path) } { xf.Store.open(manifest.clone(), options)? }
     } catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
         xf.WrongOperators {} => fail StoreRefused.WrongOperators
         e => fail e
     }
     errdefer xf.Store.close(move engine)
-    directory.sync_tables()?
-    directory.write_manifest(manifest)?
-    directory.unmark()?
+    directory.permit.sync_names()?
+    directory.permit.write_manifest(manifest)?
+    directory.permit.unmark()?
     assert engine.root_published() == root
     Store.at_root(move engine, move directory, options)
 }

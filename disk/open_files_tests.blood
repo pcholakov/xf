@@ -7,9 +7,7 @@ priv fn file_id(n: u8) -> xf.ContentId { xf.ContentId.of([n]) }
 
 priv fn make_files(count: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir(DIR)?
-    provide { DirectoryTables(DIR) } {
-        for n in 0u8..count { xf.table_write(file_id(n), [n, n, n, n, n, n, n, n, n])? }
-    }
+    for n in 0u8..count { plant(table_path(DIR, file_id(n)), [n, n, n, n, n, n, n, n, n])? }
 }
 
 /// The paths of all files that are open.
@@ -42,7 +40,11 @@ test "files stay open up to the limit, the ones used last" {
         assert has_failed
         assert paths_open() == [table_path(DIR, file_id(2))]
         // Nor does the old file of a table that is written again.
-        provide { OpenTables(DIR, files.held) } { xf.table_write(file_id(2), [2])? }
+        let turn = std.sync.Shared.new_mutex(TurnState { dir: DIR, failure: .None })
+        defer std.sync.Shared.release_mutex(move turn)
+        provide { DiskLock.Real, SharedTables(DIR, files.held, turn) } {
+            xf.table_write(file_id(2), [2])?
+        }
         assert paths_open() == []
         assert read_file(DIR, files.held, file_id(2), 0, 1)? == [2]
         files.close()

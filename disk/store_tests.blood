@@ -146,7 +146,7 @@ priv fn assert_no_waste(s: Store)
 {
     let held = s.engine.held()
     for id in held.items_view() { assert has_file(id)? }
-    for id in s.directory.leftovers(held)? { assert s.leftovers.contains(id) }
+    for id in leftovers_in(s.directory.path, held)? { assert s.leftovers.contains(id) }
     let open: Vec<xf.ContentId> = []
     std.sync.Shared.with_mutex(s.files.held) { mut h => open = [f.id for f in h.files] }
     for id in open { assert has_file(id)? }
@@ -379,7 +379,7 @@ test "a store refuses a log that does not fit, and changes nothing" {
         assert refusal(c) == .Some(.NoManifest)
         assert live(mut c, r) == .Finished
         // Something for a careless open to delete.
-        write_new("/store/manifest.new", [1])?
+        plant("/store/manifest.new", [1])?
         let before = std.sys.Fs.list(STORE_PATH)?
 
         let ahead = c
@@ -418,7 +418,7 @@ test "creating a store never replaces one or hides a loss" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let c = Caller.new()
         // A stranger's file may have the name.
-        write_new(STORE_PATH, [1])?
+        plant(STORE_PATH, [1])?
         assert creation_refusal(c) == .Some(.Exists)
         std.sys.Fs.remove(STORE_PATH)?
         // Nothing is made for a configuration that no store can have.
