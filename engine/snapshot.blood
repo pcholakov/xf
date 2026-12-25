@@ -139,6 +139,8 @@ pub linear struct Scan {
     priv runs: Vec<RunReader>,
     priv from: Vec<u8>,
     priv to: Vec<u8>,
+    /// Whether the disk was asked for the first blocks already.
+    priv is_expected: bool,
 }
 
 /// The keys in `from..to`, from the first to the last. Close it when done.
@@ -168,7 +170,7 @@ priv fn Snapshot.scan_towards(
     fails { SnapshotTooOld }
 {
     let pin = s.pin
-    let found: Option<(ReadPoint, Vec<Vec<TableInfo>>)> = s.state.with { mut state =>
+    let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = s.state.with { mut state =>
         if state.pinned(pin) is .Some(point) {
             .Some((point, state.runs_between(point, from, to)))
         } else {
@@ -184,13 +186,16 @@ priv fn Snapshot.scan_towards(
             rest: .Some(if direction is .Forward { from.clone() } else { to.clone() }),
         })
     }
+    let readers: Vec<RunReader> = []
+    for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
         snapshot: s.share(),
         direction,
         memtables,
-        runs: [RunReader.between(run, from, to, direction) for run in runs],
+        runs: readers,
         from: from.clone(),
         to: to.clone(),
+        is_expected: false,
     }
 }
 
@@ -287,11 +292,49 @@ priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
     }
 }
 
+/// How many blocks of each run a scan asks for at once.
+priv const EXPECTED_BLOCKS: u64 = 2
+
+/// Asks the disk for the first blocks of a scan, and returns without waiting for them. For a caller
+/// that has something else to do before it reads the scan, such as starting another one.
+///
+/// It changes nothing but the time that `next` takes.
+pub fn Scan.expect(mut s: Scan)
+    needs { TableFiles } fails { SnapshotTooOld, Corrupt }
+{
+    s.expect_blocks(1) catch {
+        e => {
+            s.snapshot.check_age()?
+            fail e
+        }
+    }
+    s.is_expected = true
+}
+
+/// Asks the disk for what `load` is about to read, if at least `missing_min` blocks are not in
+/// memory.
+priv fn Scan.expect_blocks(mut s: Scan, missing_min: u64) needs { TableFiles } fails { Corrupt } {
+    let next: Vec<BlockBytes> = []
+    let runs = std.mem.take(mut s.runs)
+    let found: Result<(), Corrupt> = s.snapshot.state.with { mut state =>
+        try {
+            for i in 0..runs.len() { runs[i].next_blocks(state, EXPECTED_BLOCKS, mut next)? }
+        }
+    }
+    s.runs = runs
+    if found is .Err(e) { fail e }
+    s.snapshot.state.expect(next, missing_min)
+}
+
 /// Reads what is missing to know the next entry of every source.
 priv fn Scan.load(mut s: Scan, bytes_max: u64)
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     for i in 0..s.memtables.len() { s.load_memtable(i, bytes_max)? }
+    // One block alone is read just as soon without asking.
+    let missing_min = if s.is_expected { std.u64.MAX } else { 2 }
+    s.is_expected = false
+    s.expect_blocks(missing_min)?
     for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
 }
 

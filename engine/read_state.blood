@@ -103,45 +103,46 @@ pub fn ReadHandle.with<R>(h: ReadHandle, f: |mut ReadState| -> R from { f }) -> 
 /// The place of a block. `None` if the table is not held.
 pub fn ReadHandle.place(h: ReadHandle, table: ContentId, block: u64) -> Option<BlockPlace> {
     let found: Option<BlockPlace> = .None
-    h.with { mut s =>
-        if s.tables.get_view(table) is .Some(t) { found = .Some(t.place(block)) }
-    }
+    h.with { mut s => { found = s.place(table, block) } }
     found
 }
 
-/// Where to start in a table, and how many blocks it has.
-@derive(Copy)
-pub struct TableStart { pub block: u64, pub blocks: u64 }
-
-/// The first block that may hold `key` or one after it. `None` if the table is not held.
-pub fn ReadHandle.table_seek(h: ReadHandle, id: ContentId, key: Vec<u8>) -> Option<TableStart> {
-    let found: Option<TableStart> = .None
-    h.with { mut s =>
-        if s.tables.get_view(id) is .Some(t) {
-            found = .Some(TableStart { block: t.block_for(key), blocks: t.blocks.len() })
-        }
-    }
-    found
-}
-
-/// A copy of a block, from memory if it is there. A block that is read is kept for the next reader,
-/// but only once it is known to be sound.
-pub fn ReadHandle.block(h: ReadHandle, place: BlockPlace) -> Block
+/// The part of a block that has its entries in `from..to`: see `Block.between`. From memory if it
+/// is there. A block that is read is kept for the next reader, but only once it is known to be
+/// sound.
+pub fn ReadHandle.block_between(h: ReadHandle, place: BlockPlace, from: [u8], to: [u8]) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let id = place.block.id
     let held: Option<Block> = .None
     std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        if cache.find(id) is .Some(block) { held = .Some(block.to_owned()) }
+        if cache.find(id) is .Some(block) { held = .Some(block.between(from, to)) }
     }
-    if held is .Some(block) { return block }
+    if held is .Some(part) { return part }
     let block = place.read()?
-    std.sync.Shared.with_mutex(h.cache) { mut cache => cache.add(id, block.clone()) }
-    block
+    let part = block.between(from, to)
+    let read: Option<Block> = .Some(block)
+    std.sync.Shared.with_mutex(h.cache) { mut cache =>
+        if std.mem.take(mut read) is .Some(sound) { cache.add(id, sound) }
+    }
+    part
 }
 
-/// The entry for `key` in a block, if it has one. The same as looking in `ReadHandle.block`, but
-/// copies only the entry.
+/// Asks the disk for those of these blocks that are not in memory, if there are at least
+/// `missing_min`.
+pub fn ReadHandle.expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64)
+    needs { TableFiles }
+{
+    if blocks.len() < missing_min { return }
+    let missing: Vec<BlockBytes> = []
+    std.sync.Shared.with_mutex(h.cache) { mut cache =>
+        for b in blocks { if !cache.contains(b.block) { missing.push(b.clone()) } }
+    }
+    if missing.len() < missing_min { return }
+    for b in missing { TableFiles.expect(b.table, b.start, b.end) }
+}
+
+/// The entry for `key` in a block, if it has one. Copies only that.
 pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> Option<Entry>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
@@ -162,6 +163,22 @@ pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> 
         if std.mem.take(mut read) is .Some(sound) { cache.add(id, sound) }
     }
     found
+}
+
+/// See `ReadHandle.place`.
+pub fn ReadState.place(s: ReadState, table: ContentId, block: u64) -> Option<BlockPlace> {
+    let .Some(t) = s.tables.get_view(table) else { return .None }
+    .Some(t.place(block))
+}
+
+/// Where to start in a table, and how many blocks it has.
+@derive(Copy)
+pub struct TableStart { pub block: u64, pub blocks: u64 }
+
+/// The first block that may hold `key` or one after it. `None` if the table is not held.
+pub fn ReadState.table_seek(s: ReadState, id: ContentId, key: [u8]) -> Option<TableStart> {
+    let .Some(t) = s.tables.get_view(id) else { return .None }
+    .Some(TableStart { block: t.block_for(key), blocks: t.blocks.len() })
 }
 
 /// Expires every snapshot and the hold, and lets go of everything, for a store that is closed.
@@ -422,16 +439,16 @@ pub fn ReadState.runs_between(
     point: ReadPoint,
     from: Vec<u8>,
     to: Vec<u8>,
-) -> Vec<Vec<TableInfo>> {
-    let out: Vec<Vec<TableInfo>> = []
+) -> Vec<Vec<ContentId>> {
+    let out: Vec<Vec<ContentId>> = []
     if to <= from { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
     for depth in 0..set.levels.len() + 1 {
         let run = set.run(depth)
-        let some: Vec<TableInfo> = []
+        let some: Vec<ContentId> = []
         for at in run_seek(run, from)..run.len() {
             if to <= run[at].key_first { break }
-            some.push(run[at].clone())
+            some.push(run[at].id)
         }
         out.push(some)
     }

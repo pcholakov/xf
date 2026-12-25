@@ -330,6 +330,11 @@ fn next_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
     } else {
         r.below(2000)
     };
+    if r.below(5) == 0 {
+        // SAFETY: takes no pointers.
+        let result = call(&w.shared, || unsafe { xf_scan_expect(number) });
+        return (result, &[Error::SnapshotTooOld]);
+    }
     let in_memory = (r.below(4) == 0).into();
     let context = context_of(&w.shared);
     let mut lent = Lent::EMPTY;

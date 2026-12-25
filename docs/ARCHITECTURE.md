@@ -77,12 +77,13 @@ The deterministic state machine that turns log records into roots.
 | 9 | `engine/store.blood` | `Store` — `apply`, cycle boundaries, pacing, root definition, table retention |
 | 10 | `engine/loan.blood` | `Loan` — lends an active `Flush` or `Job` off the apply thread without changing any root |
 
-### Band D — Durability, Recovery, and Exports (`disk/`, layers 11–15)
+### Band D — Durability, Recovery, and Exports (`disk/`, layers 10–15)
 
 Translates engine roots into crash-safe files under the ten rules in [FAULTS.md](FAULTS.md).
 
 | Layer | File | Offers |
 |---:|---|---|
+| 10 | `disk/read_ahead.blood` | `ReadAhead` and `AheadOfReads` — ask the operating system to start on bytes that a scan will read; a hint only |
 | 11 | `disk/sync_once.blood` | `SyncCall` FFI to `fsync` without `EINTR` retry; `SyncOnce` and `RealFiles` layers |
 | 11 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
 | 12 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |

@@ -750,6 +750,22 @@ pub fn c_scan_next(
     }
 }
 
+/// Asks the disk for the scan's first blocks, and returns without waiting for them.
+@export("xf_scan_expect")
+pub fn c_scan_expect(scan: u64) -> i32 {
+    with_box<HostScan>(scan, SCAN) { held =>
+        provide { xf.disk.RealFiles } {
+            try {
+                held.scan.expect()?
+                OK
+            } catch {
+                xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
+                xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
+            }
+        }
+    }
+}
+
 /// Gives a scan back, before or after its end.
 @export("xf_scan_close")
 pub fn c_scan_close(scan: u64) -> i32 {

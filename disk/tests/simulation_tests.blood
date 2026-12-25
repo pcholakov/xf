@@ -845,7 +845,12 @@ priv fn look_along(
     for _ in 0..expected.len() + 20 {
         // Sometimes gives up half way.
         if r.below(40) == 0 { return }
-        let batch = scan.next(r.below(300)) catch {
+        let batch = try {
+            provide { ReadAhead.AtOnce } {
+                if r.below(4) == 0 { scan.expect()? }
+                scan.next(r.below(300))?
+            }
+        } catch {
             std.sys.IoError { .. } => {
                 meet_io(board, "scan")
                 if !goes_on(board) { return }
@@ -952,7 +957,7 @@ priv fn check_exports(
             defer Snapshot.release(move s)
             let scan = s.scan([], [255, 255, 255, 255, 255])?
             defer Scan.close(move scan)
-            let all = scan.next(std.u64.MAX)?
+            let all = provide { ReadAhead.AtOnce } { scan.next(std.u64.MAX)? }
             expect(board, copy.root_defined() == root, "an import has another root")
             let expected = t.scan([], [255, 255, 255, 255, 255], root.lsn)
             expect(board, all == expected, "an import reads wrong")

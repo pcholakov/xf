@@ -1,6 +1,7 @@
 # Functions in engine/ that blood profile --alloc finds with an allocator relocation.
 # No new engine/ function may allocate without being listed here; remove lines as STATIC_MEMORY.md lands.
 xf.Batch.record
+xf.Block.between
 xf.Block.check
 xf.Block.enter
 xf.Block.entry
@@ -25,7 +26,9 @@ xf.FlushShares.new
 xf.Job.advance
 xf.Job.install
 xf.Job.outputs
+xf.Manifest.decode
 xf.Manifest.encode
+xf.Memtable.add_fence
 xf.Memtable.push_back
 xf.Memtable.write
 xf.ReadState.drop_all_but
@@ -36,6 +39,8 @@ xf.ReadState.kept_only
 xf.ReadState.shrink_retired
 xf.Record.push
 xf.RunReader.starting_at
+xf.Scan.expect_blocks
+xf.Scan.expect_blocks$clos0
 xf.Scan.next$clos0
 xf.Scan.source_entry
 xf.Snapshot.scan_towards$clos0
@@ -50,6 +55,7 @@ xf.TableBuilder.push
 xf.TableSet.all
 xf.TableSet.files
 xf.TableSet.ids
+xf.TableSet.new
 xf.bytes_copy
 xf.choose
 xf.decompress

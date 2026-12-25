@@ -63,6 +63,9 @@ priv fn keep_reading(who: u64, held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
     let r = xf.Random { state: seed }
     for _ in 0..30 {
         let n = r.below(4).to_u8() // Fits: less than 4.
+        if r.below(2) == 0 {
+            provide { ReadAhead.AtOnce } { expect_read(DIR, held, file_id(n), 0, 9) }
+        }
         let _ = read_file(DIR, held, file_id(n), 0, 9) catch {
             std.sys.IoError { .. } => []
         }

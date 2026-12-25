@@ -51,7 +51,8 @@ priv fn origin_at(args: Vec<str>, at: u64) -> Origin {
 
 priv fn run(args: Vec<str>)
     needs {
-        xf.disk.DiskLock, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, xf.Operators,
+        xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+        std.tasks.Tasks, xf.Operators,
     }
     fails { Failure }
 {
@@ -109,6 +110,8 @@ pub fn main() -> u8 {
         std.sys.Host,
         xf.disk.SyncCall,
         xf.disk.SyncOnce,
+        xf.disk.AheadCall,
+        xf.disk.AheadOfReads,
         std.tasks.PoolTasks,
         KeepLast,
     } {

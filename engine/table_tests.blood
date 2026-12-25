@@ -174,10 +174,17 @@ priv fn check_range(
     let wanted = [e.key.clone() for e in entries if !(e.key < from) && e.key < to]
     let directions: Vec<Direction> = [.Forward, .Backward]
     for direction in directions {
-        let reader = RunReader.between(within, from, to, direction)
-        for key in wanted {
+        let reader = RunReader.between([info.id for info in within], from, to, direction)
+        for nth in 0..wanted.len() {
+            // Whether it looks ahead makes no difference to what it finds.
+            if nth % 3 != 0 {
+                let next: Vec<BlockBytes> = []
+                state.with { mut s => reader.next_blocks(s, nth % 4, mut next) catch {
+                    _ => assert false
+                } }
+            }
             reader.load(state)?
-            assert std.bytes.eq(reader.key(), key)
+            assert std.bytes.eq(reader.key(), wanted[nth])
             reader.skip()
         }
         reader.load(state)?
@@ -188,6 +195,33 @@ priv fn check_range(
         }
         wanted.reverse()
     }
+}
+
+test "a part of a block has every entry of its range, and those next to it" (seed: u64) {
+    let r = Random { state: seed }
+    let entries = assorted_entries(mut r, 200)
+    let block = block_of_entries(entries)?
+    let keys = [e.key.clone() for e in assorted_entries(mut r, 40)]
+    for e in entries { keys.push(e.key.clone()) }
+    let smallest = entries.len()
+    for _ in 0..300 {
+        let from = keys[r.below(keys.len())].clone()
+        let to = keys[r.below(keys.len())].clone()
+        let part = block_entries(block.between(from, to))
+        assert part.len() > 0
+        smallest = std.num.min(smallest, part.len())
+        // It is one piece of the block.
+        let first = 0
+        while entries[first].key != part[0].key { first += 1 }
+        for i in 0..part.len() {
+            assert part[i].key == entries[first + i].key
+            assert part[i].body == entries[first + i].body
+        }
+        assert first == 0 || part[0].key < from
+        let end = first + part.len()
+        assert end == entries.len() || !(entries[end].key < to) || to <= from
+    }
+    assert smallest <= 32
 }
 
 test "a restart needs nothing before it" {
