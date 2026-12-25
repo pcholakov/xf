@@ -1,0 +1,131 @@
+diff --git a/disk/store.blood b/disk/store.blood
+index 92f87c4..dbc37d3 100644
+--- a/disk/store.blood
++++ b/disk/store.blood
+@@ -314,6 +314,9 @@ pub fn Store.lsn_durable(s: Store) -> xf.Lsn { s.engine.root_published().lsn }
+ /// What the store was created with.
+ pub fn Store.config(s: Store) -> xf.Config { s.engine.config() }
+ 
++/// Where the cycle is.
++pub fn Store.trace(s: Store) -> str { s.engine.trace() }
++
+ /// The last record applied. Replay continues after it.
+ pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
+ 
+diff --git a/engine/store.blood b/engine/store.blood
+index ea95c86..e45bf37 100644
+--- a/engine/store.blood
++++ b/engine/store.blood
+@@ -593,6 +593,26 @@ pub fn Store.hold_published(s: Store) -> Option<RootHold> {
+     RootHold.new(s.state, s.published.manifest)
+ }
+ 
++/// Where the cycle is, as a line of tab-separated values.
++pub fn Store.trace(s: Store) -> str {
++    let (phase, done, work): (str, u64, u64) = match s.phase {
++        .Flush(flush) => ("flush", flush.work_done, flush.work)
++        .First(job) => ("first", job.work_done, job.work)
++        .Second { job, .. } => ("second", job.work_done, job.work)
++        _ => ("lent", 0, 0)
++    }
++    let by_bytes = s.cycle_bytes * PROGRESS_FULL / s.config.memtable_bytes_max
++    let by_records = s.cycle_records * PROGRESS_FULL / s.config.cycle_records_max
++    let progress = std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL)
++    let out = "${s.applied.raw}\t${s.cycle}\t$progress\t${s.cycle_bytes}\t$phase\t$done\t$work"
++    out = "$out\t${s.work.record}\t${s.work.record_flush}\t${s.work.total}"
++    out = "$out\t${tables_bytes(s.visible.flush)}"
++    for level in 1..s.config.levels + 1 {
++        out = "$out\t${tables_bytes(s.visible.level(level))}"
++    }
++    out
++}
++
+ /// What the store was created with.
+ pub fn Store.config(s: Store) -> Config { s.config }
+ 
+diff --git a/trial/main.blood b/trial/main.blood
+index dc10336..cccad97 100644
+--- a/trial/main.blood
++++ b/trial/main.blood
+@@ -76,6 +76,8 @@ priv fn run(args: Vec<str>)
+         import_midway(args[1], args[2], args[3])?
+     } else if args.len() == 4 && args[0] == "cost" {
+         cost(args[1], args[2], number(args, 3)?)?
++    } else if args.len() == 2 && args[0] == "trace" {
++        trace(args[1])?
+     } else if args.len() == 2 && args[0] == "phases" {
+         print_phases(args[1])?
+     } else {
+diff --git a/trial/trace.blood b/trial/trace.blood
+new file mode 100644
+index 0000000..216faa7
+--- /dev/null
++++ b/trial/trace.blood
+@@ -0,0 +1,67 @@
++/// Prints where the store is in its cycle after each record of three cycles.
++namespace xf.trial
++
++priv const TRACE_KEYS: u64 = 131_072
++priv const TRACE_BYTES: u64 = 201_326_592
++
++/// The preset with all limits in bytes and records divided by 32.
++priv fn trace_config() -> xf.Config {
++    xf.Config {
++        memtable_bytes_max: 1_048_576,
++        cycle_records_max: 2_048,
++        record_bytes_max: 131_072,
++        table_bytes_target: 262_144,
++        block_bytes_target: 4_096,
++        level_1_bytes_max: 4_194_304,
++        level_growth: 8,
++        levels: 5,
++    }
++}
++
++priv fn trace_all(dir: str)
++    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Stdio, xf.Operators }
++    fails {
++        xf.disk.StoreRefused, xf.ConfigError, std.sys.IoError, xf.disk.RecordRefused,
++        xf.disk.Stopped, xf.Corrupt,
++    }
++{
++    let log = xf.disk.LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
++    let options = xf.LocalOptions.small_partition()
++    let s = xf.disk.Store.create(dir, log, trace_config(), options)?
++    defer xf.disk.Store.close(move s)
++    let root = s.root_defined()
++    let lsn: u64 = 0
++    let cycles: u64 = 0
++    let was = ""
++    while cycles < 5 {
++        lsn += 1
++        let batch = mixed_record(lsn, TRACE_KEYS)
++        let received = s.traffic().received
++        s.apply(xf.Lsn { raw: lsn }, xf.Batch { writes: batch.writes, is_checkpoint: false })?
++        let line = s.trace()
++        let cycle = ""
++        let at: u64 = 0
++        for part in line.split("\t") {
++            if at == 1 { cycle = part.clone() }
++            at += 1
++        }
++        if s.traffic().received >= TRACE_BYTES && cycle != was { cycles += 1 }
++        was = cycle
++        let is_new = s.root_defined() != root
++        // Whole cycles only: the first may have begun before the store was full.
++        if cycles >= 2 && cycles < 5 {
++            let bytes = s.traffic().received - received
++            say("$line\t$bytes\t${s.root_defined().lsn.raw}\t${s.lsn_durable().raw}")
++        }
++        if is_new {
++            root = s.root_defined()
++            s.publish()?
++        }
++    }
++}
++
++pub fn trace(dir: str)
++    needs { xf.disk.DiskLock, std.sys.Fs, std.sys.Stdio, xf.Operators } fails { Failure }
++{
++    trace_all(dir) catch { _ => fail Failure { what: "the trace failed" } }
++}
