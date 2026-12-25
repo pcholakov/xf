@@ -288,9 +288,12 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
     s.engine.mark_published(root)
     assert s.engine.root_published() == root
     // Files must not build up, however few records a cycle has.
+    let before = s.leftovers.clone()
     while s.delete_leftover() {}
-    s.leftovers = leftovers_in(s.files.dir, s.engine.held()) catch {
-        std.sys.IoError { .. } => []
+    // What could not be deleted is still there, and the rest was listed before it went.
+    let held = s.engine.held()
+    for id in s.turn.take_tables() {
+        if !held.contains(id) && !before.contains(id) { s.leftovers.push(id) }
     }
 }
 

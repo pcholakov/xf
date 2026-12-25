@@ -1,0 +1,90 @@
+/// What `apply` asks of the disk while a helper keeps up: next to nothing.
+///
+/// Nobody can bound how long a call to the disk takes, so a record should wait for none. All belong
+/// to the helper, except deleting a file.
+namespace xf.disk
+
+/// The calls of one thread, by kind.
+@derive(Copy, Eq)
+pub struct DiskCalls {
+    pub syncs: u64,
+    pub writes: u64,
+    /// Files opened or made, and directories listed.
+    pub opens: u64,
+    pub reads: u64,
+    pub removes: u64,
+    pub others: u64,
+}
+
+pub fn DiskCalls.zero() -> DiskCalls {
+    DiskCalls { syncs: 0, writes: 0, opens: 0, reads: 0, removes: 0, others: 0 }
+}
+
+priv fn DiskCalls.count(mut c: DiskCalls, op: std.sim.SimOp) {
+    match op {
+        .Sync { .. } | .SyncAs { .. } => { c.syncs += 1 }
+        .WriteFd { .. } | .WriteAt { .. } | .Write { .. } => { c.writes += 1 }
+        .Open { .. } | .List { .. } | .Read { .. } => { c.opens += 1 }
+        .ReadAt { .. } | .ReadSome { .. } | .ReadSomeMax { .. } => { c.reads += 1 }
+        .Remove { .. } => { c.removes += 1 }
+        // A deleted file that was open is closed.
+        .Close { .. } => {}
+        _ => { c.others += 1 }
+    }
+}
+
+/// Counts what goes to the disk, and passes it on.
+pub layer CountedDisk(calls: std.sync.Shared<std.sync.Mutex<DiskCalls>>): std.sim.Disk
+    needs { std.sim.Disk }
+{
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(calls) { mut c => c.count(op) }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+/// Applies one record, and returns what that asked of the disk.
+priv fn apply_counted(mut s: Store, record: (xf.Lsn, xf.Batch)) -> DiskCalls
+    needs { DiskLock, std.sim.Disk, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let calls = std.sync.Shared.new_mutex<DiskCalls>(DiskCalls.zero())
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { CountedDisk(calls), std.sys.SimFs } { s.apply(record.0, record.1)? }
+    std.sync.Shared.with_mutex(calls) { mut c => c }
+}
+
+/// A checkpoint record is one exception: it defines its root at once, so it makes the tables too.
+/// It also ends the cycle early, perhaps before there was a record for each file to delete. What is
+/// left goes at once, when the next root is durable.
+test "while a helper keeps up, applying a record deletes one file at most" (seed: u64) {
+    let r = Reference.new(seed, 600)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let lent: Vec<Loan> = Vec.new_linear<Loan>()
+        defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+        let removes: u64 = 0
+        let is_cut = false
+        for record in r.log {
+            while s.is_waiting(record.1) { work_lent(mut s, mut lent, std.u64.MAX)? }
+            let durable = s.lsn_durable()
+            let left = s.leftovers.len()
+            let calls = apply_counted(mut s, record)?
+            if !record.1.is_checkpoint {
+                assert calls.removes <= if is_cut { left + 1 } else { 1 }
+                assert calls == DiskCalls { removes: calls.removes, ..DiskCalls.zero() }
+            }
+            removes += calls.removes
+            is_cut = record.1.is_checkpoint || (is_cut && s.lsn_durable() == durable)
+            work_lent(mut s, mut lent, std.u64.MAX)?
+        }
+        assert s.root_defined() == r.last
+        assert removes > 20
+    }
+}

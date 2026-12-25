@@ -260,15 +260,18 @@ pub linear struct DiskTurn {
     /// Whoever holds this lock has the turn.
     pub state: std.sync.Shared<std.sync.Mutex<TurnState>>,
     /// The newest root that any thread has made durable since the store was opened.
-    priv newest: std.sync.Shared<std.sync.Mutex<Option<xf.Root>>>,
+    priv newest: std.sync.Shared<std.sync.Mutex<Option<PublishedRoot>>>,
 }
+
+/// A root that was made durable, and the tables that had a file right after that.
+priv struct PublishedRoot { priv root: xf.Root, priv tables: Vec<xf.ContentId> }
 
 /// Nothing has failed yet. For `Directory.share` alone, since a second one would let two threads
 /// change files at a time.
 priv fn DiskTurn.new(dir: str) -> DiskTurn {
     DiskTurn {
         state: std.sync.Shared.new_mutex(TurnState { dir: dir.clone(), failure: .None }),
-        newest: std.sync.Shared.new_mutex<Option<xf.Root>>(.None),
+        newest: std.sync.Shared.new_mutex<Option<PublishedRoot>>(.None),
     }
 }
 
@@ -279,7 +282,21 @@ pub fn DiskTurn.share(t: DiskTurn) -> DiskTurn {
 
 /// The newest root that `publish_root` has made durable. It does not wait for the turn.
 pub fn DiskTurn.published(t: DiskTurn) -> Option<xf.Root> {
-    std.sync.Shared.with_mutex(t.newest) { mut newest => newest }
+    std.sync.Shared.with_mutex(t.newest) { mut newest =>
+        if newest is .Some(n) { .Some(n.root) } else { .None }
+    }
+}
+
+/// The tables that had a file when `published` was made durable. Empty if this was called before.
+pub fn DiskTurn.take_tables(t: DiskTurn) -> Vec<xf.ContentId> {
+    let tables: Vec<xf.ContentId> = []
+    std.sync.Shared.with_mutex(t.newest) { mut newest =>
+        if std.mem.replace(mut newest, .None) is .Some(n) {
+            tables = n.tables.clone()
+            newest = .Some(PublishedRoot { root: n.root, tables: [] })
+        }
+    }
+    tables
 }
 
 /// Whether nobody has the turn just now.
@@ -508,10 +525,16 @@ priv fn DiskPermit.publish_in_turn(
 {
     // Never puts an older root in the place of a newer one.
     if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }
+    assert manifest.lsn == root.lsn
     // The names of the tables come before the manifest (rule 1).
     p.sync_names()?
     p.write_manifest(manifest)?
-    std.sync.Shared.with_mutex(turn.newest) { mut newest => { newest = .Some(root) } }
+    // Listed here, so that no record waits for it. A failure costs only space: the files are found
+    // with the next root.
+    let tables = tables_in(p.dir) catch { std.sys.IoError { .. } => [] }
+    std.sync.Shared.with_mutex(turn.newest) { mut newest =>
+        newest = .Some(PublishedRoot { root, tables: std.mem.take(mut tables) })
+    }
 }
 
 /// The same for the manifest that is there already, in case its name is not durable. Needs no more
@@ -606,9 +629,14 @@ pub fn DiskPermit.delete_unfinished(p: DiskPermit)
 pub fn leftovers_in(dir: str, held: Set<xf.ContentId>) -> Vec<xf.ContentId>
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
+    [id for id in tables_in(dir)? if !held.contains(id)]
+}
+
+/// The tables that have a file in the directory `dir`.
+priv fn tables_in(dir: str) -> Vec<xf.ContentId> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<xf.ContentId> = []
     for entry in std.sys.Fs.list(dir)? {
-        if table_named(entry.name) is .Some(id) && !held.contains(id) { out.push(id) }
+        if table_named(entry.name) is .Some(id) { out.push(id) }
     }
     out
 }
