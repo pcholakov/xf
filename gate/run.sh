@@ -117,8 +117,23 @@ rust() {
         cd rust &&
             cargo fmt --check &&
             cargo clippy --quiet --all-targets -- -D warnings &&
-            cargo test --quiet --release
+            cargo test --quiet --release &&
+            cargo test --quiet --release --doc &&
+            RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
     ) || fail rust
+    examples
+}
+
+# Runs each example of the crate, and shows what it printed if it fails.
+examples() {
+    local path name args
+    for path in rust/examples/*.rs; do
+        name=$(basename "$path" .rs) args=()
+        # It measures single calls, so it has to be told which.
+        [ "$name" != cost ] || args=("$scratch/cost" table 100)
+        (cd rust && timeout 60 cargo run --quiet --release --example "$name" -- "${args[@]}") \
+            > "$scratch/example" 2>&1 || { cat "$scratch/example"; fail "example $name"; }
+    done
 }
 
 install() { git config --local core.hooksPath gate/hooks; }
