@@ -63,7 +63,6 @@ impl Record {
 pub struct Random(u64);
 
 impl Random {
-    #[cfg(test)]
     pub fn new(seed: u64) -> Random {
         Random(seed)
     }
@@ -145,6 +144,28 @@ impl Workload {
     /// Whether as many requests are retained as there will ever be.
     pub fn is_full(&self) -> bool {
         self.finished.len() >= self.shape.retained
+    }
+
+    /// How many finished requests are kept now.
+    pub fn retained(&self) -> usize {
+        self.finished.len()
+    }
+
+    /// How many records it takes to end the retention of a request.
+    pub fn ending_records(&self) -> usize {
+        self.script.retained.len()
+    }
+
+    /// Replaces `record` with one that ends the retention of a request, counted from the oldest.
+    /// Changes nothing here.
+    pub fn ending(&self, request: usize, part: usize, record: &mut Record) {
+        let active = self.start(self.finished[request], true);
+        record.actions.clear();
+        record.bytes.clear();
+        record.object = active.request.object;
+        for step in &self.script.retained[part] {
+            add(record, step, &active.fields, 0, &mut Random(0));
+        }
     }
 
     /// From now on, the first tenant gets its larger part of the new requests.
