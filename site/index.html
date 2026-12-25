@@ -275,7 +275,7 @@
       </div>
     </div>
     <p style="font-size: 13px;">
-      <strong>Honest tradeoffs:</strong> RocksDB fills an empty store ~2× faster by deferring compaction; 24 <code>xf</code> stores take ~2× the memory (6.2 vs. 3.0–3.3 GiB) because each owns its own memtables and cache; on EBS with an 8×-RAM store, <code>xf</code> is 22% slower because whole-key Bloom filters do not yet skip empty prefix scans.
+      <strong>Downsides:</strong> RocksDB fills an empty store ~2× faster by deferring compaction; 24 <code>xf</code> stores take ~2× the memory (6.2 vs. 3.0–3.3 GiB) because each owns its own memtables and cache; on EBS with an 8×-RAM store, <code>xf</code> is 22% slower because whole-key Bloom filters do not yet skip empty prefix scans.
       See <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">compare/FINDINGS.md</a> for full methodology.
     </p>
   </section>

@@ -4,7 +4,7 @@
 
 ## 1. Design Objectives and Thesis
 
-**Transfusion (`xf`) is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. Speed still matters, and we measure it rigorously against RocksDB, but never by trading away determinism, crash safety, or bounded work.
+**Transfusion (`xf`) is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
 
 Most embedded key-value stores assume they own durability. RocksDB, Pebble, and Badger write a write-ahead log (WAL), flush memtables on wall-clock or memory thresholds, and schedule compaction on background threads whose timing varies from node to node.
 
@@ -259,7 +259,7 @@ Modeling a multi-shard node, 24 staggered stores share 16 CPUs and 24 GiB of mem
 | Peak process memory, 24 stores (GiB) | 6.2 | **3.0** | 3.3 |
 
 - **Contention finding:** RocksDB's shared-DB layout serializes batches that contain merge operands through one writer queue (~56–59k rec/s). Split RocksDB databases match `xf` on raw throughput, but defer compaction debt (dropping from 193k to 162k on NVMe and 194k to 106k on EBS once compaction catches up, or 94k with Restate's 3-thread multi-DB default).
-- **Honest cost:** Each `xf` store holds its own memtables and block cache, using roughly **2× the memory** of RocksDB's shared budget (6.2 GiB vs. 3.0–3.3 GiB). And if all 24 stores start in lockstep rather than staggered, synchronized cycle ends raise EBS p99.9 to 88–134 ms.
+- **Memory and lockstep cost:** Each `xf` store holds its own memtables and block cache, using roughly **2× the memory** of RocksDB's shared budget (6.2 GiB vs. 3.0–3.3 GiB). And if all 24 stores start in lockstep rather than staggered, synchronized cycle ends raise EBS p99.9 to 88–134 ms.
 
 ### Large store (>RAM: 8–9 GiB on disk, 1 GiB cgroup RAM)
 
