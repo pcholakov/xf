@@ -156,6 +156,27 @@ examples() {
     done
 }
 
+# Builds the Blood tutorial as somebody else's project, which gets the store from HEAD by Git. Blood
+# is stricter with such packages than with members of a workspace.
+dependent() {
+    local head repository
+    head=$(git rev-parse HEAD) repository=file://$PWD
+    (
+        export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE=$scratch/packages
+        # This directory is outside the workspace, so nothing else says which Blood to use.
+        BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+        export BLOOD_TOOLCHAIN
+        { echo "namespace demo"
+          sed -n '/^```blood$/,/^```$/{/^```/d;p}' docs/BLOOD_TUTORIAL.md; } > "$scratch/demo.blood"
+        blood new "$scratch/demo" && cd "$scratch/demo" && mv "$scratch/demo.blood" main.blood &&
+            blood pkg add "$repository" --rev "$head" --name xf --path engine &&
+            blood pkg add "$repository" --rev "$head" --name xf.disk --path disk \
+                --caps Fs --allow-ffi &&
+            blood build demo.main -o "$scratch/demo/demo"
+    ) > "$scratch/dependent" 2>&1 ||
+        { cat "$scratch/dependent"; fail "the store as a dependency"; }
+}
+
 install() { git config --local core.hooksPath gate/hooks; }
 
 if ! git config --local core.hooksPath > "$scratch/hooks"; then
@@ -172,6 +193,7 @@ case ${1:-all} in
         BLOOD_TEST_TIMEOUT_MS=120000 blood test . > "$scratch/tests" ||
             { cat "$scratch/tests"; fail "blood test"; }
         tail -n 1 "$scratch/tests"
+        dependent
         prove
         rust
         ledger

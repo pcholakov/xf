@@ -126,6 +126,9 @@ test of their own get one in `regressions_tests.blood` of their package.
 below it in mind. `gate/run.sh map` prints what each file of the store uses and offers. If a file
 needs one that is not below it, move what they share down before you change a number.
 
+**The store as a dependency** has to work too, for a Blood project that gets it by Git. The gate
+builds the code of the [Blood tutorial](BLOOD_TUTORIAL.md) as such a project, from the last commit.
+
 **Links** from one of our documents to a file or a heading must lead there. The gate does not follow
 links to other sites, and does not read what `compare` printed.
 
