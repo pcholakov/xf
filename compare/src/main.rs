@@ -552,6 +552,8 @@ fn print(o: &Options, outcome: &Outcome) -> Result<(), Failure> {
     for (name, times) in steady.tally.rows() {
         println!("{}", times.row(name));
     }
+    let filling = &fill.tally.transactions;
+    println!("{}", filling.row("transaction of 128, while filling"));
 
     let slowest: Vec<String> = steady
         .tally
@@ -645,8 +647,8 @@ fn summarize(o: &Options, outcome: &Outcome, path: &Path) -> Result<(), Failure>
     writeln!(text, "records {}", o.records * o.partitions as u64)?;
     writeln!(text, "read_bytes {}", steady.usage.read)?;
     writeln!(text, "written_bytes {}", steady.usage.written)?;
-    writeln!(text, "p99_ms {:.3}", ms(990))?;
-    writeln!(text, "p999_ms {:.3}", ms(999))?;
+    writeln!(text, "p99_ms {:.3}", ms(9900))?;
+    writeln!(text, "p999_ms {:.3}", ms(9990))?;
     writeln!(text, "memory_bytes {}", memory_max()?)?;
     writeln!(text, "file_bytes {}", files(&o.dir)?.1)?;
     writeln!(text, "contents {:016x}", outcome.contents.hash)?;

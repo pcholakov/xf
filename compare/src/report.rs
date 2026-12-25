@@ -48,9 +48,9 @@ impl Times {
         self.worst = self.worst.max(other.worst);
     }
 
-    /// A time that `part` in 1,000 do not exceed.
+    /// A time that `part` in 10,000 do not exceed.
     pub fn within(&self, part: u64) -> Duration {
-        let mut left = (self.count * part).div_ceil(1000);
+        let mut left = (self.count * part).div_ceil(10_000);
         for (bucket, count) in self.counts.iter().enumerate() {
             if left <= *count {
                 return Duration::from_nanos(highest(bucket as u64)).min(self.worst);
@@ -60,15 +60,19 @@ impl Times {
         self.worst
     }
 
-    pub const HEADER: &str = "| microseconds | count | mean | half within | 99% | 99.9% | worst |\n\
-                              |---|---|---|---|---|---|---|";
+    pub const HEADER: &str = "\
+| microseconds | count | mean | half within | 90% | 99% | 99.9% | 99.99% | worst |
+|---|---|---|---|---|---|---|---|---|";
 
     pub fn row(&self, name: &str) -> String {
         let us = |time: Duration| format!("{:.1}", time.as_nanos() as f64 / 1000.0);
         let mean = us(self.total.div_f64(self.count.max(1) as f64));
-        let [half, most, nearly_all] = [500, 990, 999].map(|part| us(self.within(part)));
+        let within = [5000, 9000, 9900, 9990, 9999].map(|part| us(self.within(part)));
         let (count, worst) = (self.count, us(self.worst));
-        format!("| {name} | {count} | {mean} | {half} | {most} | {nearly_all} | {worst} |")
+        format!(
+            "| {name} | {count} | {mean} | {} | {worst} |",
+            within.join(" | ")
+        )
     }
 }
 
