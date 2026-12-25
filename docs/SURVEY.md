@@ -1,6 +1,7 @@
 # Who else could use `xf`
 
-Status: survey of 2026-12-25, for design input. It proposes changes and makes none.
+Status: survey of 2026-12-25, for design input. The [proposals](#what-we-propose) say which were
+accepted. None is built.
 [DESIGN.md](DESIGN.md) is the design note.
 
 Restate is the first system that `xf` aims for, and the only one whose workload we have measured. To
@@ -189,9 +190,9 @@ In order of how many of these systems it would help for its cost:
 
 | | change | who has this need | when |
 |---|---|---|---|
-| 1 | **A value that operators and filters can read, set by a log record** and kept in the manifest, such as a cutoff for expiry | Flink; TiKV in part | with M4, which changes the configuration the same way. It changes the manifest, so it is cheapest before there are stores to keep. |
-| 2 | **Commit the oldest records of a transaction** and keep the rest | Zeebe, Kafka Streams, FoundationDB | when someone needs it. It is only in the Rust binding, and changes no stored bytes. |
-| 3 | **Cut a root by key range,** for splitting a shard as well as for restoring a tenant | YugabyteDB, TiKV | when a user splits shards. The design is on paper. |
+| 1 | **A watermark that the filter can read, raised by a log record** and kept in the manifest, such as a cutoff for expiry | Flink; TiKV in part | **accepted for M4:** see [the specification](DESIGN.md#a-watermark-for-the-filter) |
+| 2 | **Commit the oldest records of a transaction** and keep the rest | Zeebe, Kafka Streams, FoundationDB | **parked** until a caller needs it. It is only in the Rust binding, and changes no stored bytes. |
+| 3 | **Cut a root by key range,** for splitting a shard as well as for restoring a tenant | YugabyteDB, TiKV | **parked** until a caller splits shards. The design is on paper. |
 | 4 | **A limit for entries, apart from the one for records** | FoundationDB | with question 1 in DESIGN.md |
 | 5 | **The prefix for filters as part of the configuration,** and not a rule for one caller's keys | Zeebe | with that target |
 | 6 | **Range deletes** in the engine | FoundationDB, Kafka Streams | open. Scanning and deleting works until a user shows that it costs too much. |

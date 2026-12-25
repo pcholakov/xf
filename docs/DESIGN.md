@@ -604,9 +604,10 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
     sync failed or a table is damaged. The record is still valid. The caller must reopen the store
     and replay, and never skip the record.
 
-**Not built yet:** changing the configuration or the operator version through a log record, and the
-set of operator versions that replay across a change needs. Until then a store keeps the
-configuration and operators it was created with.
+**Not built yet:** changing the configuration, the operator version or the [filter's
+watermark](#a-watermark-for-the-filter) through a log record, and the set of operator
+versions that replay across a change needs. Until then a store keeps the configuration and operators
+it was created with, and `keep` sees no watermark.
 
 ### Concurrent readers
 
@@ -834,6 +835,75 @@ traps if the identifier differs, but reads do not check it.
 The store traps on a result that breaks either size rule. `operators_obey` checks the laws, except
 for the record size limit, for given inputs. Test every operator with it, on generated
 inputs, before use.
+
+### A watermark for the filter
+
+Status: specified on 2026-12-25 for M4, and **not built**. Expiry is the use: a filter must not read
+a clock, so the log says how far time has come. [SURVEY.md](SURVEY.md#garbage-that-depends-on-time)
+has the systems that need this.
+
+```blood
+fn keep(key: [u8], value: [u8], watermark: u64) -> bool
+```
+
+- **It is one `u64` for each store,** and starts at zero. `xf` gives it no meaning: it may be a
+  time, a revision or an LSN.
+- **Only a log record raises it,** together with its writes. A record with a lower value leaves it
+  as it is, so a new leader whose clock is behind does no harm.
+- **Only `keep` gets it.** `apply` and `combine` do not, because when they run depends on
+  compaction.
+- **A snapshot keeps the watermark of its LSN** for as long as it lives.
+- **A root's manifest has the watermark of the root's LSN.** So it survives restarts, exports and
+  imports, and it needs a new format version.
+- **All compaction of a cycle uses the watermark of the root that the cycle started from.** It is
+  known before any of that work begins, also on a helper that works ahead.
+
+Two laws join those above:
+
+- **What is dropped stays dropped:** if `keep(k, v, c1)` is false, then so is `keep(k, v, c2)` for
+  every `c2 >= c1`.
+- **A value that can be dropped at any watermark acts as absent in a merge, even before that:** if
+  `keep(k, v, c)` is false for some `c`, then `apply(v, a)` equals `apply(none, a)` for every `a`.
+
+**An older snapshot** is safe while compaction uses a newer watermark, but not because of the first
+law. The snapshot pins the tables from before, and never reads the output. Later snapshots do read
+it. Theirs is at least the watermark that compaction used, so by the first law they would have
+hidden whatever it dropped. This is why compaction must not use a watermark newer than its root's: a
+snapshot could then see the output and still be behind it.
+
+**A merge on top of a value that expires** is what the first law does not cover. Take a counter of 5
+that expires at 100, and an operand that adds 1 and moves the expiry to 200. At watermark 150:
+
+| compaction | a read returns |
+|---|---|
+| merged the two before the counter expired | 6 |
+| dropped the counter first, with the operand still in a level above | 1 |
+
+Replicas with one configuration would still agree, because they compact at the same records. But the
+result would depend on compaction, which breaks [guarantee 2](#guarantees). The second law rules
+this out. In practice, **keys whose values expire take `put` and `delete`, and no merges** that
+build on the old value. A caller that needs an expiring counter reads it and writes the new value.
+
+**A transaction has to follow the watermark of its own records.** It may span several, and one of
+them may raise it. Reads after that record use the new one, although the snapshot below has the old
+one. Otherwise a replica that put the same records into two transactions would read something else,
+and could write something else. Rolling back to a save point takes back a raise as well.
+
+**What this does not do:**
+
+- *Free space by itself.* Raising the watermark hides values at once. They leave the disk when
+  compaction next rewrites their table at the bottom, which may be never: see [question
+  5](#open-questions).
+- *Collect old versions.* One may go only if a newer one exists, and `keep` sees one entry at a
+  time.
+
+*Considered instead:* passing the watermark to `apply` too, so that it could treat an expired value
+as absent. That does not help: a merge before the expiry and one after it would still differ.
+
+*Checked* with a throwaway model of one key, 20,000 random logs for each case, against reads of the
+whole log. With `put` and `delete` only, no read differed, in old snapshots or new ones. Compaction
+ahead of its root's watermark gave wrong reads, and so did merges like the one above. M4 needs the
+same as tests of the engine, and `operators_obey` has to check both laws.
 
 ## Sizing
 
@@ -1083,7 +1153,7 @@ Each one answers a question. If the answer is no, we stop and rethink.
 | **M2** | Files, publishing, recovery | It survives a crash at every step, and seeded storage faults. Bytes written, the longest `apply`, and peak memory and disk use are measured on real files. See [Pauses](#pauses) and [FAULTS.md](FAULTS.md). | done; checkpoints miss their target |
 | **M2.5** | A trial of the fit with Restate: `xf` embedded in Rust, and an audit of the partition store | See [below](#m25-can-restate-use-it). | done: Restate can use it, with the changes listed there |
 | **M3** | A run beside RocksDB in Restate's partition store: every write goes to both, and reads are compared | On a real workload, the reads of the state machine agree. They still agree after a restart and a replay. The log shows which reads were not compared. | next |
-| **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. | |
+| **M4** | Restate's replicas write the same bytes | Three replicas of one partition reach equal roots at the same records. Every write that Restate makes to the store is in the log. The configuration and the operator version change through a log record. So does the [watermark for the filter](#a-watermark-for-the-filter), and reads never depend on when compaction dropped an expired value. | |
 | **M5** | Move a partition, and so a tenant that has one of its own, to another cluster: exports from Rust, and limits for many small stores. See [TENANTS.md](TENANTS.md) | A partition is exported while it runs, stops at a record, and goes on in another cluster from the same root. Only the last export and the import make it wait, and we know for how long. A crash at any step leaves one owner. A process with 1,000 mostly quiet stores stays within a memory limit that we set first. | started: exports and imports work, from Rust too |
 | **M6** | Overflow to object storage | A new process opens a large store after fetching only the manifest and upper levels, then reaches the same root hash. A running store keeps its write bounds while its deepest level is remote, and replicas store each table once. A corrupt table is replaced by a verified copy from another replica. | started: a new process can import a store from a directory, but copies all of it first |
 
@@ -1217,6 +1287,8 @@ repository on that day.
 
 | idea | why | worth it if |
 |---|---|---|
+| Commit the oldest records of a transaction, and keep the rest | A caller whose state runs ahead of its committed log could then keep that part in a `Transaction`. It changes only the Rust binding: see [SURVEY.md](SURVEY.md#state-that-is-ahead-of-the-committed-log). Parked on 2026-12-25. | a caller applies records before they are committed |
+| Cut a store by key range | It splits a shard, or restores one tenant, and gives every replica the same root. It is [worked out on paper](TENANTS.md#what-happens-to-each-table). Parked on 2026-12-25. | a caller splits shards, or keeps tenants together that must be restored alone |
 | Large values in files of their own, named by content | Compaction then stops rewriting them: see [TENANTS.md](TENANTS.md#large-values). | M3 shows many values of more than a few KiB |
 | Replicas adopt each other's compaction results | It saves CPU time. But a wrong result that all adopt leaves their roots equal, so two others must agree first: see [Object storage and sharing](#object-storage-and-sharing). | compaction is a large part of a node's CPU time |
 | Let several readers use one open file at once, with a count of who does | A reader takes the descriptor out of `disk/open_files.blood` and puts it back. If another one wants the same table meanwhile, it opens the file again and closes it afterwards. | a profile with several reading threads shows time in `open` and `close` |
