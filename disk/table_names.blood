@@ -1,0 +1,23 @@
+/// How the file of a table is named: as the table is, in hexadecimal.
+namespace xf.disk
+
+priv const TABLE_SUFFIX: str = ".table"
+
+priv fn table_name(id: xf.ContentId) -> str { "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX" }
+
+/// The table whose file is called `name`, if it is one that `table_name` returns.
+priv fn table_named(name: str) -> Option<xf.ContentId> {
+    let digits: u64 = 2 * 32
+    if name.len() != digits + TABLE_SUFFIX.len() { return .None }
+    let raw: [u8; 32] = [0; 32]
+    // Slicing would trap inside a longer character.
+    for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }
+    let _ = std.enc.hex_decode(name[0..digits], mut raw) catch {
+        std.Malformed { .. } => return .None
+    }
+    let id = xf.ContentId { raw }
+    // Also refuses capitals.
+    if name == table_name(id) { .Some(id) } else { .None }
+}
+
+priv fn table_path(dir: str, id: xf.ContentId) -> str { std.path.join(dir, table_name(id)) }

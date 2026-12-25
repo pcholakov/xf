@@ -16,17 +16,6 @@
 /// reading the others.
 namespace xf
 
-/// Names an object by a BLAKE3 hash: a table by its tail, a manifest by all its bytes.
-@derive(Eq, Hash, Copy)
-pub struct ContentId { pub raw: [u8; 32] }
-
-/// The name of an object with these bytes.
-pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3(bytes) } }
-
-/// A stored object does not match its name, or cannot be parsed.
-@derive(Copy)
-pub enum Corrupt { BadHash, BadFormat, Missing }
-
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
 pub const TABLE_MAGIC: u32 = 0x3354_4658
 priv const FOOTER_BYTES: u64 = 12
@@ -57,6 +46,17 @@ pub struct BlockInfo {
     /// that allows, and empty for the first block.
     pub lower: Vec<u8>,
 }
+
+/// A table whose blocks stay in its file. Only the index and the filter are in memory.
+pub struct Table {
+    pub info: TableInfo,
+    pub blocks: Vec<BlockInfo>,
+    /// Tells which keys the table does not have: see filter.blood.
+    pub filter: Vec<u8>,
+}
+
+/// Everything needed to read one block.
+pub struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
 
 /// Builds a table from entries that are added in key order. Its bytes can be taken while it grows,
 /// so that memory never holds all of them.
@@ -197,4 +197,20 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     }
     if blocks.len() == 0 || start != info.file_bytes - info.tail_bytes { fail Corrupt.BadFormat }
     Table { info: info.clone(), blocks, filter: bytes_copy(filter) }
+}
+
+/// Where block number `block` is.
+pub fn Table.place(t: Table, block: u64) -> BlockPlace {
+    BlockPlace { table: t.info.id, block: t.blocks[block].clone() }
+}
+
+/// The one block that may hold `key`: the last whose lower bound is at or before it.
+pub fn Table.block_for(t: Table, key: [u8]) -> u64 {
+    // The first block's bound is empty, so it is at or before any key.
+    loop (low: u64 = 0, high: u64 = t.blocks.len()) {
+        if high - low == 1 { break low }
+        let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
+        if !is_key_before(key, t.blocks[middle].lower) { continue(middle, high) }
+        continue(low, middle)
+    }
 }

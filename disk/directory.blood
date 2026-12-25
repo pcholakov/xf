@@ -13,7 +13,6 @@ priv const MANIFEST_NAME: str = "manifest"
 priv const MANIFEST_NAME_NEW: str = "manifest.new"
 priv const LOCK_NAME: str = "lock"
 priv const RESERVE_NAME: str = "reserve"
-priv const TABLE_SUFFIX: str = ".table"
 /// A table on its way to its name: see `DirectoryTables`.
 priv const FILE_NAME_NEW: str = "new"
 /// Marks a directory that is being filled with copies, until its first root is durable.
@@ -197,23 +196,6 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
 /// The descriptor that holds the lock, for a host that has to close it: see `Store.lock_raw`.
 pub fn Directory.lock_raw(d: Directory) -> i32 { d.lock.borrow().raw_fd() }
 
-priv fn table_name(id: xf.ContentId) -> str { "${std.enc.hex_32(id.raw)}$TABLE_SUFFIX" }
-
-/// The table whose file is called `name`, if it is one that `table_name` returns.
-priv fn table_named(name: str) -> Option<xf.ContentId> {
-    let digits: u64 = 2 * 32
-    if name.len() != digits + TABLE_SUFFIX.len() { return .None }
-    let raw: [u8; 32] = [0; 32]
-    // Slicing would trap inside a longer character.
-    for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }
-    let _ = std.enc.hex_decode(name[0..digits], mut raw) catch {
-        std.Malformed { .. } => return .None
-    }
-    let id = xf.ContentId { raw }
-    // Also refuses capitals.
-    if name == table_name(id) { .Some(id) } else { .None }
-}
-
 /// Whether `name` is that of a file which only a copy in progress has, or the mark.
 priv fn is_copy_name(name: str) -> bool { name == UNFINISHED_NAME || name == FILE_NAME_NEW }
 
@@ -226,8 +208,6 @@ priv fn table_len(dir: str, id: xf.ContentId) -> Option<u64>
     }
     if found.kind is .File { .Some(found.len) } else { .None }
 }
-
-priv fn table_path(dir: str, id: xf.ContentId) -> str { std.path.join(dir, table_name(id)) }
 
 /// Lets one thread at a time change the files of a store, and none after a failure.
 ///

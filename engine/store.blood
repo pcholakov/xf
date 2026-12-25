@@ -321,6 +321,16 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
     s.compact(progress, lead, total_max)?
 }
 
+/// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
+pub fn Store.needs_loan(s: Store, progress: Progress, is_ending: bool) -> bool {
+    match s.phase {
+        .FlushLent { .. } => is_ending || progress >= PROGRESS_FLUSH
+        .FirstLent { .. } => is_ending || progress >= PROGRESS_HALF
+        .SecondLent { .. } => is_ending
+        _ => false
+    }
+}
+
 /// Whether a `Loan` has the work.
 pub fn Store.is_lent(s: Store) -> bool {
     s.phase is .FlushLent { .. } | .FirstLent { .. } | .SecondLent { .. }

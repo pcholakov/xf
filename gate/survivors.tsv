@@ -1,5 +1,5 @@
 # Planted bugs that no test notices, and why that is fine: path, function, line before, line after, reason.
-disk/directory.blood	table_named	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
+disk/table_names.blood	table_named	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
 disk/store.blood	Store.apply_record	assert is_applied // No root waits after `publish`.		An assertion that fires only if the engine has a bug, and no test can plant one.
 disk/export.blood	root_of_name	for byte in std.bytes.of_str(name) { if byte >= 128 { return .None } }	for byte in std.bytes.of_str(name) { if byte > 128 { return .None } }	UTF-8 never has byte 128 before a larger one, so the name is refused anyway.
 disk/export.blood	exports_in	names.sort()		The only file system there is lists names in order, but its service does not promise that.

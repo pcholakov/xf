@@ -1,5 +1,17 @@
-/// Integers and byte strings as stored: little-endian, or in as few bytes as they need.
+/// What stored objects are made of: integers, little-endian or in as few bytes as they need, byte
+/// strings, and the hashes that name objects.
 namespace xf
+
+/// Names an object by a BLAKE3 hash: a table by its tail, a manifest by all its bytes.
+@derive(Eq, Hash, Copy)
+pub struct ContentId { pub raw: [u8; 32] }
+
+/// The name of an object with these bytes.
+pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3(bytes) } }
+
+/// A stored object does not match its name, or cannot be parsed.
+@derive(Copy)
+pub enum Corrupt { BadHash, BadFormat, Missing }
 
 /// The order of two keys. `Vec<u8>` has the same order, but compares one byte at a time.
 pub fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }

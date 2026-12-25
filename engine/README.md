@@ -8,7 +8,7 @@ outside in:
 | part | files |
 |---|---|
 | The store that callers see | `store.blood`, `config.blood` |
-| Reads, while records are applied | `snapshot.blood`, `read_state.blood`, `cache.blood` |
+| Reads, while records are applied | `snapshot.blood`, `run_reader.blood`, `read_state.blood`, `cache.blood` |
 | Compaction: what to do, doing it, and lending it to another thread | `plan.blood`, `job.blood`, `loan.blood` |
 | Roots, and holding one for an export | `manifest.blood`, `root_hold.blood` |
 | Writes in memory | `memtable.blood`, `entry.blood`, `entry_list.blood` |
