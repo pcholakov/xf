@@ -39,6 +39,10 @@ below](#what-was-compared). One run for each figure, with both disks in use at t
 10 pairs of runs, both engines read the same and ended with the same contents. The output is in
 [`compare/results/09c47fe`][09c47fe].
 
+Blood 0.0.22 compiled `xf` for these runs. The release uses 0.0.23, which needs 1.9% more
+instructions a record on one thread, and took 3.5% longer on a store that fits in memory. We have
+not repeated the runs below with it. [TOOLCHAIN.md](../docs/TOOLCHAIN.md#blessed-tools) says why.
+
 ### Throughput
 
 Records a second over 8,000,000 records, 2 a transaction, and by part of the run:

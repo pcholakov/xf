@@ -8,13 +8,20 @@ technique, or a stronger one, for every claim it covers.
 
 | tool | use it for | status |
 |---|---|---|
-| Blood 0.0.22 | the whole system | chosen |
+| Blood 0.0.23 | the whole system | chosen |
 | `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
 | Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |
 
 Blood is pre-alpha and part of the trusted computing base. `workspace.blood` pins its version. An
 upgrade gets its own change, with every quality gate passing.
+
+**0.0.23 made release builds slower.** They no longer copy some small functions of `std` into their
+callers, and our LZ4 code calls several for each sequence. For the same source as with 0.0.22, one
+thread needs 1.9% more instructions a record, and takes 3.5% longer when the store fits in memory.
+With `--lto thin`, `blood build` copies them again: the same run was then 1.7% faster than with
+0.0.22. We do not use that yet. `blood test` has no such option, so neither the simulator nor the
+fuzzers can check that code, and without `ld.lld` the option does nothing and does not say so.
 
 ### Choosing a verification tool
 

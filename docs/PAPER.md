@@ -32,7 +32,7 @@ These guarantees are not free. Adopt `xf` only if your caller accepts six constr
 - **Deterministic, non-expanding merge operators.** Operators must obey associativity and a length law: a merge result may not outgrow its inputs together.
 - **Fixed-version protocol.** Anything that changes stored bytes—config limits, operator versions, compression format—must switch at an agreed LSN in the log, not on process restart.
 - **No burst debt.** RocksDB lets compaction fall behind during an initial bulk load and catch up later. `xf` pays each cycle's compaction on time, so initial bulk fill runs roughly half as fast as RocksDB today.
-- **Early compiler in the TCB.** Blood (`0.0.22`) is pre-alpha. Because the external log stays authoritative, a store can always rebuild from its log or an export, which limits blast radius—but Blood remains part of the trusted computing base.
+- **Early compiler in the TCB.** Blood (`0.0.23`) is pre-alpha. Because the external log stays authoritative, a store can always rebuild from its log or an export, which limits blast radius—but Blood remains part of the trusted computing base.
 
 ---
 
@@ -218,7 +218,7 @@ Measured on `trial/cost.sh` (all data in memory, devbox):
 
 ## 7. Evaluation
 
-To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload from Restate's partition store (`compare/`): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
+To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload from Restate's partition store (`compare/`): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents. Blood `0.0.22` compiled `xf` for these runs; the release uses `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on a store that fits in memory ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -307,7 +307,7 @@ On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplifica
 
 Every guarantee rests on five assumptions:
 
-1. **The Blood compiler and runtime (`0.0.22`)**, pre-alpha; mitigated by running tests under native + sanitizers, pinning golden bytes across x86-64/ARM64, and keeping the external log authoritative.
+1. **The Blood compiler and runtime (`0.0.23`)**, pre-alpha; mitigated by running tests under native + sanitizers, pinning golden bytes across x86-64/ARM64, and keeping the external log authoritative.
 2. **`pkg/verify` and Lean 4.35** for model and proof checking.
 3. **BLAKE3 collision resistance** for table naming and integrity.
 4. **Filesystem atomicity of `rename` and durability of a completed `fsync`** (with lying syncs tolerated by refusing to open or rolling back within `LogRange`, never silently serving a gap).

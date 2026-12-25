@@ -45,7 +45,7 @@ Each rule prevents a specific failure. "Model" means a planted bug in
    Blood checks this when it compiles: each function that changes the files of a store asks for a
    `DiskPermit`. Whoever makes or opens a store has one, while nobody else can use it. After that,
    only `take_turn` lends one, to one thread at a time.
-   A sync that a signal interrupts counts as failed too. Blood's `std.os.sync` (0.0.22) would call
+   A sync that a signal interrupts counts as failed too. Blood's `std.os.sync` (0.0.23) would call
    `fsync` again and not tell us, so `disk/sync_once.blood` calls it for us.
    (Tests: the simulator stops at the first change of files without the lock, and at the first one
    after a failure.)
