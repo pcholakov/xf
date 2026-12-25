@@ -13,6 +13,9 @@ file format that first compressed its blocks. In a directory:
 - `09c47fe` is the engine of 0.0.1. Its `one-DISK` has one partition. Its RocksDB
   runs, except those in `many-ebs`, are from the driver at `11ba787`, which has the same RocksDB,
   settings and workload.
+- `09c47fe/cache-ebs` has 24 partitions with 64 GiB of memory, and once more with 24 GiB.
+- `09c47fe/memory` has what jemalloc counted in `xf` with one partition, on another machine, and the
+  patch that turns the counting on.
 - `many-DISK` has 24 or 8 partitions in one process, and `large-DISK` a store of about ten times the
   memory.
 

@@ -1,0 +1,12 @@
+diff --git a/compare/Cargo.toml b/compare/Cargo.toml
+index 542c347..0f12fd4 100644
+--- a/compare/Cargo.toml
++++ b/compare/Cargo.toml
+@@ -8,6 +8,7 @@ description = "Runs what a Restate partition does against xf and against RocksDB
+ # The RocksDB build that Restate uses.
+ [dependencies]
+ rocksdb = { package = "rust-rocksdb", version = "0.55.0", features = ["multi-threaded-cf", "jemalloc"], git = "https://github.com/restatedev/rust-rocksdb", rev = "30e863576e064900c5d9bb043db5b8bb5dc0011c" }
++tikv-jemalloc-sys = { version = "=0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8", features = ["stats", "profiling"] }
+ xf = { path = "../rust" }
+ 
+ [profile.release]
