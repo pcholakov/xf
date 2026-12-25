@@ -1,44 +1,39 @@
 # `xf` Tutorial in Rust
 
-This guide teaches `xf` in five steps, from a single-threaded store to a fault-tolerant replicated state machine.
+This five-step guide walks through embedding `xf` from Rust, from crash recovery to zero-copy scans, merge operators, background helpers, and verified live exports. (For Blood callers, see the [Blood Tutorial](BLOOD_TUTORIAL.md).)
 
-`xf` is built for distributed databases and replicated systems, where **correctness and predictability come first**. Notice one rule running through every step: **your log decides what is stored; local choices never change a root hash.**
+`xf` is built for distributed databases and replicated systems, where **correctness and predictability come first**.
+
+## Five terms used throughout
+
+- **LSN (Log Sequence Number):** the strictly increasing `u64` position of each record in your log (starting above `0`). `xf` has no write-ahead log of its own.
+- **Cycle and checkpoint:** writes collect in an in-memory table until a **cycle** ends—when it hits `memtable_bytes_max`, `cycle_records_max`, or a **checkpoint** record (`is_checkpoint = true`).
+- **Root and root hash:** each finished cycle flushes into immutable sorted tables and produces a short **manifest** listing their content hashes and LSN. A **root** is `(lsn, id)`, where `id` is the manifest's BLAKE3 hash (the **root hash**). Replicas applying the same log reach identical root hashes; local caches, threads, and readers never change them.
+- **Defined vs. published:** a root is **defined** once computed in memory, and **published** once its tables and manifest are `fsync`ed to disk (`progress().durable`). Trim your log only up to `progress().durable`.
+- **Operators:** custom merge and compaction-filter callbacks (Step 3). Every manifest records `Operators::id()` so a store cannot reopen with mismatched logic. For plain `Put`/`Delete`, pass the built-in `NoOperators`.
 
 ---
 
 ## Step 1: Records, LSNs, and Crash Recovery
 
-`xf` has no write-ahead log. Every write arrives with a strictly increasing `u64` Log Sequence Number (LSN) from your log. `apply` puts records into memory and returns before they reach disk. `publish` makes the newest defined root durable.
+`apply` puts a record into memory and returns before it reaches disk. `publish` makes the newest defined root durable.
+
+When creating or opening a store, you pass `LogRange { trimmed, highest }`—the highest LSN your log has trimmed and the highest LSN it holds. `Store::open` checks the durable manifest against that range and fails loudly (`Error::LogTrimmed` or `Error::LogBehind`) instead of silently opening mismatched state.
 
 ```rust
 use std::path::Path;
-use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Write};
-
-/// A store with no merge logic still supplies an `Operators` implementation.
-#[derive(Clone)]
-struct Plain;
-
-impl Operators for Plain {
-    fn id(&self) -> u64 { 0 }
-    fn apply(&self, _: &[u8], _: Option<&[u8]>, op: &[u8], out: &mut Output<'_>) {
-        out.extend_from_slice(op);
-    }
-    fn combine(&self, _: &[u8], _: &[u8], newer: &[u8], out: &mut Output<'_>) {
-        out.extend_from_slice(newer);
-    }
-    fn keep(&self, _: &[u8], _: &[u8]) -> bool { true }
-}
+use xf::{Config, Error, LocalOptions, LogRange, NoOperators, Store, Write};
 
 fn step_one(dir: &Path) -> Result<(), Error> {
-    let config = Config::small_partition();
-    let options = LocalOptions::small_partition();
+    let config = Config::default();
+    let options = LocalOptions::default();
 
     // 1. Create a store under an empty log.
     {
-        let mut store = Store::create(dir, LogRange::default(), config, options, Plain)?;
-        // Record 1: ordinary write (not durable yet).
+        let mut store = Store::create(dir, LogRange::default(), config, options, NoOperators)?;
+        // Record 1: ordinary write (buffered in memory, not durable yet).
         store.apply(1, &[Write::Put { key: b"k1", value: b"v1" }], false)?;
-        // Record 2: checkpoint ends the cycle so root 2 can be published.
+        // Record 2: checkpoint (`true`) ends the cycle so root 2 can be published.
         store.apply(2, &[Write::Put { key: b"k2", value: b"v2" }], true)?;
         store.publish()?;
         assert_eq!(store.progress()?.durable, 2);
@@ -49,7 +44,7 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 
     // 2. Reopen and replay everything after `progress().durable`.
     let log = LogRange { trimmed: 0, highest: 3 };
-    let mut store = Store::open(dir, log, options, Plain)?;
+    let mut store = Store::open(dir, log, options, NoOperators)?;
     assert_eq!(store.progress()?.durable, 2);
     assert_eq!(store.snapshot()?.get(b"k3")?, None);
 
@@ -60,7 +55,7 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** `progress().durable` is the only safe point to trim your log. Anything after it comes back via replay.
+**Takeaway:** `progress().durable` is the only safe point to trim your log. Anything applied after it comes back via replay.
 
 ---
 
@@ -85,7 +80,7 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
         false,
     )?;
 
-    // Pin the state after record 1, and hand it to another thread. A `Reader` can move there, too,
+    // Pin the state after record 1 and hand it to another thread. A `Reader` can move there, too,
     // and take newer snapshots.
     let reader = store.reader()?;
     let mut snap = reader.snapshot()?;
@@ -128,15 +123,17 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** `Snapshot` and `Scan` cost zero allocations in Rust per point read or scanned pair, and `get_in_memory` / `next_batch_in_memory` keep async runtimes free of blocking disk reads.
+**Takeaway:** `Snapshot` and `Scan` cost zero Rust heap allocations per point read or scanned pair, and `get_in_memory` / `next_batch_in_memory` keep async runtimes free of blocking disk reads.
 
 ---
 
 ## Step 3: Merge Operators, Compaction Filters, and Transactions
 
-Merge operators let you update counters, sets, or state machines without a read-modify-write. Compaction filters (`keep`) drop dead values lazily at the bottom level and hide them immediately on reads.
+Three features work together when your state machine updates values incrementally:
 
-A `Transaction` buffers one or more records over a snapshot so later records can read earlier uncommitted writes, with savepoints for rollback. Every write still commits as its original log record so replicas stay identical.
+- **Merge operators (`apply` / `combine`):** apply deltas—such as counter increments—without read-modify-write.
+- **Compaction filters (`keep`):** hide dead values immediately on reads and drop them lazily at the bottom level.
+- **Transactions (`store.begin()`):** buffer one or more log records over a snapshot so later records can read earlier uncommitted writes, with savepoints for rollback. Each record still commits separately so replicas end cycles identically.
 
 ```rust
 use xf::{Error, Operators, Output, Store};
@@ -188,7 +185,7 @@ fn step_three(store: &mut Store) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** Operators write straight into `Output<'_>` (store memory) and must never outgrow their inputs together. Never collapse multiple log records into one `end_record`.
+**Takeaway:** Operators write straight into `Output<'_>` (store memory) and must never outgrow their inputs together (otherwise a few small merges could blow past `xf`'s compaction work bound). Never collapse multiple log records into one `end_record`.
 
 ---
 
@@ -215,7 +212,8 @@ fn apply_safely<O: Operators + Clone>(
     let s = store.as_mut().expect("open store");
     match s.apply(lsn, writes, is_checkpoint) {
         Ok(()) => Ok(()),
-        // Deterministic refusal: every replica applies an empty batch at the same LSN.
+        // Deterministic refusal: every replica applies an empty batch at the same LSN so cycle
+        // record counts stay identical.
         Err(Error::RecordTooLarge) => s.apply(lsn, &[], is_checkpoint),
         // Local machine failure: drop, reopen, and replay from `progress().durable`.
         Err(Error::Stopped(Stop::DiskFull | Stop::DiskFailed(_))) => {
@@ -231,7 +229,7 @@ fn apply_safely<O: Operators + Clone>(
 }
 ```
 
-**Takeaway:** Never skip a record on `Stopped`, and never skip an LSN on `RecordTooLarge`.
+**Takeaway:** Never skip a record on `Stopped`, and never skip an LSN on `RecordTooLarge`—record counts advance cycles, so skipping an LSN would shift cycle boundaries across replicas.
 
 ---
 

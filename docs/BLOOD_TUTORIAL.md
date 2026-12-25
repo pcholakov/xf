@@ -2,15 +2,19 @@
 
 `xf` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`) for **distributed databases and replicated systems**, putting **correctness and predictability above all else**.
 
-This five-step guide shows how to embed `xf` directly from Blood—from a pure in-memory state machine to a crash-safe disk store with merge operators, helper loans, and verified live exports. (For Rust callers, see the [Rust Tutorial](TUTORIAL.md).)
+This five-step guide walks through embedding `xf` directly from Blood—from a pure in-memory state machine to a crash-safe disk store with merge operators, helper loans, and verified live exports. (For Rust callers, see the [Rust Tutorial](TUTORIAL.md).)
 
-Notice two Blood rules throughout every step:
-1. **Your log decides what is stored.** Local choices—helper threads, caches, readers—never change a root hash.
-2. **Capabilities and lifetimes are explicit.** Effects flow through `needs` / `provide`, and `linear` handles (`Store`, `Snapshot`, `Scan`, `Loan`, `Export`) cannot be forgotten or leaked.
+## Five terms used throughout
 
-**To run the steps,** put them in the `main.blood` of a new project, after `namespace demo`. Use the
-version of Blood that [`workspace.blood`](../workspace.blood) names: [Try it](../README.md#try-it)
-says how to install it. `COMMIT` is the full id of a commit of `xf`:
+- **LSN (Log Sequence Number):** the strictly increasing `u64` position of each record in your log (starting above `0`). `xf` has no write-ahead log of its own.
+- **Cycle and checkpoint:** writes collect in an in-memory table until a **cycle** ends—when it hits `memtable_bytes_max`, `cycle_records_max`, or a **checkpoint** record (`is_checkpoint: true`).
+- **Root and root hash:** each finished cycle flushes into immutable sorted tables and produces a short **manifest** listing their content hashes and LSN. A **root** is `(lsn, id)`, where `id` is the manifest's BLAKE3 hash (the **root hash**). Replicas applying the same log reach identical root hashes; local caches, threads, and readers never change them.
+- **Defined vs. published:** a root is **defined** once computed in memory, and **published** once its tables and manifest are `fsync`ed to disk (`s.lsn_durable()`). Trim your log only up to `lsn_durable()`.
+- **Operators:** custom merge and compaction-filter callbacks (Step 4). Every manifest records `Operators.id()` so a store cannot reopen with mismatched logic. For plain `Put`/`Delete`, provide the built-in `xf.NoOperators`.
+
+Throughout these steps, Blood enforces capabilities through `needs` / `provide` and prevents handle leaks with `linear` types (`Store`, `Snapshot`, `Scan`, `Loan`, `Export`).
+
+**To run the steps,** place them in the `main.blood` of a new project after `namespace demo`. Install the Blood version that [`workspace.blood`](../workspace.blood) names ([Try it](../README.md#try-it)); `COMMIT` is the full commit hash of `xf`:
 
 ```sh
 blood new demo && cd demo
@@ -22,24 +26,16 @@ blood pkg add github:pcholakov/xf@COMMIT --name xf.disk --path disk --caps Fs --
 
 ## Step 1: Pure Engine Without a Disk (`xf`)
 
-`engine/` (`namespace xf`) declares `caps: []`. It touches no clock, no randomness, and no OS filesystem. You can run the real store in memory by providing an `xf.Operators` layer and a `TableFiles` layer:
+`engine/` (`namespace xf`) declares `caps: []`. It touches no clock, no randomness, and no OS filesystem. Its only outside dependency is `xf.TableFiles`—a four-method service that writes and reads immutable table files (backed by a real directory in Step 2, or an in-memory map in tests).
 
 ```blood
-/// Minimal operators: overwrite on merge, keep every value.
-pub layer Plain: xf.Operators {
-    fn id() -> u64 { 0 }
-    fn apply(_key: [u8], _value: Option<[u8]>, operand: [u8]) -> Vec<u8> { operand.to_vec() }
-    fn combine(_key: [u8], _older: [u8], newer: [u8]) -> Vec<u8> { newer.to_vec() }
-    fn keep(_key: [u8], _value: [u8]) -> bool { true }
-}
-
-/// Apply two records in pure memory and read back a value and root hash.
+/// Apply two records against any `TableFiles` layer and read back a value and root hash.
 pub fn step_one()
     needs { xf.TableFiles }
     fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
-    provide { Plain } {
-        let s = xf.Store.create(xf.Config.small_partition(), xf.LocalOptions.small_partition())?
+    provide { xf.NoOperators } {
+        let s = xf.Store.create(xf.Config.default(), xf.LocalOptions.default())?
         // `xf.Store` is `linear`: forgetting to close it is a compile error.
         defer xf.Store.close(move s)
 
@@ -48,7 +44,7 @@ pub fn step_one()
         let b1 = xf.Batch { writes: [.Put { key: k1.clone(), value: v1 }], is_checkpoint: false }
         s.apply(xf.Lsn { raw: 1 }, b1)?
 
-        // A checkpoint record ends the cycle and defines a root immediately.
+        // A checkpoint record ends the cycle and defines a root at LSN 2.
         let b2 = xf.Batch {
             writes: [.Put { key: std.bytes.of_str("k2"), value: std.bytes.of_str("v2") }],
             is_checkpoint: true,
@@ -61,13 +57,15 @@ pub fn step_one()
 }
 ```
 
-**Takeaway:** Because `xf.Store` is `linear`, `defer xf.Store.close(move s)` guarantees cleanup on every return and error path. Any replica applying the same records produces the exact same `s.root_defined().id`.
+**Takeaway:** Because `xf.Store` is `linear`, `defer xf.Store.close(move s)` guarantees cleanup on every return and error path. Every replica that applies the same records reaches the exact same `s.root_defined().id`.
 
 ---
 
 ## Step 2: Real Disk, LSNs, and Crash Recovery (`xf.disk`)
 
-`xf.disk.Store` persists tables and manifests under the ten durability rules in [FAULTS.md](FAULTS.md). Provide `xf.disk.RealFiles` (which wraps `std.sys.SystemFs` with `SyncOnce` so `fsync` never retries `EINTR`) and `xf.disk.DiskLock.Real`:
+`xf.disk.Store` stores tables and manifests on disk under the ten durability rules in [FAULTS.md](FAULTS.md).
+
+When creating or opening a disk store, you pass `LogRange { trimmed, highest }`—the highest LSN your log has trimmed and the highest LSN it holds. `open` checks the manifest against that range and fails loudly (`LogTrimmed` or `LogBehind`) instead of silently starting from stale or mismatched state.
 
 ```blood
 pub fn step_two(dir: str)
@@ -76,11 +74,11 @@ pub fn step_two(dir: str)
 {
     let zero = xf.Lsn { raw: 0 }
     let empty_log = xf.disk.LogRange { trimmed: zero, highest: zero }
-    let options = xf.LocalOptions.small_partition()
+    let options = xf.LocalOptions.default()
 
     // 1. Create a store, publish a checkpoint at LSN 2, and apply LSN 3 only in memory.
     {
-        let s = xf.disk.Store.create(dir, empty_log, xf.Config.small_partition(), options)?
+        let s = xf.disk.Store.create(dir, empty_log, xf.Config.default(), options)?
         defer xf.disk.Store.close(move s)
 
         let w1 = xf.Batch {
@@ -122,25 +120,25 @@ pub fn step_two(dir: str)
 }
 ```
 
-At program startup, wire the real OS layers in `main` (Blood restricts providing FFI-backed layers such as `RealFiles` / `SyncCall` to `main` or tests):
+At program startup, wire the real OS layers in `main` (`xf.disk.RealFiles` wraps `std.sys.SystemFs` so `fsync` never retries `EINTR`; Blood restricts providing FFI-backed layers to `main` or tests):
 
 ```blood
 pub fn main() -> u8 {
-    provide { xf.disk.RealFiles, xf.disk.DiskLock.Real, Plain } {
+    provide { xf.disk.RealFiles, xf.disk.DiskLock.Real, xf.NoOperators } {
         try { step_two("/tmp/xf-demo")?; 0u8 } catch { _ => 1u8 }
     }
 }
 ```
 
-**Takeaway:** Trim your log only up to `s.lsn_durable()`, never `s.applied()`. If a record fails with `RecordRefused.TooLarge`, apply an empty `xf.Batch { writes: [], is_checkpoint }` at the same LSN on every replica.
+**Takeaway:** Trim your log only up to `s.lsn_durable()`, never `s.applied()`. If a record exceeds `Config.record_bytes_max`, `apply` refuses it with `RecordRefused.TooLarge` without changing the store; apply an empty `xf.Batch { writes: [], is_checkpoint }` at the same LSN on every replica so cycle record counts stay identical.
 
 ---
 
 ## Step 3: Linear Snapshots, `Scan.visit`, and Non-Blocking Reads
 
-`Store.snapshot()` pins the latest applied LSN; `Store.reader()` creates a handle that other threads can use to take snapshots concurrently while one thread writes. Both `Snapshot` and `Scan` are `linear`.
+`Store.snapshot()` pins the latest applied LSN; `Store.reader()` creates a handle that other threads use to take snapshots concurrently while one thread writes. Both `Snapshot` and `Scan` are `linear`.
 
-`Scan.visit` lends borrowed `[u8]` views directly into your closure without allocating per pair. And `Snapshot.get_in_memory` does not even ask for `std.sys.Fs` in its `needs` clause—the compiler guarantees it cannot block on disk I/O:
+`Scan.visit` lends borrowed `[u8]` views directly into your closure without allocating per pair. And `Snapshot.get_in_memory` does not request `std.sys.Fs` in its `needs` clause—the compiler guarantees it cannot block on disk I/O:
 
 ```blood
 pub fn step_three(mut s: xf.disk.Store)
@@ -179,13 +177,15 @@ pub fn step_three(mut s: xf.disk.Store)
 }
 ```
 
-**Takeaway:** `Snapshot.get_in_memory` and `Scan.visit_in_memory` run the exact same engine read path under an internal `MemoryOnly` layer—no separate code path to drift out of sync.
+**Takeaway:** `Snapshot.get_in_memory` and `Scan.visit_in_memory` run the exact same engine read path under a storage layer that refuses disk I/O—no separate code path to drift out of sync.
 
 ---
 
 ## Step 4: Merge Operators, Compaction Filters, and Law Checking
 
-Implement `xf.Operators` as a Blood `layer`. Every operator must satisfy associativity, filter consistency, and the non-expanding length law (`result.len() <= older.len() + operand.len()`). `xf.operators_obey` checks all three laws for any inputs:
+To update keys without read-modify-write, or to drop dead values lazily at the bottom level, implement `xf.Operators` as a Blood `layer`.
+
+Because `xf` decides when to fold operands, every operator must obey three laws: associativity, filter consistency (`!keep(k, v)` acts as absent), and the non-expanding length law (`result.len() <= older.len() + operand.len()`, so a few small merges cannot balloon a level and break the compaction work bound). `xf.operators_obey` checks all three laws for any inputs:
 
 ```blood
 priv fn u64_le(bytes: [u8]) -> u64 {
@@ -228,10 +228,10 @@ pub fn check_counter_laws() {
 
 ## Step 5: Helper Loans, Live Exports, and Swappable Fault Injection
 
-Two final primitives make `xf` fit into replicated services:
+Two final primitives fit `xf` into replicated services:
 
-1. **Lending work off the writer thread (`Loan`):** `Store.lend()` returns a `linear` `Option<xf.disk.Loan>`. A helper thread calls `loan.advance(bytes)` (which compacts tables and publishes waiting roots under `DiskPermit`) until it returns `true`, and the writer calls `s.take_back(move loan)?`. On shutdown or error, `s.give_up(move loan)` returns an unfinished loan safely.
-2. **Incremental verified exports (`Export`):** `Store.export()` pins the published root and returns immediately; another thread calls `ex.copy_to(exports_dir)?` while writes keep running, and another node calls `xf.disk.Store.import(exports_dir, root, replica_dir, log, options)?`—verifying every byte against the trusted `xf.Root`.
+1. **Lending work off the writer thread (`Loan`):** `Store.lend()` returns a `linear` `Option<xf.disk.Loan>`. A helper thread calls `loan.advance(bytes)`—compacting tables and publishing waiting roots while serializing disk writes under the store's disk lock—until it returns `true`, and the writer calls `s.take_back(move loan)?`. On shutdown or error, `s.give_up(move loan)` returns an unfinished loan safely.
+2. **Incremental verified exports (`Export`):** `Store.export()` pins the published root and returns immediately. Another thread calls `ex.copy_to(exports_dir)?` while writes keep running, and another node calls `xf.disk.Store.import(exports_dir, root, replica_dir, log, options)?`—verifying every byte against the trusted `xf.Root` hash.
 
 ```blood
 pub fn step_five(mut primary: xf.disk.Store, exports_dir: str, replica_dir: str)
@@ -261,7 +261,7 @@ pub fn step_five(mut primary: xf.disk.Store, exports_dir: str, replica_dir: str)
         root,
         replica_dir,
         log,
-        xf.LocalOptions.small_partition(),
+        xf.LocalOptions.default(),
     )?
     defer xf.disk.Store.close(move replica)
 
@@ -269,6 +269,6 @@ pub fn step_five(mut primary: xf.disk.Store, exports_dir: str, replica_dir: str)
 }
 ```
 
-And to test your own service's recovery loop under power loss, failed `fsync`, or `ENOSPC`, you do not change a line of your application code: replace `provide { xf.disk.RealFiles, ... }` with a faulty `std.sys.Fs` layer (see `disk/tests/faulty_disk_tests.blood` and `disk/tests/simulation_tests.blood`).
+To test your own service's recovery loop under power loss, failed `fsync`, or `ENOSPC`, change zero lines of application code: replace `provide { xf.disk.RealFiles, ... }` with a faulty `std.sys.Fs` layer (see `disk/tests/faulty_disk_tests.blood` and `disk/tests/simulation_tests.blood`).
 
 **Next:** Read [INTEGRATING.md](INTEGRATING.md) for the six caller duties and error matrix, [ARCHITECTURE.md](ARCHITECTURE.md) for the 18-layer codebase map, or [PAPER.md](PAPER.md) for the compaction proof, Blood's compile-time guarantees, and RocksDB benchmarks.

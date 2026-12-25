@@ -4,14 +4,16 @@ An embedded, ordered key-value store built for **distributed databases and repli
 already have a log. It places **correctness and predictability above all else**. It is written in
 [Blood](https://github.com/anomalyco/blood), and has a zero-copy crate for Rust.
 
-- **Your log is the only one.** `xf` has no write-ahead log. After a crash, the caller replays the
-  records since the last root that was durable.
-- **Replicas hold the same bytes.** Stores that apply the same records build identical tables, so
-  comparing one BLAKE3 hash shows whether they agree.
-- **Compaction keeps up.** It runs in small slices on a schedule that the log sets, within a budget
-  that is [proved](proof/budget.lean) to suffice.
-- **Checkpoints and exports are small steps.** A root is a short manifest that names immutable
-  tables by the hash of their content.
+- **Your log is the only one.** `xf` has no write-ahead log. You feed it ordered records from your
+  own log; after a crash, you replay every record after the last durable checkpoint.
+- **Compaction runs on a deterministic schedule.** Writes buffer in memory until a **cycle** ends
+  (by byte limit, record count, or an explicit **checkpoint** record). Compaction runs in small
+  slices driven only by the log, within a work bound [proved](proof/budget.lean) to keep up.
+- **Replicas build identical bytes and one root hash.** Each finished cycle flushes immutable
+  tables and writes a short **manifest** naming them by content hash. That manifest's BLAKE3 hash
+  is the **root hash**: replicas that apply the same log reach the exact same root hash.
+- **Exports are small, verified copies.** Bootstrapping another node copies only the tables the
+  destination lacks, and the receiver verifies every byte against a trusted root hash.
 
 This is an experiment. The interface and the files change without notice.
 
@@ -43,8 +45,8 @@ The tests take about ten minutes the first time, and print nothing until they ar
 
 | the store | |
 |---|---|
-| [`engine/`](engine) | The state machine: takes log records, compacts, and defines roots. No clock and no I/O of its own. See its [map](engine/README.md). |
-| [`disk/`](disk) | Keeps the engine on a disk: files, locking, publishing, recovery and exports. See its [map](disk/README.md). |
+| [`engine/`](engine) | The pure state machine: applies log records, compacts, and computes manifests and root hashes in memory. No clock and no I/O of its own. See its [map](engine/README.md). |
+| [`disk/`](disk) | Persists the engine to disk: files, locking, crash-safe publishing, recovery, and live exports. See its [map](disk/README.md). |
 | [`embed/`](embed) | The C interface that other languages call. See its [map](embed/README.md) and [reference](docs/C_API.md). |
 | [`rust/`](rust) | The crate for Rust programs. |
 

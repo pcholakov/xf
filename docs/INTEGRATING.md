@@ -4,6 +4,12 @@
 
 Read this page before embedding `xf`. If your caller obeys these six duties, every replica reaches byte-identical roots and survives crashes without silent data loss.
 
+**Core terms:**
+- **LSN:** strictly increasing `u64` position of each record in your log (starting above `0`).
+- **Cycle and checkpoint:** writes collect in memory until a cycle ends by byte limit, record count, or a record with `is_checkpoint = true`.
+- **Root and root hash:** each finished cycle flushes immutable tables and writes a manifest naming them; its `(lsn, BLAKE3(manifest))` is the root.
+- **Defined vs. published:** a root is *defined* when computed in memory, and *published* once `fsync`ed to disk (`progress().durable`).
+
 ---
 
 ## The Six Caller Duties
@@ -24,8 +30,8 @@ Read this page before embedding `xf`. If your caller obeys these six duties, eve
    A quiet log never fills `memtable_bytes_max` or `cycle_records_max`, so its tail stays unpublished and cannot be trimmed. A checkpoint record ends the cycle deterministically on every replica. Never trigger local flushes on a wall clock.
 
 6. **Keep all replicated state in the log, and keep `Operators` deterministic and non-expanding.**
-   - Backfills, migrations, and index cursors that must stay consistent with replicated state belong in log records. Keep node-local state (locks, metrics, local metadata) in a separate local store.
-   - `Operators::apply`, `combine`, and `keep` must depend only on their arguments, satisfy associativity (`apply(apply(v, a), b) == apply(v, combine(a, b))`), treat filtered values as absent (`!keep(k, v) => apply(v, a) == apply(None, a)`), and never write more bytes than their inputs together (`older.len() + operand.len()`).
+   - Secondary indexes, migrations, and backfill state that must stay consistent with replicated state belong in log records. Keep node-local state (locks, metrics, local metadata) in a separate local store.
+   - `Operators::apply`, `combine`, and `keep` must depend only on their arguments, satisfy associativity (`apply(apply(v, a), b) == apply(v, combine(a, b))`), treat filtered values as absent (`!keep(k, v) => apply(v, a) == apply(None, a)`), and never write more bytes than their inputs together (`older.len() + operand.len()`). For plain `Put`/`Delete`, pass `NoOperators`.
    - Bump `Operators::id()` whenever operator behavior changes; never deploy different operator logic under the same `id`.
 
 ---
