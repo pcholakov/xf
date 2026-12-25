@@ -40,10 +40,7 @@ priv fn check_files(list: str, commits: str) -> Vec<Finding>
     for path in std.sys.Fs.read_text(list)?.lines() {
         let s = Source.of(path, std.sys.Fs.read_text(path)?)
         check_layout(s, mut found)
-        for item in s.items {
-            // Rust's tests are functions.
-            if item.kind == .Test || path.ends_with(".rs") { tests.insert(item.name.clone()) }
-        }
+        for item in s.items { if s.is_test_item(item) { tests.insert(item.name.clone()) } }
         if !path.ends_with(".blood") { continue }
         check_blood(s, mut found)
         add_density(mut densities, s)

@@ -37,6 +37,17 @@ pub fn Source.of(path: str, text: str) -> Source {
 /// Whether it holds tests and what they need, by its name.
 pub fn Source.is_test(s: Source) -> bool { s.path.ends_with("_tests.blood") }
 
+/// Whether the item is a test. Those of Rust are functions with an attribute above them.
+pub fn Source.is_test_item(s: Source, item: Item) -> bool {
+    if item.kind == .Test { return true }
+    let at = item.start
+    while at > 0 && s.lines[at - 1].code.starts_with("#[") {
+        at -= 1
+        if s.lines[at].code == "#[test]" { return true }
+    }
+    false
+}
+
 /// The innermost item around a line.
 priv fn Source.item_at(s: Source, at: u64) -> str {
     let name = ""

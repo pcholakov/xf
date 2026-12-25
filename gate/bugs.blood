@@ -17,7 +17,7 @@ pub fn check_bugs(list: str, tests: Set<str>, commits: Vec<str>, mut out: Vec<Fi
         line += 1
         if row.is_empty() || row.starts_with("#") { continue }
         let parts = row.split("\t")
-        let is_whole = parts.len() == 4 && !parts[3].trim().is_empty()
+        let is_whole = parts.len() == 4 && !(parts.any { part => part.trim().is_empty() })
         let what = if !is_whole {
             "not a commit, what found it, a test and a cause"
         } else if !tests.contains(parts[2]) {

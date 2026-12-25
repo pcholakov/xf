@@ -234,6 +234,7 @@ test "a bug that was found names a test and a commit that are there" {
     for row in [
         "abcdef0\treview\tit is gone\tWhy.",
         "abcdef0\treview\tit works\t ",
+        "abcdef0\t\tit works\tWhy.",
         // Not in the history, too short, missing, and the same again.
         "bcdef01\treview\tit works\tWhy.",
         "abcdef\treview\tit works\tWhy.",
@@ -243,7 +244,13 @@ test "a bug that was found names a test and a commit that are there" {
         list = "$list$row\n"
     }
     check_bugs(list, tests, commits, mut found)
-    assert [ f.line for f in found ] == [3, 4, 5, 6, 7, 8]
+    assert [ f.line for f in found ] == [3, 4, 5, 6, 7, 8, 9]
+}
+
+test "only tests can be named as the test of a bug" {
+    let text = "test \"a\" {\n}\n#[test]\n#[ignore]\nfn b() {\n}\n#[inline]\nfn c() {\n}\n"
+    let s = Source.of("a.rs", text)
+    assert [ item.name.clone() for item in s.items if s.is_test_item(item) ] == ["a", "b"]
 }
 
 /// What the mutants of a function with this body make of its lines, with `-` for a deletion.
