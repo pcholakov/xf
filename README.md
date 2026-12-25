@@ -75,4 +75,4 @@ The tests take about ten minutes the first time, and print nothing until they ar
 
 To work on it, read [AGENTS.md](AGENTS.md) first, whether or not you are one.
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](LICENSE) · [Credits & Prior Art](CREDITS.md)
