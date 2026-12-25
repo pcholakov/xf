@@ -220,17 +220,14 @@ priv fn density_problem(all: Vec<Density>, package: str, wanted: str) -> str {
 /// A file that is larger needs a line in `exceptions.tsv`.
 pub const FILE_BYTES_MAX: u64 = 1_048_576
 
-/// Refuses build output and very large files, which stay in the history for good. Each line of
-/// `list` has a size, a tab and a path.
-pub fn check_sizes(list: str, mut out: Vec<Finding>) fails { std.Malformed, std.Overflow } {
-    for row in list.lines() {
-        let tab = row.find("\t") catch { std.NotFound => fail std.Malformed { at: 0 } }
-        let bytes = std.num.parse_u64(row[0..tab])?
-        let path = row[tab + 1..row.len()].clone()
-        if path.starts_with("target/") || path.contains("/target/") {
-            out.push(Finding { rule: "build-output", path, line: 0, item: "", what: "is in Git" })
-        } else if bytes > FILE_BYTES_MAX {
-            out.push(Finding { rule: "large-file", path, line: 0, item: "", what: "$bytes bytes" })
-        }
+/// Refuses build output and very large files, which stay in the history for good.
+pub fn check_size(path: str, bytes: u64, mut out: Vec<Finding>) {
+    let (rule, what) = if path.starts_with("target/") || path.contains("/target/") {
+        ("build-output", "is in Git")
+    } else if bytes > FILE_BYTES_MAX {
+        ("large-file", "$bytes bytes")
+    } else {
+        return
     }
+    out.push(Finding { rule, path: path.clone(), line: 0, item: "", what })
 }

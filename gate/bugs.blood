@@ -5,9 +5,14 @@ namespace xf.gate
 /// what found it, the title of the test, and the cause, with tabs between them.
 pub const BUGS_PATH: str = "gate/bugs.tsv"
 
-/// Reports lines that do not say all of that, and tests that are not there.
-pub fn check_bugs(list: str, tests: Set<str>, mut out: Vec<Finding>) {
+/// The shortest name of a commit that the list may use.
+priv const COMMIT_CHARS_MIN: u64 = 7
+
+/// Reports lines that do not say all of that, tests that are not there, and commits that are not
+/// among `commits`, such as those that a rebase has replaced.
+pub fn check_bugs(list: str, tests: Set<str>, commits: Vec<str>, mut out: Vec<Finding>) {
     let line: u64 = 0
+    let seen: Set<str> = Set.new()
     for row in list.lines() {
         line += 1
         if row.is_empty() || row.starts_with("#") { continue }
@@ -17,10 +22,21 @@ pub fn check_bugs(list: str, tests: Set<str>, mut out: Vec<Finding>) {
             "not a commit, what found it, a test and a cause"
         } else if !tests.contains(parts[2]) {
             "there is no such test"
+        } else if !is_commit(parts[0], commits) {
+            "the commit is not in the history: add the line once the fix is on main"
+        } else if seen.contains("${parts[0]}\t${parts[2]}") {
+            "is there already"
         } else {
+            seen.insert("${parts[0]}\t${parts[2]}")
             continue
         }
         let item = if is_whole { parts[2].clone() } else { "" }
         out.push(Finding { rule: "bugs", path: BUGS_PATH, line, item, what: what.clone() })
     }
+}
+
+priv fn is_commit(name: str, commits: Vec<str>) -> bool {
+    if name.len() < COMMIT_CHARS_MIN { return false }
+    for commit in commits { if commit.starts_with(name) { return true } }
+    false
 }

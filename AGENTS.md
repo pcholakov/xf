@@ -62,6 +62,7 @@ The [README](README.md#find-your-way) has a map. Keep the root of the repository
 - If a commit removes or changes an assertion or a test, lowers a number in a test, or adds an
   exception, say why on a line of its message that starts with `Checks: `.
 - When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one,
-  to `regressions_tests.blood` of its package. Then add a line to `gate/bugs.tsv`.
+  to `regressions_tests.blood` of its package. Once the fix is on `main`, where a push may give it a
+  new name, add a line to `gate/bugs.tsv` in a commit of its own.
 - Report a check as passing only if you ran it.
 - Record design decisions in the repository, not only in a conversation.

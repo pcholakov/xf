@@ -1,8 +1,9 @@
 /// Checks what `run.sh` hands it, prints each broken rule, and fails if there is one.
 ///
-/// - `files LIST` checks the files named in LIST, one on each line. Paths start at the root of the
-///   repository, which must be the current directory.
-/// - `sizes LIST` checks what Git keeps. Each line of LIST has a size in bytes, a tab and a path.
+/// - `files LIST COMMITS` checks the files named in LIST, one on each line. Paths start at the root
+///   of the repository, which must be the current directory. COMMITS has the full name of every
+///   commit in the history, one on each line.
+/// - `sizes LIST` checks what Git keeps. LIST has the paths, with a zero byte after each.
 /// - `lints REPORT` reads what `blood lint --json` printed.
 /// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
 /// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
@@ -30,7 +31,7 @@ priv fn add_density(mut all: Vec<Density>, s: Source) {
     all[at].add(s)
 }
 
-priv fn check_files(list: str) -> Vec<Finding>
+priv fn check_files(list: str, commits: str) -> Vec<Finding>
     needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed }
 {
     let found: Vec<Finding> = []
@@ -54,7 +55,8 @@ priv fn check_files(list: str) -> Vec<Finding>
         say("    ${d.package}: ${d.assertions} in ${d.functions}, $each each")
     }
     check_density(densities, std.sys.Fs.read_text(DENSITY_PATH)?, mut found)
-    check_bugs(std.sys.Fs.read_text(BUGS_PATH)?, tests, mut found)
+    let history = [ c.clone() for c in std.sys.Fs.read_text(commits)?.lines() ]
+    check_bugs(std.sys.Fs.read_text(BUGS_PATH)?, tests, history, mut found)
     let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
     exceptions.retain { e => e.rule != "large-file" } // Those are for `sizes`.
     without_exceptions(found, exceptions)
@@ -102,7 +104,7 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
     fails { std.sys.IoError, std.Malformed, std.Overflow, std.json.Bad }
 {
     let command = if args.is_empty() { "" } else { args[0].clone() }
-    if command == "files" && args.len() == 2 { return check_files(args[1])? }
+    if command == "files" && args.len() == 3 { return check_files(args[1], args[2])? }
     let found: Vec<Finding> = []
     if command == "lints" && args.len() == 2 {
         check_lints(std.sys.Fs.read_text(args[1])?, mut found)?
@@ -117,7 +119,11 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         check_message(c, mut found)
         check_weakening(c, mut found)
     } else if command == "sizes" && args.len() == 2 {
-        check_sizes(std.sys.Fs.read_text(args[1])?, mut found)?
+        for path in std.sys.Fs.read_text(args[1])?.split("\0") {
+            // The last one is empty, and a file that is deleted stays in the list until a commit.
+            if path.is_empty() || !std.sys.Fs.exists(path)? { continue }
+            check_size(path, std.sys.Fs.stat(path)?.len, mut found)
+        }
         let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
         exceptions.retain { e => e.rule == "large-file" }
         return without_exceptions(found, exceptions)

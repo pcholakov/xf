@@ -116,7 +116,7 @@ was weakened in some other way does not.
 
 **Bugs that were found** are listed in [`gate/bugs.tsv`](../gate/bugs.tsv): the commit that fixed
 each one, what found it, its cause, and the test that would catch it again. The gate fails if that
-test is gone. Bugs without a short test of their own get one in `regressions_tests.blood` of their
+test is gone, or if the commit is not in the history. Bugs without a short test of their own get one in `regressions_tests.blood` of their
 package.
 
 ### Mutation testing

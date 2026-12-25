@@ -42,8 +42,9 @@ quick() {
         [ -e "$path" ] || continue
         case $path in *.blood | *.rs | *.sh | trial/bench-lock | gate/hooks/*) echo "$path" ;; esac
     done > "$scratch/files"
-    "$scratch/gate" files "$scratch/files" || fail files
-    git ls-files -z | xargs -0 stat --printf '%s\t%n\n' 2> /dev/null > "$scratch/sizes" || true
+    git rev-list HEAD > "$scratch/commits"
+    "$scratch/gate" files "$scratch/files" "$scratch/commits" || fail files
+    git ls-files -z > "$scratch/sizes"
     "$scratch/gate" sizes "$scratch/sizes" || fail sizes
     blood lint --json > "$scratch/lints" || true # The report says what it found.
     "$scratch/gate" lints "$scratch/lints" || fail lints
