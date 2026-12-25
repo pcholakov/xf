@@ -84,6 +84,9 @@ test "lending the work out never changes a root or what is read" (seed: u64) {
                 for id in lending.tables_visible().ids() { assert lending.is_held(id) }
             }
             h.advance(mut lending, std.u64.MAX)?
+            // That may have been a flush, after which there is compaction to lend out.
+            h.borrow(mut lending)
+            h.advance(mut lending, std.u64.MAX)?
             assert h.loans > 60
             // The store has left most of the work to the helper.
             assert lending.work().total >= s.work().total

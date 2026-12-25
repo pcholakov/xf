@@ -321,6 +321,9 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
         }
         s.finish_flush()?
         s.lead_from = progress
+        // Compaction can be lent out from here on, so leave it to a helper if there is one. If it
+        // does not come, the next record does the share of both.
+        if s.is_lending && progress < PROGRESS_HALF { return }
     }
     let total_max = s.work.total + s.config.record_ahead_max()
     if progress >= PROGRESS_HALF { s.show_first()? }
