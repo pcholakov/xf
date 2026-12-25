@@ -41,8 +41,9 @@ priv const NOT_CALLS: [str; 16] = [
 ]
 
 /// The files that hold data, or decide where it goes.
-pub const MUTATED: [str; 21] = [
+pub const MUTATED: [str; 22] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
+    "disk/open_files.blood",
     "engine/plan.blood", "engine/manifest.blood", "engine/snapshot.blood", "engine/loan.blood",
     "engine/table.blood", "engine/block.blood", "engine/compress.blood", "engine/filter.blood",
     "engine/store.blood", "engine/read_state.blood", "engine/job.blood", "engine/memtable.blood",

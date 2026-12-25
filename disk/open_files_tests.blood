@@ -41,6 +41,10 @@ test "files stay open up to the limit, the ones used last" {
         }
         assert has_failed
         assert paths_open() == [table_path(DIR, file_id(2))]
+        // Nor does the old file of a table that is written again.
+        provide { OpenTables(DIR, files.held) } { xf.table_write(file_id(2), [2])? }
+        assert paths_open() == []
+        assert read_file(DIR, files.held, file_id(2), 0, 1)? == [2]
         files.close()
         assert paths_open() == []
         let _ = read_file(DIR, files.held, file_id(3), 0, 1)?

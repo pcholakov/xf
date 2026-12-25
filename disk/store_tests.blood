@@ -139,13 +139,17 @@ priv fn replay_lending(mut s: Store, mut lent: Vec<Loan>, mut c: Caller, r: Refe
     for i in 0..r.values.len() { assert s.get(xf.key_of(i))? == r.values[i] }
 }
 
-/// Every table that is held has its file, and any other file is about to be deleted.
+/// Every table that is held has its file, and any other file is about to be deleted. None stays
+/// open after that, or it would still take up space.
 priv fn assert_no_waste(s: Store)
     needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
 {
     let held = s.engine.held()
     for id in held.items_view() { assert has_file(id)? }
     for id in s.directory.leftovers(held)? { assert s.leftovers.contains(id) }
+    let open: Vec<xf.ContentId> = []
+    std.sync.Shared.with_mutex(s.files.held) { mut h => open = [f.id for f in h.files] }
+    for id in open { assert has_file(id)? }
 }
 
 priv fn has_file(id: xf.ContentId) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
