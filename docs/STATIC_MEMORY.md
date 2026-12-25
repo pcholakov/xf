@@ -98,9 +98,9 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 | Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
 | Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
 
-- **Separate memtable cost (Option A vs. Option B — Pavel decides timing):**
+- **Separate memtable cost (Option A in Step 2, Option B in Step 6):**
   - `Entry.bytes_len` (9 B header) also decides `record_bytes_max`, table cuts, level limits, and compaction work. Raising its header from 9 to 26 bytes would change all of those and refuse records that are valid today—so **`Entry.bytes_len` must not change.**
-  - Instead, **Option B** introduces a **separate deterministic memtable cost** (26 B header + key + body) that decides *only* when a cycle ends. Because changing when cycles end alters root hashes, Option B requires a new format version.
+  - **Decision:** Step 2 lands under **Option A** (keeping 9-byte cycle counting so the new B+ tree memtable is verified bit-for-bit against `0.0.1`'s root hashes). **Option B** (a separate deterministic 26-byte memtable cycle cost that decides *only* when a cycle ends) lands with the next format version in Step 6.
   - *Calculated* worst-case reservation per store (`1 full memtable + 1/16 cycle + 1 max record`, preset, excluding small slab rounding):
 
 | option | format change? | reservation per store | reservation for 24 stores |
@@ -248,30 +248,27 @@ Checked with Blood 0.0.23:
 
 ## 9. Order of Work
 
-One unified sequence—each step is useful on its own and changes **no stored bytes** through Step 5 (except Option B if Pavel chooses to pair it with Step 2):
+One unified sequence—each step is useful on its own and changes **no stored bytes** through Step 5:
 
 | step | work | changes roots? | what it gives |
 |---:|---|:---:|---|
 | 0 | **Done:** allocation ratchets in `engine/tests/allocation_tests.blood` and `gate/allocating.tsv` (`gate/run.sh allocs`). Extend with allocated-byte checks and a 75,000-table `measure` run. | no | Stops regressions immediately and measures large-store pauses. |
 | 1 | **Shared immutable table sets + single-buffer table indexes.** Compare shared copy-on-write `TableSet` levels (preferred first) against 4-byte record IDs; pack each table's ~500 per-block lowest keys into one `Vec<u8>`. | no | Kills the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
-| 2 | **Arena B+ tree memtable (highest priority if only one item ships).** 1 MiB slabs with spanning bodies and long-key inline prefixes. Can start per-store before `Env` exists, then plug into `Env`'s `SlabPool` in Step 3. | no (A) / **yes** (B) | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
+| 2 | **Arena B+ tree memtable (highest priority if only one item ships).** 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit identical to `0.0.1`. Can start per-store before `Env` exists, then plug into `Env`'s `SlabPool` in Step 3. | no | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
 | 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
 | 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
-| 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B, if deferred from Step 2) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~121 MiB to ~42 MiB and eliminates oversized-block cache misses. |
+| 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~121 MiB to ~42 MiB and eliminates oversized-block cache misses. |
 | 7 | **Optional (100+ GiB stores):** read cold table indexes through the shared block cache. | maybe | Decouples RAM from total disk size. |
 
 **Measure every step** on `trial cost`, `trial measure`, and `compare/` (1 store and 24 stores, NVMe and EBS). Any step that regresses `compare/` throughput by more than 2% or raises 24-store RSS requires an explicit decision before landing.
 
 ---
 
-## 10. Decisions Resolved and One Open Decision
+## 10. Decisions Resolved
 
-**Resolved:**
 - **Slab size:** **1 MiB** (or less), with bodies and rare long keys spanning slabs.
 - **Prefault:** **off by default**, opt-in (`prefault: true`) for strict appliances.
 - **Checkpoint advisory:** **dropped** as a memory-relief mechanism (violates determinism across nodes and multiplies write amp to 25×); expose a **quiet-store memtable byte gauge** instead.
 - **Metadata full on a running store:** **escalating relief** (warn + refuse `open`/`import` → shrink cache → expire snapshots → retryable `MemoryFull` on `apply` keeping reads open → stop only as last resort).
-
-**Open for Pavel to decide:**
-- **Option A vs. Option B timing for Step 2 (arena memtable):** should Step 2 land with **Option A** (no format change; ~121 MiB/store reserved worst case, ~2.8 GiB for 24 stores) and defer **Option B** (separate 26-byte memtable cycle cost; ~42 MiB/store, ~1.0 GiB for 24 stores) to the next format version—or take the format bump together with Step 2 so the tighter ~1.0 GiB reservation holds from day one?
+- **Memtable cycle cost (Option A → Option B):** ship Step 2 under **Option A** (no format change, bit-for-bit root verification against `0.0.1`), and flip to **Option B** (separate 26-byte cycle cost; ~42 MiB/store, ~1.0 GiB for 24 stores) in the next format version (Step 6).
