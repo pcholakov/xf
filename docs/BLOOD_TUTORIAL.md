@@ -1,4 +1,4 @@
-# Transfusion (`xf`) Tutorial in Blood
+# `xf` Tutorial in Blood
 
 `xf` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.22`) for **distributed databases and replicated systems**, putting **correctness and predictability above all else**.
 

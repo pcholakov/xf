@@ -1,4 +1,4 @@
-# Transfusion (`xf`) C Interface Reference
+# `xf` C Interface Reference
 
 `embed/store.blood` and `embed/operators.blood` export a stable C ABI compiled into a static library by `blood`. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
 

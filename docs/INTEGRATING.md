@@ -1,4 +1,4 @@
-# Integrating Transfusion (`xf`)
+# Integrating `xf`
 
 `xf` is an embedded, ordered key-value store built for **distributed databases and replicated systems**. It places **correctness and predictability above all else**. It writes no write-ahead log (WAL), uses no wall clock, and never runs background work that alters stored bytes.
 

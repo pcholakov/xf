@@ -1,4 +1,4 @@
-# Transfusion (`xf`) Tutorial
+# `xf` Tutorial in Rust
 
 This guide teaches `xf` in five steps, from a single-threaded store to a fault-tolerant replicated state machine.
 

@@ -4,7 +4,7 @@
 
 ## 1. Design Objectives and Thesis
 
-**Transfusion (`xf`) is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
+**`xf` is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
 
 Most embedded key-value stores assume they own durability. RocksDB, Pebble, and Badger write a write-ahead log (WAL), flush memtables on wall-clock or memory thresholds, and schedule compaction on background threads whose timing varies from node to node.
 
@@ -14,7 +14,7 @@ A replicated state machine—such as a consensus group under Raft, Paxos, or Vie
 2. **Divergent replicas.** Two replicas that apply the same log build different SSTables, compact at different times, and stall on different requests. Comparing two replicas requires scanning every key. Moving a replica's state to another node requires shipping an entire opaque snapshot.
 3. **Unbounded compaction debt.** Under sustained writes, background compaction falls behind until a hard L0 limit triggers a write stall.
 
-**Transfusion (`xf`) removes the WAL, the clock, and the stall.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. We calibrate and benchmark `xf` against a real workload from [Restate](https://restate.dev)—our first target adopter—without tailoring the storage model to any single host system.
+**`xf` removes the WAL, the clock, and the stall.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. We calibrate and benchmark `xf` against a real workload from [Restate](https://restate.dev)—our first target adopter—without tailoring the storage model to any single host system.
 
 Four properties define the design:
 

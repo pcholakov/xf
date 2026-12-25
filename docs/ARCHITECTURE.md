@@ -1,4 +1,4 @@
-# Transfusion (`xf`) Architecture
+# `xf` Architecture
 
 `xf` is an embedded, ordered key-value store built for **distributed databases and replicated systems**. It places **correctness and predictability above all else**.
 

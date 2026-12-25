@@ -1,4 +1,4 @@
-# Transfusion (`xf`)
+# `xf`
 
 An embedded, ordered key-value store built for **distributed databases and replicated systems** that
 already have a log. It places **correctness and predictability above all else**. It is written in
