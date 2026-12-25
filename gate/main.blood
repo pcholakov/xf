@@ -6,6 +6,7 @@
 /// - `sizes LIST` checks what Git keeps. LIST has the paths, with a zero byte after each.
 /// - `lints REPORT` reads what `blood lint --json` printed.
 /// - `calls REPORT` reads what `blood show --callers --json` printed for every function.
+/// - `links LIST` checks the links in the documents among the files named in LIST.
 /// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
 /// - `mutants` lists the bugs that can be planted, one on each line, with its number first.
 /// - `plant NUMBER` plants one of them in the current directory.
@@ -57,6 +58,23 @@ priv fn check_files(list: str, commits: str) -> Vec<Finding>
     let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
     exceptions.retain { e => e.rule != "large-file" } // Those are for `sizes`.
     without_exceptions(found, exceptions)
+}
+
+/// What runs of `compare` printed are no documents.
+priv const RESULTS: str = "compare/results/"
+
+priv fn check_documents(list: str) -> Vec<Finding>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let found: Vec<Finding> = []
+    let paths = [ path.clone() for path in std.sys.Fs.read_text(list)?.lines() ]
+    let documents: Vec<Document> = []
+    for path in paths {
+        if !path.ends_with(".md") || path.starts_with(RESULTS) { continue }
+        documents.push(Document { path: path.clone(), text: std.sys.Fs.read_text(path)? })
+    }
+    check_links(documents, paths, mut found)
+    found
 }
 
 priv fn all_mutants() -> Vec<Mutant>
@@ -124,6 +142,8 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         let exceptions = exceptions_of(std.sys.Fs.read_text(EXCEPTIONS_PATH)?, mut found)
         exceptions.retain { e => e.rule == "large-file" }
         return without_exceptions(found, exceptions)
+    } else if command == "links" && args.len() == 2 {
+        return check_documents(args[1])?
     } else if command == "mutants" && args.len() == 1 {
         let all = all_mutants()?
         for i in 0..all.len() { say("$i ${all[i].line} ${all[i].key()}") }

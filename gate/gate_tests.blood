@@ -253,6 +253,36 @@ test "only tests can be named as the test of a bug" {
     assert [ item.name.clone() for item in s.items if s.is_test_item(item) ] == ["a", "b"]
 }
 
+test "links lead to files and headings that are there" {
+    let readme = """
+# The *first* one: `a_b`, [c](d.md)!
+## Twice
+## Twice
+```sh
+# Not a heading, and not a [link](gone)
+```
+[a](docs/a.md) [b](docs/) [c](#the-first-one-a_b-c) [d](#twice-1) [e](https://x.org/#y)
+`[f](gone)` [g](docs/a.md#größe)
+"""
+    let note = """
+# Größe
+[a](../README.md#twice) [b](a.md#ueber)
+[c](../b.md) [d](../e/f.sh#x)
+[e](#g)
+"""
+    let documents: Vec<Document> = [
+        Document { path: "README.md", text: readme }, Document { path: "docs/a.md", text: note },
+    ]
+    let found: Vec<Finding> = []
+    check_links(documents, ["README.md", "docs/a.md", "e/f.sh"], mut found)
+    let broken = [ "${f.path} ${f.item}" for f in found ]
+    let expected = [
+        "README.md d.md", "docs/a.md a.md#ueber", "docs/a.md ../b.md", "docs/a.md ../e/f.sh#x",
+        "docs/a.md #g",
+    ]
+    assert broken == expected
+}
+
 /// What the mutants of a function with this body make of its lines, with `-` for a deletion.
 priv fn mutated(body: str) -> Vec<str> {
     let s = Source.of("a.blood", "priv fn f() {\n$body\n}\n")

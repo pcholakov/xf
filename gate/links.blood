@@ -1,0 +1,129 @@
+/// Whether the links between our documents lead somewhere.
+namespace xf.gate
+
+/// A Markdown file.
+pub struct Document { pub path: str, pub text: str }
+
+/// A link in a document, with its line, counted from 1.
+priv struct Link { priv target: str, priv line: u64 }
+
+/// Reports links to files that are not there, and to headings that no document has. `paths` has
+/// every file of the repository. Links to other sites are not followed.
+pub fn check_links(documents: Vec<Document>, paths: Vec<str>, mut out: Vec<Finding>) {
+    let there: Set<str> = Set.new()
+    for path in paths {
+        there.insert(path.clone())
+        // Its directories, whose links may end with a slash.
+        for i in 0..path.len() { if path.byte(i) == '/' { there.insert(path[0..i].clone()) } }
+    }
+    let anchors: Map<str, Set<str>> = Map.new()
+    for d in documents { anchors.insert(d.path.clone(), anchors_of(d.text)) }
+    for d in documents {
+        for link in links_of(d.text) {
+            if link.target.contains("://") || link.target.starts_with("mailto:") { continue }
+            let path = resolved(d.path, before(link.target, "#"))
+            let anchor = after(link.target, "#")
+            let what = if !there.contains(path) {
+                "there is no $path"
+            } else if anchor.is_empty() {
+                continue
+            } else if anchors.get_view(path) is .Some(known) {
+                if known.contains(anchor) { continue }
+                "$path has no heading #$anchor"
+            } else {
+                "$path is not a document of ours, so its headings are not known"
+            }
+            let item = link.target.clone()
+            out.push(Finding { rule: "links", path: d.path.clone(), line: link.line, item, what })
+        }
+    }
+}
+
+/// Where a link to `target` in the file `from` leads, from the root of the repository. A link to
+/// nothing stays in the file.
+priv fn resolved(from: str, target: str) -> str {
+    if target.is_empty() { return from.clone() }
+    let parts = from.split("/")
+    parts.truncate(parts.len() - 1)
+    for part in target.split("/") {
+        if part == ".." && !parts.is_empty() && parts[parts.len() - 1] != ".." {
+            parts.truncate(parts.len() - 1)
+        } else if part != "." && !part.is_empty() {
+            parts.push(part.clone())
+        }
+    }
+    let out = ""
+    for part in parts { out = if out.is_empty() { part.clone() } else { "$out/$part" } }
+    out
+}
+
+/// The lines outside blocks of code. Those inside are empty, so that the others keep their numbers.
+priv fn prose_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_code = false
+    for line in text.lines() {
+        let is_fence = line.trim().starts_with("```")
+        out.push(if is_code || is_fence { "" } else { line.clone() })
+        if is_fence { is_code = !is_code }
+    }
+    out
+}
+
+priv fn links_of(text: str) -> Vec<Link> {
+    let out: Vec<Link> = []
+    let number: u64 = 0
+    for line in prose_of(text) {
+        number += 1
+        // Every other part is between two backticks.
+        let prose = ""
+        let is_code = false
+        for part in line.split("`") {
+            if !is_code { prose.push(part) }
+            is_code = !is_code
+        }
+        let rest = prose
+        while rest.contains("](") {
+            rest = after(rest, "](")
+            out.push(Link { target: before(rest, ")"), line: number })
+        }
+    }
+    out
+}
+
+/// What links to the headings of a document say after the `#`, as GitHub makes it.
+priv fn anchors_of(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for line in prose_of(text) {
+        let title = line.trim()
+        while title.starts_with("#") { title = title[1..title.len()].clone() }
+        if title.len() == line.trim().len() || !title.starts_with(" ") { continue }
+        let anchor = anchor_of(title.trim())
+        let name = anchor.clone()
+        let again: u64 = 0
+        while out.contains(name) {
+            again += 1
+            name = "$anchor-$again"
+        }
+        out.insert(name)
+    }
+    out
+}
+
+/// Small letters, digits, `-` and `_`, with `-` for a space. Of a link, only its text counts.
+priv fn anchor_of(title: str) -> str {
+    let shown = title.clone()
+    while shown.contains("](") {
+        shown = "${before(shown, "](")}${after(after(shown, "]("), ")")}"
+    }
+    let out = ""
+    for c in shown.chars() {
+        if c >= 'A' && c <= 'Z' {
+            out.push_scalar(c + 32)
+        } else if c == ' ' {
+            out.push("-")
+        } else if c >= 128 || c == '-' || c < 128 && is_name_byte(c.to_u8()) { // Fits: below 128.
+            out.push_scalar(c)
+        }
+    }
+    out
+}

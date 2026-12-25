@@ -119,6 +119,9 @@ each one, what found it, its cause, and the test that would catch it again. The 
 test is gone, if the commit is not in the history, or if a line is there twice. Bugs without a short
 test of their own get one in `regressions_tests.blood` of their package.
 
+**Links** from one of our documents to a file or a heading must lead there. The gate does not follow
+links to other sites, and does not read what `compare` printed.
+
 ### Mutation testing
 
 `gate/mutate.sh` plants small bugs in the modules that hold data, one at a time, and runs all tests

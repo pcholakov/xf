@@ -36,12 +36,20 @@ build() {
         { cat "$scratch/build"; fail build; exit 1; }
 }
 
+# Every file that Git keeps, or would.
+list_all() {
+    git ls-files --cached --others --exclude-standard | sort -u | while read -r path; do
+        [ ! -e "$path" ] || echo "$path"
+    done > "$scratch/all"
+}
+
 quick() {
     blood check || { fail "blood check"; exit 1; }
-    git ls-files --cached --others --exclude-standard | sort -u | while read -r path; do
-        [ -e "$path" ] || continue
+    list_all
+    "$scratch/gate" links "$scratch/all" || fail links
+    while read -r path; do
         case $path in *.blood | *.rs | *.sh | trial/bench-lock | gate/hooks/*) echo "$path" ;; esac
-    done > "$scratch/files"
+    done < "$scratch/all" > "$scratch/files"
     git rev-list HEAD > "$scratch/commits"
     "$scratch/gate" files "$scratch/files" "$scratch/commits" || fail files
     git ls-files -z > "$scratch/sizes"
