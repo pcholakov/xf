@@ -48,7 +48,8 @@ The [README](README.md#find-your-way) has a map. Keep the root of the repository
 - A test of one file goes beside it, in `NAME_tests.blood`. A model, or a test of more than one
   file, goes in `tests/` of its package.
 - A design note goes in `docs/`, and gets a line in the README.
-- What a run printed goes beside the program that ran it, as in `compare/results/`.
+- What a run printed does not go on `main`. That of `compare/` goes to the branch `bench-results`, and
+  a line for each run to `compare/summary.tsv`.
 
 ## Rules for agents
 

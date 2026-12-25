@@ -42,8 +42,9 @@ With `rate`, records arrive at a steady pace and a transaction takes those that 
 `stagger` too. All of them do the same work at the same pace, so without it they also flush at the
 same time, and that does not happen on a real node.
 
-[`results/`](results) has the output of our runs, by the commit of `xf` that ran, and
-[FINDINGS.md](FINDINGS.md) says what we make of it.
+[FINDINGS.md](FINDINGS.md) says what we make of it. [`summary.tsv`](summary.tsv) has a line for each
+run, and the branch [`bench-results`][results] has all that they printed, by the commit of `xf` that
+ran. `summary.sh` makes the one from the other.
 
 ## Every commit that could change the speed
 
@@ -98,3 +99,5 @@ that only runs partitions all databases wait for those 3. `split=2` does the sam
 - **Durability.** `xf` syncs its files when a cycle ends. RocksDB syncs them when it flushes. In both,
   a transaction is not durable when it commits, because the caller has a log.
 - **Restate itself is not here:** no decoding, no other partitions' locks, no log.
+
+[results]: https://github.com/pcholakov/xf/tree/bench-results/compare/results
