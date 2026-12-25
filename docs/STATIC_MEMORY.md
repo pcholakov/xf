@@ -1,35 +1,31 @@
 # Bounded Node Memory: A Proposal
 
-**Status: a proposal for review. Only the allocation ratchets of Step 1 are built: tests and a gate check. 0.0.1 does not change.**
+**Status: a proposal for review. Only the allocation ratchets of Step 0 are built (tests and a gate check). Nothing else is built yet, and 0.0.1 does not change.**
 
-`xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines the memory management model that lets an operator size a server node once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or opening too many partitions—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` evicts, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
+`xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines a node-scoped memory model so an operator can size a server once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or failover bursts—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` shrinks elastic pools, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
 Words in *italics* such as *measured*, *calculated*, and *estimate* show where each figure comes from. [DESIGN.md](DESIGN.md) explains cycles, memtables, levels, and roots. All store limits named here live in [`engine/config.blood`](../engine/config.blood).
 
 ---
 
-## 1. The Philosophy: Node-Scoped Hard Budgets, Never Silent Growth
+## 1. The Philosophy: Hard Reservations Where the Log Decides, Shared Pools Where Load Varies
 
-An earlier draft tried to pre-allocate all worst-case memory statically inside each `Store`. That works for a standalone fixed-schema database that owns one machine, but fights an embedded, multi-partition, variable-size store:
+An earlier draft pre-allocated all worst-case memory statically inside each `Store`. That fights an embedded, multi-partition, variable-size store: 24 stores would reserve `24 × 608 MB = 14.6 GB` (`13.6 GiB`) of virtual addresses and penalize quiet partitions, while still failing to enforce one ceiling across a host process.
 
-- **Operators size nodes, not isolated partitions.** Pre-allocating worst-case memory per store multiplies worst-case buffers by partition count (`24 × 608 MiB = 14.6 GiB` reserved) and penalizes quiet partitions, while still failing to enforce one ceiling across all stores in a process.
-- **Variable-size records break rigid per-store pools.** A 4 MiB max record forces 84 MiB of worst-case compaction buffers per store when steady-state work uses ~4 MiB.
+A second draft went too far the other way by treating all five pools as shared and elastic. **Two pools cannot be elastic because the log—not local policy—decides how large they grow:** active/flushing memtables and table metadata. Once an elastic memtable pool fills, no store can free a slab without applying more records, so `apply` can deadlock on a quiet store or on itself—and restarting replays the exact same log into the same deadlock.
 
-Instead, `xf` lifts memory ownership one level up—from each `Store` to a shared **node `Env`** configured at boot (and optionally resized at runtime):
+The corrected design splits node memory cleanly under an explicit **`Env`** value (not a process singleton):
 
-1. **Explicit `Env` budgets, never a hidden global.** An `Env` is a value, not a process singleton. A host can place every store in one shared `Env` or create separate `Env`s for distinct workloads in the same process—for example, isolating latency-sensitive replicated partitions from a bulk or local metadata subsystem so one cannot evict the other's cache or steal its slabs. Either way, total memory is the exact sum of the configured `Env` budgets, divided into five accounted pools:
-   - **Shared block cache** (fixed byte cap, sharded S3-FIFO).
-   - **Shared memtable and snapshot slab pool** (uniform slabs drawn on demand and returned in O(1) on flush).
-   - **Shared worker buffer pool** (sized to `max_workers`—CPU/helper concurrency—not partition count).
-   - **Shared read and scan pool** (sized to `max_concurrent_scans`, not partition count).
-   - **Accounted table metadata budget** (indexes and Bloom filters, ~20 MiB per GiB of entries before compression, admitted explicitly on `open`/`import` and compaction).
-2. **Pre-allocate what the node spec fixes; pool in uniform slabs across partitions.** In practice, operators pick a node's partition density alongside its memory budget and colocated components rather than letting partitions fluctuate at random. Pre-allocating the block cache, worker buffers, scan slots, and slab pool at boot (sized to planned partition count and concurrency) gives zero runtime allocation surprise, while sharing them through `Env` avoids multiplying worst-case spikes across every store. Loud admission failure (`MemoryFull` on `open`/`import`) then acts as a guardrail during failover storms or misconfiguration so an overloaded cluster cannot OOM-kill healthy partitions already running on the node.
-3. **Account *real* bytes, never optimistic logical bytes.** Three *measurements* prove why logical-byte limits and naive heap layouts fail under stress:
+1. **Explicit `Env` budgets, never a hidden global.** A host can put every store in one shared `Env` or isolate distinct workloads (for example, latency-sensitive replicated partitions vs. bulk or local metadata) in separate `Env`s within the same process. Total memory is the sum of the configured `Env` budgets.
+2. **Reserve what the log forces; share what fluctuates.**
+   - **Reserved per store at `open`/`import`:** each store's deterministic memtable worst case (one full previous memtable plus `1/16` of a cycle plus one max record), one small reusable work-buffer set (~4 MiB), and one reserved scan slot for the writer thread. If `Env` lacks room, `open`/`import` fails loudly with `MemoryFull` before admitting the store—protecting healthy partitions already running on the node during failover storms or misconfiguration.
+   - **Shared across stores in `Env`:** the sharded block cache, the elastic snapshot-memtable slab pool, the bounded oversize work/read buffer budget, and the general reader scan pool.
+   - **Accounted across stores in `Env`:** table metadata (indexes, Bloom filters, and manifests—counting old tables, new tables in progress, and snapshot-pinned tables), with escalating local relief before refusing writes.
+3. **Account *real* bytes, never optimistic logical bytes.** Three *measurements* show why logical limits and naive heap layouts fail under stress:
    - **Today's memtable memory is unbounded in practice.** `Config.memtable_bytes_max` (32 MiB) counts 9 header bytes per entry. With 4-byte keys and empty values, one "32 MiB" `BTreeMap` memtable took **746 MiB** and **951 ms** to free (spread over later records today, so no single record waits that long). In a contiguous arena B+ tree, the same entries take **65 MiB** and reset in O(1).
    - **Arena memtables are also twice as fast.** On the recorded Restate workload, writes to a prototype arena B+ tree take half the time (`240 ns` vs. `484 ns`) and half the memory (`36 MiB` vs. `67 MiB`).
-   - **Copying table lists creates pauses that scale with store size.** Today the engine clones `TableSet` (including every table's owned first/last key) seven times per cycle. At 75,000 tables (~600 GiB), one copy makes 150,002 allocations and pauses for **7–11 ms** on a single record.
-4. **Local memory pressure never changes stored bytes.** Unlike RocksDB, `xf` never ends a cycle or flushes a memtable early because local node memory is full—doing so would diverge replicas. When a node pool fills, `xf` only takes actions that preserve byte-identical roots across replicas.
-5. **Fail loudly at every ceiling.** If a pool cannot free space by eviction, snapshot expiry, or waiting for an in-flight flush, `xf` returns a typed error (`TooBusy`, `SnapshotTooOld`, or `MemoryFull`) rather than allocating past the node budget.
+   - **Copying table lists creates pauses that grow with store size.** Today the engine clones `TableSet` (including every table's owned first and last key) seven times per cycle. At 75,000 tables (~600 GiB), one copy makes 150,002 allocations and pauses for **7–11 ms** on a single record.
+4. **Local memory pressure never changes stored bytes.** Unlike RocksDB, `xf` never ends a cycle or logs a checkpoint because one node is low on memory. Every relief action preserves byte-identical roots across replicas.
 
 ---
 
@@ -52,41 +48,47 @@ Instead, `xf` lifts memory ownership one level up—from each `Store` to a share
 
 ### Where each allocation lives and where it goes
 
-| allocation today | module | bounded by | proposed home in `Env` |
+| allocation today | module | bounded by | proposed home |
 |---|---|---|---|
-| Key and body copies per write | `store.blood` (`Batch.record`) | `record_bytes_max` | Written straight into active memtable slab |
-| BTreeMap nodes, version lists, fences | `memtable.blood` | Up to 4.2M writes/cycle | Arena B+ tree inside memtable slabs |
-| Snapshot-pinned & retired memtables | `read_state.blood` | `snapshot_memory_bytes_max` | Node slab pool (O(1) return on release) |
-| Flush chunks & merged entries | `job.blood`, `entry_list.blood` | 256 KiB (or all operands of one key) | Worker buffer pool (bounded per worker) |
-| Blocks read and unpacked | `run_reader.blood`, `table_files.blood` | 16 KiB + 1 entry | Worker / scan buffer pool |
-| Table builder blocks, hashes, tail | `block.blood`, `table.blood` | `table_bytes_max` | Worker buffer pool (reused across tables) |
+| Key and body copies per write | `store.blood` (`Batch.record`) | `record_bytes_max` | Written straight into reserved memtable slabs |
+| BTreeMap nodes, version lists, fences | `memtable.blood` | Up to 4.2M writes/cycle | Arena B+ tree inside 1 MiB slabs |
+| Snapshot-pinned & retired memtables | `read_state.blood` | `snapshot_memory_bytes_max` | Elastic snapshot slab pool (O(1) return on release) |
+| Flush chunks & merged entries | `job.blood`, `entry_list.blood` | 256 KiB (or all operands of one key) | Per-store work buffers (~4 MiB) + oversize budget |
+| Blocks read and unpacked | `run_reader.blood`, `table_files.blood` | 16 KiB + 1 entry | Per-store work buffers / scan slots + oversize budget |
+| Table builder blocks, hashes, tail | `block.blood`, `table.blood` | `table_bytes_max` | Per-store work buffers (reused across tables) |
 | Merge operator outputs | `entry.blood`, caller `Operators` | `older.len() + operand.len()` | Caller writes into provided buffer |
-| Cached blocks, map, S3-FIFO queues | `cache.blood` | `cache_bytes_max` (+ allocator overhead) | Shared sharded S3-FIFO block cache |
-| Scan bounds, chunks, batches | `snapshot.blood` | Unbounded open scans today | Shared scan pool (`max_concurrent_scans`) |
+| Cached blocks, map, S3-FIFO queues | `cache.blood` | `cache_bytes_max` (+ allocator overhead) | Shared sharded S3-FIFO block cache in `Env` |
+| Scan bounds, chunks, batches | `snapshot.blood` | Unbounded open scans today | 1 reserved slot per store + shared scan pool |
 | `get` result buffers | `snapshot.blood` | One value | Written into caller buffer or lent in place |
-| Table indexes and Bloom filters | `table.blood`, `filter.blood` | Store size (~20 MiB / GiB of entries) | **Accounted** against `Env` metadata budget (1 allocation per table) |
-| Table lists, plans, manifests | `plan.blood`, `manifest.blood` | Number of tables | **Accounted** when tables/roots change |
+| Table indexes and Bloom filters | `table.blood`, `filter.blood` | Store size (~20–100 MiB / GiB) | **Accounted** against `Env` metadata budget (single-buffer index) |
+| Table lists, plans, manifests | `plan.blood`, `manifest.blood` | Number of tables | Shared immutable `TableSet` (copy-on-write levels) |
 
 ---
 
-## 3. The Five Pools of a Node `Env`
+## 3. The Five Memory Pools of `Env`
 
 ### Pool 1: Shared Sharded Block Cache
 
-24 independent `xf` stores today hold 24 × 64 MiB caches (~1.5 GiB, plus 23% jemalloc rounding overhead: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is)). Moving to one **node-wide sharded S3-FIFO cache** fixes both 24 separately sized caches and multi-core contention. Stores hold different blocks, so sharing removes no duplicates: the memory saved comes from a smaller total, which follows the busy stores:
+24 independent `xf` stores today hold 24 × 64 MiB caches (~1.5 GiB, plus 23% jemalloc rounding overhead: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is)).
 
-- **Sharded by `ContentId` prefix** (for example, 64 or 128 shards, each with its own lock and fixed byte cap). Sixteen cores reading 24 stores never bounce one hot mutex or `CachedBlock.uses` cache line ([STYLE.md](STYLE.md#performance-by-design)).
-- **Always safe for determinism:** blocks are content-addressed by BLAKE3 hash, so sharing cached blocks across stores never changes a read result or root hash.
-- **Variable vs. fixed slots:** normal blocks (~16 KiB) fit in fixed-size slots (17 KiB) with zero jemalloc waste once the next format ends blocks *before* overfilling them (Step 5). Before Step 5, either keep a bounded slab/two-class layout or test multi-KiB values in `compare/` so large values do not suffer a cache-miss cliff.
+- **What sharing actually buys:** sharing does **not** remove duplicate blocks (keys differ across partitions), and stores already hold separate cache locks today. The memory saving comes from configuring a smaller total cache budget; what sharing adds is that **the smaller total budget follows the busy stores** instead of stranding cache inside quiet partitions.
+- **Sharded S3-FIFO by `ContentId` prefix:** 64 or 128 shards, each with its own mutex and byte cap, so 16 cores reading 24 stores do not bounce one cache mutex or `CachedBlock.uses` cache line ([STYLE.md](STYLE.md#performance-by-design)).
+- **Always safe for determinism:** blocks are keyed by BLAKE3 hash, so sharing never changes a read or root hash.
+- **Keep variable-size blocks until the next format version:** fixed 17 KiB slots miss roughly half of all blocks when values are ~2 KiB, and the shared cache lands *before* the format change that ends blocks before overfilling them (Step 6). Use variable-size blocks (or size classes) first, and evaluate fixed slots only after Step 6.
 
-### Pool 2: Shared Memtable and Snapshot Slab Pool
+### Pool 2: Reserved Memtable Slabs and Elastic Snapshot Pool
 
-Each memtable grows from **uniform slabs** (for example, **4 MiB** per slab. The largest valid entry does not quite fit: with its 16-byte header and one index node it takes up to 263 bytes more, so either the slab or the limit has to change) drawn from a single node-wide `SlabPool`:
+Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `Env`) drawn from `Env`'s `SlabPool`, so 500 idle stores hold at most ~500 MiB (or 0 MiB untouched) rather than 2 GiB at 4 MiB per slab.
 
-- **Arena B+ tree layout:** entries append from the front of a slab (`lsn: u64`, lengths + kind `u64`, key, body—never moved); 256-byte cache-aligned B+ tree nodes grow from the back, storing 4-byte offsets sorted by `(key, age)`.
-- **O(1) reset and zero fragmentation:** freeing a memtable returns its slab IDs to the pool's free stack in O(1). `retired`, incremental `shrink`, and backward-scan fences disappear.
-- **Quiet partitions stay small:** a quiet partition holding 50 KiB takes **1 slab (4 MiB)** instead of 75–104 MiB. A busy partition draws slabs as its cycle fills (~9 slabs = 36 MiB on Restate's workload) and returns all of them when its flush finishes at `1/16` of the next cycle.
-- **Measured prototype vs. today's `Memtable`** (devbox, 3 runs differing <5%, hash-verified identical):
+- **Hard reservation at `open` / `import` (no `apply` deadlock):**
+  - An active memtable ends only through the log, and the previous memtable releases only when *the same store* applies a record crossing `1/16` of the next cycle. An unreserved elastic pool for active/flushing memtables can deadlock permanently—and restarting replays the exact same log into the same deadlock.
+  - Therefore, `Store.open` and `Store.import` **reserve** the full deterministic worst case for that store's active + flushing memtables: **one full previous memtable, plus `1/16` of a cycle, plus one max record**. If `Env` lacks that capacity, `open`/`import` fails loudly with `MemoryFull`.
+  - **Only snapshot-pinned memtables share an elastic pool.** Because every open store's own active and flushing memtables are pre-reserved, **`apply` never waits for or fails on the slab pool.**
+- **Arena B+ tree layout with spanning bodies and long keys:**
+  - Entries append from the front of a slab (`lsn: u64`, lengths + kind + flags `u64`, key, body—never moved); 256-byte cache-aligned B+ tree nodes grow from the back of dedicated or shared slabs, storing 4-byte `(slab_id, offset)` or flat arena offsets sorted by `(key, age)`.
+  - **Bodies span slabs:** the largest valid entry (~4 MiB + header) does not fit in a 1 MiB (or even 4 MiB) slab, and entries over half a slab would otherwise waste up to 50% of slab space. When an entry's body exceeds the bytes left in its starting slab, it continues across chained continuation slabs. Readers already copy entries out under `ReadHandle`, so reassembling a spanning body copies chunk by chunk with zero wasted slack.
+  - **How long keys are stored and compared:** keys up to `KEY_INLINE_MAX` (for example, `64 KiB`) sit contiguously in one slab and compare directly as one `[u8]` slice. A rare key longer than `KEY_INLINE_MAX` (up to `record_bytes_max`) spans chained continuation slabs just like a body, storing an inline 64-byte prefix beside the entry header so B+ tree search resolves on the prefix almost everywhere and compares chained chunks only on prefix ties—with zero heap allocation.
+- **Measured prototype vs. today's `Memtable`** (devbox, single-block prototype, 3 runs differing <5%, hash-verified identical):
 
 | metric | Restate | random | tiny (4 B keys) |
 |---|---:|---:|---:|
@@ -96,32 +98,46 @@ Each memtable grows from **uniform slabs** (for example, **4 MiB** per slab. The
 | Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
 | Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
 
-- **Accounting options (A vs. B):** Today `Entry.bytes_len` counts 9 header bytes per entry, whereas the arena takes 16 entry bytes plus up to 10 B+ tree index bytes (~26 bytes).
-  - **Option A (no format change):** keep 9-byte cycle counting; worst-case 4.2M empty entries draw up to 26 slabs (104 MiB), strictly capped by the node slab pool. Large entries waste space instead: *calculated*, entries just over 2 MiB fit one to a slab, so a full memtable takes about 16 slabs (64 MiB).
-  - **Option B (next format version):** count the real 26 bytes in `Entry.bytes_len`, so tiny entries fit in 9 slabs (36 MiB). It does not remove the waste of large entries above.
-- **Snapshots drop flushed memtables promptly:** a snapshot taken during `[0, 1/16)` before the prior cycle finishes flushing only needs the older frozen memtable until its flush table becomes visible. Switching `cycle_oldest` forward at `1/16` ensures every long snapshot pins at most **one** memtable (or zero if taken at a cycle boundary), never two.
-- **Optional page return (`MADV_DONTNEED`):** on Linux, an operator can either pin the whole slab pool in RAM at boot (maximum latency predictability, zero page faults) or let `Env` release unused free slabs back to the kernel with `madvise(MADV_DONTNEED)` so idle memory feeds Linux's page cache.
+- **Separate memtable cost (Option A vs. Option B — Pavel decides timing):**
+  - `Entry.bytes_len` (9 B header) also decides `record_bytes_max`, table cuts, level limits, and compaction work. Raising its header from 9 to 26 bytes would change all of those and refuse records that are valid today—so **`Entry.bytes_len` must not change.**
+  - Instead, **Option B** introduces a **separate deterministic memtable cost** (26 B header + key + body) that decides *only* when a cycle ends. Because changing when cycles end alters root hashes, Option B requires a new format version.
+  - *Calculated* worst-case reservation per store (`1 full memtable + 1/16 cycle + 1 max record`, preset, excluding small slab rounding):
 
-### Pool 3: Shared Worker Buffer Pool (Flush and Compaction)
+| option | format change? | reservation per store | reservation for 24 stores |
+|---|:---:|---:|---:|
+| **Option A:** keep 9-byte cycle counting | no | **~121 MiB** | **~2.8 GiB** |
+| **Option B:** separate 26-byte memtable cycle cost | **yes** | **~42 MiB** | **~1.0 GiB** |
 
-Today each store's flush/compaction allocates temporary buffers freely. Pre-allocating 84 MiB of worst-case 4 MiB-record buffers *per store* wastes 2.0 GiB across 24 stores when typical work uses ~4 MiB.
+- **Snapshots and older memtables:**
+  - When the elastic snapshot slab pool runs low, `Env` expires the oldest snapshot pins (`SnapshotTooOld`).
+  - Once a cycle's flush table becomes visible at `1/16`, new reads on a snapshot taken during `[0, 1/16)` no longer need the older frozen memtable. However, an **open `Scan`** still reads that older memtable by cycle (`ReadState.chunk` traps if it is gone), so open scans must keep the older memtable until closed. A snapshot pin also keeps its own cycle's memtable unless cycle-boundary snapshots get separate tracking.
+- **Prefaulting and page return:**
+  - `prefault` is **off by default** (opt-in `prefault: true` for strict appliances). Only `prefault: true` makes "fails at boot on insufficient OS RAM" literally true, at the cost of pinning reserved pages out of Linux's page cache.
+  - On Linux, `Env` can optionally return idle free slabs to the kernel via `madvise(MADV_DONTNEED)` in `disk/`.
+- **No checkpoint advisory for memory relief:**
+  - A follower cannot log a checkpoint, the leader is often on another node, ending cycles on one node's memory breaks [STYLE.md](STYLE.md#determinism), and frequent checkpoints are expensive (1 checkpoint per 3,000 records wrote **25 bytes per byte received**, vs. **3.3**). Instead, `Env` exposes a **gauge of memtable bytes held by quiet stores** for operator visibility.
 
-Instead, size work buffers to **`max_workers`** (actual background concurrency, e.g., 4–16 helper threads), not partition count:
+### Pool 3: Per-Store Work Buffers and Bounded Oversize Budget
 
-- **One reusable buffer set per worker (~4–8 MiB steady state):** two run-reader block buffers, table/block builder buffers, key hashes, flush slice, and two merge scratch buffers—cleared and reused across jobs.
-- **Rare large records (>1 MiB, up to `record_bytes_max`):** draw temporary extra capacity from a bounded node **oversize buffer budget** and release or shrink back after the job (like Rust's `BUFFER_KEPT_BYTES`), rather than reserving 84 MiB on every worker forever.
+A compaction or flush `Job` keeps its state across slices (two open blocks, a table in progress, and key hashes). Without a helper thread, a store advances that job inside `apply` across many records, and today each store has at most one helper of its own—there is no shared worker scheduler. Sharing fewer work-buffer sets than open stores would let an idle store with an open job block active stores.
+
+- **One small reusable work-buffer set per store (~4 MiB typical):** reserved at `open`, reused across flushes and compactions (run-reader block buffers, table/block builder buffers, key hashes, flush slice, merge scratch).
 - **Single-key operand streaming:** a flush must stop within one key when a slice fills and carry one merged entry forward, instead of copying all versions of one hot key into memory at once.
-- **Backpressure:** if all `max_workers` sets are busy, another store's `Loan` queues for the next free worker instead of allocating extra buffers.
+- **Bounded node oversize budget for rare >1 MiB records:**
+  - When a flush or compaction reads or builds a record or block larger than 1 MiB (up to `record_bytes_max`), it checks out temporary extra capacity from `Env`'s bounded `oversize_bytes_max` budget (sized for 1–2 simultaneous max-record jobs) and releases or shrinks it back as soon as that step completes.
+  - **Why waiting for the oversize budget always ends:** (1) requests enter a FIFO queue; (2) a store acquires at most one oversize checkout at a time, only for a single bounded step whose inputs are already in memory or on disk; (3) no holder of an oversize checkout ever waits on another store, on the slab pool, on the scan pool, or on a second oversize checkout; and (4) `defer` releases the checkout on every exit, error, or store stop. Because the wait graph has no cycles and every holder finishes a bounded step, waiting always terminates.
 
-### Pool 4: Shared Read and Scan Buffer Pool
+### Pool 4: Reserved Writer Scan Slot and Shared Reader Scan Pool
 
-- **`get`** writes into a caller-provided buffer (or lends in place, as `embed/` and `rust/` already do). Entries copied out of a memtable under the `ReadHandle` lock copy directly into that buffer—never holding an unpinned pointer into a memtable slab outside the lock.
-- **`scan`** checks out one slot from `Env`'s scan pool (capped at `max_concurrent_scans`, ~700 KiB per slot for run blocks and memtable chunks) and returns it on `Scan.close`.
-- **Oversized blocks** draw from `Env`'s bounded oversize buffer budget; if exhausted, the read fails loudly with `TooBusy`.
+- **1 reserved scan slot per store for the writer thread:** a host may read or scan while applying records; 32 forgotten reader scans on other threads must never block `apply` on every store.
+- **Shared reader scan pool (`max_concurrent_scans`, ~700 KiB per slot):** concurrent reader scans check out a slot and return it on `Scan.close`. If all shared slots are busy, `scan` fails loudly with `TooBusy` (retryable; `apply` is unaffected).
+- **`get` and keys with very many operands:** `get` writes into a caller buffer (or lends in place) and copies memtable entries directly under `ReadHandle`. A key with tens of thousands of merge operands must **never** copy megabytes of raw operands into a fixed read buffer at once: reads fold operands incrementally (bounded by one operand + running accumulator, which is bounded by `record_bytes_max` under the non-expanding operator law) so hot merge keys stay readable inside a bounded read budget.
 
-### Pool 5: Accounted Table Metadata Budget and Shared Table Records
+### Pool 5: Accounted Table Metadata Budget and Shared Table Sets
 
-Table indexes and Bloom filters grow with total data on disk (~20 MiB per GiB of entries, which take less on disk once compressed). Reserving them up front for a hypothetical 600 GiB store wastes RAM on small partitions, yet leaving them uncounted lets a host OOM by opening too many partitions—and deep-copying `TableSet` seven times per cycle adds a pause that grows with table count (*measured* on devbox, 40-byte keys):
+Table indexes and Bloom filters grow with total data on disk: **~20 MiB per GiB** of uncompressed entries at ~130-byte entries, rising to **~100 MiB per GiB** for 13-byte entries (Bloom filters alone). During a cycle, **both old and new tables** exist together, and snapshots keep old tables alive—the metadata budget must count all of them.
+
+Deep-copying `TableSet` seven times per cycle also adds a pause that grows with table count (*measured* on devbox, 40-byte keys):
 
 | tables | store size (approx.) | allocations per copy | time per copy |
 |---:|---:|---:|---:|
@@ -129,117 +145,133 @@ Table indexes and Bloom filters grow with total data on disk (~20 MiB per GiB of
 | 12,800 | 100 GiB | 25,602 | 0.5–1.3 ms |
 | 75,000 | 600 GiB | 150,002 | **7–11 ms** |
 
-- **Share immutable table records and pack each index into one buffer:** each table has one record holding its `TableInfo`, single-buffer block index (replacing ~500 per-block key allocations), and Bloom filter. A `TableSet` stores 4-byte record IDs, turning a 75,000-table copy into one 300 KiB copy.
-- **Explicit admission accounting:** every `Table` records its exact index + filter byte size against `Env`'s `metadata_bytes_max` ceiling when loaded or created, and releases it when the table drops.
-- **Fail loudly on admission:** if `Store.open` or `Store.import` would push `Env` past `metadata_bytes_max`, it fails loudly with **`MemoryFull`** instead of opening the store and risking a silent OOM kill later.
-- **Fail loudly on growth:** if a running store's flush or compaction would breach `metadata_bytes_max`, `xf` refuses the allocation and stops that store cleanly (`Stop::MemoryFull`) rather than letting Linux OOM-kill the entire multi-partition process.
-- **Future escape hatch (Step 6):** for nodes holding hundreds of GiB per host, cold table indexes can move into the shared block cache at the cost of one extra disk read on a cache miss.
+- **Two designs to compare for shared table sets (Step 1):**
+  - **Design 1 (simpler — recommended to test first):** share one immutable `TableSet` behind reference counting and copy only the 1–2 levels that change in a flush or half-compaction, while packing each table's ~500 per-block lowest-key allocations into one contiguous index buffer. Keeps `TableSet` and `Manifest` interfaces simple.
+  - **Design 2:** replace `TableSet`'s vectors of `TableInfo` with 4-byte IDs into a shared table-record table (turns a 75,000-table copy into one 300 KiB copy, but changes `TableSet`'s public fields, `Manifest`, and cross-thread ownership).
+- **Admission and escalating relief (do NOT stop a store on first pressure):**
+  - Stopping a store immediately when metadata hits its cap causes correlated cluster-wide stops at the same LSN on equally sized nodes—and replay stops them at the same record again, or lets a noisy neighbor knock down a healthy replica.
+  - Instead, escalate in order:
+    1. **Warn early** (operator gauge at e.g. 80%) and **refuse new `open`/`import` with `MemoryFull`**.
+    2. **Shrink the shared block cache**, shifting node memory from cache into metadata headroom.
+    3. **Expire snapshots keeping old tables** (`SnapshotTooOld`).
+    4. **Refuse the incoming `apply` with a retryable `MemoryFull` error**, leaving the store open for reads so the operator can resize `Env` or move a partition off the node.
+    5. **Stop the store only as a last resort** (if an already-accepted flush or compaction cannot finish after steps 2–3).
+- **Future escape hatch (Step 7):** for nodes holding hundreds of GiB, read cold table indexes through the shared block cache.
 
 ---
 
-## 4. What Happens When Any Limit Is Reached
+## 4. Fault Containment, Lock Order, and Memory Hygiene
 
-Every limit has one explicit, predictable outcome. **No local limit may ever change what a record writes or when a cycle ends.**
+Today a Blood trap stops one store and leaks only that store's memory. Sharing pools in `Env` introduces two hazards that must be ruled out by design:
+
+1. **Reclaim by store (`StoreId`):** `Env` tags every slab, scan slot, oversize checkout, and reservation with its owning `StoreId`. When a store closes—or drops after a trap or host operator panic—`Env.reclaim(store_id)` returns all of that store's shared resources so one trapped store never leaks capacity from healthy peers.
+2. **Hold no `Env` lock while running code that can trap:** `FixedBuf` bounds assertions, user `Operators`, and complex logic must never execute while holding an `Env` mutex. Critical sections under `Env`'s lock perform only small, infallible bookkeeping (popping/pushing slab IDs, updating counters); all validation and assertions run *outside* the `Env` lock so a trap inside one store cannot poison `Env` for every other store.
+3. **Strict lock order (`Env` before `Store`, never `Store A` → `Store B`):**
+   - `apply` draws slabs or checks out buffers from `Env` **before** acquiring the store's own `ReadHandle` lock.
+   - Expiring another store's snapshot never takes Store B's lock while holding Store A's lock or `Env`'s lock: `Env` advances a shared expiry watermark (or releases its lock before notifying Store B), and Store B drops its expired snapshots on its own turn.
+4. **Zeroing reused slabs ([STYLE.md](STYLE.md#memory)):** whenever `Env` moves a slab from Store A back to the pool and hands it to a different Store B, it zeroes the slab's used bytes first so stale keys or values from one store can never leak into another or break determinism. Within the same store, sequential arena writes overwrite before reading.
+
+---
+
+## 5. What Happens When Any Limit Is Reached
+
+Every limit has one explicit outcome. **No local limit may ever change what a record writes or when a cycle ends.**
 
 | limit reached | who sees it | what `xf` does | changes root hash? |
 |---|---|---|---|
 | Record exceeds `record_bytes_max` | Every replica alike | `RecordTooLarge`; caller applies empty batch at same LSN | No |
 | Cycle reaches `memtable_bytes_max` or `cycle_records_max` | Every replica alike | Cycle ends deterministically | Deterministic |
+| Memtable reservation unavailable on `open` / `import` | Caller of `open` / `import` | Fails loudly with `MemoryFull` before admitting store | No |
+| Active/flushing memtable needs a slab during `apply` | Nobody | Always succeeds from the store's `open`-time reservation | No |
+| Elastic snapshot slab pool full | Local readers | Expires oldest snapshot-pinned memtables (`SnapshotTooOld`) | No |
 | Block cache full | Nobody | Evicts S3-FIFO blocks | No |
-| Scan pool or oversize read budget full | Caller of that `scan` / `get` | Fails loudly with `TooBusy` (retryable; `apply` unaffected) | No |
-| Worker pool full | Store helper / `Loan` | Queues for next free worker; `apply` paces smoothly | No |
-| Slab pool under pressure | Local readers, then writers | 1. Expires oldest snapshot-pinned memtables across stores (`SnapshotTooOld`).<br>2. Raises a **checkpoint advisory** on the largest quiet memtable so the host leader can emit a logged checkpoint record (ending that cycle identically on all replicas).<br>3. Backpressures `apply` while a flush is returning slabs; if no flush can free a slab, fails loudly with `MemoryFull` instead of OOMing. | **No** |
-| Metadata budget full on `open` / `import` | Caller of `open` / `import` | Fails loudly with `MemoryFull` before admitting the store | No |
-| Metadata budget full during flush / compaction | That store | Stops that store (`Stop::MemoryFull`); other stores in the node keep running | No |
-| OS lacks memory at `Env` startup | Node boot | Fails immediately at boot before serving traffic | No |
+| Reader scan pool full | Caller of reader `scan` | Fails loudly with `TooBusy` (writer's reserved slot unaffected) | No |
+| Oversize work buffer budget busy | Store helper / `apply` | Waits in FIFO queue (bounded termination) | No |
+| Metadata budget full on `open` / `import` | Caller of `open` / `import` | Fails loudly with `MemoryFull` before admitting store | No |
+| Metadata budget full on a running store | That store's writer | 1. Shrinks shared cache.<br>2. Expires snapshots pinning old tables.<br>3. Returns retryable `MemoryFull` on `apply` (reads stay open).<br>4. Stops store only as last resort. | No |
+| OS lacks memory at `Env` boot (`prefault: true`) | Node boot | Fails immediately at boot before serving traffic | No |
 
 ### Dynamic runtime reconfiguration
 
-Because `Env` owns all five pools—and none of them affect stored bytes—an operator can resize them at runtime without restarting the node:
-
-- Raise or lower `cache_bytes_max` (the sharded cache shrinks by evicting).
-- Add slabs to or drain free slabs from the `SlabPool`.
-- Adjust `max_concurrent_scans`, `max_workers`, or `metadata_bytes_max` (lowering below current usage stops new admissions until usage drops).
+Because `Env` owns the shared pools—and none of them affect stored bytes—an operator can resize `cache_bytes_max`, the snapshot slab pool, `max_concurrent_scans`, `oversize_bytes_max`, or `metadata_bytes_max` at runtime without restarting the node.
 
 ---
 
-## 5. Node Memory Budget Example (24 Stores on a 24 GiB Node)
+## 6. Estimated Node Memory (24 Stores on a 24 GiB Node)
 
-*Calculated* for 24 stores on the Restate workload (~1.1 GiB on disk per store, 24 GiB cgroup limit including Linux page cache). In "today", the total is *measured* with 24 stores. The rows are one *measured* store times 24, and add up to 5.6 GiB, so 0.6 GiB is not explained: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is). The other columns are *estimates*. All figures in `MiB` / `GiB` (`1024`-based):
+**These proposed figures are *estimates*, not a hard process ceiling.** They omit `TableSet` copies held by open snapshots, compaction job plans, Rust's `Transaction` and encoding buffers, and exact allocator slack.
 
-| component (24 stores combined) | today (`0.0.1`) | node `Env` (typical) | node `Env` (hard cap) |
+For 24 stores on the Restate workload (~1.1 GiB on disk per store, 24 GiB cgroup limit including Linux page cache). In "today", the total (6.2 GiB) is *measured* with 24 stores; the rows are one *measured* store times 24 (adding to 5.6 GiB, leaving 0.6 GiB unexplained: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is)). All figures in `MiB` / `GiB` (`1024`-based):
+
+| component (24 stores combined) | today (`0.0.1`) | `Env` typical (*estimate*) | `Env` reserved / cap (*estimate*) |
 |---|---:|---:|---:|
-| Active + flushing memtables (slab pool) | ~1,330 MiB | ~700–1,050 MiB | **1,536 MiB** (384 × 4 MiB slabs) |
+| Active + flushing memtables (1 MiB slabs) | ~1,330 MiB | ~700–1,050 MiB | **~1.0 GiB** (Option B) / **~2.8 GiB** (Option A) |
+| Elastic snapshot slab pool | *(in memtables)* | 0–256 MiB | **256 MiB** |
 | Shared sharded block cache | ~1,900 MiB | 768 MiB | **768 MiB** |
-| Shared worker buffers (8 workers) | *(in allocator)* | ~32 MiB | **128 MiB** (incl. oversize pool) |
-| Shared scan pool (32 concurrent scans) | *(in allocator)* | ~22 MiB | **64 MiB** (incl. oversize pool) |
-| Table indexes, filters, manifests (24 stores) | ~1,075 MiB | ~960 MiB | **1,280 MiB** (admission ceiling) |
-| Allocator slack / fragmentation | ~1,400 MiB | ~150 MiB | ~200 MiB |
-| **Total `xf` process RSS** | **~6.2 GiB** *(unbounded on tiny keys)* | **~2.6–2.9 GiB** | **<= 3.9 GiB** *(hard ceiling)* |
-| **Remaining for Linux page cache (24 GiB node)** | ~17.8 GiB | **~21.1–21.4 GiB** | **>= 20.1 GiB** |
+| Per-store work buffers (24 × 4 MiB) + oversize pool | *(in allocator)* | ~96 MiB | **192 MiB** (96 MiB + 96 MiB oversize) |
+| Scan slots (24 reserved + 32 shared) | *(in allocator)* | ~22 MiB | **~40 MiB** |
+| Table indexes, filters, manifests (24 stores) | ~1,075 MiB | ~960 MiB | **1,280 MiB** (admission cap) |
+| Allocator slack / fragmentation (*estimate*) | ~1,400 MiB | ~150 MiB | ~200 MiB *(unbounded by `Env`)* |
+| **Estimated `xf` process RSS** | **~6.2 GiB** *(unbounded on tiny keys)* | **~2.7–3.3 GiB** | **~3.5 GiB** (B) / **~5.3 GiB** (A) *(plus omitted items above)* |
 
-Why this matters operationally and for speed:
-- **Hard OOM ceiling:** even under adversarial 4-byte keys, a scan storm, and 24 concurrent partitions, `xf` stays under **3.9 GiB** and fails loudly at the pool boundary instead of triggering an OS OOM kill.
-- **Closes the 24-store memory gap, and should narrow the EBS gap:** cutting process RSS from **6.2 GiB** to **~2.7 GiB** is below RocksDB's 2.9 to 3.1 GiB and returns **~3.5 GiB** directly to Linux's page cache. On 24-store EBS, `xf` jumped from **91,000 rec/s** (24 GiB cgroup) to **133,000 rec/s** (64 GiB) with more memory. How much 3.5 GiB gains is not measured: the stores have 26 GiB of files, so about 80% of them would fit in the page cache, up from about 70%.
+Why this matters:
+- Cutting typical 24-store RSS from **6.2 GiB** to **~2.7–3.3 GiB** matches RocksDB (2.9–3.1 GiB) and returns **~3 GiB** to Linux's page cache. On 24-store EBS, `xf` jumped from **91,000 rec/s** (24 GiB cgroup) to **133,000 rec/s** (64 GiB) with more memory; returning ~3 GiB raises the share of the 26 GiB working set that fits in page cache from ~70% to ~80%.
 
 ---
 
-## 6. What Blood 0.0.23 Can and Cannot Do
+## 7. What Blood 0.0.23 Can and Cannot Do
 
 Checked with Blood 0.0.23:
 
 | Blood 0.0.23 behavior | Design consequence |
 |---|---|
-| No custom allocator parameter on `Vec` or `Map`. | Each slab is one `Vec<u8>` indexed by 4-byte offsets—zero `unsafe` code needed in `engine/`. |
+| No custom allocator parameter on `Vec` or `Map`. | Each slab is one `Vec<u8>` indexed by offsets—zero `unsafe` code needed in `engine/`. |
 | `provide { std.mem.Arena }` cannot outlive its block. | Does not fit memtables or pools that outlive a call. |
-| `Vec.push` grows silently past initial capacity. | Wrap `Vec<u8>` in a small checked `FixedBuf` that asserts its own byte ceiling before every write. |
-| `Map` allocates even at steady size (3 allocs in 100k replacements). `VecDeque` allocates 0. | The sharded cache uses fixed-size open-addressed tables per shard rather than `Map`. |
+| `Vec.push` grows silently past initial capacity. | Wrap `Vec<u8>` in a small checked `FixedBuf` that asserts its ceiling outside `Env` locks. |
+| `Map` **may allocate** even at steady size (3 allocs in one 100k-replacement probe, 0 in another). `VecDeque` allocated 0. | The sharded cache uses fixed-size open-addressed tables per shard rather than `Map`. |
 | No built-in partial page return in `std`. | Optional `madvise(MADV_DONTNEED)` lives behind a 5-line `extern service` in `disk/` (beside `SyncCall`), never in `engine/`. |
 | `std.perf.heap_allocs()` counts per thread. | Allocation tests check both writer and helper threads. |
 | `@budget(max_heap_allocs: 0)` traps at the exact allocating line. | Pinpoints regressions immediately in `allocation_tests.blood`. |
-| `blood profile --alloc` lists every function that calls the allocator. | Lets `gate/` enforce a static allowlist across unreachable branches too. |
+| `blood profile --alloc` lists functions with a **direct** allocator call after inlining. | Catches new direct callers across unreachable branches, but misses indirect callers (for example, `Memtable.find` allocates indirectly and is not in `gate/allocating.tsv`). |
 
 ---
 
-## 7. Verification: Proving Memory Stays Bounded
+## 8. Verification: Proving Memory Stays Bounded
 
-1. **Per-call allocation ratchet in simulation:** the simulator reads `heap_allocs()` around `apply`, `Loan.advance`, `get`, and `Scan.visit` on both writer and helper threads. Only explicitly named events (new table metadata, manifest/root change, rare oversize pool checkout) may allocate. Seeds must cover 4-byte keys, keys in rising order, max-size records, single-key merge storms, and more snapshots than the pool can hold.
+1. **Per-call allocation AND byte ratchets in simulation:** counting allocations alone does not bound bytes (one 100 MiB allocation is 1 allocation). Check both `heap_allocs()` and allocated bytes around `apply`, `Loan.advance`, `get`, and `Scan.visit` on writer and helper threads, covering 4-byte keys, rising keys, max-size records, single-key merge storms (60k operands), and snapshot storms.
 2. **Hot-path `@budget(max_heap_allocs: 0)`** in [`engine/tests/allocation_tests.blood`](../engine/tests/allocation_tests.blood) (tightening `apply_one` from 8 allocations down to 0).
-3. **Static allocator allowlist in `gate/`:** compare `blood profile --alloc` over `engine/` non-test functions against a checked-in allowlist so no new allocating function enters the hot path unnoticed.
-4. **Exhaustion fault tests (loud failure):** dedicated tests drive every pool—slab pool, scan pool, worker pool, oversize pool, and `metadata_bytes_max`—to 100% and assert that `xf` returns `TooBusy`, `SnapshotTooOld`, or `MemoryFull` cleanly without exceeding its cap and without changing any root hash.
-5. **Planted bug check:** a mutant that pushes past a `FixedBuf` limit or bypasses metadata admission must fail the test suite.
+3. **Static direct-allocator allowlist in `gate/`:** [`gate/allocating.tsv`](../gate/allocating.tsv) (`gate/run.sh allocs`) already blocks any new `engine/` function with a direct allocator call; shrink the list as Steps 1–5 land.
+4. **Exhaustion, trap-reclaim, and lock-order fault tests:** drive every pool to 100% and assert loud typed errors (`MemoryFull`, `TooBusy`, `SnapshotTooOld`) with zero root divergence; trap one store and assert `Env.reclaim(store_id)` restores 100% of its shared resources while sibling stores keep running; test slab zeroing across stores.
+5. **Planted bug checks:** mutants that bypass `FixedBuf` bounds, skip metadata admission, or forget `Env.reclaim` must fail the test suite.
 
 ---
 
-## 8. Implementation Steps
+## 9. Order of Work
 
-Each step delivers value on its own and changes **no stored bytes** through Step 4:
+One unified sequence—each step is useful on its own and changes **no stored bytes** through Step 5 (except Option B if Pavel chooses to pair it with Step 2):
 
 | step | work | changes roots? | what it gives |
 |---:|---|:---:|---|
-| 1 | **Allocation ratchet + `Env` skeleton.** Add simulated `heap_allocs()` tracking with current ceilings, add a 75,000-table benchmark to `measure`, and introduce `Env` owning local budgets. | no | Stops regressions; surfaces large-store pauses; gives multi-store pools a home. |
-| 2 | **Arena B+ tree memtable + `SlabPool`.** Uniform 4 MiB slabs from `Env`, O(1) free on flush, prompt drop of flushed memtables from snapshots, and loud `MemoryFull` / checkpoint advisory at cap. | no | Fixes the 746 MiB blowup and 951 ms of freeing work, makes memtable writes 2× faster, caps node memtable RAM. |
-| 3 | **Shared table records + shared sharded S3-FIFO block cache in `Env`.** 4-byte table record IDs, single-buffer indexes, metadata budget admission, and 64–128 cache shards keyed by `ContentId` prefix. | no | Eliminates 7–11 ms 75k-table copy pauses, cuts 24-store cache RAM, eliminates cross-core cache lock contention, and boosts 24-store EBS. |
-| 4 | **Shared worker and scan pools.** Per-worker reusable buffers (`max_workers`), `max_concurrent_scans` with `TooBusy`, and bounded oversize pool. | no | Complete hard memory ceiling for the whole node; zero-alloc per-record hot path. |
-| 5 | **Next format version:** count real 26-byte entry+index overhead in `Entry.bytes_len` (Option B), and cut table blocks *before* overfilling `block_bytes_target`. | **yes** | Keeps a cycle of tiny entries within 36 MiB and eliminates oversized-block cache misses. |
-| 6 | **Optional: cacheable cold table indexes.** | maybe | Lets nodes hold hundreds of GiB of data without pinning all indexes in RAM. |
+| 0 | **Done:** allocation ratchets in `engine/tests/allocation_tests.blood` and `gate/allocating.tsv` (`gate/run.sh allocs`). Extend with allocated-byte checks and a 75,000-table `measure` run. | no | Stops regressions immediately and measures large-store pauses. |
+| 1 | **Shared immutable table sets + single-buffer table indexes.** Compare shared copy-on-write `TableSet` levels (preferred first) against 4-byte record IDs; pack each table's ~500 per-block lowest keys into one `Vec<u8>`. | no | Kills the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
+| 2 | **Arena B+ tree memtable (highest priority if only one item ships).** 1 MiB slabs with spanning bodies and long-key inline prefixes. Can start per-store before `Env` exists, then plug into `Env`'s `SlabPool` in Step 3. | no (A) / **yes** (B) | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
+| 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
+| 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
+| 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
+| 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B, if deferred from Step 2) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~121 MiB to ~42 MiB and eliminates oversized-block cache misses. |
+| 7 | **Optional (100+ GiB stores):** read cold table indexes through the shared block cache. | maybe | Decouples RAM from total disk size. |
 
 **Measure every step** on `trial cost`, `trial measure`, and `compare/` (1 store and 24 stores, NVMe and EBS). Any step that regresses `compare/` throughput by more than 2% or raises 24-store RSS requires an explicit decision before landing.
 
-### Fast-follow queue right after tagging
-
-Once the `0.0.1` tag is cut, execute these four zero-format-change code wins in order (ordered by payoff-to-effort):
-
-1. **Single-buffer table indexes + shared immutable table records** (`engine/table.blood`, `engine/manifest.blood`, `engine/read_state.blood`): pack each table's ~500 per-block lowest-key allocations into one contiguous `Vec<u8>`, and store 4-byte record IDs in `TableSet`. Eliminates the 7–11 ms / 150,002-allocation copy pause at 75,000 tables with zero API churn.
-2. **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`): ~25–40 lines to advance `cycle_oldest` once the prior cycle's flush table becomes visible, so snapshots taken during `[0, 1/16)` never pin two memtables when one is already on disk. A scan that is already open still reads the older memtable by its cycle, and `ReadState.chunk` traps if it is gone, so open scans must keep it.
-3. **`Env` + shared sharded S3-FIFO block cache** (`engine/cache.blood`, `engine/read_state.blood`): 64–128 shards keyed by `ContentId` prefix. Reclaims ~1+ GiB across 24 stores, removes cross-core cache lock contention, and lifts 24-store EBS throughput immediately.
-4. **Arena B+ tree memtable + `SlabPool`** (`engine/memtable.blood`, `engine/read_state.blood`): integrate the single-block B+ tree prototype into uniform node slabs—eliminating the 746 MiB tiny-key blowup, cutting memtable write latency in half (`484 → 240 ns`), and dropping `retired`, incremental `shrink`, and backward-scan fences.
-
 ---
 
-## 9. Open Decisions Before Step 1
+## 10. Decisions Resolved and One Open Decision
 
-1. **Slab size (`2 MiB` vs. `4 MiB`):** 4 MiB nearly fits every single write in one slab (the largest needs 263 bytes more), at the cost of 4 MiB minimum for a quiet store. If hosts run 500+ mostly idle partitions, 2 MiB slabs (with rare >2 MiB records taking an oversize slab) halve idle memory.
-2. **Boot-time page faulting (`prefault: bool`):** should `Env` touch all reserved slab/cache pages at boot (catching OS memory exhaustion before serving traffic, at the cost of holding full RSS even when quiet), or leave demand-paging as the default with `prefault: true` opt-in for strict appliances?
-3. **Checkpoint advisory API:** when `SlabPool` crosses a high-water mark (say 80%), should `Env` expose a simple `needs_checkpoint() -> Option<StoreId>` query so the host leader can log a checkpoint record on the largest quiet memtable proactively before `apply` hits backpressure?
-4. **Metadata exhaustion on a running store:** refusing `open`/`import` with `MemoryFull` is clearly right; when an *already-open* store grows past `metadata_bytes_max` during compaction, should it stop with `Stop::MemoryFull` (keeping the other 23 stores alive and letting the operator rebalance/resize `Env`) or pause compaction until another store closes/resizes?
+**Resolved:**
+- **Slab size:** **1 MiB** (or less), with bodies and rare long keys spanning slabs.
+- **Prefault:** **off by default**, opt-in (`prefault: true`) for strict appliances.
+- **Checkpoint advisory:** **dropped** as a memory-relief mechanism (violates determinism across nodes and multiplies write amp to 25×); expose a **quiet-store memtable byte gauge** instead.
+- **Metadata full on a running store:** **escalating relief** (warn + refuse `open`/`import` → shrink cache → expire snapshots → retryable `MemoryFull` on `apply` keeping reads open → stop only as last resort).
+
+**Open for Pavel to decide:**
+- **Option A vs. Option B timing for Step 2 (arena memtable):** should Step 2 land with **Option A** (no format change; ~121 MiB/store reserved worst case, ~2.8 GiB for 24 stores) and defer **Option B** (separate 26-byte memtable cycle cost; ~42 MiB/store, ~1.0 GiB for 24 stores) to the next format version—or take the format bump together with Step 2 so the tighter ~1.0 GiB reservation holds from day one?
