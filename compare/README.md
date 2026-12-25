@@ -38,7 +38,9 @@ record:
 | 64 to 128 | 57 to 114 KiB | followers, 60 and 140 KiB on average |
 
 With `rate`, records arrive at a steady pace and a transaction takes those that are waiting, up to
-`batch`. That is how Restate forms batches, so use it to look at pauses.
+`batch`. That is how Restate forms batches, so use it to look at pauses. With many partitions, use
+`stagger` too. All of them do the same work at the same pace, so without it they also flush at the
+same time, and that does not happen on a real node.
 
 [`results/`](results) has the output of our runs, by the commit of `xf` that ran, and
 [FINDINGS.md](FINDINGS.md) says what we make of it.

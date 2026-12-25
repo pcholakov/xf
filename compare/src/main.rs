@@ -40,6 +40,8 @@ DIR must not exist, and belongs on the disk to measure.
   batch=2              records in a transaction, at most
   rate=0               records that arrive in a second, in each partition; 0 is as fast as it goes
   partitions=1         each has a thread of its own
+  stagger=0            records over which partitions spread the end of their filling, so that
+                       they do not all flush, or end their cycles, at once
   retained=20000       finished requests to keep, in each partition; each takes about 10 KiB
   active=64            requests in progress at once
   objects=100000       virtual objects, with 1 KiB of state each
@@ -70,6 +72,7 @@ struct Options {
     batch: usize,
     rate: u64,
     partitions: usize,
+    stagger: u64,
     shape: Shape,
     skew: u64,
     is_scaled: bool,
@@ -98,6 +101,7 @@ fn options(args: &[String]) -> Option<Options> {
         batch: 2,
         rate: 0,
         partitions: 1,
+        stagger: 0,
         shape: Shape {
             active: 64,
             retained: 20_000,
@@ -129,6 +133,7 @@ fn options(args: &[String]) -> Option<Options> {
             "batch" => o.batch = number().filter(|n| *n > 0)? as usize,
             "rate" => o.rate = number()?,
             "partitions" => o.partitions = number().filter(|n| *n > 0)? as usize,
+            "stagger" => o.stagger = number()?,
             "retained" => o.shape.retained = number()? as usize,
             "active" => o.shape.active = number().filter(|n| *n > 0)? as usize,
             "objects" => o.shape.objects = number()?,
@@ -240,6 +245,8 @@ struct Partition<E> {
     engine: E,
     workload: Workload,
     records: Vec<Record>,
+    /// How many it runs once the store is full and has settled.
+    head_start: u64,
     live: Arc<Live>,
 }
 
@@ -322,6 +329,9 @@ impl<E: Engine> Partition<E> {
             self.transaction(BATCH, started, &mut tally)?;
         }
         self.engine.settle()?;
+        for _ in 0..self.head_start / BATCH as u64 {
+            self.transaction(BATCH, started, &mut tally)?;
+        }
         tally.in_engine = self.engine.take_times();
         Ok(tally)
     }
@@ -407,6 +417,7 @@ fn run<E: Engine + Send>(
             engine,
             workload: Workload::new(script::session(o.has_indexes), o.shape, i as u64),
             records: Vec::new(),
+            head_start: o.stagger * i as u64 / o.partitions as u64,
             live: live.clone(),
         });
     let mut partitions: Vec<_> = partitions.collect();
