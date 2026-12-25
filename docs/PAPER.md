@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Store Without a Write-Ahead Log
 
-*Draft for `v0.0.1` · Based on `xf` at `1e5deb7` · Multi-day soak and final `0.0.1` percentile refresh in progress.*
+*Draft for `v0.0.1` · Based on `xf` at `12773a8` · Multi-day soak and final `0.0.1` percentile refresh in progress.*
 
 ## 1. Design Objectives and Thesis
 
@@ -14,7 +14,7 @@ A replicated state machine—such as a consensus group under Raft, Paxos, or Vie
 2. **Divergent replicas.** Two replicas that apply the same log build different SSTables, compact at different times, and stall on different requests. Comparing two replicas requires scanning every key. Moving a replica's state to another node requires shipping an entire opaque snapshot.
 3. **Unbounded compaction debt.** Under sustained writes, background compaction falls behind until a hard L0 limit triggers a write stall.
 
-**`xf` removes the WAL, the clock, and the stall.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. We calibrate and benchmark `xf` against a real workload from [Restate](https://restate.dev)—our first target adopter—without tailoring the storage model to any single host system.
+**`xf` removes the WAL, the clock, and the stall.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. We calibrate and benchmark `xf` against a recorded workload from [Restate](https://restate.dev)—our first adopter—without tailoring the storage model to one host system; [SURVEY.md](SURVEY.md) evaluates `xf`'s fit across twelve distributed systems including Delos, YugabyteDB, TiKV, Dragonboat, etcd, Zeebe, Kafka Streams, and FoundationDB.
 
 Four properties define the design:
 
@@ -189,6 +189,7 @@ A verification suite earns trust only when it catches real bugs. `gate/bugs.tsv`
 | Review (`b99cfcf`) | `apply` stalled up to 0.7 s on 60,000-operand key | `ReadState.find` / `chunk` ran user merge operators while holding the global read/write mutex |
 | Review (`8a7b167`) | Quiet-log checkpoint never published by helper | Rust `Store::apply_encoded` handed work to the helper *before* `apply`, never *after* |
 | Review (`9c2f72b`) | `TransactionScan::current()` panicked or read wrong batch after error | Cached byte offset into `Scan::lent` survived a failed refill |
+| Fault tests (`d94eb1c`, `e4b8183`) | `apply` still touched disk even when a helper thread kept up | Flush completion started compaction on the writer thread, and the first record after publish listed the directory |
 
 We also test the test suites themselves by planting bugs: `faulty_disk_tests` catches 24 of 24 storage-rule mutants, `dm-log-writes` catches 4 of 5 missing-sync mutants on all three filesystems, and the Rule 2 simulator catches all 3 unlocked-step mutants within 215 seeds.
 

@@ -49,6 +49,7 @@ cd rust && cargo run --release --example words    # run the Rust embedding examp
 | [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18-layer dependency DAG, and write/read/loan/export data flows. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
+| [Survey](docs/SURVEY.md) | Fit analysis across twelve distributed systems (Delos, YugabyteDB, TiKV, etcd, Zeebe, Kafka Streams, and others). |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |

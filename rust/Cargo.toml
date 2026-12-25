@@ -10,7 +10,7 @@ publish = false
 description = "An embedded, ordered key-value store for programs that already have a log. Experimental: before 1.0, the interface and the files change without notice."
 readme = "README.md"
 
-# Restate's release build unwinds too. With `panic = "abort"`, a panic in an operator ends the process.
+# With `panic = "abort"`, a panic in an operator ends the process instead of stopping only its store.
 [profile.release]
 panic = "unwind"
 
