@@ -1,0 +1,244 @@
+/// A helper whose disk is slow, or answers nothing for a while.
+///
+/// Records then have to wait for it at some point. The wait must be spread over many of them, and
+/// reads that need no file must not wait at all.
+namespace xf.disk
+
+/// Between one record and the next.
+priv const RECORD_TICKS: u64 = 4
+
+/// The longest that a record of `log` waited for a helper that takes `piece_ticks` for each piece
+/// of its work, and the most that the records of one cycle waited together. Both are in pieces.
+priv fn waits_of(log: Vec<(xf.Lsn, xf.Batch)>, piece_ticks: u64) -> (u64, u64)
+    fails {
+        std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, std.NotFound,
+    }
+{
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let lent: Vec<Loan> = Vec.new_linear<Loan>()
+        defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+        let root = s.root_defined()
+        // When the helper is done with the piece that it is at.
+        let (now, until): (u64, u64) = (0, piece_ticks)
+        let (worst, cycle, cycle_worst): (u64, u64, u64) = (0, 0, 0)
+        for record in log {
+            // One with a checkpoint waits for all of the work, wherever the cycle is.
+            let batch = xf.Batch { writes: record.1.writes.clone(), is_checkpoint: false }
+            now += RECORD_TICKS
+            while until <= now {
+                work_lent(mut s, mut lent, PIECE_BYTES)?
+                until += piece_ticks
+            }
+            let begun = now
+            while s.is_waiting(batch) {
+                work_lent(mut s, mut lent, PIECE_BYTES)?
+                now = until
+                until += piece_ticks
+            }
+            cycle += now - begun
+            worst = std.num.max(worst, now - begun)
+            s.apply(record.0, batch)?
+            // The helper sees at once that there is more to do.
+            if lent.len_linear() == 0 {
+                work_lent(mut s, mut lent, 0)?
+                until = now + piece_ticks
+            }
+            if s.root_defined() == root { continue }
+            root = s.root_defined()
+            cycle_worst = std.num.max(cycle_worst, cycle)
+            cycle = 0
+        }
+        (worst / piece_ticks, cycle_worst / piece_ticks)
+    }
+}
+
+/// About one table.
+priv const PIECE_BYTES: u64 = 300
+
+test "however slow the helper's disk is, no record waits for most of a cycle's work" (seed: u64) {
+    let log = xf.log_of(seed, .Uniform, 1000)
+    for piece_ticks in [10u64, 100, 1000] {
+        let (record, cycle) = waits_of(log, piece_ticks)?
+        assert cycle > 10
+        assert record <= cycle / 5
+    }
+}
+
+/// What the threads of the test below know of each other. They touch it only in their turn.
+@derive(Copy)
+priv struct Stall {
+    priv is_over: bool,
+    priv is_stuck: bool,
+    priv syncs: u64,
+    /// Reads in memory that came back, and how many of them did while the disk was stuck.
+    priv reads: u64,
+    priv reads_beside: u64,
+    /// Records that were applied while the disk was stuck.
+    priv applied_beside: u64,
+    priv wrong: u64,
+}
+
+priv fn is_over(stall: std.sync.Shared<std.sync.Mutex<Stall>>) -> bool {
+    std.sync.Shared.with_mutex(stall) { mut b => b.is_over }
+}
+
+/// One in `SYNCS_PER_STALL` syncs hangs, until there were `READS_PER_STALL` reads in memory.
+priv const READS_PER_STALL: u64 = 100
+priv const SYNCS_PER_STALL: u64 = 10
+priv const PASSES_PER_RECORD: u64 = 30
+
+/// Now and then does not answer a sync until another thread has read from memory for a while.
+priv layer StuckDisk(stall: std.sync.Shared<std.sync.Mutex<Stall>>): std.sim.Disk
+    needs { std.sim.Disk, Turns }
+{
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        if op is .Sync { .. } {
+            let before = std.sync.Shared.with_mutex(stall) { mut b =>
+                b.syncs += 1
+                b.is_stuck = b.syncs % SYNCS_PER_STALL == 0
+                if b.is_stuck { b.reads } else { 0 }
+            }
+            loop {
+                let b = std.sync.Shared.with_mutex(stall) { mut b => b }
+                if b.is_over || !b.is_stuck || b.reads >= before + READS_PER_STALL { break }
+                Turns.rest()
+            }
+            std.sync.Shared.with_mutex(stall) { mut b => { b.is_stuck = false } }
+        }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+/// Works on loans until the store is done, on a disk that gets stuck.
+priv fn help_stuck(
+    stall: std.sync.Shared<std.sync.Mutex<Stall>>,
+    lent: std.sync.Channel<Loan>,
+    back: std.sync.Channel<Loan>,
+)
+    needs { DiskLock, std.sim.Disk, Turns, xf.Operators }
+{
+    Turns.begin(1)
+    defer Turns.end()
+    provide { StuckDisk(stall), std.sys.SimFs } {
+        while !is_over(stall) {
+            let .Ok(loan) = lent.try_recv() else {
+                Turns.rest()
+                continue
+            }
+            while !loan.advance(PIECE_BYTES) {}
+            hand_over(back, move loan)
+        }
+    }
+}
+
+/// Reads every key from memory over and over, and compares what it gets with `t`.
+priv fn read_beside(
+    readers: std.sync.Channel<Reader>,
+    t: Truth,
+    stall: std.sync.Shared<std.sync.Mutex<Stall>>,
+)
+    needs { Turns, xf.Operators }
+{
+    Turns.begin(2)
+    defer Turns.end()
+    // It was sent before the round began.
+    let .Ok(reader) = readers.try_recv() else { return }
+    defer Reader.release(move reader)
+    let r = xf.Random { state: 1 }
+    while !is_over(stall) {
+        let s = reader.snapshot() catch { xf.StoreClosed {} => return }
+        defer Snapshot.release(move s)
+        let key = random_key(t, mut r)
+        let is_right = try { s.get_in_memory(key)? == t.get(key, s.lsn()) } catch {
+            WouldBlock {} => true
+            xf.SnapshotTooOld {} => false
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => false
+        }
+        std.sync.Shared.with_mutex(stall) { mut b =>
+            b.reads += 1
+            if b.is_stuck { b.reads_beside += 1 }
+            if !is_right { b.wrong += 1 }
+        }
+        Turns.pass()
+    }
+}
+
+/// If a read in memory waited for the lock of the files, every thread would wait, and the round
+/// would stop. If it waited for a lock of the engine that is held while the disk is used, this
+/// would never end.
+test "while a sync hangs, records are applied and reads in memory go on" (seed: u64) {
+    provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
+        let stall = std.sync.Shared.new_mutex<Stall>(Stall {
+            is_over: false, is_stuck: false,
+            syncs: 0, reads: 0, reads_beside: 0, applied_beside: 0, wrong: 0,
+        })
+        defer std.sync.Shared.release_mutex(move stall)
+        provide {
+            Nemesis.Fresh(seed), Turns.By(.Sticky { stay: seed % 7 }, seed, "seed $seed"),
+            Turns.Lock, Turns.Disk, std.sys.SimFs, xf.Tail,
+        } {
+            let t = Truth.new(xf.tiny(), xf.log_of(seed, .Hot, 300))?
+            apply_beside(t, stall)?
+        }
+        let end = std.sync.Shared.with_mutex(stall) { mut b => b }
+        assert end.wrong == 0
+        assert end.reads_beside > 100
+        assert end.applied_beside > 5
+    }
+}
+
+/// Applies the log of `t`, with a helper whose disk gets stuck and a thread that reads.
+priv fn apply_beside(t: Truth, stall: std.sync.Shared<std.sync.Mutex<Stall>>)
+    needs {
+        DiskLock, std.sim.Disk, std.sys.Fs, std.tasks.Tasks, std.test.Asserts, Turns, xf.Operators,
+    }
+    fails {
+        std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped,
+    }
+{
+    let s = Store.create(STORE_PATH, Caller.new().log, t.config, xf.local())?
+    defer Store.close(move s)
+    let readers: std.sync.Channel<Reader> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
+    offer_reader(readers, s.reader())
+    let lent: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move lent) { move x => s.give_up(move x) }
+    let back: std.sync.Channel<Loan> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move back) { move x => s.give_up(move x) }
+    Turns.open(3)
+    scope {
+        let helper = fork { help_stuck(stall, lent, back) }
+        errdefer std.tasks.Task.cancel(move helper)
+        let looking = fork { read_beside(readers, t, stall) }
+        errdefer std.tasks.Task.cancel(move looking)
+        {
+            Turns.begin(0)
+            defer Turns.end()
+            defer std.sync.Shared.with_mutex(stall) { mut b => { b.is_over = true } }
+            let is_lent = false
+            for record in t.log {
+                exchange_until(mut s, mut is_lent, lent, back) { s, _is_lent =>
+                    !s.is_waiting(record.1)
+                }?
+                s.apply(record.0, record.1)?
+                std.sync.Shared.with_mutex(stall) { mut b =>
+                    if b.is_stuck { b.applied_beside += 1 }
+                }
+                // Records come slowly enough for the helper to keep up, unless its disk hangs.
+                for _ in 0..PASSES_PER_RECORD { Turns.pass() }
+            }
+            exchange_until(mut s, mut is_lent, lent, back) { _s, is_lent => !is_lent }?
+        }
+        std.tasks.Task.join_ok(move helper)
+        std.tasks.Task.join_ok(move looking)
+    }
+    assert s.root_defined() == t.last
+}

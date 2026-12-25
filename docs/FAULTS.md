@@ -166,6 +166,9 @@ import finds.
 | Sync of a file or directory fails | stops; reopen and replay | rules 2, 3 and 4 |
 | Write fails, or is short and cannot be finished | stops; reopen and replay | the file is a leftover (rule 4) |
 | Interrupted system call | tolerated, with a gap for syncs | retry the call; see [Known gaps](#known-gaps) |
+| Too many open files (`EMFILE`) | stops; reopen and replay. A read fails, and works again once there are descriptors | rule 2 |
+| The file system takes no more changes (`EROFS`), as ext4 does after an error | stops; reads go on; it can be opened again once the file system takes changes | rule 2 |
+| The disk answers late, or hangs for a while | tolerated: once the helper is late, records wait for it, a little each; reads that need no file go on | see [below](#a-slow-disk) |
 | Disk full | stops, with `DiskFull`; it can be opened again at once, and the replay fits about as far as it did before | rule 10 |
 | Read fails | stops | reported as a read error, not as corruption |
 | Bits change on disk | stops, when the data is read | rule 6 |
@@ -262,8 +265,28 @@ Reconsider this if Blood's disk gains a failed sync that behaves like Linux.
 
 It is harsher than most file systems: syncing a file does not sync its name, and unsynced changes
 reach the disk in any order. It tracks file contents in blocks of 16 bytes, so that even small files
-tear. It can run out of space, and counts a deleted file until its deletion is on disk. It does not
-interrupt calls.
+tear. It can run out of space, and counts a deleted file until its deletion is on disk. It lists a
+directory in any order, runs out of descriptors, and turns read-only.
+
+A signal can interrupt each of its calls. That is harsher than a real system, where Blood makes such
+a call again by itself, unless it was a sync. A disk that does only a part of what a read or a write
+asked for is a layer above it, in `disk/tests/odd_calls_tests.blood`.
+
+`disk/tests/damaged_files_tests.blood` damages files between two lives of a store: a block of zeros
+in a table or the manifest, two tables that swapped their names, and a lock, a reserve or a mark that
+is empty, cut short or full of something else.
+
+### A slow disk
+
+`disk/tests/slow_disk_tests.blood` gives the helper a disk that takes far longer than the records
+need. The waits must be spread: no record may wait for more than a fifth of what all records of its
+cycle wait. Then real threads run on a disk whose syncs hang now and then. While one hangs, records
+must still be applied, and reads that need no file must go on.
+
+A record can wait at all only because it does not touch the disk itself.
+`disk/tests/quiet_apply_tests.blood` counts what `apply` asks of the disk while a helper keeps up: to
+delete one file at most, and nothing else. A record with a checkpoint is the exception, since it
+makes the tables of its own root.
 
 LazyFS loses the contents of files that were not synced, but not their names, and it never fails a
 sync. So it adds a check of the real system calls, and does not replace our own disk. To see that it

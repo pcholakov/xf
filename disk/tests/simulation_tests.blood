@@ -18,7 +18,7 @@ priv const STORES: u64 = 2
 priv const EXPORTS_PATH: str = "/exports"
 
 /// What a log means: every version of every key, and the root at the end of every cycle.
-priv struct Truth {
+pub struct Truth {
     priv config: xf.Config,
     priv log: Vec<(xf.Lsn, xf.Batch)>,
     priv roots: std.BTreeMap<xf.Lsn, xf.Root>,
@@ -35,7 +35,7 @@ priv fn key_of_write(w: xf.Write) -> Vec<u8> {
     }
 }
 
-priv fn Truth.new(config: xf.Config, move log: Vec<(xf.Lsn, xf.Batch)>) -> Truth
+pub fn Truth.new(config: xf.Config, move log: Vec<(xf.Lsn, xf.Batch)>) -> Truth
     needs { xf.Operators } fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
     let model = xf.Reference { values: std.BTreeMap.new() }
@@ -72,7 +72,7 @@ priv fn version_at(versions: Vec<(xf.Lsn, Option<Vec<u8>>)>, lsn: xf.Lsn) -> Opt
     found
 }
 
-priv fn Truth.get(t: Truth, key: Vec<u8>, lsn: xf.Lsn) -> Option<Vec<u8>> {
+pub fn Truth.get(t: Truth, key: Vec<u8>, lsn: xf.Lsn) -> Option<Vec<u8>> {
     if t.versions.get_view(key) is .Some(all) { version_at(all, lsn) } else { .None }
 }
 
@@ -242,7 +242,8 @@ priv fn meet_damage(board: std.sync.Shared<std.sync.Mutex<Board>>, who: str) {
 
 /// Whether this life goes on: the process is alive, and nothing went wrong.
 priv fn goes_on(board: std.sync.Shared<std.sync.Mutex<Board>>) -> bool needs { Nemesis } {
-    if struck(board).contains(.Halts) { return false }
+    let faults = struck(board)
+    if faults.contains(.Halts) || faults.contains(.TurnsReadOnly) { return false }
     std.sync.Shared.with_mutex(board) { mut b => b.wrong is .None }
 }
 
@@ -669,8 +670,10 @@ priv fn keep_helping(
         }
         let turn = loan.turn.share()
         defer DiskTurn.release(move turn)
-        provide { Turns.Owned(turn.state, loan.files.dir.clone()), std.sys.SimFs } {
-            work_on(mut loan, store, board, mut r)
+        // Now and then the disk is slow for as long as one loan takes.
+        let delay = if r.below(8) == 0 { r.below(40) } else { 0 }
+        provide { Turns.Owned(turn.state, loan.files.dir.clone()) } {
+            provide { Turns.Slow(delay), std.sys.SimFs } { work_on(mut loan, store, board, mut r) }
         }
         hand_over(back, move loan)
     }
@@ -774,7 +777,13 @@ priv fn look_once(
         let is_served = try {
             if r.below(2) == 0 {
                 let key = random_key(t, mut r)
-                expect(board, s.get(key)? == t.get(key, lsn), "a snapshot reads wrong")
+                let expected = t.get(key, lsn)
+                let in_memory = s.get_in_memory(key) catch {
+                    WouldBlock {} => expected
+                    e => fail e
+                }
+                expect(board, in_memory == expected, "a snapshot reads wrong in memory")
+                expect(board, s.get(key)? == expected, "a snapshot reads wrong")
             } else {
                 look_along(s, t, board, mut r)?
             }
@@ -973,11 +982,12 @@ priv fn threaten(
     needs { Nemesis }
 {
     for _ in 0..r.below(8) {
-        let fault = if is_lying && r.below(4) > 0 { LIES[r.below(5)] } else { HONEST[r.below(7)] }
+        let lies = is_lying && r.below(4) > 0
+        let fault = if lies { LIES[r.below(5)] } else { HONEST[r.below(HONEST.len())] }
         let reach: u64 = match fault.point() {
             .Remove => 40
             .Sync | .Name => 100
-            .Read => 200
+            .Read | .Open | .Wait => 200
             _ => 800
         }
         Nemesis.inject(fault, 1 + r.below(reach))

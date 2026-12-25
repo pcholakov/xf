@@ -400,6 +400,20 @@ pub layer Turns.Disk: std.sim.Disk needs { Nemesis, Turns } {
     fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) { assert false }
 }
 
+/// A disk that answers each call only after `delay` turns, maybe all of them of other threads.
+pub layer Turns.Slow(delay: u64): std.sim.Disk needs { std.sim.Disk, Turns } {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        for _ in 0..delay { Turns.pass() }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
 priv fn take_turns(who: u64, seen: std.sync.Channel<u64>) needs { Turns } {
     Turns.begin(who)
     defer Turns.end()
