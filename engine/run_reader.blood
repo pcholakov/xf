@@ -156,7 +156,8 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle)
         return
     }
     let block = if r.is_cached {
-        state.block_between(place, r.from, r.to ?? [])?
+        let .Some(to) = r.to else { assert false } // `between` sets both.
+        state.block_between(place, r.from, to)?
     } else {
         place.read()?
     }
