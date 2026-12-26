@@ -19,7 +19,7 @@ pub struct SlabPool {
 pub fn SlabPool.new() -> SlabPool { SlabPool { free: [], last: 0, before_last: 0 } }
 
 /// A slab, from the system if none is free.
-pub fn SlabPool.take(mut p: SlabPool) -> Vec<u8> {
+priv fn SlabPool.take(mut p: SlabPool) -> Vec<u8> {
     let slab = p.free.pop() catch { std.NotFound => Vec.zeroed_u8(SLAB_BYTES) }
     assert slab.len() == SLAB_BYTES
     slab
@@ -97,18 +97,13 @@ pub fn SlabBytes.slab(b: SlabBytes, at: u64) -> [u8] {
     b.slabs[at / SLAB_BYTES] // Rounds down.
 }
 
-/// Adds room for `count` bytes, all in one slab, and returns their position. They hold anything.
+/// Adds room for `count` bytes and returns their position. They hold anything. All must fit into
+/// one slab, for which `keep_together` can make sure.
 pub fn SlabBytes.add_room(mut b: SlabBytes, mut pool: SlabPool, count: u64) -> u64 {
-    b.keep_together(count)
     if b.end == b.slabs.len() * SLAB_BYTES { b.add_slab(mut pool) }
     let at = b.end
     b.end += count
     at
-}
-
-/// The four bytes at `at`, which are in one slab, as a number.
-pub fn SlabBytes.u32_at(b: SlabBytes, at: u64) -> u32 {
-    std.bytes.load_u32_le(b.slabs[at / SLAB_BYTES], at % SLAB_BYTES) // Rounds down.
 }
 
 /// Writes `value` over the four bytes at `at`, which are in one slab.

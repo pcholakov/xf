@@ -182,10 +182,16 @@ pub fn ReadHandle.clear(h: ReadHandle) {
 /// larger write goes in whole.
 priv const WRITE_SLICE_BYTES: u64 = 262_144
 
-/// Adds some writes of the record at `lsn`: those from `first` on, but not much more than
-/// `WRITE_SLICE_BYTES`. Returns how many of the record's writes it has then. Reads see them all at
-/// once, after `end_record`.
-pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> u64 {
+/// Adds the writes of the record at `lsn`, not much more than `WRITE_SLICE_BYTES` under each lock.
+/// Reads see them all at once, after the last.
+pub fn ReadHandle.write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
+    let next: Option<u64> = .Some(0)
+    while next is .Some(first) { h.with { mut s => next = s.write(lsn, entries, first) } }
+}
+
+/// Adds some writes, from `first` on. Returns the first one that is left, or `None` if the record
+/// is complete.
+priv fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
     assert lsn > s.now.lsn
     let next = first
     let slabs = std.mem.replace(mut s.slabs, SlabPool.new())
@@ -198,14 +204,10 @@ pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u6
     }
     assert is_there
     s.slabs = slabs
-    next
-}
-
-/// Makes the writes of the record at `lsn` visible. All must have been added.
-pub fn ReadState.end_record(mut s: ReadState, lsn: Lsn) {
-    assert lsn > s.now.lsn
+    if next < entries.len() { return .Some(next) }
     s.now.lsn = lsn
     s.slabs.shrink()
+    .None
 }
 
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
