@@ -210,72 +210,83 @@ test "giving back a loan before any record runs keeps the store healthy" (seed: 
     }
 }
 
-/// A large record that finishes a flush while lending leaves the first half for the helper. If no
-/// helper takes it (for instance because `xf_lend` hit `TOO_MANY`), the next small record catches
-/// up without tripping the per-record work bound.
+/// A large record that finishes a flush while lending leaves the first half for the helper. If the
+/// loan comes back unstarted (as when `xf_lend` hits `TOO_MANY`) or partly done before any record
+/// runs, the next small record catches up without tripping the per-record work bound.
 test "falling back to inline compaction after a large flush-crossing record works" {
     provide { MemoryTables, Tail } {
-        let c = tiny()
-        c.memtable_bytes_max = 16_384
-        c.record_bytes_max = 8_192
-        c.level_1_bytes_max = 16_384
-        c.table_bytes_target = 4_096
-        let ref_store = Store.create(c, local())?
-        defer Store.close(move ref_store)
-        let s = Store.create(c, local())?
-        defer Store.close(move s)
-        let h = Helper.new()
-        defer Helper.close(move h, mut s)
-        let lsn: u64 = 1
-        // Fill a few cycles so level 1 is full and the first half has real work.
-        for cycle in 0..4u64 {
-            for i in 0..20u64 {
-                let key = key_of((cycle * 20 + i) % 60)
-                let put: Write = .Put { key, value: Vec.filled(800, 7u8) }
-                let batch = Batch { writes: [put], is_checkpoint: false }
-                h.work(mut s, batch, std.u64.MAX)?
+        for advance_bytes in [0u64, 1u64] {
+            let c = tiny()
+            c.memtable_bytes_max = 16_384
+            c.record_bytes_max = 4_096
+            c.level_1_bytes_max = 65_536
+            c.table_bytes_target = 4_096
+            let ref_store = Store.create(c, local())?
+            defer Store.close(move ref_store)
+            let s = Store.create(c, local())?
+            defer Store.close(move s)
+            let h = Helper.new()
+            defer Helper.close(move h, mut s)
+            let lsn: u64 = 1
+            // Fill enough cycles that level 1 is full and the first half exceeds `record_work_max`
+            // for a small record unless `apply_record` accounts for the deferred flush-crossing.
+            for cycle in 0..8u64 {
+                for i in 0..20u64 {
+                    let key = key_of((cycle * 20 + i) % 80)
+                    let put: Write = .Put { key, value: Vec.filled(800, 7u8) }
+                    let batch = Batch { writes: [put], is_checkpoint: false }
+                    h.work(mut s, batch, std.u64.MAX)?
+                    publish(mut ref_store)
+                    publish(mut s)
+                    apply(mut ref_store, Lsn { raw: lsn }, batch)?
+                    apply(mut s, Lsn { raw: lsn }, batch)?
+                    lsn += 1
+                }
+            }
+            // Finish whatever is lent, then end a cycle so the next cycle starts with a flush.
+            while s.is_lent() { h.advance(mut s, std.u64.MAX)? }
+            let cp = Batch {
+                writes: [.Put { key: key_of(0), value: Vec.filled(64, 9u8) }],
+                is_checkpoint: false,
+            }
+            while !(s.phase is .Flush(_)) {
                 publish(mut ref_store)
                 publish(mut s)
-                apply(mut ref_store, Lsn { raw: lsn }, batch)?
-                apply(mut s, Lsn { raw: lsn }, batch)?
+                apply(mut ref_store, Lsn { raw: lsn }, cp)?
+                apply(mut s, Lsn { raw: lsn }, cp)?
                 lsn += 1
             }
-        }
-        // Finish whatever is lent, then end a cycle so the next cycle starts with a flush.
-        while s.is_lent() { h.advance(mut s, std.u64.MAX)? }
-        let cp = Batch {
-            writes: [.Put { key: key_of(0), value: Vec.filled(64, 9u8) }],
-            is_checkpoint: false,
-        }
-        while !(s.phase is .Flush(_)) {
+            // Jump far past PROGRESS_FLUSH in one large record while `is_lending` is true.
+            let big = Batch {
+                writes: [.Put { key: key_of(1), value: Vec.filled(3_900, 5u8) }],
+                is_checkpoint: false,
+            }
             publish(mut ref_store)
             publish(mut s)
-            apply(mut ref_store, Lsn { raw: lsn }, cp)?
-            apply(mut s, Lsn { raw: lsn }, cp)?
+            apply(mut ref_store, Lsn { raw: lsn }, big)?
+            apply(mut s, Lsn { raw: lsn }, big)?
             lsn += 1
+            // Return the first half either unstarted or partly advanced, before any record runs.
+            let .Some(loan) = s.lend(false) else { assert false }
+            assert s.phase is .FirstLent { .. }
+            if advance_bytes > 0 {
+                loan.advance(advance_bytes) catch {
+                    e => {
+                        s.give_up(move loan)
+                        fail e
+                    }
+                }
+            }
+            s.give_up(move loan)
+            assert s.phase is .First(_)
+            // A tiny follow-up record must catch up cleanly instead of trapping `record_work_max`.
+            let tiny_rec = Batch {
+                writes: [.Put { key: key_of(2), value: [1u8] }],
+                is_checkpoint: false,
+            }
+            apply(mut ref_store, Lsn { raw: lsn }, tiny_rec)?
+            apply(mut s, Lsn { raw: lsn }, tiny_rec)?
+            assert s.root_defined() == ref_store.root_defined()
         }
-        // Jump far past PROGRESS_FLUSH in one large record while `is_lending` is true.
-        let big = Batch {
-            writes: [.Put { key: key_of(1), value: Vec.filled(4_000, 5u8) }],
-            is_checkpoint: false,
-        }
-        publish(mut ref_store)
-        publish(mut s)
-        apply(mut ref_store, Lsn { raw: lsn }, big)?
-        apply(mut s, Lsn { raw: lsn }, big)?
-        lsn += 1
-        // Simulate `xf_lend` hitting `TOO_MANY` and returning the unstarted first half.
-        let .Some(loan) = s.lend(false) else { assert false }
-        assert s.phase is .FirstLent { .. }
-        s.give_up(move loan)
-        assert s.phase is .First(_)
-        // A tiny follow-up record must catch up cleanly instead of trapping `record_work_max`.
-        let tiny_rec = Batch {
-            writes: [.Put { key: key_of(2), value: [1u8] }],
-            is_checkpoint: false,
-        }
-        apply(mut ref_store, Lsn { raw: lsn }, tiny_rec)?
-        apply(mut s, Lsn { raw: lsn }, tiny_rec)?
-        assert s.root_defined() == ref_store.root_defined()
     }
 }
