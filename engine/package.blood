@@ -1,6 +1,7 @@
 /// Transfusion: a deterministic key-value storage engine that runs under an external log.
 Package {
     name: "xf"
+    version: "0.0.1"
     caps: []
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     test_deps: [Dep { name: "verify", source: .Blood }]

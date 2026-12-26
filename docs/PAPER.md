@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Key-Value Store
 
-*For `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
+*`v0.0.1` · Benchmarks of engine `09c47fe`, run by `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
 
 ## 1. Design Objectives and Thesis
 

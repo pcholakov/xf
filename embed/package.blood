@@ -2,6 +2,7 @@
 /// program supplies.
 Package {
     name: "xf.embed"
+    version: "0.0.1"
     caps: [.Fs]
     deps: [
         Dep { name: "xf", source: .Path { path: "../engine" } }
