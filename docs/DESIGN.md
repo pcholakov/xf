@@ -1265,7 +1265,6 @@ repository on that day.
 
 | idea | why | worth it if |
 |---|---|---|
-| Run for days, with 50 to 100 GiB on 4 to 8 GiB of memory: writes, snapshots, scans, exports, waves of deletes and crashes | Our longest runs take hours, on small stores. Slow leaks of memory, open files or space need longer. | memory, files, space or the slowest reads still grow after the first day |
 | Release what a store that trapped still holds. | It can be opened again. But its memory stays taken, and a trap during `create` or `open` leaves the directory locked. | a host has to restart because of it |
 | Counters for the host, and a tool that inspects and checks a store, and finds the first key at which two roots differ | The Rust binding tells only how far a store is. Different roots do not say which rows differ. | the next difference between replicas takes hours to find by hand |
 | Compare roots on ARM64 with `disk/golden/`, and again with each version of Blood | Roots were equal once, on emulated ARM64. A compiler could change that. | Restate mixes both, or Blood changes its code generation |

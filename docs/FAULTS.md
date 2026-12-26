@@ -402,25 +402,36 @@ still has its name (rule 7). Our own faulty disk does.
 them again and again, and compares every byte that they return with what the log says. Its
 [README](../trial/soak/README.md) says how.
 
-The first run took 24 hours on ext4 with Linux 7.0, and the engine as of `721945b`. Each replica
-applied 48.7 million records and ended with 78 GiB in 14,300 tables. The two shared 16 GiB of
-memory.
+It ran twice for 24 hours, on ext4 with Linux 7.0. The two replicas shared 16 GiB of memory.
 
-- They were killed 94 times, and 108 power cuts were played to one of them. Each time, the store
-  came back with all that it had called durable.
-- One replica was deleted five times and made again from an export of the other, 53 to 72 GB each.
-- The replicas had 13,747 roots in common, and all were equal.
-- 536 million reads of a key and 178 million scans were right. So were 218 scans over all of the
-  data.
-- Neither process ever had more than 14 files open. From the sixth hour to the last, 99 % of the
-  records took about 6 ms or less.
-- The slowest records took 10 to 11 seconds. These carry a checkpoint, which has to finish the
-  compaction of the whole cycle first.
-- The memory of one process grew from 3.2 to 4.1 GB within six hours, and less with every hour. We
-  have not explained that yet.
+| | first run, engine `721945b` | second run, engine `a8d1c93` |
+|---|---:|---:|
+| records that each replica applied | 48,725,454 | 50,761,031 |
+| files of each at the end | 78 GiB, 14,300 tables | 78 GiB, 14,400 tables |
+| kills | 94 | 93 |
+| power cuts, played to one replica | 108 | 108 |
+| times that it was deleted and made again from an export | 5 | 5 |
+| roots that both had, all equal | 13,747 | 15,083 |
+| reads of a key, in millions | 536 | 545 |
+| scans, in millions | 178 | 180 |
+| scans over all of the data | 218 | 214 |
+| longest time to apply a record, in seconds | 11.0 | 9.8 |
+| most memory that one process had | 4.2 GiB | 4.4 GiB |
 
-The run stopped once, after four hours, because of a mistake in the soak itself: it handed an import
-a position of the log that was too old, and the store refused it.
+- Every read was right, and after each kill and power cut the store came back with all that it had
+  called durable.
+- From the sixth hour to the last, 99 % of the records took about 6 ms or less.
+- The slowest records carry a checkpoint, which has to finish the compaction of the whole cycle
+  first.
+- Open files did not add up. A process had at most 14 in the first run. In the second it had 78,
+  because the store now keeps up to 64 tables open between reads.
+- The memory of a process keeps growing, by about 150 MiB an hour at 570 records a second, until it
+  is started again. It is not a leak. The index of a table has one small allocation for each block
+  of 16 KiB, and Blood's allocator uses the memory of such pieces again only once a whole group of
+  them is free. The remedy is one buffer for each index: see [STATIC_MEMORY.md](STATIC_MEMORY.md).
+
+The first run stopped once, after four hours, because of a mistake in the soak itself: it handed an
+import a position of the log that was too old, and the store refused it.
 
 ## Open question
 

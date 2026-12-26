@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Key-Value Store
 
-*Draft for `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Multi-day soak summary pending.*
+*Draft for `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
 
 ## 1. Design Objectives and Thesis
 
@@ -314,11 +314,18 @@ Measured on earlier commits (`55f17e2` for 10M/4M records, `f820499` for 25M rec
 | Write amplification / disk reads, 25M NVMe | **5.6× / 324 GiB** | 10.0× / 563 GiB | — | — |
 | Latency at 1,000 rec/s (p99 / p99.9 / max, ms) | 3.0 / 4.7 / 12 | **2.3 / 3.1 / 5.2** | 45 / 84 / 133 | **15 / 28 / 50** |
 
-On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplification by 44%, and disk reads by 42%. On EBS, RocksDB is 22% faster (and waits less at 1,000 rec/s) because `xf`'s scans currently fetch one block at a time per level and whole-key Bloom filters do not skip empty prefix scans (1.1 ms vs. 0.6 ms per scan).
+On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplification by 44%, and disk reads by 42%. On EBS, RocksDB is 29% faster (and waits less at 1,000 rec/s) because `xf`'s scans currently fetch one block at a time per level and whole-key Bloom filters do not skip empty prefix scans (1.1 ms vs. 0.6 ms per scan).
 
-### Multi-day >RAM soak
+### Day-long soaks with more data than RAM
 
-- **Multi-day >RAM soak (`trial/soak/`):** `[PENDING: two-replica soak summary (duration, total records applied, dataset size vs. RAM, kills/imports survived, memory/fd/latency drift, and root hash agreement)]`
+`trial/soak/` ran two replicas against each other for 24 hours, twice: on engine `721945b`, and on `a8d1c93` with Blood `0.0.23`. In the second run, each replica applied **50.8 million records** and ended with 78 GiB of files, while both shared 16 GiB of RAM.
+
+- **Correctness:** all **15,083 roots** that both replicas defined were equal, every read was right (545 million gets, 180 million scans), and a last scan over all data agreed in both.
+- **Faults:** 93 kills, 108 power cuts, and 5 rebuilds of a replica from an export. Each time, the store came back with all that it had called durable.
+- **Latency:** p99 stayed at about 6 ms per record from the sixth hour to the last. The slowest record took 9.8 s, at a checkpoint, which finishes the cycle's compaction synchronously.
+- **Memory:** a process grew by about 150 MiB per hour at 570 records/s, to 4.4 GiB at most, and a restart resets this. Many small table-index allocations fragment Blood's allocator; nothing leaks. One buffer per index would remove it ([STATIC_MEMORY.md](STATIC_MEMORY.md)).
+
+The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests and mutation runs, not by these soaks.
 
 ---
 
