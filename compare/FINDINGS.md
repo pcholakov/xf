@@ -648,6 +648,47 @@ The mean transaction of the long runs after compression, in microseconds. It has
   `apply` takes 21 µs and not 10 on average because of the waiting for the helper, and syncs are only
   a part of what the helper does. At a pace that the store keeps up with, nothing waits for it.
 
+## Scans from disk
+
+*Measured* on the devbox, on an EBS volume, with a store of 2 GB. A scan reads one block of every
+level, and [read them one after another](#what-ebs-still-costs). Now it first asks the disk for the
+next two blocks of each level, and then reads them. The whole workload, with 1 GiB of memory for the
+process and the system's cache of files, as the middle one of three pairs of runs:
+
+| | before | after |
+|---|---|---|
+| records a second | 7,073 | 8,858 |
+| mean of a scan | 281 µs | 194 µs |
+| 99% of scans | 1,901 µs | 754 µs |
+| mean of a `get` that finds a value | 28.9 µs | 28.6 µs |
+| mean of a `commit` | 59.5 µs | 59.2 µs |
+| 99.9% of commits | 819 µs | 950 µs |
+| read from the disk | 9,489 MiB | 9,028 MiB |
+
+All runs ended with the same contents. The three runs of each differed by less than 1%, except for
+the slowest commits.
+
+`xf-compare reads` times only the reads of finished requests, eight scans and four lookups each, with
+512 MiB and a cold cache. The middle one of four runs, in microseconds for each request:
+
+| | from disk | in memory |
+|---|---|---|
+| before | 4,793 | 123 |
+| two blocks of each level at once | 3,536 | 122 |
+| the same, and all scans of a record at once (`Scan.expect`) | 2,562 | |
+| filters of key prefixes, nothing asked for ahead | 3,469 | 87 |
+| both filters and two blocks at once | 3,288 | 89 |
+
+- **One block of each level gives most of it:** 4,074 µs, against 3,941 for two and 3,937 for eight,
+  in an earlier series where the old way took 5,279.
+- **In memory it costs nothing.** Asking takes 2 to 5% of a scan's time. Copying only the part of a
+  block that is in the range, and one lock for all levels, save as much.
+- **Filters of prefixes are an experiment,** since they change stored bytes. These have the first 26
+  bytes of each key, which is what the scans here have in common. With 10 bytes, a request takes
+  3,945 µs from disk. Files grow by 0.4%, memory by 12 MiB at most, and filling takes 6% more CPU
+  time. From disk they gain 7% on top of asking ahead. In memory, scans take a third less time.
+- *Not measured:* NVMe, other EBS volumes, and `F_RDADVISE`, the call that macOS has for this.
+
 ## Exports
 
 From the trials of exports, on an EBS volume that others were using. They store what this comparison
