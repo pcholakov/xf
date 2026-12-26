@@ -66,6 +66,7 @@ engine/store.blood	Store.apply_record	assert !(s.phase is .Taken)		An assertion 
 engine/store.blood	Store.apply_record	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.apply_record	assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
+engine/store.blood	Store.work_for	if s.is_lending && progress < PROGRESS_HALF { return }	if s.is_lending && progress <= PROGRESS_HALF { return }	Differs only for a record that finishes a flush and ends exactly at the half. The next record then shows the first half's tables, with the same contents, and no root changes.
 engine/store.blood	work_due	(job.work * done + steps - 1) / steps	(job.work * done + steps) / steps	Is due one byte earlier.
 engine/store.blood	Store.start_second	assert set.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.show_second	assert s.visible.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
@@ -75,6 +76,7 @@ engine/store.blood	Store.finish_flush	assert s.visible.is_valid_root(s.config)		
 engine/store.blood	Store.apply_record	assert s.work.record <= s.planned.record_work_max(steps)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.start	assert job.work <= planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.start_second	assert job.work <= s.planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.start_second	if s.planned.level_growth < planned.level_growth { s.planned = planned }	if s.planned.level_growth <= planned.level_growth { s.planned = planned }	With the same growth both plans are the same: `TableSet.grown` changes nothing else.
 engine/store.blood	Store.finish_flush	assert job.work <= s.planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.drop_unused	for id in s.defined.manifest.tables.ids() { roots.push(id) }	for id in s.defined.manifest.tables.ids() {}	Every caller has just published that root, or made its tables visible. This is there for the next caller.
 engine/store.blood	Store.mark_published	assert root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
