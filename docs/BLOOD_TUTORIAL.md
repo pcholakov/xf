@@ -138,11 +138,11 @@ pub fn main() -> u8 {
 
 `Store.snapshot()` pins the latest applied LSN; `Store.reader()` creates a handle that other threads use to take snapshots concurrently while one thread writes. Both `Snapshot` and `Scan` are `linear`.
 
-`Scan.visit` lends borrowed `[u8]` views directly into your closure without allocating per pair. And `Snapshot.get_in_memory` does not request `std.sys.Fs` in its `needs` clause—the compiler guarantees it cannot block on disk I/O:
+`Scan.visit` lends borrowed `[u8]` views directly into your closure without allocating per pair. And `Snapshot.get_in_memory` does not request `std.sys.Fs` in its `needs` clause—the compiler guarantees it cannot block on disk I/O. A scan that may read files also asks for `xf.disk.ReadAhead`, with which it tells the disk what it will read next. `RealFiles` provides it:
 
 ```blood
 pub fn step_three(mut s: xf.disk.Store)
-    needs { xf.disk.DiskLock, std.sys.Fs, xf.Operators }
+    needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
     fails { xf.disk.RecordRefused, xf.disk.Stopped, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
 {
     let batch = xf.Batch {
