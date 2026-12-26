@@ -13,6 +13,9 @@ pub linear struct Loan {
     priv task: Task,
     /// The task's `work_done` when it was lent.
     priv work_before: u64,
+    /// The store's `applied` LSN and lending flag when it was lent.
+    priv applied_before: Lsn,
+    priv was_lending: bool,
 }
 
 priv enum Task {
@@ -104,18 +107,38 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
 }
 
 priv fn Store.loan(mut s: Store, move task: Task, work_before: u64) -> Loan {
+    let was_lending = s.is_lending
     s.is_lending = true
-    let l = Loan { config: s.config, state: s.state.share(), task, work_before }
+    let l = Loan {
+        config: s.config,
+        state: s.state.share(),
+        task,
+        work_before,
+        applied_before: s.applied,
+        was_lending,
+    }
     l.report()
     l
 }
 
 /// Takes finished work back. It must be this store's.
 pub fn Store.take_back(mut s: Store, move l: Loan) {
+    assert l.is_done()
+    s.give_up(move l)
+}
+
+/// Takes back work that is not finished. If it did not fail and no record ran while it was out,
+/// the store goes on with it; otherwise it can only be read and closed.
+pub fn Store.give_up(mut s: Store, move l: Loan) {
+    assert s.is_lent()
     let is_done = l.is_done()
-    let Loan { state, task, work_before, .. } = move l
+    let Loan { state, task, work_before, applied_before, was_lending, .. } = move l
     ReadHandle.release(move state)
-    assert is_done
+    if (task is .Lost) || (!is_done && applied_before != s.applied) {
+        s.phase = .Taken
+        return
+    }
+    if !is_done && !was_lending { s.is_lending = false }
     match move task {
         .Flush(flush) => {
             assert s.phase is .FlushLent { .. }
@@ -133,14 +156,6 @@ pub fn Store.take_back(mut s: Store, move l: Loan) {
         }
         .Lost => assert false
     }
-}
-
-/// Drops work that met a failure, or that is not worth finishing. After this, the store can only be
-/// read and closed.
-pub fn Store.give_up(mut s: Store, move l: Loan) {
-    let Loan { state, .. } = move l
-    ReadHandle.release(move state)
-    s.phase = .Taken
 }
 
 /// Whether `batch` should wait, either until the loan is back or until more of it is done.

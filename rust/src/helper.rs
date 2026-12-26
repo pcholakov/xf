@@ -154,8 +154,11 @@ impl Helper {
             Loan::Back(loan) => ffi::take_back(shared, store, loan, true)?,
             Loan::None => {}
         }
-        if let Some(loan) = ffi::lend(shared, store)? {
-            self.desk.lend(loan);
+        match ffi::lend(shared, store) {
+            Ok(Some(loan)) => self.desk.lend(loan),
+            // If the handle table is full, the store keeps the work until room frees up.
+            Ok(None) | Err(Error::TooMany) => {}
+            Err(err) => return Err(err),
         }
         Ok(())
     }

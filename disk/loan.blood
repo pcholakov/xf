@@ -70,7 +70,8 @@ pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
     s.engine.take_back(move inner)
 }
 
-/// Takes a loan back whatever it has done, to close the store.
+/// Takes a loan back whatever it has done. If it did not fail and no record ran while it was out,
+/// the store goes on with it; otherwise it can only be read and closed.
 pub fn Store.give_up(mut s: Store, move l: Loan) {
     let Loan { inner, files, turn, .. } = move l
     OpenFiles.release(move files)

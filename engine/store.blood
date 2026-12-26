@@ -279,7 +279,7 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let bytes = record.bytes
     let is_checkpoint = record.is_checkpoint
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
-    let before = s.config.progress_at(s.cycle_bytes, s.cycle_records)
+    let from: u64 = s.config.progress_at(s.cycle_bytes, s.cycle_records)
     let progress = s.progress_after(bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
     assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.
@@ -296,8 +296,9 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     s.traffic.received += bytes
     s.applied = lsn
     s.cycle_records += 1
+    if s.phase is .First(j) && j.work_done == 0 { from = std.num.min(from, PROGRESS_FLUSH) }
     if is_ending { s.end_cycle()? } else { s.work_for(progress)? }
-    let steps = if is_ending { PROGRESS_FULL - before } else { progress - before }
+    let steps = if is_ending { PROGRESS_FULL - from } else { progress - from }
     assert s.work.record <= s.planned.record_work_max(steps)
     if is_checkpoint { s.finish_flush()? }
 }
@@ -608,9 +609,7 @@ pub fn Store.traffic(s: Store) -> Traffic { s.traffic }
 pub fn Store.tables_visible(s: Store) -> TableSet { s.visible.clone() }
 
 /// The store after the last applied record. Release it when done.
-pub fn Store.snapshot(s: Store) -> Snapshot {
-    Snapshot.new(s.state)
-}
+pub fn Store.snapshot(s: Store) -> Snapshot { Snapshot.new(s.state) }
 
 /// Takes snapshots on other threads. Release it when done.
 pub fn Store.reader(s: Store) -> Reader { Reader { state: s.state.share() } }
