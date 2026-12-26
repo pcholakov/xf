@@ -290,3 +290,32 @@ test "falling back to inline compaction after a large flush-crossing record work
         }
     }
 }
+
+/// A store that has never lent before keeps its normal inline compaction pace if its first loan is
+/// given back unused.
+test "giving back a first loan keeps the store's normal compaction pace" {
+    provide { MemoryTables, Tail } {
+        let log = log_of(1, .Uniform, 500)
+        let ref_store = Store.create(tiny(), local())?
+        defer Store.close(move ref_store)
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let returned = false
+        for (lsn, batch) in log {
+            if !returned && s.phase is .Flush(_) {
+                if s.lend(false) is .Some(loan) {
+                    s.give_up(move loan)
+                    returned = true
+                }
+            }
+            publish(mut ref_store)
+            publish(mut s)
+            apply(mut ref_store, lsn, batch)?
+            apply(mut s, lsn, batch)?
+            assert s.work().record == ref_store.work().record
+            assert s.work().total == ref_store.work().total
+        }
+        assert returned
+        assert s.work().total > 0
+    }
+}
