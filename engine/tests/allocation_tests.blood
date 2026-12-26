@@ -216,8 +216,8 @@ priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
         apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: false })?
         let r = Random { state: 17 }
         let allocs: u64 = 0
+        let record = Record.new(false)
         for i in 0..records {
-            let record = Record.new(false)
             for j in 0..4u64 {
                 if is_rising {
                     record.push(key_of(i * 4 + j), .Value, [7u8; 32])
@@ -228,6 +228,7 @@ priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
             let before = std.perf.heap_allocs()
             s.apply_record(Lsn { raw: i + 2 }, mut record)?
             allocs += std.perf.heap_allocs() - before
+            assert record.entries().len() == 0 // So that it can hold the next writes.
         }
         assert s.applied() == Lsn { raw: records + 1 }
         allocs

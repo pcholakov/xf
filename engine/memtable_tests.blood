@@ -155,7 +155,7 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
     }
 }
 
-test "a memtable takes little more memory than its writes, however small they are" {
+test "a memtable finds many small writes, and takes little more memory than they need" {
     let pool = SlabPool.new()
     for is_rising in [false, true] {
         let m = Memtable.new()
@@ -166,12 +166,21 @@ test "a memtable takes little more memory than its writes, however small they ar
             // Goes over all keys, in an order that is not sorted.
             let n = if is_rising { i } else { i * 7919 % count }
             key.push_u32_be(n.to_u32()) // Fits: below `count`.
+            // With 6 bytes, the header of one entry in each slab would fit without its key.
+            key.push_bytes([0, 0])
             m.write(mut pool, Lsn { raw: i + 1 }, key, .Value, [])
         }
-        let each = HEADER_BYTES + 4 + if is_rising { 5 } else { 10 }
+        let each = HEADER_BYTES + 6 + if is_rising { 5 } else { 10 }
         assert m.memory_bytes() <= count * each
+        // Enough keys to look into every leaf.
+        for n in 0..count / 20 {
+            let key: Vec<u8> = []
+            key.push_u32_be((20 * n).to_u32()) // Fits: below `count`.
+            key.push_bytes([0, 0])
+            assert m.find(key, LSN_LAST).len() == 1
+        }
         Memtable.release(move m, mut pool)
         // The second one needs no more than the first gave back.
-        assert pool.free.len() == 9
+        assert pool.free.len() == 10
     }
 }
