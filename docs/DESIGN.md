@@ -681,8 +681,9 @@ copied into slabs once and never move, and the tree sorts their positions. So it
 for a write, takes 20 bytes and at most about 10 for the tree beyond each key and body, and is freed
 by giving its slabs back.
 
-- A store keeps free slabs for its next memtable, but no more than the last one had. It gives the
-  others back to the system one for each record.
+- A store keeps free slabs for its next memtable, but no more than the larger one of the last two
+  had, so that an early checkpoint does not empty the pool. It gives the others back to the system,
+  one for each record.
 - A large value goes on in the next slab, and so does a key of more than 4 KiB. So no slab has to be
   as large as the largest record.
 - Positions have 32 bits, so `memtable_bytes_max` can be 512 MiB at most.

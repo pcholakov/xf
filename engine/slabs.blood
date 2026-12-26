@@ -8,13 +8,15 @@ pub const SLAB_BYTES: u64 = 1_048_576
 /// last, so whoever takes one writes each byte before reading it.
 pub struct SlabPool {
     priv free: Vec<Vec<u8>>,
-    /// How many of them to keep: as many as the memtable had that came back last. The next one is
-    /// about as large, and then needs no new memory.
-    priv kept: u64,
+    /// How many slabs the last memtable had that came back, and the one before it. As many as the
+    /// larger one had are kept for the next. With only the last one, a small memtable, as after an
+    /// early checkpoint, would give the memory away that a full one needs right after.
+    priv last: u64,
+    priv before_last: u64,
 }
 
 /// A pool without slabs.
-pub fn SlabPool.new() -> SlabPool { SlabPool { free: [], kept: 0 } }
+pub fn SlabPool.new() -> SlabPool { SlabPool { free: [], last: 0, before_last: 0 } }
 
 /// A slab, from the system if none is free.
 pub fn SlabPool.take(mut p: SlabPool) -> Vec<u8> {
@@ -26,7 +28,8 @@ pub fn SlabPool.take(mut p: SlabPool) -> Vec<u8> {
 /// Takes back all slabs of a memtable that nobody reads any more: those of its entries and of its
 /// nodes. This takes no longer for full slabs than for empty ones.
 pub fn SlabPool.give_back(mut p: SlabPool, move entries: SlabBytes, move nodes: SlabBytes) {
-    p.kept = entries.slabs.len() + nodes.slabs.len()
+    p.before_last = p.last
+    p.last = entries.slabs.len() + nodes.slabs.len()
     for slab in move entries.slabs { p.free.push(slab) }
     for slab in move nodes.slabs { p.free.push(slab) }
 }
@@ -34,7 +37,8 @@ pub fn SlabPool.give_back(mut p: SlabPool, move entries: SlabBytes, move nodes: 
 /// Gives the system one slab if there are more than the next memtable is likely to need. Many at
 /// once would hold up readers.
 pub fn SlabPool.shrink(mut p: SlabPool) {
-    if p.free.len() > p.kept { let _ = p.free.pop() catch { std.NotFound => assert false } }
+    let kept = std.num.max(p.last, p.before_last)
+    if p.free.len() > kept { let _ = p.free.pop() catch { std.NotFound => assert false } }
 }
 
 /// Bytes in slabs, which are added at the end and never move. A position counts from the first.
