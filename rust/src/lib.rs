@@ -6,7 +6,9 @@
 //!
 //! A trap in the store, or a panic in an operator, stops the store and everything that came from
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
-//! go on. Once it is dropped, this process can open its directory again.
+//! go on. Once it is dropped, this process can open its directory again; a trap during `create`,
+//! `open`, or `import` before a store handle is returned leaves the directory locked until the
+//! process exits.
 //!
 //! The store itself is written in Blood, and `docs/DESIGN.md` in its repository describes it. Reads
 //! lend memory of the store instead of copying it, so they cost little more than from Blood.
@@ -448,6 +450,8 @@ impl Shared {
         caught
             .map_err(|payload| {
                 let message = message_of(&*payload);
+                // A payload whose `Drop` panics must not unwind into `extern "C"`.
+                std::mem::forget(payload);
                 let _ = self.stop.set(Stop::OperatorPanicked(message));
             })
             .ok()

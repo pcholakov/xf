@@ -89,8 +89,7 @@ struct Written {
 struct Record {
     lsn: u64,
     is_checkpoint: bool,
-    /// Where the record ends in `Buffer.encoded`, and in `Buffer.writes`.
-    encoded_end: usize,
+    /// Where the record ends in `Buffer.writes`.
     writes_end: usize,
 }
 
@@ -142,7 +141,6 @@ impl Transaction {
         self.buffer.ended.push(Record {
             lsn,
             is_checkpoint,
-            encoded_end: self.buffer.encoded.len(),
             writes_end: self.buffer.writes.len(),
         });
         Ok(())
@@ -261,10 +259,11 @@ impl Transaction {
         }
         let mut start = 0;
         for record in &buffer.ended {
-            let writes = &buffer.encoded[start..record.encoded_end];
+            let end = buffer.encoded_end(record.writes_end);
+            let writes = &buffer.encoded[start..end];
             store.apply_encoded(record.lsn, writes, record.is_checkpoint)?;
             applied(store)?;
-            start = record.encoded_end;
+            start = end;
         }
         if buffer.encoded.capacity() <= BUFFER_KEPT_BYTES {
             buffer.clear();
@@ -387,10 +386,19 @@ impl Buffer {
         self.ended.clear();
     }
 
+    /// Where a record ending at `writes_end` ends in `encoded`.
+    fn encoded_end(&self, writes_end: usize) -> usize {
+        if writes_end == 0 {
+            0
+        } else {
+            self.writes[writes_end - 1].end
+        }
+    }
+
     /// Where the record that has not ended starts in `encoded`, and in `writes`.
     fn record_start(&self) -> (usize, usize) {
-        let last = self.ended.last();
-        last.map_or((0, 0), |r| (r.encoded_end, r.writes_end))
+        let writes_end = self.ended.last().map_or(0, |r| r.writes_end);
+        (self.encoded_end(writes_end), writes_end)
     }
 
     fn push(&mut self, write: Write) {

@@ -47,7 +47,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 
 - Blood catches traps inside every `xf_*` entry point and returns `XF_TRAPPED` (`0`) without unwinding across C.
 - A trapped handle stays `XF_BUSY` and its Blood memory remains allocated until process exit.
-- `xf_create`, `xf_open`, and `xf_import` write the directory's lock file descriptor into `*lock`. If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay.
+- `xf_create`, `xf_open`, and `xf_import` write the directory's lock file descriptor into `*lock`. If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay. A trap during `xf_create`, `xf_open`, or `xf_import` before a store handle is returned leaves the directory locked until the process exits.
 
 ---
 

@@ -592,16 +592,24 @@ fn explained(shared: &Shared, store: u64, error: Error) -> Error {
         return error;
     }
     let mut kind = 0;
-    let mut text = vec![0; 4096];
-    // SAFETY: as in `snapshot_get`, and `kind` is separate.
-    let asked = fill(shared, &mut text, |out, len| unsafe {
-        let (at, room) = (out.as_mut_ptr(), out.len());
-        xf_stop_cause(store, &mut kind, at, room, len)
-    });
-    if let Err(other) = asked {
-        return other;
-    }
-    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut text = [0u8; 512];
+    let mut len = 0;
+    // SAFETY: the pointers cover `kind`, `text`, and `len`.
+    let status = match call(shared, || unsafe {
+        let (at, room) = (text.as_mut_ptr(), text.len());
+        xf_stop_cause(store, &mut kind, at, room, &mut len)
+    }) {
+        Ok(status) => status,
+        Err(other) => return other,
+    };
+    let text = match status {
+        OK => {
+            let len = usize::try_from(len).expect("64 bits");
+            String::from_utf8_lossy(&text[..len]).into_owned()
+        }
+        TOO_SMALL => "(message too long)".to_string(),
+        _ => return error,
+    };
     Error::Stopped(match kind {
         STOP_DISK_FULL => Stop::DiskFull,
         STOP_FAILED => Stop::DiskFailed(text),
@@ -678,29 +686,6 @@ pub fn snapshot_get(
         xf_snapshot_get(snapshot, context, at, len, in_memory, lent.address())
     })?;
     Ok((status != NONE).then_some(lent))
-}
-
-/// Makes a call that writes to a buffer, a second time if the buffer was too small. The engine
-/// keeps the answer in between, so the second call only copies it.
-fn fill(
-    shared: &Shared,
-    out: &mut Vec<u8>,
-    mut f: impl FnMut(&mut [u8], &mut u64) -> i32,
-) -> Result<i32, Error> {
-    let mut len = 0;
-    let mut status = call(shared, || f(out, &mut len))?;
-    if status == TOO_SMALL {
-        out.resize(usize::try_from(len).expect("64 bits"), 0);
-        status = call(shared, || f(out, &mut len))?;
-        assert!(
-            status != TOO_SMALL,
-            "a second call needs no more room than the first"
-        );
-    }
-    if status == OK {
-        out.truncate(usize::try_from(len).expect("64 bits"));
-    }
-    Ok(status)
 }
 
 pub fn scan(
@@ -804,10 +789,14 @@ unsafe extern "C" fn xf_host_lend(lent: u64, at: *const u8, len: usize) {
     unsafe { *(lent as *mut Lent) = Lent { at, len } }
 }
 
+/// # Safety
+///
+/// `context` came from `context_of`, for a call that has not returned.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn xf_host_id(context: u64) -> u64 {
-    // SAFETY: Blood passes the context on as it got it.
-    unsafe { operate(context, 0, |s| s.id) }
+    // SAFETY: Blood passes the context on as it got it; `call` keeps `Shared` alive until it
+    // returns, and `id` does not change after `Shared::new`.
+    unsafe { (*(context as *const Shared)).id }
 }
 
 #[unsafe(no_mangle)]

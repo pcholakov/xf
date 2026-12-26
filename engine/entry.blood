@@ -53,7 +53,7 @@ pub layer NoOperators: Operators {
 }
 
 /// The single entry that has the effect of `older` followed by `newer`.
-pub fn entry_combine(older: Entry, move newer: Entry) -> Entry needs { Operators } {
+priv fn entry_combine(older: Entry, move newer: Entry) -> Entry needs { Operators } {
     assert older.key == newer.key
     if !(newer.kind is .Operand) { return newer }
     let Entry { key, kind: _, body: operand } = move newer
@@ -76,7 +76,7 @@ pub fn entry_combine(older: Entry, move newer: Entry) -> Entry needs { Operators
 }
 
 /// What `entry` reads as when nothing older exists for its key: a value, or nothing.
-pub fn entry_resolve(move entry: Entry) -> Option<Entry> needs { Operators } {
+priv fn entry_resolve(move entry: Entry) -> Option<Entry> needs { Operators } {
     let Entry { key, kind, body } = move entry
     let value = match kind {
         .Delete => { return .None }

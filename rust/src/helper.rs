@@ -42,8 +42,8 @@ enum Loan {
     None,
     /// The thread has it.
     Out(u64),
-    /// The thread is done with it. Says whether the loan is over.
-    Back(u64, bool),
+    /// The thread is done with it.
+    Back(u64),
 }
 
 impl Desk {
@@ -73,7 +73,7 @@ impl Desk {
         }
         *seen = state.slices;
         let loan = state.loan;
-        if let Loan::Back(..) = loan {
+        if let Loan::Back(_) = loan {
             state.loan = Loan::None;
         }
         loan
@@ -91,19 +91,19 @@ impl Desk {
         let mut state = self.lock();
         loop {
             match state.loan {
-                Loan::Out(loan) if state.is_closing => state.loan = Loan::Back(loan, false),
+                Loan::Out(loan) if state.is_closing => state.loan = Loan::Back(loan),
                 Loan::Out(loan) => {
                     drop(state);
                     let is_over = !advance(loan);
                     state = self.lock();
                     state.slices += 1;
                     if is_over {
-                        state.loan = Loan::Back(loan, true);
+                        state.loan = Loan::Back(loan);
                     }
                     self.changed.notify_one();
                 }
-                Loan::None | Loan::Back(..) if state.is_closing => return,
-                Loan::None | Loan::Back(..) => state = self.wait(state),
+                Loan::None | Loan::Back(_) if state.is_closing => return,
+                Loan::None | Loan::Back(_) => state = self.wait(state),
             }
         }
     }
@@ -115,10 +115,12 @@ impl Desk {
         if let Err(payload) = served {
             // Before the loan is back, so that the store cannot go on with it.
             let message = format!("the helper thread panicked: {}", message_of(&*payload));
+            // A payload whose `Drop` panics must not escape before stopping the store.
+            std::mem::forget(payload);
             let _ = shared.stop.set(Stop::Trapped(message));
             let mut state = self.lock();
             if let Loan::Out(loan) = state.loan {
-                state.loan = Loan::Back(loan, false);
+                state.loan = Loan::Back(loan);
             }
             self.changed.notify_one();
         }
@@ -149,7 +151,7 @@ impl Helper {
     pub fn turn(&mut self, shared: &Shared, store: u64, must_wait: bool) -> Result<(), Error> {
         match self.desk.take(&mut self.slices_seen, must_wait) {
             Loan::Out(_) => return Ok(()),
-            Loan::Back(loan, is_over) => ffi::take_back(shared, store, loan, is_over)?,
+            Loan::Back(loan) => ffi::take_back(shared, store, loan, true)?,
             Loan::None => {}
         }
         if let Some(loan) = ffi::lend(shared, store)? {
@@ -164,7 +166,7 @@ impl Helper {
         self.thread
             .join()
             .expect("the thread catches every failure");
-        if let Loan::Back(loan, _) = self.desk.take(&mut self.slices_seen, false) {
+        if let Loan::Back(loan) = self.desk.take(&mut self.slices_seen, false) {
             // Fails only if the store has stopped, and then nothing of it is given back.
             let _ = ffi::take_back(shared, store, loan, false);
         }
@@ -222,7 +224,7 @@ mod tests {
                             other => break other,
                         }
                     };
-                    assert_eq!(back, Loan::Back(loan, true));
+                    assert_eq!(back, Loan::Back(loan));
                     assert_eq!(desk.take(&mut seen, true), Loan::None);
                 }
                 assert_eq!(seen, done.load(Ordering::Relaxed));
@@ -253,7 +255,7 @@ mod tests {
                 let mut seen = 0;
                 assert_eq!(desk.take(&mut seen, true), Loan::Out(1));
                 go_on.send(()).unwrap();
-                assert_eq!(desk.take(&mut seen, true), Loan::Back(1, true));
+                assert_eq!(desk.take(&mut seen, true), Loan::Back(1));
                 desk.close();
             });
         });
@@ -267,7 +269,7 @@ mod tests {
             desk.lend(1);
             desk.close();
             desk.serve(|_| panic!("no more work after the desk closes"));
-            assert_eq!(desk.take(&mut 0, true), Loan::Back(1, false));
+            assert_eq!(desk.take(&mut 0, true), Loan::Back(1));
 
             let desk = Desk::default();
             desk.lend(2);
@@ -275,7 +277,7 @@ mod tests {
                 desk.close();
                 true
             });
-            assert_eq!(desk.take(&mut 0, true), Loan::Back(2, false));
+            assert_eq!(desk.take(&mut 0, true), Loan::Back(2));
         });
     }
 
@@ -299,7 +301,7 @@ mod tests {
             thread::scope(|scope| {
                 scope.spawn(|| desk.serve_or_stop(&shared, |_| panic!("by surprise")));
                 desk.lend(1);
-                assert_eq!(desk.take(&mut 0, true), Loan::Back(1, false));
+                assert_eq!(desk.take(&mut 0, true), Loan::Back(1));
             });
             let message = "the helper thread panicked: by surprise".to_string();
             assert_eq!(shared.stop.get(), Some(&Stop::Trapped(message)));

@@ -27,7 +27,7 @@ pub struct Part {
 }
 
 /// The parts of one half, in the order they run. For the first half, `shares` divides the flush.
-pub fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
+priv fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
     let parts: Vec<Part> = []
     if half is .First { plan_flush(mut parts, c, set, shares) }
     let grown = set.grown(c)
@@ -158,7 +158,7 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
 }
 
 /// The input bytes that the parts read together.
-pub fn parts_work(parts: Vec<Part>) -> u64 {
+priv fn parts_work(parts: Vec<Part>) -> u64 {
     let total: u64 = 0
     for p in parts { total += p.work }
     total
@@ -193,7 +193,7 @@ priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && 
 ///
 /// A level far above its share gets there over several cycles, each moving at most what a level may
 /// receive in one. That happens when a level below it holds its first table.
-pub fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
+priv fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
     let limit = c.level_bytes_max(level)
     let deepest = c.levels
     while deepest > level && set.level(deepest).len() == 0 { deepest -= 1 }
