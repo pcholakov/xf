@@ -1,0 +1,31 @@
+Each cycle keeps 1 KiB in the store. Breaks the limit on what is live in Blood.
+
+diff --git a/disk/store.blood b/disk/store.blood
+index 4b76afb..e351d77 100644
+--- a/disk/store.blood
++++ b/disk/store.blood
+@@ -80,6 +80,7 @@ pub linear struct Store {
+     /// Files that nothing needed when the last root was published. Deleting one takes a moment, so
+     /// each record deletes one.
+     priv leftovers: Vec<xf.ContentId>,
++    priv kept: Vec<Vec<u8>>,
+ }
+ 
+ /// Makes a store in `path`, and its empty root durable. The directory above must exist and be
+@@ -129,7 +130,7 @@ pub fn Store.at_root(
+     assert engine.applied() == engine.root_published().lsn
+     let files = OpenFiles.new(directory.path, options.open_files_max)
+     let (shared, turn) = Directory.share(move directory)
+-    Store { engine, directory: shared, files, turn, stopped: .None, leftovers: [] }
++    Store { engine, directory: shared, files, turn, stopped: .None, leftovers: [], kept: [] }
+ }
+ 
+ /// Opens the store in `path` at the newest root it can see. The caller then replays the records
+@@ -286,6 +287,7 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
+     if s.turn.published() != .Some(root) { return }
+     assert root.lsn >= s.lsn_durable()
+     s.engine.mark_published(root)
++    s.kept.push(Vec.zeroed_u8(1024))
+     assert s.engine.root_published() == root
+     // Files must not build up, however few records a cycle has.
+     let before = s.leftovers.clone()

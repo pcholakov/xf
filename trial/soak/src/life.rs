@@ -10,10 +10,13 @@
 
 use crate::Args;
 use crate::check::{self, Problem};
+use crate::files::{self, TableId};
+use crate::gauge;
 use crate::model::{
-    Area, Change, OPERAND_BYTES, hash, is_checkpoint, is_kept, merged_number, record,
+    Area, Change, OPERAND_BYTES, SCALE, hash, is_checkpoint, is_kept, merged_number, record,
 };
 use crate::state::{Kept, append, now, read};
+use std::collections::HashSet;
 use std::io::{BufRead, Write as _};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -27,10 +30,11 @@ use xf::{
 };
 
 /// How many records may be applied before the log must be told again.
-const RESERVE: u64 = 20_000;
+const RESERVE: u64 = 20_000 / SCALE;
 /// The compactions that this many bytes of reading may slow down are what the soak is about.
 const SWEEP_BYTES_PER_SECOND: u64 = 50 << 20;
 const READERS: u64 = 3;
+const SAMPLE_EVERY: Duration = Duration::from_secs(if SCALE == 1 { 20 } else { 1 });
 
 /// Tells the supervisor. If that is gone, the soak is over.
 macro_rules! say {
@@ -138,6 +142,10 @@ pub fn run(args: &Args) {
     }));
 
     let mut applier = Applier::open(args, &shared);
+    let extra = files::not_needed(&applier.path).len();
+    if extra > 0 {
+        shared.fail(&format!("opening left {extra} tables that no root has"));
+    }
     if args.number("helper", 1) == 1 {
         applier.store.start_helper().expect("a thread");
     }
@@ -145,22 +153,41 @@ pub fn run(args: &Args) {
     let reader = shared.must("reader", applier.store.reader());
     let seed = args.number("seed", 0);
     let mut threads = Vec::new();
-    for number in 0..READERS {
+    let is_profiled = args.number("profile", 0) == 1;
+    let readers = if is_profiled { 0 } else { READERS };
+    for number in 0..readers {
         let (shared, reader) = (shared.clone(), reader.clone());
         threads.push(spawn(move || {
             read_at_random(&shared, &reader, hash(seed, number, 10))
         }));
     }
-    let (shared2, reader2) = (shared.clone(), reader.clone());
-    threads.push(spawn(move || sweep(&shared2, &reader2, hash(seed, 0, 11))));
+    if !is_profiled {
+        let (shared2, reader2) = (shared.clone(), reader.clone());
+        threads.push(spawn(move || sweep(&shared2, &reader2, hash(seed, 0, 11))));
+    }
 
+    if is_profiled {
+        applier.rest();
+    }
     applier.go();
+    if is_profiled && args.number("close", 0) == 0 {
+        // Without closing the store, so that Blood reports what is live in it.
+        exit(0);
+    }
 
     shared.is_over.store(true, Relaxed);
     for thread in threads {
         thread.join().expect("it exits instead of panicking");
     }
+    drop(reader);
+    if args.number("audit", 0) == 1 {
+        applier.audit();
+    }
     applier.finish(args.number("verify", 0) == 1);
+    if is_profiled {
+        let file = shared.state.join("written");
+        std::fs::write(file, gauge::written().to_string()).expect("the state");
+    }
 }
 
 /// Follows the supervisor. The end of the input asks for an orderly end.
@@ -194,6 +221,9 @@ struct Applier {
     follow: Option<PathBuf>,
     is_in_transactions: bool,
     drop_at: u64,
+    is_profiled: bool,
+    /// How many roots this process has defined.
+    cycles: u64,
     dice: u64,
     export: Option<JoinHandle<()>>,
 }
@@ -208,8 +238,9 @@ impl Applier {
             highest: reserved.value,
         };
         let options = LocalOptions {
-            cache_bytes_max: args.number("cache_mib", 64) << 20,
-            snapshot_disk_bytes_max: args.number("snapshot_mib", 32 << 10) << 20,
+            cache_bytes_max: (args.number("cache_mib", 64) << 20) / SCALE,
+            snapshot_disk_bytes_max: (args.number("snapshot_mib", 32 << 10) << 20) / SCALE,
+            snapshot_memory_bytes_max: LocalOptions::default().snapshot_memory_bytes_max / SCALE,
             ..LocalOptions::default()
         };
 
@@ -231,7 +262,7 @@ impl Applier {
             }
             (None, Err(Error::NoManifest)) if durable.value == 0 => shared.must(
                 "create",
-                Store::create(&path, log, Config::default(), options, Affine),
+                Store::create(&path, log, config(), options, Affine),
             ),
             (_, opened) => shared.must("open", opened),
         };
@@ -263,6 +294,8 @@ impl Applier {
             follow: args.text("follow").map(PathBuf::from),
             is_in_transactions: args.number("transactions", 0) == 1,
             drop_at: args.number("drop", 0),
+            is_profiled: args.number("profile", 0) == 1,
+            cycles: 0,
             dice: args.number("seed", 0),
             export: None,
         }
@@ -301,7 +334,7 @@ impl Applier {
                 others = self.follow.as_deref().and_then(read).unwrap_or(0);
                 self.serve_export();
             }
-            if sampled.elapsed() >= Duration::from_secs(20) {
+            if sampled.elapsed() >= SAMPLE_EVERY {
                 self.sample(&std::mem::take(&mut latency), sampled.elapsed());
                 sampled = Instant::now();
             }
@@ -350,10 +383,86 @@ impl Applier {
             })
             .collect();
         let began = Instant::now();
-        let applied = self.store.apply(lsn, &writes, is_checkpoint(lsn));
+        let is_checkpoint = is_checkpoint(lsn);
+        let written = if is_checkpoint { gauge::written() } else { 0 };
+        let applied = self.store.apply(lsn, &writes, is_checkpoint);
         latency.add(began.elapsed());
+        if is_checkpoint {
+            let written = gauge::written() - written;
+            let line = format!("{lsn},{},{written}", began.elapsed().as_micros());
+            append(
+                &self
+                    .shared
+                    .state
+                    .join(format!("checkpoints-{}", self.shared.name)),
+                &line,
+            );
+        }
         self.shared.must("apply", applied);
         self.applied = lsn;
+        if self.is_profiled && is_checkpoint {
+            self.rest();
+        }
+    }
+
+    /// Waits until everything that was applied is durable. The last record must be a checkpoint.
+    fn settle(&mut self) {
+        while self.durable.value < self.applied {
+            let published = self.store.publish();
+            self.shared.must("publish", published);
+            self.note_progress();
+            sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Notes what Rust code holds once the store has nothing left to do, which is the same point
+    /// of a cycle each time.
+    fn rest(&mut self) {
+        self.settle();
+        let row = format!("{},{},{}", self.applied, self.cycles, gauge::rust_live());
+        append(&self.shared.state.join("rests"), &row);
+    }
+
+    /// Counts the tables that nothing will ever delete, and the open files of deleted ones. Nobody
+    /// may read any more.
+    fn audit(&mut self) {
+        let mut lost: Option<HashSet<TableId>> = None;
+        // Whatever waits to be deleted at the first checkpoint, or belongs to a root to come, does
+        // not at the last one.
+        for _ in 0..4 {
+            self.go_to_checkpoint();
+            let extra = files::not_needed(&self.path);
+            lost = Some(match lost {
+                Some(lost) => lost.intersection(&extra).copied().collect(),
+                None => extra,
+            });
+        }
+        let lost = lost.map_or(0, |lost| lost.len());
+        let open = files::open_tables();
+        let row = format!("{},{lost},{},{}", self.applied, open.deleted, open.all);
+        append(
+            &self
+                .shared
+                .state
+                .join(format!("audit-{}", self.shared.name)),
+            &row,
+        );
+    }
+
+    fn go_to_checkpoint(&mut self) {
+        let mut latency = Latency::default();
+        loop {
+            let lsn = self.applied + 1;
+            if lsn > self.reserved.value {
+                self.reserved.set(lsn + RESERVE);
+            }
+            self.apply(lsn, &mut latency);
+            self.note_progress();
+            if is_checkpoint(lsn) {
+                break;
+            }
+        }
+        self.settle();
     }
 
     /// Applies the records up to `last` at once, and reads some of them back first.
@@ -411,6 +520,7 @@ impl Applier {
         }
         if progress.root_lsn != self.root_lsn {
             self.root_lsn = progress.root_lsn;
+            self.cycles += 1;
             say!("root {} {}", progress.root_lsn, text_of(&progress.root));
         }
         if progress.durable > self.durable.value {
@@ -448,6 +558,8 @@ impl Applier {
             line.split_whitespace().nth(1).expect("a value").to_string()
         };
         let open_files = std::fs::read_dir("/proc/self/fd").expect("Linux").count();
+        self.check_open_tables();
+        let slabs = gauge::slabs();
         let s = &self.shared;
         let row = [
             now().to_string(),
@@ -469,11 +581,27 @@ impl Applier {
             field("Threads:"),
             files.to_string(),
             (bytes >> 20).to_string(),
+            slabs.held.to_string(),
+            slabs.live.to_string(),
+            gauge::heap_used().to_string(),
         ];
         append(
             &s.state.join(format!("samples-{}.csv", s.name)),
             &row.join(","),
         );
+    }
+
+    /// `open_files_max` stay open between reads, and each thread that reads may have one more.
+    fn check_open_tables(&self) {
+        // The readers, the sweep, the helper, an export and this thread.
+        let most = LocalOptions::default().open_files_max + READERS + 4;
+        // Files come and go during the count, so one count can be too high.
+        let is_over = |_| files::open_tables().all > most;
+        if (0..5).all(is_over) {
+            let open = files::open_tables().all;
+            self.shared
+                .fail(&format!("{open} tables are open, at most {most} may be"));
+        }
     }
 
     fn finish(mut self, must_verify: bool) {
@@ -592,7 +720,7 @@ fn read_at_random(shared: &Shared, reader: &Reader, seed: u64) {
         let mut has_expired = false;
         let lsn = snapshot.lsn();
         for _ in 0..=roll(8) {
-            let area = Area::new(usize::try_from(roll(5)).expect("few"));
+            let area = Area::new(usize::try_from(roll(Area::COUNT as u64)).expect("few"));
             let range = area.range(lsn);
             let index = range.start + roll(range.end - range.start);
             let kind = roll(100);
@@ -632,7 +760,8 @@ fn read_at_random(shared: &Shared, reader: &Reader, seed: u64) {
             && roll(20) == 0
         {
             // Up to four minutes.
-            let end = Instant::now() + Duration::from_millis(1 << roll(19));
+            let end = Instant::now()
+                + Duration::from_millis(1 << roll(19 - u64::from(SCALE.trailing_zeros())));
             held.push((snapshot, end));
         }
         sleep(Duration::from_millis(1));
@@ -669,4 +798,16 @@ fn sweep(shared: &Shared, reader: &Reader, seed: u64) {
             shared.sweeps.fetch_add(1, Relaxed);
         }
     }
+}
+
+/// The preset, at the scale of the soak.
+fn config() -> Config {
+    let mut c = Config::default();
+    c.memtable_bytes_max /= SCALE;
+    c.cycle_records_max /= SCALE;
+    c.record_bytes_max /= SCALE;
+    c.table_bytes_target /= SCALE;
+    c.block_bytes_target /= SCALE;
+    c.level_1_bytes_max /= SCALE;
+    c
 }

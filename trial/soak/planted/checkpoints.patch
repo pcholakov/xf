@@ -1,0 +1,19 @@
+The helper does nothing ahead in the first half of a cycle. Breaks the limit on what a checkpoint
+writes.
+
+diff --git a/engine/loan.blood b/engine/loan.blood
+index d629301..868adc3 100644
+--- a/engine/loan.blood
++++ b/engine/loan.blood
+@@ -85,9 +85,8 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
+             .Some(s.loan(.Flush(flush), work_before))
+         }
+         .First(job) => {
+-            s.phase = .FirstLent { work: job.work }
+-            let work_before = job.work_done
+-            .Some(s.loan(.Compaction(job), work_before))
++            s.phase = .First(job)
++            .None
+         }
+         .Second { job, halfway } => {
+             if job.is_done() && !is_wanted {

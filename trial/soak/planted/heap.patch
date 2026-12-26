@@ -1,0 +1,14 @@
+Each loan leaks 1 KiB. Breaks the limit on the heap.
+
+diff --git a/rust/src/helper.rs b/rust/src/helper.rs
+index fe18158..debd913 100644
+--- a/rust/src/helper.rs
++++ b/rust/src/helper.rs
+@@ -60,6 +60,7 @@ impl Desk {
+     fn lend(&self, loan: u64) {
+         let mut state = self.lock();
+         assert_eq!(state.loan, Loan::None, "one loan at a time");
++        std::mem::forget(std::hint::black_box(vec![1u8; 1024]));
+         state.loan = Loan::Out(loan);
+         self.changed.notify_one();
+     }

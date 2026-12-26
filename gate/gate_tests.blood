@@ -167,6 +167,7 @@ test "a check that goes away or gets weaker needs a reason" {
         diff_of("gate/survivors.tsv", "+a.blood\tf\ta()\t\tBecause."),
         diff_of("gate/bugs.tsv", "-abc\treview\ta test\tBecause."),
         diff_of("compare/ledger.tsv", "-1\tabc\t5\n+1\tabc\t4"),
+        diff_of("trial/soak/limits.tsv", "-heap\t1050\n+heap\t1060"),
         // Two that are the same, of which one stays.
         diff_of("a.blood", "-assert a\n-assert a\n+assert a"),
     ]
@@ -190,6 +191,7 @@ test "a check that goes away or gets weaker needs a reason" {
         diff_of("a.blood", "-let a = 3\n+let a = 2"),
         diff_of("a_tests.blood", "-let a: u64 = b\n+let a: u32 = b"),
         diff_of("a.md", "-assert a"),
+        diff_of("trial/soak/limits.tsv", "-slabs\t8\n+slabs\t2"),
         diff_of("gate/exceptions.tsv", "-docs\ta.blood\tf\tBecause."),
         diff_of("gate/bugs.tsv", "+abc\treview\ta test\tBecause."),
     ]

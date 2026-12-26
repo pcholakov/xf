@@ -18,8 +18,22 @@ pub enum Change {
     Delete,
 }
 
+/// How many times smaller than at full size the store, its settings and the number of keys are.
+/// Most values keep their size. A store ages by its cycles, so a small one ages faster.
+pub const SCALE: u64 = if cfg!(feature = "small") {
+    64
+} else if cfg!(feature = "medium") {
+    16
+} else {
+    1
+};
+/// Half of the bits of `SCALE`.
+const H: u32 = SCALE.trailing_zeros() / 2;
+
 pub const OPERAND_BYTES: usize = 16;
-/// Before the payload of a value: a number that merges change, and the LSN of the put.
+/// Every value starts with a number that merges change.
+const NUMBER_BYTES: usize = 8;
+/// Then comes the LSN of the put, as far as there is room.
 pub const HEADER_BYTES: usize = 16;
 
 pub struct Space {
@@ -31,47 +45,56 @@ pub struct Space {
     every: u64,
     /// How many keys one of those writes. A power of two, so that passes end with a record.
     count: u64,
-    /// Payloads have at least this many bytes.
+    /// Values have at least this many bytes.
     size_least: u64,
-    /// And up to two to the power of this many more.
-    size_bits: u32,
+    /// And fewer than this many more.
+    size_more: u64,
 }
 
-pub const SPACES: [Space; 4] = [
+pub const SPACES: [Space; 5] = [
     // Written again within seconds.
     Space {
         tag: b'a',
-        half_bits: 7,
+        half_bits: 7 - H,
         every: 1,
         count: 4,
-        size_bits: 8,
-        size_least: 16,
+        size_more: 1 << 8,
+        size_least: 32,
     },
     Space {
         tag: b'b',
-        half_bits: 10,
+        half_bits: 10 - H,
         every: 1,
         count: 2,
-        size_bits: 10,
-        size_least: 32,
+        size_more: 1 << 10,
+        size_least: 48,
     },
     // Nearly all of the data.
     Space {
         tag: b'c',
-        half_bits: 13,
+        half_bits: 13 - H,
         every: 1,
         count: 8,
-        size_bits: 12,
-        size_least: 100,
+        size_more: 1 << 12,
+        size_least: 116,
     },
     // Values of up to about 2 MiB.
     Space {
         tag: b'd',
-        half_bits: 5,
+        half_bits: 5 - H / 2,
         every: 500,
         count: 1,
-        size_bits: 21,
-        size_least: 100_000,
+        size_more: (2 << 20) / SCALE,
+        size_least: 100_000 / SCALE + 16,
+    },
+    // Values of 8 to 32 bytes, so that even the smallest blocks hold many entries.
+    Space {
+        tag: b'e',
+        half_bits: 12 - H,
+        every: 1,
+        count: 16,
+        size_more: 25,
+        size_least: 8,
     },
 ];
 
@@ -86,8 +109,8 @@ const _: () = {
 /// How many items each record adds to the queue.
 const ITEMS: u64 = 2;
 /// How many records later an item goes. One in 64 stays longer.
-const STAY: u64 = 50_000;
-const STAY_LONG: u64 = 3_000_000;
+const STAY: u64 = 50_000 / SCALE;
+const STAY_LONG: u64 = 3_000_000 / SCALE;
 const QUEUE: u8 = b'q';
 
 /// How many records it takes to write every key at least once.
@@ -167,8 +190,8 @@ impl Space {
     fn value(&self, key: u64, lsn: u64) -> Vec<u8> {
         let dice = hash(key, lsn, 3);
         // Half of the values are below the most, half of the rest below half of that, and so on.
-        let below = 1 << (self.size_bits - dice.trailing_zeros().min(5));
-        payload(dice, lsn, self.size_least + (dice >> 20) % below)
+        let below = (self.size_more >> dice.trailing_zeros().min(5)).max(1);
+        value_of(dice, lsn, self.size_least + (dice >> 20) % below)
     }
 
     /// What `key` holds after the record `lsn`.
@@ -198,13 +221,13 @@ impl Space {
     }
 }
 
-fn payload(seed: u64, lsn: u64, len: u64) -> Vec<u8> {
+fn value_of(seed: u64, lsn: u64, len: u64) -> Vec<u8> {
     let len = usize::try_from(len).expect("64 bits");
-    let mut value = Vec::with_capacity(HEADER_BYTES + len + 16);
+    let mut value = Vec::with_capacity(HEADER_BYTES + len);
     value.extend_from_slice(&seed.to_le_bytes());
     value.extend_from_slice(&lsn.to_le_bytes());
     let mut state = seed;
-    while value.len() < HEADER_BYTES + len {
+    while value.len() < len {
         state = state
             .wrapping_mul(0x5851_f42d_4c95_7f2d)
             .wrapping_add(lsn | 1);
@@ -213,13 +236,13 @@ fn payload(seed: u64, lsn: u64, len: u64) -> Vec<u8> {
         // Compresses to about half.
         value.extend_from_slice(&bytes);
     }
-    value.truncate(HEADER_BYTES + len);
+    value.truncate(len);
     value
 }
 
 /// Whether the filter leaves `value`.
 pub fn is_kept(value: &[u8]) -> bool {
-    value.len() >= HEADER_BYTES
+    value.len() >= NUMBER_BYTES
 }
 
 fn number(bytes: &[u8]) -> u64 {
@@ -267,7 +290,7 @@ fn stay(item: u64) -> u64 {
 
 fn item_value(item: u64) -> Vec<u8> {
     let dice = hash(u64::from(QUEUE), item, 5);
-    payload(dice, item, 60 + dice % 400)
+    value_of(dice, item, 76 + dice % 400)
 }
 
 /// The writes of the record `lsn`.
@@ -305,7 +328,7 @@ pub fn record(lsn: u64) -> Vec<(Vec<u8>, Change)> {
 
 /// Whether the record asks for a root of its own.
 pub fn is_checkpoint(lsn: u64) -> bool {
-    hash(lsn, 6, 0).is_multiple_of(30_000)
+    hash(lsn, 6, 0).is_multiple_of(30_000 / SCALE)
 }
 
 /// A place where keys can be, for reads: one of `SPACES`, or the queue.

@@ -2,8 +2,12 @@
 //! See README.md.
 
 mod check;
+mod files;
+mod gauge;
 mod life;
+mod limits;
 mod model;
+mod profile;
 mod state;
 mod supervise;
 
@@ -47,6 +51,7 @@ fn main() {
     match mode.as_str() {
         "run" => supervise::run(&args),
         "life" => life::run(&args),
+        "profile" => profile::run(&args),
         _ => usage("no such mode"),
     }
 }

@@ -172,7 +172,7 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
             out.push(c.finding("weakened", r.path, "gone or changed: ${r.text}"))
         } else if has_limits(r.path) && is_lowered(c, r) {
             out.push(c.finding("weakened", r.path, "a number is lower: ${r.text}"))
-        } else if r.path == SURFACE_PATH && is_raised(c, r) {
+        } else if has_caps(r.path) && is_raised(c, r) {
             out.push(c.finding("weakened", r.path, "a cap is higher: ${r.text}"))
         }
     }
@@ -195,6 +195,9 @@ priv fn is_record(path: str) -> bool { path == BUGS_PATH || path == "compare/led
 
 /// Files where a lower number may mean that less is checked.
 priv fn has_limits(path: str) -> bool { is_test_path(path) || path == DENSITY_PATH }
+
+/// Files where a higher number may mean that less is checked.
+priv fn has_caps(path: str) -> bool { path == SURFACE_PATH || path == "trial/soak/limits.tsv" }
 
 priv fn is_test_path(path: str) -> bool {
     path.ends_with("_tests.blood") || path.contains("/tests/") || path.ends_with("/tests.rs")

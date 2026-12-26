@@ -13,7 +13,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `simulate.sh` | Runs two stores, their readers and their exports on a faulty disk, in orders that seeds decide. |
 | `fuzz.sh` | Fuzzes everything that decodes bytes, guided by coverage. |
 | `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |
-| [`soak/`](soak/README.md) | Runs two replicas for days, kills them, and checks every read. |
+| [`soak/`](soak/README.md) | Runs two replicas for days, kills them, and checks every read. `small.sh` does it in 16 minutes at 1/64 of the size. |
 
 | what it costs | |
 |---|---|

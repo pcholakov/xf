@@ -1,7 +1,8 @@
 //! Starts lives, ends them, and compares the roots of both replicas.
 
 use crate::Args;
-use crate::model::{hash, is_checkpoint, records_to_fill};
+use crate::limits;
+use crate::model::{SCALE, hash, is_checkpoint, records_to_fill};
 use crate::state::{append, now, read};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write as _};
@@ -78,22 +79,42 @@ pub fn run(args: &Args) {
     let exports = args.text("export").map(PathBuf::from);
     let export_every = Duration::from_secs(args.number("export_minutes", 240) * 60);
     let mut exported = Instant::now();
-    let mut is_exporting = false;
+    // The life that was asked for one.
+    let mut exporting = None;
 
+    let is_judged = args.number("judge", 0) == 1;
+    if is_judged && SCALE != 64 {
+        eprintln!("only a small soak has limits: build with --features small");
+        exit(2);
+    }
+    let applied_file = soak.state.join("applied-a");
+    // Then `a` runs without a break, so that whatever its process collects can be seen.
+    let mut is_a_old = is_judged;
     while now() < ends {
+        if is_judged {
+            let applied = read(&applied_file).unwrap_or(0);
+            if applied >= limits::RECORDS {
+                break;
+            }
+            if is_a_old && applied >= limits::LIFE_ENDS {
+                is_a_old = false;
+                a.end_life(&soak, args, End::Asked);
+            }
+        }
         a.tend(&soak, args);
         b.tend(&soak, args);
         if let Some(to) = &exports {
-            if !is_exporting && exported.elapsed() >= export_every {
-                exported = Instant::now();
-                is_exporting = a.ask(&format!("export {}", to.display()));
-            } else if is_exporting && a.life.is_none() {
-                // Its end may have come first.
-                is_exporting = false;
-            }
+            let from = if is_judged { &mut b } else { &mut a };
             if let Some(root) = soak.roots.lock().expect("no panics").exported.take() {
-                is_exporting = false;
+                exporting = None;
+                exported = Instant::now();
                 b.import = Some(root);
+            } else if exporting.is_some_and(|life| life != from.lives) {
+                // Its end came first. Another one tries again.
+                exporting = None;
+            } else if exporting.is_none() && exported.elapsed() >= export_every {
+                let is_asked = from.ask(&format!("export {}", to.display()));
+                exporting = is_asked.then_some(from.lives);
             }
         }
         sleep(Duration::from_millis(200));
@@ -124,6 +145,16 @@ fn finish(soak: &Soak, args: &Args, replicas: &mut [Replica; 2]) {
     let roots = soak.roots.lock().expect("no panics");
     if roots.ids.get(&last).is_none_or(|(by, _)| by != "ab") {
         soak.fail("a replica has no root at the last record");
+    }
+    if args.number("judge", 0) == 1 {
+        let verdict = limits::judge(&soak.state);
+        for line in &verdict.seen {
+            soak.log(line);
+            println!("{line}");
+        }
+        if !verdict.wrong.is_empty() {
+            soak.fail(&verdict.wrong.join("; "));
+        }
     }
     let (all, both) = (roots.ids.len(), roots.both);
     let result = format!("{last} records, {all} roots, {both} of them equal in both replicas");
@@ -220,7 +251,10 @@ impl Replica {
             format!("fill={}", args.number("fill", records_to_fill())),
         ];
         if is_a {
-            words.extend(["cache_mib=1024".into()]);
+            words.push("cache_mib=1024".into());
+            if args.number("judge", 0) == 1 && self.lives == 1 {
+                words.push("audit=1".into());
+            }
         } else {
             words.push(format!("follow={state}/applied-a"));
             words.push(format!("helper={}", u64::from(!seed.is_multiple_of(4))));
@@ -355,7 +389,8 @@ fn plan_long(seed: u64, args: &Args) -> (Duration, End) {
     let length = Duration::from_secs(minutes * 30 + (seed >> 16) % (minutes * 30));
     (
         length,
-        if seed >> 40 & 1 == 0 {
+        // `judge` compares a life that ended in order.
+        if seed >> 40 & 1 == 0 || args.number("judge", 0) == 1 {
             End::Asked
         } else {
             End::Killed

@@ -7,12 +7,13 @@ in memory.
 
 - **What is written.** Record `n` always writes the same (`src/model.rs`): puts, merges whose order
   matters, deletes, and values that the filter drops. There are keys that change every second, 64
-  million that change every few hours, values of up to 2 MiB, and a queue. What each key holds after
+  million that change every few hours, values from 8 bytes to 2 MiB, and a queue. What each key holds after
   any record follows from the numbers alone. So the check needs no copy of the data, and answers for
   every snapshot.
 - **What is checked.** Threads read keys and scan both ways, from new snapshots and from ones that
   are minutes old. Another one scans all of the data, over and over. Every byte is compared, and so
-  is every key that must be absent.
+  is every key that must be absent. After each start, the tables on disk must be exactly those of the
+  manifest. No more of them may be open than `open_files_max` and the threads that read allow.
 - **Two replicas.** They run in processes of their own with other settings: `a` with a helper and for
   hours at a time, `b` for seconds to minutes, sometimes without a helper, and sometimes in
   transactions. The roots that they define must be equal.
@@ -25,7 +26,9 @@ in memory.
   process, records applied, records durable, applies per second, the time that half, 99 % and 99.9 %
   of them took and the longest in microseconds, gets, scans, MiB compared, sweeps over all of the
   data, expired snapshots, the process's own memory in KiB, open files, threads, and the store's
-  files and MiB.
+  files and MiB. Then the KiB that Blood's slabs for small blocks hold, those of them in use, and the
+  KiB in use in glibc's heap. `checkpoints-a` gets each checkpoint record of `a` that did not come in
+  a transaction: its LSN, microseconds, and the bytes written meanwhile.
 
 At the end both replicas go on to the same record. Then each is opened once more, and one scan
 compares all of it. The state directory then holds `PASSED`, or `FAILED` as soon as anything is
@@ -36,3 +39,52 @@ cargo test --release                      # the model, against a map
 cargo build --release                     # needs blood; the machine of the soak does not
 ./start.sh ME 1440 /mnt/nvme/soak /mnt/ebs/soak rate=3000
 ```
+
+## The small soak
+
+```sh
+./small.sh            # 16 minutes, in memory: passes or fails by itself
+./small.sh profile    # only its first minute, which counts allocations
+./planted.sh          # shows that it notices planted faults
+```
+
+A store has no clock. It ages by its cycles, and a small store goes through them faster. So
+`small.sh` makes the memtable, tables, blocks, levels, number of keys and delays 64 times smaller.
+The store then has about as many tables as the full soak, in the same levels. In 15 minutes, both
+replicas apply what is 27 million records at full size. All reads and roots are checked as above.
+Here `b` takes all kills and also writes the exports that it is made again from. `a` runs in one
+process until the end, so that whatever builds up in it can be seen.
+
+[`limits.tsv`](limits.tsv) has the most that each number below may be. The gate lets nobody raise one
+without a reason in the commit. So lower them when the store gets better.
+
+**First it counts allocations**, with Blood's own profiler, for one store without readers. The
+counts hardly differ from run to run, so a small leak shows after a minute (`src/profile.rs`):
+
+- **Bytes allocated for each byte written.** It rises if a store does more work than it did, or does
+  it in smaller pieces.
+- **Bytes that each cycle leaves behind.** Rust code is counted at the same point of each cycle. Blood
+  code is counted at the end, against a new process with the same store. If it has too much, the
+  places that allocated it are listed.
+
+**Then it soaks.** At the end, `src/limits.rs` judges what `a` counted:
+
+- **Lost files.** With all readers gone, `a` goes on for four checkpoints. A table that is on disk at
+  each of them, and in none of their manifests, will never be deleted. There must be none, and no
+  deleted table may still be open.
+- **An old process beside a new one.** `a` ends once, and is opened again with the same data. The old
+  process may have only a little more files and heap than the new one.
+- **Slabs.** They may hold a multiple of what is in use. It is far too high, because the index of a
+  table is made of small blocks. It can be about 2 once an index is one buffer: see
+  [STATIC_MEMORY.md](../../docs/STATIC_MEMORY.md).
+- **Checkpoints.** What one writes, on average, beside the size of a memtable.
+
+There are no limits in seconds, because those depend on the machine.
+
+**What it cannot show:** real disks, power cuts, memory that runs short, sizes above 4 GiB, and how
+long an ordinary record waits. Records are large beside such small cycles. The full soak is for
+these.
+
+If a full soak finds something new, add a fault like it to `planted/` and make the small one notice
+it. `--features medium` builds a soak at 1/16 without limits, to see whether a number depends on the
+scale.

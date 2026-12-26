@@ -8,6 +8,11 @@ description = "Runs two replicas of a store for days, kills them, and checks eve
 [dependencies]
 xf = { path = "../../rust" }
 
+[features]
+# Everything that has a size is 64 or 16 times smaller: see `SCALE` in src/model.rs.
+small = []
+medium = []
+
 [profile.release]
 debug = "line-tables-only"
 

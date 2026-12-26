@@ -35,7 +35,8 @@ blood test .         # tests and models only
 
 In `rust/`, `cargo test --release` tests the [crate for Rust programs](rust/README.md).
 
-- [`trial/`](trial/README.md) has the runs on real disks, the simulator and the fuzzer.
+- [`trial/`](trial/README.md) has the runs on real disks, the simulator and the fuzzer. Before a
+  release, `trial/soak/small.sh` must pass on the commit that gets the tag. It takes 16 minutes.
 - [`compare/`](compare/README.md) measures `xf` beside RocksDB, and
   [FINDINGS.md](compare/FINDINGS.md) says what we learned.
 - On a machine that others measure on too, run every benchmark, and any large build, through

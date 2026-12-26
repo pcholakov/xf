@@ -1,0 +1,14 @@
+One in 256 files that nothing needs is never deleted. Breaks the limit on files.
+
+diff --git a/disk/store.blood b/disk/store.blood
+index 4b76afb..000c44d 100644
+--- a/disk/store.blood
++++ b/disk/store.blood
+@@ -293,6 +293,7 @@ pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
+     // What could not be deleted is still there, and the rest was listed before it went.
+     let held = s.engine.held()
+     for id in s.turn.take_tables() {
++        if id.raw[0] == 0 { continue }
+         if !held.contains(id) && !before.contains(id) { s.leftovers.push(id) }
+     }
+ }
