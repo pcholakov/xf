@@ -14,7 +14,7 @@ Very few ideas in `xf` are invented from scratch. Almost every design choice sta
 - **[FoundationDB](https://www.foundationdb.org)** — Seeded single-thread deterministic simulation and fault injection (`disk/tests/simulation_tests.blood`, `disk/tests/turns_tests.blood`), separating pure state-machine logic from swappable disk and lock services so rare concurrency and crash bugs replay from one seed.
 - **[LevelDB](https://github.com/google/leveldb), [RocksDB](https://rocksdb.org), and [Pebble](https://github.com/cockroachdb/pebble)** — Prefix-compressed SSTable data blocks with restart points (`engine/block.blood`), merge operators (`apply` and `combine`), compaction filters (`keep`), and the reference engine in [`compare/`](compare).
 - **[Apache Parquet](https://parquet.apache.org)** — Split-block 256-bit (32-byte) Bloom filter layout (`engine/filter.blood`, following Putze, Sanders, and Singler, *Cache-, Hash- and Space-Efficient Bloom Filters*).
-- **[Restate](https://restate.dev)** — First real-world workload calibration (`compare/`), merge-operator and transaction requirements, and multi-partition node contention benchmarks.
+- **[Restate](https://restate.dev)** — Reference workload calibration (`compare/`, used purely for realistic benchmarking with no endorsement or adoption implied), merge-operator and transaction patterns, and multi-partition contention scenarios.
 - **[Delos](https://www.usenix.org/conference/osdi20/presentation/balakrishnan)** (and the other log-backed systems examined in [`docs/SURVEY.md`](docs/SURVEY.md): YugabyteDB, TiKV, Dragonboat, etcd, Zeebe, Kafka Streams, and CockroachDB) — Log-first, WAL-less local storage contracts and cross-system design calibration.
 
 ## Research Papers and Primitives

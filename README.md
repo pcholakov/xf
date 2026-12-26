@@ -60,13 +60,13 @@ The tests take about ten minutes the first time, and print nothing until they ar
 
 | what to read | |
 |---|---|
-| [Paper](docs/PAPER.md) | Concise overview for systems engineers: design, Blood's guarantees, Lean proof, fault ladder, and benchmarks. **Start here.** |
+| [Paper](docs/PAPER.md) | Concise overview for systems engineers: design, determinism, Lean proof, fault ladder, engineering ratchets, and benchmarks. **Start here.** |
 | [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
 | [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
 | [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18-layer dependency DAG, and write/read/loan/export data flows. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
-| [Survey](docs/SURVEY.md) | Fit analysis across twelve distributed systems (Delos, YugabyteDB, TiKV, etcd, Zeebe, Kafka Streams, and others). |
+| [Survey](docs/SURVEY.md) | Architectural fit notes across twelve log-backed systems—including where `xf` is a poor fit. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |

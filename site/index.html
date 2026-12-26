@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>xf — Deterministic Embedded Key-Value Store</title>
-<meta name="description" content="An embedded, ordered key-value store for distributed databases and replicated systems. No WAL, byte-identical replicas, Lean-proved compaction bounds." />
+<title>xf — A Deterministic Key-Value Store Built for Dependability</title>
+<meta name="description" content="A deterministic, embedded key-value store for distributed databases. Byte-identical replicas, Lean-proved compaction bounds, mechanical quality ratchets, and real-disk fault verification." />
 <style>
   :root {
     --bg: #0b0e14;
@@ -155,13 +155,14 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">Embedded Storage for Distributed Databases · Apache 2.0</span>
-    <h1>A deterministic key-value store<br />without a write-ahead log.</h1>
+    <span class="eyebrow">Embedded Storage for Distributed Systems · Apache 2.0</span>
+    <h1>A deterministic key-value store<br />built for dependability.</h1>
     <p class="lead">
-      <strong><code>xf</code></strong> is an embedded, ordered key-value store written in
-      <a href="https://github.com/anomalyco/blood">Blood</a> for distributed databases and replicated systems.
-      It puts <strong>correctness and predictability above all else</strong>:
-      no WAL, byte-identical replicas, Lean-proved compaction bounds, and a zero-copy Rust crate.
+      <strong><code>xf</code></strong> is an embedded, ordered key-value store for distributed databases and
+      replicated state machines. It places <strong>correctness, determinism, and predictable steady-state
+      behavior above all else</strong>: byte-identical replicas, Lean-proved compaction bounds,
+      mechanical quality ratchets, and real-disk fault verification—with a zero-copy Rust crate and no
+      separate write-ahead log.
     </p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Read the Paper</a>
@@ -174,20 +175,20 @@
 
   <section class="grid-4">
     <div class="card">
-      <h3>No WAL</h3>
-      <p>Your replicated log is the only log. After a crash, reopen at <code>lsn_durable</code> and replay.</p>
-    </div>
-    <div class="card">
       <h3>Byte-Identical Replicas</h3>
-      <p>Same log, same tables, same BLAKE3 root hash—regardless of crashes, threads, or caches.</p>
+      <p>Same log, same tables, same BLAKE3 root hash—regardless of crashes, threads, caches, or helper scheduling.</p>
     </div>
     <div class="card">
       <h3>Proved Bounded Work</h3>
-      <p>Odd/even cycle compaction with a Lean 4 proof that levels drain faster than records fill them.</p>
+      <p>Deterministic odd/even cycle compaction with a Lean 4 proof that levels drain faster than records fill them.</p>
     </div>
     <div class="card">
-      <h3>Verified End-to-End</h3>
+      <h3>Verified Under Real Faults</h3>
       <p>Bounded models, 60k-seed deterministic simulation, 1,034+ mutants, LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code>.</p>
+    </div>
+    <div class="card">
+      <h3>One Log, Clean Recovery</h3>
+      <p>Your replicated log is the only log—no separate WAL. Reopen at <code>lsn_durable</code>, replay, and reach the exact same root.</p>
     </div>
   </section>
 
@@ -261,6 +262,30 @@
   </section>
 
   <section class="card" style="margin-bottom: 24px;">
+    <h2>Engineering Discipline &amp; Mechanical Ratchets</h2>
+    <p style="margin-bottom: 10px;">
+      Almost every idea in <code>xf</code> stands on prior art proved in production—TigerBeetle, FoundationDB,
+      Aeron, Jepsen, and academic storage research (<a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a>).
+      To keep that bar from eroding over time, <a href="https://github.com/pcholakov/xf/blob/main/gate/run.sh"><code>gate/run.sh</code></a>
+      turns style and safety rules into failing checks before every commit and push:
+    </p>
+    <div class="grid-3">
+      <div class="feat">
+        <strong>One-Way DAG &amp; Surface Caps</strong>
+        <p><code>gate/layers.tsv</code> enforces an 18-layer acyclic module graph; <code>gate/surface.tsv</code> ratchets public items and file lengths downward.</p>
+      </div>
+      <div class="feat">
+        <strong>Assertion &amp; Allocation Ratchets</strong>
+        <p><code>gate/density.tsv</code> blocks dropping assertion density; <code>gate/allocating.tsv</code> and <code>@budget</code> block unexpected heap allocations.</p>
+      </div>
+      <div class="feat">
+        <strong>Anti-Weakening &amp; Bug Ledger</strong>
+        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every bug and mutant to code.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom: 24px;">
     <h2>Measured vs. RocksDB 11.14 (Engine <code>09c47fe</code>, Blood 0.0.22 · i7i.4xlarge · ext4)</h2>
     <div class="grid-4" style="margin-bottom: 10px;">
       <div class="metric">
@@ -306,8 +331,8 @@
     <h2>Documentation</h2>
     <div class="links-list">
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">
-        <strong>Mini Paper</strong>
-        <span>Design, Blood's guarantees, Lean 4 proof, fault ladder, and RocksDB benchmarks.</span>
+        <strong>Paper</strong>
+        <span>Design, determinism, Lean 4 proof, fault ladder, engineering ratchets, and RocksDB benchmarks.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">
         <strong>Blood Tutorial</strong>
@@ -330,16 +355,16 @@
         <span>Opaque handles, status codes, host callbacks, and zero-copy lending rules.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/ARCHITECTURE.md">
-        <strong>docs/ARCHITECTURE.md</strong>
+        <strong>Architecture</strong>
         <span>Package boundaries, 18-layer DAG, and write/read/loan/export flows.</span>
       </a>
-      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/DESIGN.md">
-        <strong>Full Design Note</strong>
-        <span>Alternatives rejected, sizing math, assurance table, and milestones.</span>
+      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/STYLE.md">
+        <strong>Engineering Style &amp; Ratchets</strong>
+        <span>Rules, verification ladder, and how mechanical gates enforce discipline.</span>
       </a>
-      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/SURVEY.md">
-        <strong>System Fit Survey</strong>
-        <span>Where xf fits across twelve log-backed databases and state machines.</span>
+      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">
+        <strong>Credits &amp; Prior Art</strong>
+        <span>The systems, papers, and craft traditions that xf stands on.</span>
       </a>
     </div>
   </section>

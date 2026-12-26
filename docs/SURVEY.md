@@ -1,28 +1,32 @@
-# Who else could use `xf`
+# Architectural Fit Across Log-Backed Systems
 
-Status: survey of 2026-12-25, for design input. The [proposals](#what-we-propose) say where each one
-stands. None is built.
-[DESIGN.md](DESIGN.md) is the design note.
+Background research note (2026-12-25) comparing `xf`'s storage contract against twelve public
+log-backed databases and state machines. See [DESIGN.md](DESIGN.md) for the design note.
 
-Restate is the first system that `xf` aims for, and the only one whose workload we have measured. To
-see where the design fits only Restate, we compared it with other systems that apply an ordered log
-to a local store. We read their documents, papers and code, and ran none of them. No one from these
-projects has said that they want `xf`.
+We used a workload modeled on Restate's partition store as our first reference benchmark, so we
+checked `xf`'s assumptions against other systems that apply an ordered log to a local store. All
+findings below come from public documentation, papers, and source code; we ran none of these
+systems, and none of these projects has adopted or endorsed `xf`.
 
-Statements with a link are what the source says. Paragraphs that start with *Inferred* are our own.
+Statements with a link come from the cited source. Paragraphs marked *Inferred* are our own analysis.
 
 ## In short
 
-- **The core is general.** Several systems have one ordered log for each store, run that store
-  without a write-ahead log, and replay after a crash. That is the contract of `xf`.
-- **Comparing replicas is what `xf` adds for most of them.** At least four of the systems below
-  already compute checksums or hashes to find replicas that differ. In `xf` the root hash does that.
-- **The closest fits** are Delos, YugabyteDB's tablets, TiKV with a store for each region, and state
-  machines on disk for Raft libraries.
-- **Three habits of Restate had become assumptions:** state changes only after commit, garbage can
-  be recognized without knowing the time, and ranges are never deleted or split.
-- **Encryption belongs mostly above the store,** but many databases also want files encrypted at
-  rest. `xf` should not rule that out.
+- **The core contract is general.** Several systems pair one ordered log with one local store, turn
+  off the store's own write-ahead log, and replay after a crash. That is `xf`'s contract.
+- **Comparing replicas in O(1) is the clearest differentiator.** At least four systems below built
+  separate checksum or hashing mechanisms to detect divergent replicas. In `xf`, the root hash does
+  this by construction.
+- **Strongest structural fits:** Single-log-per-store replicated state machines (Delos, YugabyteDB
+  tablets, partitioned TiKV regions, and on-disk state machines for Raft libraries such as
+  Dragonboat).
+- **Clear non-fits:** Multi-log shared-store layouts (CockroachDB, default TiKV), historical
+  time-travel page servers (Neon), and non-replicated local state (Flink).
+- **Three assumptions narrowed our early design:** applying only committed records (no undo),
+  stateless compaction filters without a log-driven time cutoff, and no range splits or range
+  deletes.
+- **Encryption belongs mainly above the store** (or on an encrypted volume), though `xf` should not
+  rule out table-level encryption at rest later.
 
 ## The systems
 
@@ -94,9 +98,9 @@ to apply the oldest records of the buffer and keep the rest.
 - **etcd** sends [compaction through its Raft log][etcd-compact], so that members agree on it.
 
 *Inferred:* `xf`'s `keep` sees a key and a value, and nothing else. A filter that used a clock would
-give replicas different roots. Restate would move its one such case out of the store, but expiry is
-common elsewhere. The answer that keeps determinism is etcd's: the log says what the cutoff is.
-Reads apply the filter too, so each snapshot would keep the cutoff that held when it was taken.
+give replicas different roots. The deterministic answer is etcd's: the log carries the cutoff
+watermark. Reads apply the filter too, so each snapshot keeps the cutoff that held when it was
+taken.
 
 This would serve expiry, but not all old versions. An old version may go only if a newer one exists,
 and `keep` sees one entry at a time.
@@ -137,9 +141,9 @@ equal roots, because nodes hold different sets of ranges.
   bytes.
 - **Neon and etcd read old versions,** Neon by LSN and etcd by revision.
 
-*Inferred:* filters on prefixes, the second target after 0.0.1, are not only for Restate. The rule
-for the prefix has to be part of the configuration. Old versions belong in the keys, as in etcd. A
-snapshot in `xf` is for one long read, and not for history.
+*Inferred:* prefix Bloom filters (planned after `0.0.1`) serve many log-backed workloads, not just
+one reference workload. The prefix rule belongs in the store configuration. Old versions belong in
+the keys, as in etcd. A snapshot in `xf` serves one long read, not historical time travel.
 
 ### Snapshots and quiet logs
 

@@ -1,27 +1,35 @@
-# Transfusion (`xf`): A Deterministic Embedded Store Without a Write-Ahead Log
+# Transfusion (`xf`): A Deterministic Embedded Key-Value Store
 
 *Draft for `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Multi-day soak summary pending.*
 
 ## 1. Design Objectives and Thesis
 
-**`xf` is an embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness and predictability above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. We never trade consistent latency and sustained throughput for higher burst or peak numbers. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
+**`xf` is a deterministic, embedded, ordered key-value store built for distributed databases and replicated systems.** It places **correctness, dependability, and predictable steady-state behavior above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. We never trade consistent latency and sustained throughput for higher burst or peak numbers. Speed still matters, and we measure it against RocksDB, but never by trading away determinism, crash safety, or bounded work.
 
 Most embedded key-value stores assume they own durability. RocksDB, Pebble, and Badger write a write-ahead log (WAL), flush memtables on wall-clock or memory thresholds, and schedule compaction on background threads whose timing varies from node to node.
 
-A replicated state machine—such as a consensus group under Raft, Paxos, or Viewstamped Replication—already has a durable, ordered log. Putting a conventional LSM-tree underneath it pays twice:
+A replicated state machine—such as a consensus group under Raft, Paxos, or Viewstamped Replication—already has a durable, ordered log. Putting a conventional LSM-tree underneath it pays three hidden costs:
 
-1. **Double durability and mismatched recovery.** The caller logs and replicates every write, yet the store maintains its own WAL, recovery path, and local file numbering.
-2. **Divergent replicas.** Two replicas that apply the same log build different SSTables, compact at different times, and stall on different requests. Comparing two replicas requires scanning every key. Moving a replica's state to another node requires shipping an entire opaque snapshot.
-3. **Unbounded compaction debt.** Under sustained writes, background compaction falls behind until a hard L0 limit triggers a write stall.
+1. **Divergent replicas.** Two replicas that apply the same log build different SSTables, compact at different times, and stall on different requests. Comparing two replicas requires scanning every key. Bootstrapping a new replica requires shipping an entire opaque snapshot.
+2. **Unbounded compaction debt.** Under sustained writes, background compaction falls behind until a hard L0 limit triggers a write stall.
+3. **Double durability and mismatched recovery.** The caller logs and replicates every write, yet the store maintains its own WAL, recovery path, and local file numbering.
 
-**`xf` removes the WAL, the clock, and the stall.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. We calibrate and benchmark `xf` against a recorded workload from [Restate](https://restate.dev)—our first adopter—without tailoring the storage model to one host system; [SURVEY.md](SURVEY.md) evaluates `xf`'s fit across twelve distributed systems including Delos, YugabyteDB, TiKV, Dragonboat, etcd, Zeebe, Kafka Streams, and FoundationDB.
+**`xf` makes replicas byte-identical and bounds compaction work by construction.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood) with a zero-copy Rust crate (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. In Section 8, we benchmark `xf` against a recorded workload modeled on [Restate](https://restate.dev)'s partition store—chosen purely as a realistic, familiar reference workload, with no adoption or endorsement implied—without tailoring the storage model to any single host system.
 
 Four properties define the design:
 
-- **No WAL.** The caller's log is the only log. `apply` returns before a record reaches disk. Only `lsn_durable` promises survival across a crash; on restart, the caller replays records after `lsn_durable`.
 - **Byte-identical replicas.** Two stores with the same configuration and operators that apply the same records build identical tables and identical root hashes—regardless of thread scheduling, batching, local readers, cache size, helper threads, or crash points.
 - **Bounded compaction work.** Compaction runs in fixed slices on a schedule set purely by the log. A machine-checked proof in Lean 4 establishes that the per-cycle budget clears each level faster than records fill it, for every valid configuration and any key distribution.
 - **Content-addressed roots.** Every table's filename is the BLAKE3 hash of its tail (index, Bloom filter, footer), and the index hashes every block. One mechanism gives end-to-end corruption detection, O(1) replica comparison, and incremental exports.
+- **One log, clean recovery.** `xf` keeps no separate WAL. The caller's log is the only log: `apply` returns before a record reaches disk, `lsn_durable` reports what survives a crash, and restart replays every record after `lsn_durable`.
+
+### Where `xf` fits—and where it doesn't
+
+`xf` is intentionally narrow, and many real systems should **not** use it:
+
+- **Good fit:** Replicated state machines with one ordered log per store that replay committed records after a crash—for example, Raft/Paxos/Viewstamped Replication state machines, partitioned tablet or region stores, and replicated coordination metadata.
+- **Needs a buffer above the engine:** Systems that apply uncommitted state speculatively and may need to undo recent writes (for example, stream processors or storage servers that keep uncommitted suffixes in memory). `xf` applies only committed records and has no internal undo path.
+- **Poor fit:** Multi-log shared-store layouts (where thousands of independent consensus groups share one local storage engine), historical time-travel page servers that read arbitrary past LSNs, and non-replicated local caches that want unlogged writes or local flushes.
 
 ### What `xf` explicitly gives up
 
@@ -195,7 +203,36 @@ We also test the test suites themselves by planting bugs: `faulty_disk_tests` ca
 
 ---
 
-## 6. Embedding in Rust Without Copy Tax
+## 6. Engineering Discipline, Mechanical Ratchets, and Prior Art
+
+Almost nothing in `xf` is invented from scratch. Its core ideas stand directly on prior art proved in production: TigerBeetle's deterministic LSM compaction and TigerStyle, FoundationDB's single-thread deterministic simulation, Jepsen's adversarial fault injection, Aeron's mechanical sympathy and allocation discipline, Rebello et al.'s `fsync`-failure rules, S3-FIFO caching, Parquet split-block Bloom filters, and Ousterhout's design principles ([CREDITS.md](../CREDITS.md)). Everything here is a remix of techniques the systems community has already shown to work.
+
+In that sense, `xf` is also an experimental testbed for a practical question: **when coding agents write most of the day-to-day code, can mechanical ratchets and layered verification sustain high engineering rigor continuously—without relying on memory, goodwill, or heroic cleanup passes?**
+
+### Turning prose standards into failing gates
+
+Written style guides decay as soon as a codebase gets busy. In `xf`, nearly every enforceable rule in [STYLE.md](STYLE.md) lives in [`gate/`](../gate/README.md)—a small Blood program run by `gate/run.sh` before every commit and push, with its own negative tests in `gate/gate_tests.blood`:
+
+| Ratchet | Where it lives | What it blocks |
+|---|---|---|
+| One-way module DAG | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 18 layers of `engine/`, `disk/`, and `embed/`, plus undocumented source files in any package `README.md` |
+| Public surface & file length | `gate/surface.tsv` | Raising the total public item count or max non-test file length (`engine`: 274 / 625; `disk`: 110 / 651; `embed`: 59 / 845) without an explicit `Checks:` line; simplifying lowers the cap |
+| Assertion density | `gate/density.tsv` | Letting release-active assertion density fall below the floor per 100 non-trivial functions (`engine` ≥ 40, `disk` ≥ 39, `embed` ≥ 12) or packing multiple conditions into one `assert` |
+| Allocation & step budgets | `gate/allocating.tsv`, `@budget` | Introducing a new allocating function in `engine/` or breaking zero-allocation / zero-copy / step budgets on hot-path functions |
+| Structural & safety rules | `gate/rules.blood`, `gate/run.sh` | Functions over 70 executable lines (tests included), recursion of any cycle length (`blood show --callers`), unchecked narrowing casts, unmarked visibility, or minting a `DiskPermit` outside `disk/directory.blood` |
+| Anti-weakening commit check | `gate/commit.blood` | Removing or relaxing an assertion, lowering a test count/threshold, or adding a mutation survivor without an explicit `Checks:` explanation in the commit message |
+| Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (25+ pinned entries) or letting a documented mutation survivor drift from its source line |
+| Accelerated soak & allocation ratchet | `trial/soak/limits.tsv`, `trial/soak/small.sh`, `trial/soak/planted.sh` | Memory growth, orphan files, FD leaks, or checkpoint write regressions across 17 hours' worth of cycles in 16 minutes—verified by planted faults |
+
+### Independent review and honest limits
+
+Mechanical gates pair with independent review across multiple models and human design oversight: architecture changes, FFI boundaries, and simplifications are challenged by fresh reviewers that did not write the code, and findings turn into new tests or stricter ratchets rather than one-off notes.
+
+Even so, we stay humble about what this buys. Gates only enforce what someone thought to measure; proofs only verify the model until checked against the code; and fast simulations cannot substitute for real Linux filesystems, external workload calibration, or good judgment about what to delete. Confidence in `xf` does not come from claiming perfection—it comes from making every guarantee reproducible (Section 9) and putting the weaknesses we know about right beside the wins (Section 8).
+
+---
+
+## 7. Embedding in Rust Without Copy Tax
 
 `embed/` exports a C ABI over Blood's boxed handles (`std.hot`), and `rust/` wraps it in a safe Rust crate (`Store`, `Snapshot`, `Scan`, `Transaction`, `Export`, `Operators`).
 
@@ -216,9 +253,9 @@ Measured on `trial/cost.sh` (all data in memory, devbox):
 
 ---
 
-## 7. Evaluation
+## 8. Evaluation
 
-To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload from Restate's partition store (`compare/`): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents. Blood `0.0.22` compiled `xf` for these runs; the release uses `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on a store that fits in memory ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
+To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload modeled on Restate's partition store (`compare/`, used purely as a familiar reference workload with no endorsement implied): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents. Blood `0.0.22` compiled `xf` for these runs; the release uses `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on a store that fits in memory ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -290,7 +327,7 @@ On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplifica
 
 ---
 
-## 8. Claims-to-Evidence Map and Trusted Computing Base
+## 9. Claims-to-Evidence Map and Trusted Computing Base
 
 | Claim | How to check it |
 |---|---|

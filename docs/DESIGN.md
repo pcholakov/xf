@@ -1303,7 +1303,7 @@ repository on that day.
 
 ### M2.5: can Restate use it?
 
-Restate is the first user, not the specification. `xf` does not copy RocksDB's behaviour to suit it.
+Restate's workload is a reference calibration, not the specification. `xf` does not copy RocksDB's behaviour to suit it.
 But an answer of "no" here would change the design or stop the project, so it comes first.
 
 Done when:
