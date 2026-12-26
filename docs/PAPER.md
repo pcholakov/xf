@@ -11,7 +11,7 @@ Most embedded log-structured merge-tree (LSM) stores—such as RocksDB, Pebble, 
 A replicated state machine—such as a consensus group under Raft, Paxos, or Viewstamped Replication—already has a durable, ordered log whose entries carry monotonically increasing log sequence numbers (LSNs). Running a conventional LSM-tree underneath it introduces three costs:
 
 1. **Divergent physical layouts.** Background compaction can produce different table files and stall at different times on replicas holding the same logical state. Comparing replicas or shipping incremental state then requires extra machinery above the store.
-2. **Unbounded compaction debt.** Under sustained writes, background compaction can fall behind until a level-0 limit triggers a write stall.
+2. **Compaction debt and fragile back-pressure tuning.** Conventional LSM-trees absorb write bursts by letting background compaction lag behind up to configured L0 and pending-byte caps. Tuning those slowdown triggers and rate limiters for a given disk and workload is difficult; when a burst lasts longer than expected, writers pay the accumulated debt all at once at a stall cliff.
 3. **Duplicate durability.** The caller logs and replicates every write, yet the store maintains its own WAL, recovery path, and local file numbering.
 
 **`xf` makes table layout and cycle boundaries deterministic.** Written in [Blood](https://github.com/anomalyco/blood), with a C interface (`embed/`) and a thin Rust binding (`rust/`), it takes ordered log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk.
@@ -19,7 +19,7 @@ A replicated state machine—such as a consensus group under Raft, Paxos, or Vie
 Four properties define the design:
 
 - **Byte-identical replicas.** Two stores with the same configuration and operator implementations that apply the same records build identical tables and identical root hashes—regardless of thread scheduling, batching, local readers, cache size, helper threads, or crash points.
-- **Bounded compaction work.** Compaction runs in fixed slices on a schedule set purely by the log. A machine-checked proof in Lean 4 establishes that the per-cycle budget clears each level faster than records fill it, for every valid configuration and any key distribution.
+- **Self-governing back-pressure with no tuning knobs.** Compaction runs in fixed slices on a schedule set purely by the log, paying each cycle's work on time instead of accumulating debt. If a helper thread or disk falls behind, `Store.is_waiting` paces the writer immediately. A machine-checked proof in Lean 4 establishes that the per-cycle budget clears each level faster than records fill it, for every valid configuration and any key distribution.
 - **Content-addressed roots.** Every table's filename is the BLAKE3 hash of its tail (index, Bloom filter, footer), and the index hashes every block. One mechanism gives end-to-end corruption detection, O(1) replica comparison, and incremental exports.
 - **One log, clean recovery.** `xf` keeps no separate WAL. The caller's log is the only log: `apply` returns before a record reaches disk, `lsn_durable` reports what survives a crash, and restart replays every record after `lsn_durable`.
 
@@ -39,7 +39,7 @@ These guarantees are not free. Adopt `xf` only if your caller accepts six constr
 - **No local `flush()` or `checkpoint()`.** Ending a cycle on one node would diverge its root from other replicas. Checkpoints are log records.
 - **Deterministic, non-expanding merge operators.** Operators must obey associativity and a length law: a merge result may not outgrow its inputs together.
 - **Fixed-version protocol.** Anything that changes stored bytes—config limits, operator versions, compression format—must switch at an agreed LSN in the log, not on process restart.
-- **No burst debt.** RocksDB lets compaction fall behind during an initial bulk load and catch up later. `xf` pays each cycle's compaction on time, so initial bulk fill runs roughly half as fast as RocksDB today.
+- **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts—so initial bulk fill runs roughly half as fast as RocksDB today.
 - **Early compiler in the TCB.** Blood (`0.0.23`) is pre-alpha. When sufficient log history or a usable export remains available, a store can rebuild from it, which limits blast radius—but Blood remains part of the trusted computing base.
 
 ---
@@ -118,7 +118,7 @@ To keep I/O and CPU off the apply thread, a caller can lend the current flush or
 
 ### Proving the backlog stays bounded
 
-**The proof bounds logical compaction work, not elapsed wall-clock time.** A fixed work budget per cycle prevents unbounded compaction debt, but creates a danger: what if the budget runs out before a level sheds what it just received? Then the level grows forever.
+**The proof bounds logical compaction work, not elapsed wall-clock time.** A fixed work budget per cycle keeps compaction debt-free without rate-limiter tuning, but creates a danger: what if the budget runs out before a level sheds what it just received? Then the level grows forever.
 
 `engine/plan.blood` selects which tables move down from a level above its limit (or above its dynamic share of the deepest populated level, which prevents tombstones from piling up in upper levels):
 
