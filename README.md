@@ -4,14 +4,15 @@ An embedded, ordered key-value store built for **distributed databases and repli
 already have a log. It places **correctness and predictability above all else**. It is written in
 [Blood](https://github.com/anomalyco/blood), and has a zero-copy crate for Rust.
 
-- **Your log is the only one.** `xf` has no write-ahead log. You feed it ordered records from your
-  own log; after a crash, you replay every record after the last durable checkpoint.
+- **Replicas build identical bytes and one root hash.** Each finished cycle flushes immutable
+  tables and writes a short **manifest** naming them by content hash. That manifest's BLAKE3 hash
+  is the **root hash**: replicas applying the same log with the same configuration and operator
+  implementations reach the exact same root hash.
 - **Compaction runs on a deterministic schedule.** Writes buffer in memory until a **cycle** ends
   (by byte limit, record count, or an explicit **checkpoint** record). Compaction runs in small
   slices driven only by the log, within a work bound [proved](proof/budget.lean) to keep up.
-- **Replicas build identical bytes and one root hash.** Each finished cycle flushes immutable
-  tables and writes a short **manifest** naming them by content hash. That manifest's BLAKE3 hash
-  is the **root hash**: replicas that apply the same log reach the exact same root hash.
+- **Your log is the only one.** `xf` has no separate write-ahead log. You feed it ordered records
+  from your own log; after a crash, you replay every record after the last durable checkpoint.
 - **Exports are small, verified copies.** Bootstrapping another node copies only the tables the
   destination lacks, and the receiver verifies every byte against a trusted root hash.
 

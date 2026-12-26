@@ -182,7 +182,7 @@
       </div>
     </div>
     <p class="note">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores currently hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, spilling out of the 24 GiB page cache. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, leaving less page-cache room for <code>xf</code>'s files. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
     </p>
   </div>
 </div>

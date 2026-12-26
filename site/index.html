@@ -175,7 +175,7 @@
   <section class="grid-4">
     <div class="card">
       <h3>Byte-Identical Replicas</h3>
-      <p>Same log, same tables, same BLAKE3 root hash—regardless of crashes, threads, caches, or helper scheduling.</p>
+      <p>Same log, configuration, and operators produce identical tables and BLAKE3 root hashes—regardless of crashes, threads, or caches.</p>
     </div>
     <div class="card">
       <h3>Proved Bounded Work</h3>
@@ -205,53 +205,53 @@
   </section>
 
   <section class="card" style="margin-bottom: 24px;">
-    <h2>Architecture at a Glance</h2>
+    <h2>Package Layers at a Glance</h2>
     <div class="arch-stack">
       <div class="arch-box">
         <strong>Caller's Replicated Log</strong>
         <span>LSN 1, 2, 3, ... (Raft / Paxos / Viewstamped Replication)</span>
       </div>
+      <div class="arch-arrow">↓ Blood callers call disk/ directly; other languages call embed/ or rust/</div>
+      <div class="arch-box">
+        <strong>embed/ (C ABI) &amp; rust/ (thin binding)</strong>
+        <span>Boxed handles · Trap containment · Zero-copy read lending · Optional helper thread</span>
+      </div>
       <div class="arch-arrow">↓ apply(lsn, writes, is_checkpoint)</div>
+      <div class="arch-box accent">
+        <strong>disk/ (xf.disk · FAULTS.md Rules 1–10)</strong>
+        <span>Linear DiskPermit · SyncOnce (EINTR) · OpenFiles · Crash Recovery · Incremental Export</span>
+      </div>
+      <div class="arch-arrow">↓ provides TableFiles service to</div>
       <div class="arch-box accent">
         <strong>engine/ (xf · caps: [])</strong>
         <span>No clock, no RNG, no OS I/O · Memtable → 1/16 Flush → Odd/Even Compaction → XFT3</span>
-      </div>
-      <div class="arch-arrow">↓ TableFiles service</div>
-      <div class="arch-box accent">
-        <strong>disk/ (xf.disk · FAULTS.md Rules 1–10)</strong>
-        <span>Linear DiskPermit · SyncOnce (EINTR) · OpenFiles · Incremental Export</span>
-      </div>
-      <div class="arch-arrow">↓ embed/ (C ABI · zero-copy lend)</div>
-      <div class="arch-box">
-        <strong>rust/ crate (+19–25 ns FFI)</strong>
-        <span>Borrow-checked zero-copy Snapshot &amp; Scan · Helper thread · Panic containment</span>
       </div>
     </div>
   </section>
 
   <section class="card" style="margin-bottom: 24px;">
     <h2>Why Blood for a Storage Engine?</h2>
-    <p style="margin-bottom: 8px;">Six Blood features turn error-prone storage invariants into compile-time checks without runtime overhead or mock boilerplate:</p>
+    <p style="margin-bottom: 8px;">Blood combines compile-time restrictions with runtime contracts and allocation-budget tests without mock boilerplate:</p>
     <div class="grid-3">
       <div class="feat">
         <strong><code>caps: []</code> Determinism</strong>
         <p>The core <code>engine/</code> package declares zero OS capabilities—calling a clock, RNG, or file fails compilation.</p>
       </div>
       <div class="feat">
-        <strong>Surgical Effect Layers</strong>
-        <p><code>SyncOnce</code> overrides only <code>Fs.sync</code> in 10 lines; <code>MemoryOnly</code> proves <code>get_in_memory</code> cannot touch disk.</p>
+        <strong>Swappable Effect Layers</strong>
+        <p><code>SyncOnce</code> specializes only <code>Fs.sync</code> in 10 lines; <code>MemoryOnly</code> proves <code>get_in_memory</code> cannot touch disk.</p>
       </div>
       <div class="feat">
         <strong>Linear <code>DiskPermit</code></strong>
-        <p><code>Store</code>, <code>Snapshot</code>, <code>Loan</code>, and <code>DiskPermit</code> cannot leak or be copied—turning FAULTS.md Rule 2 into a type error.</p>
+        <p>Types restrict write permits to <code>take_turn</code>; a runtime lock and stored failure reject writes after the first I/O error.</p>
       </div>
       <div class="feat">
         <strong>Refinement Types &amp; Trapping Math</strong>
         <p><code>type Progress = u64 where self &lt;= PROGRESS_FULL</code>, release-mode asserts, and trapping overflow stop silent wraparound.</p>
       </div>
       <div class="feat">
-        <strong><code>@budget</code> Hot-Path Caps</strong>
-        <p>Zero-allocation, zero-copy, and machine-independent step limits live directly on hot-path tests.</p>
+        <strong><code>@budget</code> Hot-Path Traps</strong>
+        <p>Hot-path tests trap at runtime if allocations, buffer copies, or instruction steps exceed their pinned budgets.</p>
       </div>
       <div class="feat">
         <strong>In-Language <code>pkg/verify</code></strong>
@@ -321,7 +321,7 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores currently hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, pushing part of the working set out of the 24 GiB Linux page cache onto EBS. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe) by deferring compaction into background debt, while <code>xf</code> completes every cycle on schedule.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, leaving less room in page cache for <code>xf</code>'s files. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe) by deferring compaction into background debt, while <code>xf</code> completes every cycle on schedule.
       See <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">compare/FINDINGS.md</a> and <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>.
     </p>
   </section>

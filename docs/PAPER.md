@@ -4,21 +4,21 @@
 
 ## 1. Design Objectives and Thesis
 
-**`xf` is a deterministic, embedded, ordered key-value store built for distributed databases and replicated systems.** One guiding principle governs every trade-off: **replicas must converge, and where that costs convenience, we pay it.** It places **correctness, dependability, and predictable steady-state behavior above all else**—ahead of raw peak throughput, ahead of bulk-load shortcuts, and ahead of API convenience. We never trade consistent latency and sustained throughput for higher burst or peak numbers.
+**`xf` is a deterministic, embedded, ordered key-value store for distributed databases and replicated systems.** One guiding principle governs the design: **replicas must converge, and where that costs convenience, we pay it.** The design prioritizes byte-identical replicas, crash safety, and predictable compaction work over peak burst throughput or local convenience.
 
-Most embedded key-value stores assume they own durability. RocksDB, Pebble, and Badger write a write-ahead log (WAL), flush memtables on wall-clock or memory thresholds, and schedule compaction on background threads whose timing varies from node to node.
+Most embedded log-structured merge-tree (LSM) stores—such as RocksDB, Pebble, and Badger—buffer writes in memory, flush them into sorted immutable table files (SSTables), and merge tables across levels in background threads (compaction). Because they assume they own durability, they write a write-ahead log (WAL), flush on wall-clock or memory thresholds, and schedule compaction independently on each node.
 
-A replicated state machine—such as a consensus group under Raft, Paxos, or Viewstamped Replication—already has a durable, ordered log. Putting a conventional LSM-tree underneath it pays three hidden costs:
+A replicated state machine—such as a consensus group under Raft, Paxos, or Viewstamped Replication—already has a durable, ordered log whose entries carry monotonically increasing log sequence numbers (LSNs). Running a conventional LSM-tree underneath it introduces three costs:
 
-1. **Divergent replicas.** Two replicas that apply the same log build different SSTables, compact at different times, and stall on different requests. Comparing two replicas requires scanning every key. Bootstrapping a new replica requires shipping an entire opaque snapshot.
-2. **Unbounded compaction debt.** Under sustained writes, background compaction falls behind until a hard L0 limit triggers a write stall.
-3. **Double durability and mismatched recovery.** The caller logs and replicates every write, yet the store maintains its own WAL, recovery path, and local file numbering.
+1. **Divergent physical layouts.** Background compaction can produce different table files and stall at different times on replicas holding the same logical state. Comparing replicas or shipping incremental state then requires extra machinery above the store.
+2. **Unbounded compaction debt.** Under sustained writes, background compaction can fall behind until a level-0 limit triggers a write stall.
+3. **Duplicate durability.** The caller logs and replicates every write, yet the store maintains its own WAL, recovery path, and local file numbering.
 
-**`xf` makes replicas byte-identical and bounds compaction work by construction.** It is a general-purpose embedded store written in [Blood](https://github.com/anomalyco/blood), with a C interface (`embed/`) and a thin Rust binding (`rust/`). It takes log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk. In Section 8, we benchmark `xf` against a recorded workload modeled on [Restate](https://restate.dev)'s partition store—chosen purely as a realistic, familiar reference workload, with no adoption or endorsement implied—without tailoring the storage model to any single host system.
+**`xf` makes table layout and cycle boundaries deterministic.** Written in [Blood](https://github.com/anomalyco/blood), with a C interface (`embed/`) and a thin Rust binding (`rust/`), it takes ordered log records tagged with strictly increasing LSNs and turns them into immutable, content-addressed tables on disk.
 
 Four properties define the design:
 
-- **Byte-identical replicas.** Two stores with the same configuration and operators that apply the same records build identical tables and identical root hashes—regardless of thread scheduling, batching, local readers, cache size, helper threads, or crash points.
+- **Byte-identical replicas.** Two stores with the same configuration and operator implementations that apply the same records build identical tables and identical root hashes—regardless of thread scheduling, batching, local readers, cache size, helper threads, or crash points.
 - **Bounded compaction work.** Compaction runs in fixed slices on a schedule set purely by the log. A machine-checked proof in Lean 4 establishes that the per-cycle budget clears each level faster than records fill it, for every valid configuration and any key distribution.
 - **Content-addressed roots.** Every table's filename is the BLAKE3 hash of its tail (index, Bloom filter, footer), and the index hashes every block. One mechanism gives end-to-end corruption detection, O(1) replica comparison, and incremental exports.
 - **One log, clean recovery.** `xf` keeps no separate WAL. The caller's log is the only log: `apply` returns before a record reaches disk, `lsn_durable` reports what survives a crash, and restart replays every record after `lsn_durable`.
@@ -40,7 +40,7 @@ These guarantees are not free. Adopt `xf` only if your caller accepts six constr
 - **Deterministic, non-expanding merge operators.** Operators must obey associativity and a length law: a merge result may not outgrow its inputs together.
 - **Fixed-version protocol.** Anything that changes stored bytes—config limits, operator versions, compression format—must switch at an agreed LSN in the log, not on process restart.
 - **No burst debt.** RocksDB lets compaction fall behind during an initial bulk load and catch up later. `xf` pays each cycle's compaction on time, so initial bulk fill runs roughly half as fast as RocksDB today.
-- **Early compiler in the TCB.** Blood (`0.0.23`) is pre-alpha. Because the external log stays authoritative, a store can always rebuild from its log or an export, which limits blast radius—but Blood remains part of the trusted computing base.
+- **Early compiler in the TCB.** Blood (`0.0.23`) is pre-alpha. When sufficient log history or a usable export remains available, a store can rebuild from it, which limits blast radius—but Blood remains part of the trusted computing base.
 
 ---
 
@@ -61,15 +61,15 @@ Inside `engine/`, three design choices keep local state from leaking into stored
 
 1. **Budgets count logical entry bytes, never compressed file bytes.** Each entry counts as `9 + key.len + body.len` bytes (`ENTRY_HEADER_BYTES`). A future change to compression or local caching cannot shift cycle boundaries.
 2. **Snapshots pin old tables instead of embedding MVCC versions in tables.** Keeping old versions inside SSTables (as RocksDB does) lets local reader timing change compaction output. In `xf`, snapshots hold references in `ReadState` (`engine/read_state.blood`), bounded by local memory and disk caps (`LocalOptions`); old snapshots expire with `SnapshotTooOld` rather than altering any table.
-3. **One canonical encoding.** `TableBuilder`, `BlockBuilder`, and the LZ4 compressor (`engine/compress.blood`) live inside `engine/` with no external C compression library. Every block has one valid encoding—even the LZ4 decoder rejects a non-zero match-length nibble in the final token (`9ded860`).
+3. **Deterministic in-engine encoding.** `TableBuilder`, `BlockBuilder`, and the LZ4 compressor (`engine/compress.blood`) live inside `engine/` with no external C compression library. The in-engine encoder produces deterministic bytes, and the decoder validates block structure and output length (including rejecting a non-zero match-length nibble in the final token, `9ded860`).
 
-### Why Blood: Correctness Features That Replace Runtime Discipline
+### Why Blood
 
-Writing a storage engine in a pre-alpha language is a deliberate trade. We chose Blood because six language features turn error-prone systems invariants into compiler checks—with no runtime overhead or mock plumbing:
+Writing a storage engine in an early-stage language is a deliberate trade. Blood combines compile-time restrictions with runtime contracts and allocation-budget tests, without mock boilerplate:
 
 1. **Capability-enforced determinism (`caps: []` + `needs`).** `engine/` cannot read a clock, draw random bytes, or open a file; any attempt fails compilation.
-2. **Surgical effect layers (`SyncOnce`, `MemoryOnly`, and fault simulation).** `disk/sync_once.blood` overrides *only* `Fs.sync` in ten lines (forwarding the rest with `..`) so Linux `fsync` never retries `EINTR`. `disk/store.blood` implements non-blocking `get_in_memory` and `visit_in_memory` without asking for `std.sys.Fs` in `needs`, running the exact same engine read path under a `MemoryOnly` layer that returns `WouldBlock`. And deterministic crash/fault tests run the exact same `xf.disk.Store` over `Turns.Disk` and `Nemesis`—no `#ifdef` or trait-object mocks.
-3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`); from that point on, `take_turn` lends a non-copyable `DiskPermit` only while holding `DiskLock` and before any I/O failure—turning FAULTS.md Rule 2 into a compile-time proof:
+2. **Effect layers (`SyncOnce`, `MemoryOnly`, and fault simulation).** Effect layers replace filesystem operations in tests and specialize sync behavior in production: `disk/sync_once.blood` overrides only `Fs.sync` in ten lines (forwarding the rest with `..`) so Linux `fsync` never retries `EINTR`; `disk/store.blood` runs `get_in_memory` and `visit_in_memory` over a `MemoryOnly` layer that returns `WouldBlock` without requesting `std.sys.Fs`; and crash/fault tests run the same `xf.disk.Store` over `Turns.Disk` and `Nemesis`.
+3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`). From that point on, types restrict access to write permits to `take_turn`, where a runtime lock (`DiskLock`) serializes mutations and a stored `state.failure` rejects all writes after the first I/O error:
 
    ```blood
    pub linear struct DiskPermit { priv dir: str }
@@ -81,8 +81,8 @@ Writing a storage engine in a pre-alpha language is a deliberate trade. We chose
    }
    ```
 
-4. **Refinement types, contracts, and trapping arithmetic.** Cycle progress is `type Progress = u64 where self <= PROGRESS_FULL` (`engine/config.blood`); free functions carry `requires`/`ensures` contracts; assertions stay active in release builds; and plain integer arithmetic traps on overflow instead of wrapping silently in offset or budget math.
-5. **Deterministic `@budget` annotations.** `engine/tests/allocation_tests.blood` pins allocations, buffer copies, and machine-independent instruction steps directly on hot-path functions (`@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)`), catching accidental copies or algorithmic regressions without noisy timing benchmarks.
+4. **Refinement types, runtime contracts, and trapping arithmetic.** Cycle progress is `type Progress = u64 where self <= PROGRESS_FULL` (`engine/config.blood`); free functions carry runtime `requires`/`ensures` contracts; assertions stay active in release builds; and plain integer arithmetic traps on overflow instead of wrapping silently in offset or budget math.
+5. **Deterministic `@budget` runtime traps.** `engine/tests/allocation_tests.blood` checks allocations, buffer copies, and machine-independent instruction steps when hot-path tests execute (`@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)`), catching accidental copies or algorithmic regressions without noisy timing benchmarks.
 6. **In-language model checking and refinement (`pkg/verify`).** Bounded state-space exploration (`explore`), code-to-model refinement (`refine`), and concurrent linearizability checks (`linearizable`) live in Blood beside the production code (`disk/tests/publish_conformance_tests.blood`, `disk/tests/lifecycle_conformance_tests.blood`), so protocol models cannot silently drift from the implementation.
 
 ---
@@ -118,7 +118,7 @@ To keep I/O and CPU off the apply thread, a caller can lend the current flush or
 
 ### Proving the backlog stays bounded
 
-A fixed work budget per cycle prevents runaway pauses, but creates a danger: what if the budget runs out before a level sheds what it just received? Then the level grows forever.
+**The proof bounds logical compaction work, not elapsed wall-clock time.** A fixed work budget per cycle prevents unbounded compaction debt, but creates a danger: what if the budget runs out before a level sheds what it just received? Then the level grows forever.
 
 `engine/plan.blood` selects which tables move down from a level above its limit (or above its dynamic share of the deepest populated level, which prevents tombstones from piling up in upper levels):
 
@@ -153,7 +153,7 @@ flowchart LR
 
 - **Tail-hashed naming.** The filename is the BLAKE3 hash of the tail (index + filter + footer). Because the index stores the 32-byte BLAKE3 hash of each compressed block, the filename cryptographically commits to every byte of the file—yet a point read fetches and verifies **one block** without reading the rest. Unlike a short per-block CRC, this catches a valid block read from the wrong offset or a stale table.
 - **Prefix-compressed blocks with LZ4.** Keys share prefixes within each 16 KiB target block, resetting every 16 entries (`RESTART_INTERVAL = 16`) for binary search. Blocks compress with an in-engine LZ4 encoder (`engine/compress.blood`) whenever compression saves at least 1/8th. Before dropping the uncompressed bytes, `BlockBuilder` decompresses every block and asserts byte equality (`check_packed`) so a compressor bug traps immediately rather than corrupting durable state.
-- **Reads and verified S3-FIFO block cache.** Table indexes and Parquet-style split-block Bloom filters (10 bits/key, ~1% false positive rate) stay in memory, so a point lookup reads at most one block from the flush table and one per level—and usually none from a table that lacks the key. The fixed-budget S3-FIFO block cache (`engine/cache.blood`) sits *above* hash verification and keys entries by block hash, so it never caches unchecked bytes, cannot return a stale block after a table is rebuilt, and prevents scan traffic from evicting hot blocks.
+- **Reads and verified S3-FIFO block cache.** Table indexes and Parquet-style split-block Bloom filters (10 bits/key, ~1% false positive rate) stay in memory, so a point lookup reads at most one block from the flush table and one per level—and usually none from a table that lacks the key. The fixed-budget S3-FIFO block cache (`engine/cache.blood`) sits *above* hash verification and keys entries by block hash, so it never caches unchecked bytes and cannot return a stale block after a table is rebuilt. Its admission and eviction policy reduces cache pollution from scans.
 - **Bottom-only compaction filters.** Compaction drops values rejected by `Operators.keep` only at the bottom level, so an older value from a deeper level can never resurface. Reads apply `keep` too, so compaction timing is never visible to callers.
 - **Exports and import.** One content-addressed mechanism covers roots, exports, and bootstrapping new replicas (`disk/export.blood`). `Store.export` places a non-expiring hold on the published root (at most one active hold per store) and copies only the tables the destination lacks, followed by the manifest. `Store.import` verifies every byte against the trusted root hash before replaying the rest of the log.
 - **Golden format pins.** `disk/golden/` keeps real stores and exports for each format version (`XFM3-XFT2` through `XFM5-XFT3`). Any accidental byte change fails `golden_tests.blood` on both x86-64 and weekly ARM64 CI.
@@ -180,7 +180,7 @@ On Linux (ext4 and XFS), a failed `fsync` marks dirty pages clean in the page ca
 Ten rules in `docs/FAULTS.md` close these failure modes. Four deserve highlighting:
 
 1. **Strict publish order (Rule 1):** Write and `fsync` table pieces to `new` → rename `new` to `<hash>.table` → `fsync(dir)` → write `manifest.new` and `fsync` → rename to `manifest` → `fsync(dir)` → only then advance `lsn_durable` and delete old tables.
-2. **Never retry a failed or interrupted `fsync` (Rule 2):** Every file mutation on a store is a method of a non-copyable `DiskPermit` (`0a0b9a8`), lent only inside `take_turn` while holding `DiskTurn` (`gate/rules.blood` forbids minting one outside `disk/directory.blood`). The first I/O error poisons `turn.failure` so neither writer nor helper touches disk again—making unlocked or post-failure writes a compile-time error. Because Blood's `std.os.sync` retries `EINTR` internally, `disk/sync_once.blood` invokes Linux `fsync` directly and treats `EINTR` as a stop-the-store failure.
+2. **Never retry a failed or interrupted `fsync` (Rule 2):** Every file mutation on a store is a method of a non-copyable `DiskPermit` (`0a0b9a8`), which `gate/rules.blood` forbids minting outside `disk/directory.blood`. Once multi-threaded, `take_turn` acquires the runtime `DiskLock`, checks `state.failure`, and lends a permit only if no prior I/O error has occurred; the first error poisons `state.failure` so neither writer nor helper touches disk again. Because Blood's `std.os.sync` retries `EINTR` internally, `disk/sync_once.blood` invokes Linux `fsync` directly and treats `EINTR` as a stop-the-store failure.
 3. **Never trust a visible manifest or leftover table on open (Rules 3 & 4):** `Store.open` validates the manifest against the caller's `LogRange` (`trimmed..=highest`), checks every table's tail, **rewrites and re-syncs the manifest** before deleting leftovers, and never reuses an existing table file on write.
 4. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. Opening on a 100%-full disk deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`.
 
@@ -190,11 +190,11 @@ Every layer catches bugs the layers below it miss:
 
 | Tier | Mechanism | What it covers |
 |---|---|---|
-| 1. Compile-time | Blood effects (`caps: []`), `linear` types & `DiskPermit` (`0a0b9a8`), `enum Phase`, `Progress`, `const` asserts, `@budget` allocation/copy/step caps (`92061b3`), one-way module DAG (`gate/layers.tsv`) | Determinism, resource leaks, Rule 2 disk exclusion, hot-path allocations, illegal phase transitions, acyclic layering |
+| 1. Compile-time + static gate | Blood effects (`caps: []`), `linear` types & `DiskPermit` scoping (`0a0b9a8`), `enum Phase`, `const` asserts, one-way module DAG (`gate/layers.tsv`) | Determinism, resource leaks, permit access control, illegal phase transitions, acyclic layering |
 | 2. Deductive proof | Lean 4 (`proof/budget.lean`) + 12,000-case conformance | Compaction backlog stability and per-record work bound (`Config.record_work_max`) for all valid configs |
 | 3. Bounded models + conformance | `pkg/verify` (`publish_order`, `export_order`, `log_contract`, `root_lifecycle`, `adoption`) + code replay | Protocol state machines (223–11,111 states) and code-to-model conformance |
 | 4. Deterministic simulation | Seeded single-thread turn scheduler (`Turns.Lock`, `Turns.Disk`, `Nemesis` with `fsync` amnesia, `EMFILE`, `EROFS`, `EINTR`, short reads/writes, random `readdir` order, zeroed/swapped/truncated files, and hung syncs) + bounded exhaustive `every_order_tests` | 60,000+ multi-thread fault/crash/export seeds; linearizable reader histories; in-memory reads during hung `fsync` |
-| 5. Mutation + fuzzing | 1,034+ mutants across every `engine/` and `disk/` file (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); 40,000 ASan/UBSan C-boundary seeds (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite blindness, untrusted input decoding, FFI safety |
+| 5. Mutation, fuzzing + runtime budgets | 1,034+ mutants across every `engine/` and `disk/` file (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 ASan/UBSan C-boundary seeds (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite blindness, untrusted input decoding, hot-path regressions, FFI safety |
 | 6. Real Linux filesystems | LazyFS kills (180 lives, 842 exports); `dm-log-writes` flush-by-flush + sector-tear replay on stores and imports (`9e75691`) across ext4/XFS/Btrfs; `dm-flakey` failed syncs (270 failures across ext4/XFS/Btrfs); multi-day two-replica soak (`trial/soak/`) | Kernel page-cache, journal, and `EIO` behavior |
 
 ### Real bugs caught along the way (`gate/bugs.tsv`)
@@ -218,13 +218,13 @@ We also test the test suites themselves by planting bugs: `faulty_disk_tests` ca
 
 ## 6. Engineering Discipline, Mechanical Ratchets, and Prior Art
 
-Almost nothing in `xf` is invented from scratch. Its core ideas stand directly on prior art proved in production: TigerBeetle's deterministic LSM compaction and TigerStyle, FoundationDB's single-thread deterministic simulation, Jepsen's adversarial fault injection, Aeron's mechanical sympathy and allocation discipline, Rebello et al.'s `fsync`-failure rules, S3-FIFO caching, Parquet split-block Bloom filters, and Ousterhout's design principles ([CREDITS.md](../CREDITS.md)). Everything here is a remix of techniques the systems community has already shown to work.
+`xf` builds on deterministic compaction, simulation, fault injection, and cache designs documented in [CREDITS.md](../CREDITS.md): TigerBeetle's deterministic LSM compaction and TigerStyle, FoundationDB's single-thread deterministic simulation, Jepsen's adversarial fault injection, Aeron's mechanical sympathy and allocation discipline, Rebello et al.'s `fsync`-failure rules, S3-FIFO caching, Parquet split-block Bloom filters, and Ousterhout's design principles.
 
-In that sense, `xf` is also an experimental testbed for a practical question: **when coding agents write most of the day-to-day code, can mechanical ratchets and layered verification sustain high engineering rigor continuously—without relying on memory, goodwill, or heroic cleanup passes?**
+In that sense, `xf` is also an experimental testbed for a practical question: **when coding agents write most of the day-to-day code, can mechanical ratchets and layered verification sustain high engineering rigor continuously?**
 
 ### Turning prose standards into failing gates
 
-Written style guides decay as soon as a codebase gets busy. In `xf`, nearly every enforceable rule in [STYLE.md](STYLE.md) lives in [`gate/`](../gate/README.md)—a small Blood program with its own negative tests in `gate/gate_tests.blood`. Git hooks run `gate/run.sh` before every commit and push for structural, layer, link, density, surface, recursion, and commit checks; mutation testing (`gate/mutate.sh`) and the 16-minute self-judging soak (`trial/soak/small.sh`) are run by hand, with the small soak run before each release:
+Git hooks run [`gate/run.sh`](../gate/README.md) before every commit and push for structural, layer, link, density, surface, recursion, and commit checks; the gate program itself has negative tests in `gate/gate_tests.blood`. Mutation testing (`gate/mutate.sh`) and the 16-minute self-judging soak (`trial/soak/small.sh`) are run by hand, with the small soak run before each release:
 
 | Ratchet | Where it lives | What it blocks |
 |---|---|---|
@@ -237,23 +237,27 @@ Written style guides decay as soon as a codebase gets busy. In `xf`, nearly ever
 | Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (25+ pinned entries) or letting a documented mutation survivor drift from its source line |
 | Accelerated soak & allocation ratchet | `trial/soak/limits.tsv`, `trial/soak/small.sh`, `trial/soak/planted.sh` | Memory growth, orphan files, FD leaks, or checkpoint write regressions across 17 hours' worth of cycles in 16 minutes—verified by planted faults (run before each release) |
 
-### Independent review and honest limits
+### Independent review and limits
 
-Mechanical gates pair with independent review across multiple models and human design oversight: architecture changes, FFI boundaries, and simplifications are challenged by fresh reviewers that did not write the code, and findings turn into new tests or stricter ratchets rather than one-off notes.
+Mechanical gates pair with independent review across multiple models and human design oversight: architecture changes, FFI boundaries, and simplifications are challenged by reviewers that did not write the code, and findings turn into new tests or stricter ratchets rather than one-off notes.
 
-Even so, we stay humble about what this buys. Gates only enforce what someone thought to measure; proofs only verify the model until checked against the code; and fast simulations cannot substitute for real Linux filesystems, external workload calibration, or good judgment about what to delete. Confidence in `xf` comes from making every guarantee reproducible (Section 9) and reporting the full measurements objectively (Section 8).
+The gates check specified rules. The Lean proof covers a mathematical model, and conformance tests compare selected cases with the implementation; fast simulations do not replace real Linux filesystems, external workload calibration, or human judgment about what to delete. Confidence in `xf` rests on making every claim reproducible (Section 9) and reporting the full measurements objectively (Section 8).
 
 ---
 
 ## 7. Embedding Beyond Blood
 
-`embed/` exports a C ABI over boxed Blood handles (`std.hot`), with trap containment (`XF_TRAPPED` without unwinding across C), in-place operator buffers, and zero-copy read lending via `xf_host_lend`. A thin Rust binding (`rust/`) wraps that ABI in borrow-checked `Snapshot` and `Scan` handles that lend slices directly from Blood's memory, catch operator panics cleanly, and run an optional helper thread. See [C_API.md](C_API.md) for handles, wire formats, lifetime rules, and measured FFI overhead (`+8` to `+25` ns on reads).
+`embed/` exports a C ABI over boxed Blood handles (`std.hot`), with in-place operator buffers and zero-copy read lending via `xf_host_lend`. The boundary contains Blood traps (`XF_TRAPPED`) and host operator panics without unwinding across C; a trapped handle remains unusable and allocated until process exit. A thin Rust binding (`rust/`) wraps that ABI in borrow-checked `Snapshot` and `Scan` handles that lend slices directly from Blood's memory and run an optional helper thread. See [C_API.md](C_API.md) for handles, wire formats, lifetime rules, and measured FFI overhead (`+8` to `+25` ns on reads).
 
 ---
 
 ## 8. Evaluation
 
-To measure against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload modeled on Restate's partition store (`compare/`, used purely as a familiar reference workload with no endorsement implied): ~900 bytes per log record, 200,000 retained entries (~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions. All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB cgroup RAM per store for 1 store, 24 GiB for 24 stores, Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents. Blood `0.0.22` compiled `xf` for these runs; the release uses `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on a store that fits in memory ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
+To evaluate `xf` against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`, used purely as a familiar reference workload with no adoption or endorsement implied): ~900 bytes per log record, 200,000 retained completed requests (~10 KiB each, ~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions.
+
+All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB total cgroup memory limit per store for 1 store, 24 GiB total for 24 stores, process memory plus Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
+
+Blood `0.0.22` compiled `xf` for these runs; `0.0.1` pins `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -295,12 +299,12 @@ Modeling a multi-shard node, 24 staggered stores share 16 CPUs and 24 GiB of RAM
 | EBS latency @ 24k rec/s total (p99 / p99.9 / max, ms) | 1.1 / 2.1 / 15 | 0.5 / 1.3 / 7.3 | **0.4 / 0.5 / 8.1** |
 
 - **On NVMe, `xf` leads once deferred compaction counts** (206k vs. 164k split and 53k shared) and delivers the lowest tail latency at 96k rec/s (**0.6 / 1.5 / 11 ms** vs. **4.6 / 10 / 35 ms** for split RocksDB; shared RocksDB serializes batches containing merge operands through one writer queue and falls 5 seconds behind).
-- **On EBS (91k vs. 164k raw / 136k with deferred compaction):** `xf` saturated the EBS volume (93% disk busy) for two reasons: (1) each `xf` store keeps its own memtables and block cache (6.2 GiB RSS vs. 3.1 GiB in split RocksDB) and uses LZ4 on all levels (26 GiB files vs. 20 GiB with bottom-level Zstd), pushing ~8 GiB of `xf`'s working set out of the 24 GiB Linux page cache onto gp3 EBS while split RocksDB fits inside page cache; and (2) over 1M records per partition, RocksDB still defers deeper compaction (3.3× write amp vs. `xf`'s steady-state 4.2×).
+- **On EBS (91k vs. 164k raw / 136k with deferred compaction):** `xf` saturated the EBS volume (93% disk busy) for two reasons: (1) under the 24 GiB total memory limit (process memory plus Linux page cache), `xf`'s per-store memtables and block caches (6.2 GiB RSS vs. 3.1 GiB in split RocksDB) and LZ4-only files (26 GiB vs. 20 GiB with bottom-level Zstd) leave less page-cache space for `xf`'s files, spilling ~8 GiB of the working set onto gp3 EBS while split RocksDB fits inside page cache; and (2) over 1M records per partition, RocksDB still defers deeper compaction (3.3× write amp vs. `xf`'s steady-state 4.2×).
 - **Lockstep cycles:** Running all 24 stores in lockstep rather than staggered causes synchronized cycle ends on EBS, raising `xf` p99.9 to 88–134 ms (`55f17e2`).
 
 ### Large store (>RAM: 8–9 GiB on disk, 1 GiB cgroup RAM)
 
-Measured on earlier commits (`55f17e2` for 10M/4M records, `f820499` for 25M records) with 2,000,000 retained entries—eight times larger than total memory including page cache ([compare/FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory)):
+Measured on earlier commits (`55f17e2` for 10M/4M records, `f820499` for 25M records) with 2,000,000 retained completed requests—eight times larger than total memory including page cache ([compare/FINDINGS.md](../compare/FINDINGS.md#a-store-larger-than-memory)):
 
 | Metric | NVMe (`xf`) | NVMe (RocksDB) | EBS (`xf`) | EBS (RocksDB) |
 |---|---:|---:|---:|---:|
