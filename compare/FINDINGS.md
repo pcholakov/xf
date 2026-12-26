@@ -683,10 +683,11 @@ the slowest commits.
   in an earlier series where the old way took 5,279.
 - **In memory it costs nothing.** Asking takes 2 to 5% of a scan's time. Copying only the part of a
   block that is in the range, and one lock for all levels, save as much.
-- **Filters of prefixes are an experiment,** since they change stored bytes. These have the first 26
-  bytes of each key, which is what the scans here have in common. With 10 bytes, a request takes
+- **Filters of prefixes were tried and left out.** From disk they gain 7% on top of asking ahead,
+  which is not worth a new format. And the length must suit the keys: these have the first 26 bytes
+  of each, which is what the scans of this workload have in common. With 10 bytes, a request takes
   3,945 µs from disk. Files grow by 0.4%, memory by 12 MiB at most, and filling takes 6% more CPU
-  time. From disk they gain 7% on top of asking ahead. In memory, scans take a third less time.
+  time. In memory, scans take a third less time.
 - *Not measured:* NVMe, other EBS volumes, and `F_RDADVISE`, the call that macOS has for this.
 
 ## Exports
