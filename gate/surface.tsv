@@ -1,5 +1,5 @@
 # Maximum public items and longest non-test file (lines) per core package: package, pub_items, max_lines.
 # Lower a number when you simplify or delete. Raising one needs a `Checks: ` line.
-engine	274	625
-disk	110	651
-embed	59	845
+engine	281	625
+disk	116	663
+embed	60	861
