@@ -141,9 +141,10 @@ equal roots, because nodes hold different sets of ranges.
   bytes.
 - **Neon and etcd read old versions,** Neon by LSN and etcd by revision.
 
-*Inferred:* prefix Bloom filters (planned after `0.0.1`) serve many log-backed workloads, not just
-one reference workload. The prefix rule belongs in the store configuration. Old versions belong in
-the keys, as in etcd. A snapshot in `xf` serves one long read, not historical time travel.
+*Inferred:* prefix Bloom filters would help many log-backed workloads, not just one reference
+workload, if they are ever added; any prefix rule would belong in the store configuration. Old
+versions belong in the keys, as in etcd. A snapshot in `xf` serves one long read, not historical
+time travel.
 
 ### Snapshots and quiet logs
 
@@ -198,7 +199,7 @@ In order of how many of these systems it would help for its cost:
 | 2 | **Commit the oldest records of a transaction** and keep the rest | Zeebe, Kafka Streams, FoundationDB | **parked** until a caller needs it. It is only in the Rust binding, and changes no stored bytes. |
 | 3 | **Cut a root by key range,** for splitting a shard as well as for restoring a tenant | YugabyteDB, TiKV | **parked** until a caller splits shards. The design is on paper. |
 | 4 | **A limit for entries, apart from the one for records** | FoundationDB | with question 1 in DESIGN.md |
-| 5 | **The prefix for filters as part of the configuration,** and not a rule for one caller's keys | Zeebe | with that target |
+| 5 | **The prefix for filters as part of the configuration,** and not a rule for one caller's keys | Zeebe | open; not currently planned |
 | 6 | **Range deletes** in the engine | FoundationDB, Kafka Streams | open. Scanning and deleting works until a user shows that it costs too much. |
 
 **What should stay as it is:**

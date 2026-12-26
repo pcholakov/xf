@@ -82,3 +82,16 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
 - **Reads:** `xf_snapshot`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
+
+---
+
+## 7. Measured FFI Overhead
+
+Measured with `trial/cost.sh` (all data in memory, devbox):
+
+| Operation | Inside Blood | From Rust (copying) | From Rust (lending) | FFI overhead |
+|---|---:|---:|---:|---:|
+| Point `get` (table) | 655 ns | 976 ns | 674 ns | +19 ns |
+| Point `get` (memtable) | 362 ns | 649 ns | 387 ns | +25 ns |
+| Scan per pair (20k pairs) | 62 ns | 147 ns | 70 ns | +8 ns |
+| `apply` (4 puts) | 1,617 ns | 2,240 ns | 1,771 ns | +154 ns |

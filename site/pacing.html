@@ -182,7 +182,7 @@
       </div>
     </div>
     <p class="note">
-      <strong>Downsides:</strong> Split RocksDB is 1.5–1.8× faster on 24 stores over EBS (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores use 2× the memory (6.2 vs. 3.1 GiB) and 26 vs. 20 GiB of files. RocksDB also fills an empty store ~2× faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and back-to-back checkpoints pay remaining cycle work synchronously.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores currently hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, spilling out of the 24 GiB page cache. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
     </p>
   </div>
 </div>

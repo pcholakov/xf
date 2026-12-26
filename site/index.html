@@ -161,8 +161,7 @@
       <strong><code>xf</code></strong> is an embedded, ordered key-value store for distributed databases and
       replicated state machines. It places <strong>correctness, determinism, and predictable steady-state
       behavior above all else</strong>: byte-identical replicas, Lean-proved compaction bounds,
-      mechanical quality ratchets, and real-disk fault verification—with a zero-copy Rust crate and no
-      separate write-ahead log.
+      mechanical quality ratchets, and real-disk fault verification.
     </p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Read the Paper</a>
@@ -272,7 +271,7 @@
     <div class="grid-3">
       <div class="feat">
         <strong>One-Way DAG &amp; Surface Caps</strong>
-        <p><code>gate/layers.tsv</code> enforces an 18-layer acyclic module graph; <code>gate/surface.tsv</code> ratchets public items and file lengths downward.</p>
+        <p><code>gate/layers.tsv</code> enforces an 18-layer acyclic module graph; <code>gate/surface.tsv</code> caps public items and file lengths per package.</p>
       </div>
       <div class="feat">
         <strong>Assertion &amp; Allocation Ratchets</strong>
@@ -299,7 +298,7 @@
         <div class="d">RocksDB split: 164k w/ comp · shared: 53k</div>
       </div>
       <div class="metric">
-        <div class="k">24 Stores EBS (Weakest Case)</div>
+        <div class="k">24 Stores EBS (16 CPUs)</div>
         <div class="v" style="color: #d29922;">91k rec/s</div>
         <div class="d">RocksDB split: 136k w/ comp (164k raw)</div>
       </div>
@@ -322,7 +321,7 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Downsides:</strong> On 24 stores over EBS, split RocksDB is 1.5–1.8× faster (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores take 2× the memory (6.2 vs. 3.1 GiB) and 26 vs. 20 GiB of files, spilling out of the 24 GiB Linux page cache. RocksDB also fills an empty store ~2× faster (66 s vs. 122 s NVMe), and leads by 22% on an 8×-RAM EBS store where whole-key Bloom filters cannot skip empty prefix scans yet.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because 24 <code>xf</code> stores currently hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, pushing part of the working set out of the 24 GiB Linux page cache onto EBS. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe) by deferring compaction into background debt, while <code>xf</code> completes every cycle on schedule.
       See <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">compare/FINDINGS.md</a> and <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>.
     </p>
   </section>
