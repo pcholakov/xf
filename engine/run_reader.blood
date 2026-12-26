@@ -110,7 +110,10 @@ pub fn RunReader.next_blocks(
         let next = if is_forward { r.blocks_low + i } else { r.blocks_high - 1 - i }
         let .Some(place) = state.place(r.run[r.table], next) else { fail Corrupt.Missing }
         let is_past = if r.to is .Some(to) { !is_key_before(place.block.lower, to) } else { false }
-        if !is_past { out.push(place.bytes()) }
+        if !is_past {
+            let b = place.block
+            out.push(BlockBytes { table: place.table, block: b.id, start: b.start, end: b.end })
+        }
         // Which end of the range a bound is past tells whether more can follow.
         let is_last = if is_forward { is_past } else { !is_key_before(r.from, place.block.lower) }
         if i == 0 { r.place = .Some(place) }

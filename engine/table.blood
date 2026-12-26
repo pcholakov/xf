@@ -66,11 +66,6 @@ pub struct BlockBytes {
     pub end: u64,
 }
 
-/// The same without the block's lower bound.
-pub fn BlockPlace.bytes(p: BlockPlace) -> BlockBytes {
-    BlockBytes { table: p.table, block: p.block.id, start: p.block.start, end: p.block.end }
-}
-
 /// Builds a table from entries that are added in key order. Its bytes can be taken while it grows,
 /// so that memory never holds all of them.
 pub struct TableBuilder {
