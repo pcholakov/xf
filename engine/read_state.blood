@@ -28,9 +28,8 @@ pub struct ReadState {
     priv now: ReadPoint,
     /// By cycle: those that `now` or a pin needs.
     priv memtables: Map<u64, Memtable>,
-    /// Memtables that nothing needs. Freeing one takes long, so each write frees a part. That is
-    /// more than it adds, so they do not build up.
-    priv retired: Vec<Memtable>,
+    /// The memory of memtables that nothing needs any more, for the next ones.
+    priv slabs: SlabPool,
     /// The visible tables, and older sets that a pin needs. Numbered in the order they appeared.
     priv sets: Map<u64, TableSet>,
     priv tables: Map<ContentId, Table>,
@@ -63,7 +62,7 @@ pub fn ReadHandle.new(
     let state = ReadState {
         now: ReadPoint { lsn: manifest.lsn, cycle, cycle_oldest: cycle, set: 0 },
         memtables: Map.new(),
-        retired: [],
+        slabs: SlabPool.new(),
         sets: Map.new(),
         tables,
         pins: Map.new(),
@@ -169,7 +168,7 @@ pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> 
 pub fn ReadHandle.clear(h: ReadHandle) {
     h.with { mut s =>
         s.memtables = Map.new()
-        s.retired = []
+        s.slabs = SlabPool.new()
         s.sets = Map.new()
         s.tables = Map.new()
         s.pins = Map.new()
@@ -179,26 +178,34 @@ pub fn ReadHandle.clear(h: ReadHandle) {
     std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
 
-/// Adds the writes of the record at `lsn`, which reads see from now on.
-pub fn ReadState.write(mut s: ReadState, lsn: Lsn, move entries: Vec<Entry>) {
-    s.shrink_retired(4 * (entries.len() + 1)) // Faster than the current memtable grows.
-    if s.memtables.remove(s.now.cycle) is .Some(memtable) {
-        for entry in move entries { memtable.write(lsn, entry) }
-        s.memtables.insert(s.now.cycle, memtable)
-    } else {
-        assert false
+/// The most bytes of a record that go into the memtable at once, since readers wait meanwhile. A
+/// larger write goes in whole.
+priv const WRITE_SLICE_BYTES: u64 = 262_144
+
+/// Adds some writes of the record at `lsn`: those from `first` on, but not much more than
+/// `WRITE_SLICE_BYTES`. Returns how many of the record's writes it has then. Reads see them all at
+/// once, after `end_record`.
+pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> u64 {
+    assert lsn > s.now.lsn
+    let next = first
+    let slabs = std.mem.replace(mut s.slabs, SlabPool.new())
+    let is_there = s.memtables.modify(s.now.cycle) { mut m =>
+        let end = m.bytes() + WRITE_SLICE_BYTES
+        while next < entries.len() && m.bytes() < end {
+            m.write(mut slabs, lsn, entries.key(next), entries.kind(next), entries.body(next))
+            next += 1
+        }
     }
-    s.now.lsn = lsn
+    assert is_there
+    s.slabs = slabs
+    next
 }
 
-/// Frees up to `count` writes of the retired memtables.
-priv fn ReadState.shrink_retired(mut s: ReadState, count: u64) {
-    let left = count
-    while left > 0 {
-        let memtable = s.retired.pop() catch { std.NotFound => return }
-        left = memtable.shrink(left)
-        if !memtable.is_empty() { s.retired.push(memtable) }
-    }
+/// Makes the writes of the record at `lsn` visible. All must have been added.
+pub fn ReadState.end_record(mut s: ReadState, lsn: Lsn) {
+    assert lsn > s.now.lsn
+    s.now.lsn = lsn
+    s.slabs.shrink()
 }
 
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
@@ -269,7 +276,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
     let out = KeptOnly { tables: [], disk_bytes: 0, memory_bytes: 0 }
     for cycle in point.cycle_oldest..point.cycle + 1 {
         if needed.cycles.contains(cycle) { continue }
-        if s.memtables.get_view(cycle) is .Some(m) { out.memory_bytes += m.bytes() }
+        if s.memtables.get_view(cycle) is .Some(m) { out.memory_bytes += m.memory_bytes() }
     }
     if needed.sets.contains(point.set) { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
@@ -326,7 +333,7 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
     for cycle in s.memtables.keys_view().to_vec() {
         if needed.cycles.contains(cycle) { continue }
         let .Some(memtable) = s.memtables.remove(cycle) else { continue }
-        if !memtable.is_empty() { s.retired.push(memtable) }
+        Memtable.release(move memtable, mut s.slabs)
     }
     for number in s.sets.keys_view().to_vec() {
         if !needed.sets.contains(number) { let _ = s.sets.remove(number) }

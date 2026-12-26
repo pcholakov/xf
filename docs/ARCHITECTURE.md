@@ -45,12 +45,13 @@ Pure data structures with no state-machine logic and no I/O services.
 | 0 | `engine/bytes.blood` | `ContentId` (BLAKE3), `Corrupt`, `ByteReader`, key ordering, varints |
 | 0 | `engine/config.blood` | `Config`, `LocalOptions`, `Lsn`, `Progress` (`<= 65,536`), work-budget math |
 | 0 | `engine/filter.blood` | Split-block Bloom filter (`filter_hash`, `filter_add`, `filter_may_have`) |
+| 0 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: memory for memtables in 1 MiB slabs that are used again |
 | 1 | `engine/compress.blood` | Deterministic LZ4 `Compressor` and strict `decompress` |
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
 | 2 | `engine/block.blood` | Prefix-compressed 16 KiB `Block`, `BlockBuilder`, `BlockPosition` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
 | 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
-| 3 | `engine/memtable.blood` | Mutable LSN-tagged `Memtable` with forward and backward chunk reads |
+| 3 | `engine/memtable.blood` | `Memtable`: one cycle's writes, sorted by a B+ tree in slabs, with forward and backward chunk reads |
 | 3 | `engine/table.blood` | `Table` (tail index + filter), `TableBuilder`, `TableInfo`, `BlockPlace` |
 
 ### Band B — Roots, Shared Read State, and Runs (`engine/`, layers 4–6)

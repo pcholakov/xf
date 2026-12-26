@@ -676,14 +676,31 @@ nothing about cost: the same number is a few seconds in a busy store and hours i
 - *A concurrent skip list, as RocksDB has.* Fast, but it needs unsafe code, which the engine does
   without so far.
 
-*Considered instead for going backwards in the memtable.* Blood's `BTreeMap` can only be read
-forwards. So the memtable also keeps a sorted list of about one key in 64, its fences, and turns
-around what is between two of them. A key's hash decides whether it is a fence, so most writes only
-pay for a hash. Keys that were chosen to have no fences would make each batch slower, but not wrong.
+**The memtable is a B+ tree in slabs of 1 MiB.** `engine/memtable.blood` describes it. Entries are
+copied into slabs once and never move, and the tree sorts their positions. So it allocates nothing
+for a write, takes 20 bytes and at most about 10 for the tree beyond each key and body, and is freed
+by giving its slabs back.
 
-- *A second map in the opposite order.* Simple, but every write goes into both.
-- *A link from each key to the one before it.* Finding that key needs a second search on each write.
-- *A search tree or skip list of our own.* The right answer if the lock above has to go, too.
+- A store keeps free slabs for its next memtable, but no more than the last one had. It gives the
+  others back to the system one for each record.
+- A large value goes on in the next slab, and so does a key of more than 4 KiB. So no slab has to be
+  as large as the largest record.
+- Positions have 32 bits, so `memtable_bytes_max` can be 512 MiB at most.
+- Each entry says how many bytes all versions of its key have up to there. Nearly every record may
+  write the same key, and a flush has to know the size of all that to keep its pace. Reading 34,000
+  versions one by one, far apart in memory, once took it 3 ms.
+- A record goes in under the lock in parts of about 256 KiB, so that a large one does not hold up
+  readers. They see none of it before the last part.
+
+*Considered instead for the memtable's own structure:*
+
+- *Blood's `BTreeMap`, with a list of versions for each key.* This was the first one. It allocated
+  two or three times for each write, and took 746 MiB for 32 MiB of 4-byte keys without values.
+  Freeing that took a second, so later records had to do it bit by bit. It can only be read forwards,
+  so going backwards needed a second, sorted list of some keys.
+- *One block of memory that is large enough for any memtable.* A little simpler, but a store that is
+  quiet would hold all of it, and stores could not share what they do not use.
+- *Slabs of 4 MiB.* The largest entry does not fit in one either, and quiet stores would hold more.
 
 *Considered instead for reads that must not wait:* an argument through every read of the engine. But
 the engine reaches files only through `TableFiles`, so `xf.disk` gives such a read a `TableFiles`
@@ -948,9 +965,10 @@ Preset `Config.default()`:
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. The
   filters avoid most of these for keys that a table does not have.
-- **Memory.** At most two memtables (64 MiB): the active one, and the last one, which is freed a
-  part at a time while the active one fills. Those that snapshots kept wait their turn to be freed
-  in the same way. The block cache adds 64 MiB in the preset. Table
+- **Memory.** The active memtable, and the last one until it is in tables. Its slabs then go to the
+  active one, so both together take little more than one: about 40 MiB for entries of 130 bytes. A
+  memtable of 32 MiB takes at most 120 MiB, if no entry has a key or a body. The block cache adds
+  64 MiB in the preset. Table
   indexes, filters and snapshots add to this. *Calculated* from the code, for 100 GiB of entries in
   16 KiB blocks: 0.8 GiB of indexes, and filters of 1.3 bytes for each key. Opening reads all of
   that. Thousands of large stores in one process would need indexes that are loaded when used.

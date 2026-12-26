@@ -21,6 +21,12 @@ pub struct EntryList {
 /// An empty queue.
 pub fn EntryList.new() -> EntryList { EntryList { bytes: [], slots: [], first: 0 } }
 
+/// Makes room for `count` more entries, whose keys and bodies have `bytes` bytes.
+pub fn EntryList.reserve(mut l: EntryList, count: u64, bytes: u64) {
+    l.bytes.reserve(bytes)
+    l.slots.reserve(count)
+}
+
 /// How many entries are in the queue. The calls below count them from the front, starting at 0.
 pub fn EntryList.len(l: EntryList) -> u64 { l.slots.len() - l.first }
 
@@ -31,6 +37,21 @@ pub fn EntryList.push(mut l: EntryList, key: [u8], kind: EntryKind, body: [u8]) 
     let body_start = l.bytes.len()
     l.bytes.push_bytes(body)
     l.slots.push(EntrySlot { start, body_start, end: l.bytes.len(), kind })
+}
+
+/// Adds `piece` to the end of the last entry's key, which must not have a body yet.
+pub fn EntryList.extend_key(mut l: EntryList, piece: [u8]) {
+    l.extend_body(piece)
+    let last = l.slots.len() - 1
+    assert l.slots[last].body_start + piece.len() == l.bytes.len()
+    l.slots[last].body_start = l.bytes.len()
+}
+
+/// Adds `piece` to the end of the last entry's body.
+pub fn EntryList.extend_body(mut l: EntryList, piece: [u8]) {
+    assert l.len() > 0
+    l.bytes.push_bytes(piece)
+    l.slots[l.slots.len() - 1].end = l.bytes.len()
 }
 
 /// The key of entry `i`.

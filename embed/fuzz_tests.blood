@@ -8,16 +8,17 @@ priv fn push_part(mut out: Vec<u8>, part: Vec<u8>) {
 /// The bytes of a record, as the host writes them.
 priv fn encoded(record: xf.Record) -> Vec<u8> {
     let out: Vec<u8> = []
-    for entry in record.entries() {
-        out.push_byte(match entry.kind {
+    let entries = record.entries()
+    for i in 0..entries.len() {
+        out.push_byte(match entries.kind(i) {
             .Value => 0
             .Delete => 1
             .Operand => 2
         })
-        push_part(mut out, entry.key)
-        push_part(mut out, entry.body)
-        out.push_bytes(entry.key)
-        out.push_bytes(entry.body)
+        push_part(mut out, entries.key(i).to_vec())
+        push_part(mut out, entries.body(i).to_vec())
+        out.push_bytes(entries.key(i))
+        out.push_bytes(entries.body(i))
     }
     out
 }

@@ -1,120 +1,515 @@
+/// The writes of one cycle in memory, sorted by key.
+///
+/// Every write is copied once into slabs, and never moves. A B+ tree sorts their positions: by key,
+/// and those with the same key by age. Nothing in it has an allocation of its own. So a write costs
+/// 20 bytes and at most about 10 for the tree beyond its key and body, and a memtable goes back to
+/// the pool at once.
+///
+/// An entry is its LSN (8 bytes), the length of its key (4), four times the length of its body plus
+/// its kind (4), the size of all versions of the key so far (4), the key and the body. The first
+/// `KEY_TOGETHER_MAX` bytes of the key are in one slab with all before them. What follows goes on
+/// in the next slab where one is full, so that an entry can be larger than a slab.
+///
+/// The versions of a key can be all over the memory, and nearly every record may add one to the
+/// same key. So nothing goes through all of them: a search finds the last one that counts, and that
+/// one knows how much there is before it.
+///
+/// A node of the tree is 64 words of 4 bytes. The first says how many entries or children it has.
+/// - A leaf then has the leaf before it, the one after it, and up to 61 positions of entries.
+/// - An inner node has its first child, then up to 31 pairs of a position and a child. The entry at
+///   that position is the first one below the child.
 namespace xf
-
-/// One write to a key. A key's versions are in the order they were applied.
-priv struct Version { priv lsn: Lsn, priv kind: EntryKind, priv body: Vec<u8> }
-
-/// A key in the order of `key_cmp`.
-priv struct MemtableKey { priv raw: Vec<u8> }
-
-impl std.Ord for MemtableKey {
-    fn cmp(a: Self, b: Self) -> std.Ordering { key_cmp(a.raw, b.raw) }
-    fn unordered(_v: Self) -> bool { false }
-}
 
 /// The writes of one cycle, sorted by key.
 ///
 /// It keeps every version until the cycle ends, whether or not a snapshot needs them, so its size
 /// depends only on the records.
 pub struct Memtable {
-    priv versions: std.BTreeMap<MemtableKey, Vec<Version>>,
-    /// About one key in `FENCE_INTERVAL`, sorted. The map can only be read forwards, so going
-    /// backwards means reading from one fence to the next, and then turning that around. A key's
-    /// hash decides whether it is a fence, so a write rarely has to look here.
-    priv fences: Vec<Vec<u8>>,
+    priv entries: SlabBytes,
+    priv nodes: SlabBytes,
+    /// The top node, and how many inner nodes are on the way from it to a leaf.
+    priv root: u32,
+    priv height: u64,
     /// What was written, as `Entry.bytes_len` counts it.
     priv bytes: u64,
 }
 
-priv const FENCE_INTERVAL: u64 = 64
+priv const HEADER_BYTES: u64 = 20
+/// Nearly all keys are shorter, and then compared in one piece. It is also the most that the end of
+/// a slab loses.
+priv const KEY_TOGETHER_MAX: u64 = 4096
 
-/// A memtable without entries.
-pub fn Memtable.new() -> Memtable {
-    Memtable { versions: std.BTreeMap.new(), fences: [], bytes: 0 }
+priv const WORD_BYTES: u64 = 4
+priv const NODE_BYTES: u64 = 256
+/// The words of a leaf.
+priv const LEAF_BEFORE: u64 = 1
+priv const LEAF_AFTER: u64 = 2
+priv const LEAF_ENTRIES: u64 = 3
+priv const LEAF_MAX: u64 = 61
+/// The words of an inner node.
+priv const INNER_CHILD: u64 = 1
+priv const INNER_PAIRS: u64 = 2
+priv const PAIRS_MAX: u64 = 31
+/// Every inner node has at least 15 pairs, and every leaf 30 entries, except for the last of each
+/// level. So this is enough for more entries than positions have room for. It is the length of a
+/// path too.
+priv const HEIGHT_MAX: u64 = 8
+/// There is no such node.
+priv const NONE: u32 = 4_294_967_295
+
+/// Where an entry's parts are, and what its header says.
+@derive(Copy)
+priv struct Held {
+    priv lsn: Lsn,
+    priv kind: EntryKind,
+    priv key_at: u64,
+    priv key_len: u64,
+    priv body_len: u64,
+    /// The sum of `Entry.bytes_len` over the key's versions, from the oldest to this one.
+    priv bytes_so_far: u64,
 }
 
-/// The size of everything ever written to it.
+/// A place in a leaf. It can be after the last entry of the last leaf, but of no other.
+@derive(Copy)
+priv struct Cursor { priv leaf: u32, priv slot: u64 }
+
+/// An inner node on the way to a leaf, and which of its children comes next.
+@derive(Copy)
+priv struct Step { priv node: u32, priv child: u64 }
+
+/// A memtable without entries. It has no memory until something is written.
+pub fn Memtable.new() -> Memtable {
+    Memtable {
+        entries: SlabBytes.new(),
+        nodes: SlabBytes.new(),
+        root: NONE,
+        height: 0,
+        bytes: 0,
+    }
+}
+
+/// The size of everything ever written to it, as `Entry.bytes_len` counts it.
 pub fn Memtable.bytes(m: Memtable) -> u64 { m.bytes }
 
-/// How many fences are before `key`.
-priv fn Memtable.fences_before(m: Memtable, key: [u8]) -> u64 {
-    loop (low: u64 = 0, high: u64 = m.fences.len()) {
+/// The memory that it uses.
+pub fn Memtable.memory_bytes(m: Memtable) -> u64 { m.entries.end() + m.nodes.end() }
+
+/// Gives its memory back, once nobody reads it any more.
+pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
+    let Memtable { entries, nodes, .. } = move m
+    pool.give_back(move entries, move nodes)
+}
+
+priv fn Memtable.word(m: Memtable, node: u32, i: u64) -> u32 {
+    m.nodes.u32_at(node.to_u64() * NODE_BYTES + i * WORD_BYTES)
+}
+
+priv fn Memtable.set_word(mut m: Memtable, node: u32, i: u64, value: u32) {
+    m.nodes.set_u32(node.to_u64() * NODE_BYTES + i * WORD_BYTES, value)
+}
+
+/// How many entries a leaf has, or pairs an inner node.
+priv fn Memtable.count(m: Memtable, node: u32) -> u64 { m.word(node, 0).to_u64() }
+
+/// A node that has nothing yet. Its other words hold anything.
+priv fn Memtable.add_node(mut m: Memtable, mut pool: SlabPool) -> u32 {
+    let at = m.nodes.add_room(mut pool, NODE_BYTES)
+    assert at % NODE_BYTES == 0
+    let node = (at / NODE_BYTES).to_u32() // Exact.
+    m.set_word(node, 0, 0)
+    node
+}
+
+/// Reads the header of the entry at `position`.
+priv fn Memtable.held(m: Memtable, position: u32) -> Held {
+    let slab = m.entries.slab(position.to_u64())
+    let at = position.to_u64() % SLAB_BYTES
+    let body = std.bytes.load_u32_le(slab, at + 12).to_u64()
+    let kind: EntryKind = match body % 4 {
+        0 => .Value
+        1 => .Delete
+        2 => .Operand
+        _ => assert false
+    }
+    Held {
+        lsn: Lsn { raw: std.bytes.load_u64_le(slab, at) },
+        kind,
+        key_at: position.to_u64() + HEADER_BYTES,
+        key_len: std.bytes.load_u32_le(slab, at + 8).to_u64(),
+        body_len: body / 4, // Rounds down: the remainder is the kind.
+        bytes_so_far: std.bytes.load_u32_le(slab, at + 16).to_u64(),
+    }
+}
+
+/// Before the LSN of every entry, and after it.
+priv const LSN_FIRST: Lsn = Lsn { raw: 0 }
+priv const LSN_LAST: Lsn = Lsn { raw: std.u64.MAX }
+
+/// Whether the entry at `position` has a key before `key`, or that key and an LSN up to `lsn`.
+/// Every search spends its time here.
+priv fn Memtable.is_up_to(m: Memtable, position: u32, key: [u8], lsn: Lsn) -> bool {
+    let slab = m.entries.slab(position.to_u64())
+    let at = position.to_u64() % SLAB_BYTES
+    let len = std.bytes.load_u32_le(slab, at + 8).to_u64()
+    let order = if len <= KEY_TOGETHER_MAX {
+        key_cmp(slab[at + HEADER_BYTES..at + HEADER_BYTES + len], key)
+    } else {
+        m.key_order(m.held(position), key)
+    }
+    match order {
+        .Less => true
+        .Equal => std.bytes.load_u64_le(slab, at) <= lsn.raw
+        .Greater => false
+    }
+}
+
+/// The order of an entry's key and `key`.
+priv fn Memtable.key_order(m: Memtable, e: Held, key: [u8]) -> std.Ordering {
+    let done: u64 = 0
+    // Bounded: each pass gets to the end of a slab, or of the entry's key.
+    while done < e.key_len {
+        let piece = m.entries.piece(e.key_at + done, e.key_len - done)
+        let end = std.num.min(done + piece.len(), key.len())
+        let order = key_cmp(piece, key[done..end])
+        // If `key` ends here, it is before this piece, or both end.
+        if !(order is .Equal) { return order }
+        done += piece.len()
+    }
+    if done < key.len() { .Less } else { .Equal }
+}
+
+/// Whether the entry before this one is an older version of the same key.
+priv fn Held.has_older(e: Held) -> bool {
+    e.bytes_so_far > ENTRY_HEADER_BYTES + e.key_len + e.body_len
+}
+
+/// How many of the positions in a node are of entries that `is_up_to` accepts. `first` is the word
+/// of the first one, and `step` how many words further the next is.
+priv fn Memtable.seek_in(
+    m: Memtable,
+    node: u32,
+    first: u64,
+    step: u64,
+    key: [u8],
+    lsn: Lsn,
+) -> u64 {
+    let at = node.to_u64() * NODE_BYTES
+    let slab = m.nodes.slab(at)
+    let start = at % SLAB_BYTES + first * WORD_BYTES
+    loop (low: u64 = 0, high: u64 = m.count(node)) {
         if low == high { break low }
         let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
-        if is_key_before(m.fences[middle], key) { continue(middle + 1, high) }
+        let position = std.bytes.load_u32_le(slab, start + middle * step * WORD_BYTES)
+        if m.is_up_to(position, key, lsn) { continue(middle + 1, high) }
         continue(low, middle)
     }
 }
 
-/// Makes a key that was just added a fence if its hash says so.
-priv fn Memtable.add_fence(mut m: Memtable, key: [u8]) {
-    if std.hash.xxh64(key, 0) % FENCE_INTERVAL != 0 { return }
-    let at = m.fences_before(key)
-    m.fences.insert(at, bytes_copy(key)) catch { std.NotFound => assert false }
+/// The place after all entries that `is_up_to` accepts. The memtable must have an entry.
+priv fn Memtable.seek(m: Memtable, key: [u8], lsn: Lsn) -> Cursor {
+    let leaf = m.root
+    for _ in 0..m.height {
+        let child = m.seek_in(leaf, INNER_PAIRS, 2, key, lsn)
+        leaf = m.word(leaf, INNER_CHILD + 2 * child)
+    }
+    m.settled(Cursor { leaf, slot: m.seek_in(leaf, LEAF_ENTRIES, 1, key, lsn) })
+}
+
+/// The same place, at the start of the next leaf if it is at the end of one.
+priv fn Memtable.settled(m: Memtable, c: Cursor) -> Cursor {
+    let count = m.count(c.leaf)
+    assert c.slot <= count
+    if c.slot < count { return c }
+    let after = m.word(c.leaf, LEAF_AFTER)
+    if after == NONE { c } else { Cursor { leaf: after, slot: 0 } }
+}
+
+/// The entry at a place, or `None` after the last one.
+priv fn Memtable.entry_at(m: Memtable, c: Cursor) -> Option<Held> {
+    if c.slot == m.count(c.leaf) { return .None }
+    .Some(m.held(m.word(c.leaf, LEAF_ENTRIES + c.slot)))
+}
+
+/// The place after an entry's.
+priv fn Memtable.after(m: Memtable, c: Cursor) -> Cursor {
+    m.settled(Cursor { leaf: c.leaf, slot: c.slot + 1 })
+}
+
+/// The place before `c`, or `None` at the first entry.
+priv fn Memtable.before(m: Memtable, c: Cursor) -> Option<Cursor> {
+    if c.slot > 0 { return .Some(Cursor { leaf: c.leaf, slot: c.slot - 1 }) }
+    let leaf = m.word(c.leaf, LEAF_BEFORE)
+    if leaf == NONE { return .None }
+    .Some(Cursor { leaf, slot: m.count(leaf) - 1 })
 }
 
 /// Adds an entry of the record at `lsn`, which must not be older than any added before.
-pub fn Memtable.write(mut m: Memtable, lsn: Lsn, move entry: Entry) {
-    m.bytes += entry.bytes_len()
-    let Entry { key, kind, body } = move entry
-    let key = MemtableKey { raw: key }
-    let all = m.versions.remove(key) ?? []
-    if all.is_empty() { m.add_fence(key.raw) }
-    all.push(Version { lsn, kind, body })
-    m.versions.insert(key, all)
-}
-
-/// Frees `count` writes, or all if there are fewer. For a memtable that nobody will read again.
-/// Returns how many more it could have freed.
-pub fn Memtable.shrink(mut m: Memtable, count: u64) -> u64 {
-    let left = count
-    while left > 0 {
-        let .Some(last) = m.versions.pop_last() else { break }
-        let (key, versions) = move last
-        if versions.len() > left {
-            versions.truncate(versions.len() - left)
-            m.versions.insert(key, versions)
-            return 0
-        }
-        left -= versions.len()
+pub fn Memtable.write(
+    mut m: Memtable,
+    mut pool: SlabPool,
+    lsn: Lsn,
+    key: [u8],
+    kind: EntryKind,
+    body: [u8],
+) {
+    if m.root == NONE {
+        m.root = m.add_node(mut pool)
+        m.set_word(m.root, LEAF_BEFORE, NONE)
+        m.set_word(m.root, LEAF_AFTER, NONE)
     }
-    left
+    let path: [Step; 8] = [Step { node: NONE, child: 0 }; 8]
+    let leaf = m.root
+    for level in 0..m.height {
+        // After those with the same key, which are older.
+        let child = m.seek_in(leaf, INNER_PAIRS, 2, key, LSN_LAST)
+        path[level] = Step { node: leaf, child }
+        leaf = m.word(leaf, INNER_CHILD + 2 * child)
+    }
+    let slot = m.seek_in(leaf, LEAF_ENTRIES, 1, key, LSN_LAST)
+    let bytes = ENTRY_HEADER_BYTES + key.len() + body.len()
+    m.bytes += bytes
+    // Without one in this leaf there is none: the first entry of every other leaf stays the first.
+    if slot > 0 {
+        let before = m.held(m.word(leaf, LEAF_ENTRIES + slot - 1))
+        if m.key_order(before, key) is .Equal {
+            assert before.lsn <= lsn
+            bytes += before.bytes_so_far
+        }
+    }
+    let position = m.push_entry(mut pool, lsn, key, kind, body, bytes)
+    if m.count(leaf) < LEAF_MAX {
+        m.insert(leaf, LEAF_ENTRIES + slot, 1)
+        m.set_word(leaf, LEAF_ENTRIES + slot, position)
+        return
+    }
+    let right = m.split_leaf(mut pool, leaf, slot, position)
+    m.add_child(mut pool, path, m.word(right, LEAF_ENTRIES), right)
 }
 
-/// Whether nothing was written, or `shrink` has freed it all.
-pub fn Memtable.is_empty(m: Memtable) -> bool { m.versions.is_empty() }
+/// Copies an entry in, and returns its position.
+priv fn Memtable.push_entry(
+    mut m: Memtable,
+    mut pool: SlabPool,
+    lsn: Lsn,
+    key: [u8],
+    kind: EntryKind,
+    body: [u8],
+    bytes_so_far: u64,
+) -> u32 {
+    let kind_code: u64 = match kind {
+        .Value => 0
+        .Delete => 1
+        .Operand => 2
+    }
+    m.entries.keep_together(HEADER_BYTES + std.num.min(key.len(), KEY_TOGETHER_MAX))
+    let at = m.entries.add_room(mut pool, HEADER_BYTES)
+    m.entries.set_u64(at, lsn.raw)
+    // Fits: a record has 2^29 bytes at most.
+    m.entries.set_u32(at + 8, key.len().to_u32())
+    // Fits: the same.
+    m.entries.set_u32(at + 12, (4 * body.len() + kind_code).to_u32())
+    m.entries.set_u32(at + 16, bytes_so_far.to_u32()) // Fits: see `MEMTABLE_BYTES_LIMIT`.
+    m.entries.push(mut pool, key)
+    m.entries.push(mut pool, body)
+    at.to_u32() // Fits: see `MEMTABLE_BYTES_LIMIT`.
+}
 
-/// The versions, `first..end`, that decide what a key holds at `lsn`: the newest value or delete,
-/// and the operands after it. Nothing if they are all newer.
-priv fn deciding(versions: Vec<Version>, lsn: Lsn) -> (u64, u64) {
-    let end = versions.len()
-    while end > 0 && versions[end - 1].lsn > lsn { end -= 1 }
-    let first = end.saturating_sub(1)
-    while first > 0 && versions[first].kind is .Operand { first -= 1 }
-    (first, end)
+/// Makes room for `words` words before word `at` of a node, and counts one more entry or pair.
+priv fn Memtable.insert(mut m: Memtable, node: u32, at: u64, words: u64) {
+    let count = m.count(node)
+    let first = if words == 1 { LEAF_ENTRIES } else { INNER_PAIRS }
+    let end = first + count * words
+    assert at <= end
+    assert (end + words) * WORD_BYTES <= NODE_BYTES
+    let start = node.to_u64() * NODE_BYTES
+    let to = start + (at + words) * WORD_BYTES
+    m.nodes.copy_within(to, start + at * WORD_BYTES, (end - at) * WORD_BYTES)
+    m.set_word(node, 0, (count + 1).to_u32()) // Fits: at most 61.
+}
+
+/// Splits a full leaf in two, with `position` at `slot`, and returns the right one.
+priv fn Memtable.split_leaf(
+    mut m: Memtable,
+    mut pool: SlabPool,
+    left: u32,
+    slot: u64,
+    position: u32,
+) -> u32 {
+    let count = m.count(left)
+    assert count == LEAF_MAX
+    let after = m.word(left, LEAF_AFTER)
+    // Keys that only rise fill every leaf.
+    let is_last = slot == count && after == NONE
+    let kept = if is_last { count } else { count / 2 } // Rounds down.
+    let right = m.add_node(mut pool)
+    m.set_word(right, LEAF_BEFORE, left)
+    m.set_word(right, LEAF_AFTER, after)
+    m.set_word(left, LEAF_AFTER, right)
+    if after != NONE { m.set_word(after, LEAF_BEFORE, right) }
+    for i in kept..count {
+        m.set_word(right, LEAF_ENTRIES + i - kept, m.word(left, LEAF_ENTRIES + i))
+    }
+    m.set_word(right, 0, (count - kept).to_u32()) // Fits: at most 61.
+    m.set_word(left, 0, kept.to_u32()) // Fits: at most 61.
+    // Between the two it goes to the left, so that the right one starts with an entry it had.
+    let is_left = slot <= kept && !is_last
+    let (node, at) = if is_left { (left, slot) } else { (right, slot - kept) }
+    m.insert(node, LEAF_ENTRIES + at, 1)
+    m.set_word(node, LEAF_ENTRIES + at, position)
+    right
+}
+
+/// Adds the node `added`, whose first entry is at the position `first`, after the last child on
+/// `path`. Splits the nodes above it that are full.
+priv fn Memtable.add_child(
+    mut m: Memtable,
+    mut pool: SlabPool,
+    path: [Step; 8],
+    first: u32,
+    added: u32,
+) {
+    let is_last = m.word(added, LEAF_AFTER) == NONE
+    let (position, child) = (first, added)
+    let level = m.height
+    while level > 0 {
+        level -= 1
+        let Step { node, child: at } = path[level]
+        let count = m.count(node)
+        if count < PAIRS_MAX {
+            m.insert_pair(node, at, position, child)
+            return
+        }
+        // One pair goes up, and its child is the first one of the right node: the pair in the
+        // middle, or the last one if keys only rise, which leaves the others full.
+        let half = if is_last { count - 1 } else { count / 2 } // Rounds down.
+        let up = m.word(node, INNER_PAIRS + 2 * half)
+        let right = m.add_node(mut pool)
+        for i in INNER_PAIRS + 2 * half + 1..INNER_PAIRS + 2 * count {
+            m.set_word(right, i - 2 * half - 2, m.word(node, i))
+        }
+        m.set_word(right, 0, (count - half - 1).to_u32()) // Fits: at most 31.
+        m.set_word(node, 0, half.to_u32()) // Fits: at most 31.
+        if at <= half {
+            m.insert_pair(node, at, position, child)
+        } else {
+            m.insert_pair(right, at - half - 1, position, child)
+        }
+        position = up
+        child = right
+    }
+    let root = m.add_node(mut pool)
+    m.set_word(root, INNER_CHILD, m.root)
+    m.insert_pair(root, 0, position, child)
+    m.root = root
+    m.height += 1
+    assert m.height <= HEIGHT_MAX
+}
+
+/// Adds a pair to an inner node that has room, before the pair `at`.
+priv fn Memtable.insert_pair(mut m: Memtable, node: u32, at: u64, position: u32, child: u32) {
+    m.insert(node, INNER_PAIRS + 2 * at, 2)
+    m.set_word(node, INNER_PAIRS + 2 * at, position)
+    m.set_word(node, INNER_PAIRS + 2 * at + 1, child)
+}
+
+/// Versions of a key next to each other, from the oldest to the newest.
+@derive(Copy)
+priv struct Versions { priv first: Cursor, priv count: u64 }
+
+/// The versions that decide what a key holds: the newest value or delete, and the operands after
+/// it. `newest` is the place of the last one that counts.
+priv fn Memtable.deciding(m: Memtable, newest: Cursor) -> Versions {
+    let found = Versions { first: newest, count: 1 }
+    let .Some(e) = m.entry_at(newest) else { assert false }
+    // Bounded: each pass goes back by one version.
+    while e.kind is .Operand && e.has_older() {
+        let .Some(before) = m.before(found.first) else { assert false }
+        let .Some(older) = m.entry_at(before) else { assert false }
+        found = Versions { first: before, count: found.count + 1 }
+        e = older
+    }
+    found
 }
 
 /// Copies the versions that decide what `key` holds at `lsn`, oldest first. The caller combines
 /// them, without the lock.
 pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Vec<Entry> {
-    let wanted = MemtableKey { raw: bytes_copy(key) }
-    let .Some(versions) = m.versions.get_view(wanted) else { return [] }
-    let (first, end) = deciding(versions, lsn)
-    let out: Vec<Entry> = []
-    for i in first..end {
-        let version = versions[i]
-        out.push(Entry { key: bytes_copy(key), kind: version.kind, body: version.body.clone() })
+    if m.root == NONE { return [] }
+    let .Some(newest) = m.before(m.seek(key, lsn)) else { return [] }
+    let .Some(e) = m.entry_at(newest) else { assert false }
+    if !(m.key_order(e, key) is .Equal) { return [] }
+    let Versions { first, count } = m.deciding(newest)
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(count)
+    let at = first
+    for i in 0..count {
+        if i > 0 { at = m.after(at) }
+        let .Some(e) = m.entry_at(at) else { assert false }
+        let body = m.bytes_at(e.key_at + e.key_len, e.body_len)
+        out.push(Entry { key: bytes_copy(key), kind: e.kind, body })
     }
     out
 }
 
-/// Adds the versions that decide what `key` holds at `lsn`, oldest first.
-priv fn push_deciding(mut out: EntryList, key: [u8], versions: Vec<Version>, lsn: Lsn) {
-    let (first, end) = deciding(versions, lsn)
-    for i in first..end { out.push(key, versions[i].kind, versions[i].body) }
+/// A copy of `count` bytes of an entry.
+priv fn Memtable.bytes_at(m: Memtable, at: u64, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    while out.len() < count {
+        out.push_bytes(m.entries.piece(at + out.len(), count - out.len()))
+    }
+    out
 }
 
-/// Stops going through a map, before `key`.
-priv struct ChunkFull { priv key: Vec<u8> }
+/// Adds the versions that decide what a key holds at `lsn` to `out`, oldest first. `last` is the
+/// place of the key's newest version, and `e` that version.
+priv fn Memtable.push_deciding(m: Memtable, last: Cursor, e: Held, lsn: Lsn, mut out: EntryList) {
+    let newest = last
+    if e.lsn > lsn {
+        let newer = m.seek_same(e, lsn)
+        let .Some(first_newer) = m.entry_at(newer) else { assert false }
+        if !first_newer.has_older() { return }
+        let .Some(older) = m.before(newer) else { assert false }
+        newest = older
+    }
+    let Versions { first, count } = m.deciding(newest)
+    let at = first
+    for i in 0..count {
+        if i > 0 { at = m.after(at) }
+        let .Some(held) = m.entry_at(at) else { assert false }
+        let key = m.entries.piece(held.key_at, held.key_len)
+        let body = m.entries.piece(held.key_at + held.key_len, held.body_len)
+        if key.len() == held.key_len && body.len() == held.body_len {
+            out.push(key, held.kind, body)
+        } else {
+            m.push_pieces(held, mut out)
+        }
+    }
+}
+
+/// The same as `seek`, for the key of an entry.
+priv fn Memtable.seek_same(m: Memtable, e: Held, lsn: Lsn) -> Cursor {
+    if e.key_len <= KEY_TOGETHER_MAX {
+        m.seek(m.entries.piece(e.key_at, e.key_len), lsn)
+    } else {
+        m.seek(m.bytes_at(e.key_at, e.key_len), lsn)
+    }
+}
+
+/// Adds an entry that is not in one slab.
+priv fn Memtable.push_pieces(m: Memtable, e: Held, mut out: EntryList) {
+    out.push([], e.kind, [])
+    let done: u64 = 0
+    while done < e.key_len {
+        let piece = m.entries.piece(e.key_at + done, e.key_len - done)
+        out.extend_key(piece)
+        done += piece.len()
+    }
+    done = 0
+    while done < e.body_len {
+        let piece = m.entries.piece(e.key_at + e.key_len + done, e.body_len - done)
+        out.extend_body(piece)
+        done += piece.len()
+    }
+}
 
 /// How far a chunk got.
 pub struct ChunkEnd {
@@ -137,22 +532,26 @@ pub fn Memtable.chunk(
     mut out: EntryList,
 ) -> ChunkEnd {
     let bytes: u64 = 0
-    let until: std.Bound<MemtableKey> = if to is .Some(key) {
-        .Excluded { value: MemtableKey { raw: key.clone() } }
-    } else {
-        .Unbounded
-    }
-    let rest: Option<Vec<u8>> = try {
-        let first = MemtableKey { raw: from.clone() }
-        m.versions.for_each_range(.Included { value: first }, until) { held, versions =>
-            let key = held.raw
-            if bytes >= std.num.max(bytes_max, 1) { fail ChunkFull { key: key.clone() } }
-            for v in versions { bytes += ENTRY_HEADER_BYTES + key.len() + v.body.len() }
-            push_deciding(mut out, key, versions, lsn)
+    if m.root == NONE { return ChunkEnd { rest: .None, bytes } }
+    let at = m.seek(from, LSN_FIRST)
+    while m.entry_at(at) is .Some(key) {
+        if to is .Some(end) && !(m.key_order(key, end) is .Less) { break }
+        if bytes >= std.num.max(bytes_max, 1) {
+            return ChunkEnd { rest: .Some(m.bytes_at(key.key_at, key.key_len)), bytes }
         }
-        .None
-    } catch { ChunkFull { key } => .Some(key) }
-    ChunkEnd { rest, bytes }
+        let (newest, e) = (at, key)
+        at = m.after(at)
+        if m.entry_at(at) is .Some(next) && next.has_older() {
+            at = m.seek_same(key, LSN_LAST)
+            let .Some(last) = m.before(at) else { assert false }
+            let .Some(held) = m.entry_at(last) else { assert false }
+            newest = last
+            e = held
+        }
+        bytes += e.bytes_so_far
+        m.push_deciding(newest, e, lsn, mut out)
+    }
+    ChunkEnd { rest: .None, bytes }
 }
 
 /// The same from the other end: the keys of `from..to` from the last to the first, at least one of
@@ -167,62 +566,21 @@ pub fn Memtable.chunk_back(
     bytes_max: u64,
     mut out: EntryList,
 ) -> Option<Vec<u8>> {
-    let end = to.clone()
+    if m.root == NONE { return .None }
     let bytes: u64 = 0
-    // Bounded: each pass goes back by a fence.
-    while bytes < std.num.max(bytes_max, 1) {
-        let fence = m.fences_before(end)
-        let start = if fence > 0 { m.fences[fence - 1].clone() } else { [] }
-        let is_last = !is_key_before(from, start)
-        if is_last { start = from.clone() }
-        if m.push_back(lsn, start, end, bytes_max, mut bytes, mut out) is .Some(lowest) {
-            return .Some(lowest)
+    let lowest: Option<Held> = .None
+    let at = m.before(m.seek(to, LSN_FIRST))
+    while at is .Some(newest) {
+        let .Some(key) = m.entry_at(newest) else { assert false }
+        if m.key_order(key, from) is .Less { break }
+        if bytes >= std.num.max(bytes_max, 1) {
+            let .Some(last) = lowest else { assert false }
+            return .Some(m.bytes_at(last.key_at, last.key_len))
         }
-        if is_last { return .None }
-        end = start
+        m.push_deciding(newest, key, lsn, mut out)
+        bytes += key.bytes_so_far
+        at = m.before(if key.has_older() { m.seek_same(key, LSN_FIRST) } else { newest })
+        lowest = .Some(key)
     }
-    .Some(end)
-}
-
-/// Adds the keys of `from..to` in falling order, until `bytes` reaches `bytes_max`. Returns the
-/// lowest key it looked at if that left some out.
-priv fn Memtable.push_back(
-    m: Memtable,
-    lsn: Lsn,
-    from: Vec<u8>,
-    to: Vec<u8>,
-    bytes_max: u64,
-    mut bytes: u64,
-    mut out: EntryList,
-) -> Option<Vec<u8>> {
-    let first: std.Bound<MemtableKey> = .Included { value: MemtableKey { raw: from.clone() } }
-    let until: std.Bound<MemtableKey> = .Excluded { value: MemtableKey { raw: to.clone() } }
-    // Sizes first, so that nothing is copied that does not fit.
-    let sizes: Vec<u64> = []
-    m.versions.for_each_range(first, until) { held, versions =>
-        let size: u64 = 0
-        for v in versions { size += ENTRY_HEADER_BYTES + held.raw.len() + v.body.len() }
-        sizes.push(size)
-    }
-    let left_out = sizes.len()
-    while left_out > 0 && bytes < std.num.max(bytes_max, 1) {
-        left_out -= 1
-        bytes += sizes[left_out]
-    }
-    let some = EntryList.new()
-    let lowest: Option<Vec<u8>> = .None
-    let at: u64 = 0
-    m.versions.for_each_range(first, until) { held, versions =>
-        if at == left_out && at > 0 { lowest = .Some(held.raw.clone()) }
-        if at >= left_out { push_deciding(mut some, held.raw, versions, lsn) }
-        at += 1
-    }
-    let end = some.len()
-    while end > 0 {
-        let start = end - 1
-        while start > 0 && std.bytes.eq(some.key(start - 1), some.key(end - 1)) { start -= 1 }
-        for i in start..end { out.push(some.key(i), some.kind(i), some.body(i)) }
-        end = start
-    }
-    lowest
+    .None
 }
