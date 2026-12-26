@@ -52,7 +52,7 @@ pub struct LogRange {
 /// fixed when a store is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// A cycle ends once its records have written this many bytes.
+    /// A cycle ends once its records have written this many bytes. At most 512 MiB.
     pub memtable_bytes_max: u64,
     /// A cycle ends once it has this many records.
     pub cycle_records_max: u64,

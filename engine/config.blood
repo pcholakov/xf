@@ -21,7 +21,7 @@ pub const ENTRY_HEADER_BYTES: u64 = 9
 /// are part of the manifest.
 @derive(Eq, Copy)
 pub struct Config {
-    /// A cycle ends once its records have written this many bytes.
+    /// A cycle ends once its records have written this many bytes. At most 512 MiB.
     pub memtable_bytes_max: u64,
     /// A cycle ends once it has this many records.
     pub cycle_records_max: u64,
@@ -91,6 +91,11 @@ pub fn Config.default() -> Config {
 /// The largest limit a level may have. It leaves room for small multiples below 2^64.
 priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
 
+/// The largest `memtable_bytes_max`, which no record may exceed either. Far above what is useful,
+/// and small enough for a memtable that numbers its bytes in 32 bits, which is to come. Tables
+/// store lengths, and offsets within a block, in 32 bits too.
+priv const MEMTABLE_BYTES_LIMIT: u64 = 536_870_912
+
 /// Checks the limits the rest of the store relies on.
 pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.levels < 2 { fail ConfigError.TooFewLevels }
@@ -100,8 +105,7 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.block_bytes_target < 32 { fail ConfigError.TooSmall }
     if c.block_bytes_target > c.table_bytes_target { fail ConfigError.TooLarge }
     if c.record_bytes_max > c.memtable_bytes_max { fail ConfigError.TooLarge }
-    // Tables store lengths, and offsets within a block, in 32 bits.
-    if c.record_bytes_max > 1_073_741_824 { fail ConfigError.TooLarge }
+    if c.memtable_bytes_max > MEMTABLE_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.memtable_bytes_max > c.level_1_bytes_max { fail ConfigError.TooSmall }
     // These keep the products below from overflowing.
     if c.level_1_bytes_max > 1_099_511_627_776 { fail ConfigError.TooLarge }

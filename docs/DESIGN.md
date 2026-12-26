@@ -917,7 +917,7 @@ Preset `Config.default()`:
 
 | parameter | value | why |
 |---|---|---|
-| `memtable_bytes_max` | 32 MiB | One flush. At 50 MB/s of writes, a cycle lasts about 0.7 s. |
+| `memtable_bytes_max` | 32 MiB | One flush. At 50 MB/s of writes, a cycle lasts about 0.7 s. At most 512 MiB. |
 | `cycle_records_max` | 65,536 | Bounds replay when records are tiny. |
 | `table_bytes_target` | 8 MiB | Small enough to fetch on demand. |
 | `block_bytes_target` | 16 KiB | One read per level. |
