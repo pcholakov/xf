@@ -157,6 +157,27 @@ A proof is only as good as its assumptions.
 - **Many small types, each adding a little, are a symptom, not a virtue.** Prefer fewer, deeper
   modules.
 
+### Subtract first
+
+Adding code is easy; deleting it is where simplicity comes from. Follow four habits before adding
+new abstractions or optimizations:
+
+- **Question every requirement.** Every configuration field, public error variant, and gate
+  exception must name the concrete workload, fault, or proof that breaks if it is removed. If
+  nothing breaks, delete it.
+- **Treat surviving mutants as a deletion backlog.** A surviving mutant in `gate/survivors.tsv` is
+  either a missing test or dead defensive code that should be deleted—never an ignore list that
+  grows unchecked.
+- **Ratchet public surface and file size down.** Core packages stay within their public-item and
+  file-length caps in `gate/surface.tsv`. Lower the caps whenever you simplify or delete; raising a
+  cap requires an explicit justification.
+- **Run scheduled deletion-only reviews.** Roughly every 20 feature commits or per milestone, run a
+  review that may only propose deletions, merges, and simplifications—including pruning brittle unit
+  tests already subsumed by simulation or mutation tests.
+- **Score every performance change on four numbers before merging:** throughput (NVMe and EBS), tail
+  latency (p99, p99.9, max), peak RSS, and net lines / new state added. Reject speedups whose
+  complexity or tail-latency cost outweighs their steady-state gain.
+
 ### Information hiding
 
 - **Each design decision lives in exactly one module.** A decision might be a format, a layout,

@@ -5,6 +5,10 @@ namespace xf.gate
 /// number of its layer, with a tab between them. A file may only use files of lower layers.
 pub const LAYERS_PATH: str = "gate/layers.tsv"
 
+/// The public-surface and file-size caps, from the root of the repository: package, public items,
+/// and longest non-test file in lines, separated by tabs.
+pub const SURFACE_PATH: str = "gate/surface.tsv"
+
 /// The packages whose files have layers.
 priv const LAYERED: [str; 3] = ["engine", "disk", "embed"]
 
@@ -155,4 +159,76 @@ pub fn described(modules: Vec<Module>, layers: Map<str, u64>) -> Vec<str> {
         out.push("```")
     }
     out
+}
+
+@derive(Copy)
+priv struct SurfaceCap {
+    priv items: u64,
+    priv lines: u64,
+}
+
+priv fn surface_finding(path: str, line: u64, item: str, what: str) -> Finding {
+    Finding { rule: "surface", path: path.clone(), line, item: item.clone(), what: what.clone() }
+}
+
+priv fn parse_surface_u64(text: str) -> u64 {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => std.u64.MAX
+        std.Overflow { .. } => std.u64.MAX
+    }
+}
+
+/// Reports core packages whose public items or longest non-test file exceed `gate/surface.tsv`.
+pub fn check_surface(
+    modules: Vec<Module>,
+    file_lines: Map<str, u64>,
+    list: str,
+    mut out: Vec<Finding>,
+) {
+    let caps: Map<str, SurfaceCap> = Map.new()
+    let line: u64 = 0
+    for row in list.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        let items = if parts.len() == 3 { parse_surface_u64(parts[1]) } else { std.u64.MAX }
+        let max_lines = if parts.len() == 3 { parse_surface_u64(parts[2]) } else { std.u64.MAX }
+        let what = if parts.len() != 3 || items == std.u64.MAX || max_lines == std.u64.MAX {
+            "not a package, public item cap and line cap"
+        } else if caps.contains(parts[0]) {
+            "is there already"
+        } else {
+            caps.insert(parts[0].clone(), SurfaceCap { items, lines: max_lines })
+            continue
+        }
+        out.push(surface_finding(SURFACE_PATH, line, parts[0], what))
+    }
+    for pkg in LAYERED {
+        let cap = caps.get(pkg) catch {
+            std.NotFound => {
+                out.push(surface_finding(SURFACE_PATH, 0, pkg, "has no cap in $SURFACE_PATH"))
+                continue
+            }
+        }
+        let pub_items: u64 = 0
+        let longest: u64 = 0
+        let longest_path = ""
+        for m in modules {
+            if package_of(m.path) != pkg { continue }
+            pub_items += m.offers.len()
+            let count = file_lines.get(m.path) ?? 0
+            if count > longest {
+                longest = count
+                longest_path = m.path.clone()
+            }
+        }
+        if pub_items > cap.items {
+            let what = "$pub_items public items, above cap ${cap.items} in $SURFACE_PATH"
+            out.push(surface_finding(pkg, 0, "", what))
+        }
+        if longest > cap.lines {
+            let what = "$longest lines, above cap ${cap.lines} in $SURFACE_PATH"
+            out.push(surface_finding(longest_path, 0, "", what))
+        }
+    }
 }

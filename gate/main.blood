@@ -73,6 +73,12 @@ priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
     let modules = modules_of(std.sys.Fs.read_text(map)?, std.sys.Fs.read_text(callers)?)?
     let layers = layers_of(std.sys.Fs.read_text(LAYERS_PATH)?, files, mut found)
     check_layers(modules, layers, mut found)
+    let file_lines: Map<str, u64> = Map.new()
+    for m in modules {
+        if !layers.contains(m.path) { continue }
+        file_lines.insert(m.path.clone(), std.sys.Fs.read_text(m.path)?.lines().len())
+    }
+    check_surface(modules, file_lines, std.sys.Fs.read_text(SURFACE_PATH)?, mut found)
     let readmes: Map<str, str> = Map.new()
     for path in files {
         if path != "${package_of(path)}/README.md" { continue }

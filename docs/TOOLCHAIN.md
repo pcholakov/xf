@@ -114,6 +114,10 @@ is not trivial, and fails below the number in [`gate/density.tsv`](../gate/densi
 listed in [`gate/allocating.tsv`](../gate/allocating.tsv). Remove lines as
 [STATIC_MEMORY.md](STATIC_MEMORY.md) shrinks the list.
 
+**Public surface and file size** may not grow silently. `gate/run.sh quick` fails if a core package
+exceeds its public-item or max-file-line cap in [`gate/surface.tsv`](../gate/surface.tsv). Lower the
+caps when you simplify or delete; raising a cap requires a `Checks: ` line in the commit message.
+
 **The proof** in `proof/` is checked when `engine/plan.blood`, `engine/config.blood` or the proof
 itself changes.
 

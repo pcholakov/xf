@@ -407,3 +407,63 @@ test "no unlisted engine function may call the allocator" {
     assert [ "${f.rule} ${f.path} ${f.item}" for f in found ] ==
         ["allocating engine/b.blood xf.surprise"]
 }
+
+test "public surface and file length stay within caps" {
+    let modules: Vec<Module> = [
+        Module { path: "engine/a.blood", offers: ["pub fn a()", "pub fn b()"], uses: [] },
+        Module { path: "disk/b.blood", offers: ["pub fn c()"], uses: [] },
+        Module { path: "embed/c.blood", offers: ["pub fn d()"], uses: [] },
+    ]
+    let lines: Map<str, u64> = Map.new()
+    lines.insert("engine/a.blood", 100)
+    lines.insert("disk/b.blood", 50)
+    lines.insert("embed/c.blood", 40)
+    let ok: Vec<Finding> = []
+    check_surface(modules, lines, "engine\t2\t100\ndisk\t1\t50\nembed\t1\t40\n", mut ok)
+    assert ok.is_empty()
+    let bad: Vec<Finding> = []
+    check_surface(modules, lines, "engine\t1\t90\ndisk\t1\t50\n", mut bad)
+    assert [ "${f.path} ${f.item}" for f in bad ] == [
+        "engine ", "engine/a.blood ", "gate/surface.tsv embed",
+    ]
+}
+
+test "raising a surface cap needs Checks, lowering it does not" {
+    let head = "diff --git a/gate/surface.tsv b/gate/surface.tsv\n--- a/gate/surface.tsv\n"
+    let mid = "${head}+++ b/gate/surface.tsv\n@@ -1 +1 @@\n-engine\t100\t500\n"
+    let raise_diff = "$mid+engine\t101\t500\n"
+    let lower_diff = "$mid+engine\t95\t480\n"
+    let raised: Vec<Finding> = []
+    check_weakening(
+        Commit.of(CommitText {
+            name: "r",
+            author: "",
+            message: "Grow\n\nWhy.",
+            diff: raise_diff.clone(),
+        }),
+        mut raised,
+    )
+    assert raised.len() == 1
+    let explained: Vec<Finding> = []
+    check_weakening(
+        Commit.of(CommitText {
+            name: "e",
+            author: "",
+            message: "Grow\n\nWhy.\n\nChecks: needed a new public helper.",
+            diff: raise_diff,
+        }),
+        mut explained,
+    )
+    assert explained.is_empty()
+    let lowered: Vec<Finding> = []
+    check_weakening(
+        Commit.of(CommitText {
+            name: "l",
+            author: "",
+            message: "Shrink\n\nWhy.",
+            diff: lower_diff,
+        }),
+        mut lowered,
+    )
+    assert lowered.is_empty()
+}

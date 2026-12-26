@@ -172,6 +172,8 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
             out.push(c.finding("weakened", r.path, "gone or changed: ${r.text}"))
         } else if has_limits(r.path) && is_lowered(c, r) {
             out.push(c.finding("weakened", r.path, "a number is lower: ${r.text}"))
+        } else if r.path == SURFACE_PATH && is_raised(c, r) {
+            out.push(c.finding("weakened", r.path, "a cap is higher: ${r.text}"))
         }
     }
     for i in 0..c.added.len() {
@@ -218,6 +220,19 @@ priv fn is_lowered(c: Commit, r: Change) -> bool {
         let new = Numbers.of(a.text)
         if new.rest != old.rest { continue }
         for i in 0..old.values.len() { if new.values[i] < old.values[i] { return true } }
+    }
+    false
+}
+
+/// Whether an added line of the same file says the same with a larger number.
+priv fn is_raised(c: Commit, r: Change) -> bool {
+    let old = Numbers.of(r.text)
+    if old.values.is_empty() { return false }
+    for a in c.added {
+        if a.path != r.path { continue }
+        let new = Numbers.of(a.text)
+        if new.rest != old.rest { continue }
+        for i in 0..old.values.len() { if new.values[i] > old.values[i] { return true } }
     }
     false
 }

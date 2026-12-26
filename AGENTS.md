@@ -60,8 +60,11 @@ The [README](README.md#find-your-way) has a map. Keep the root of the repository
 - Commit subjects are imperative, capitalised and under 72 characters. The body says why.
 - Do not go around the gate with `--no-verify`. If a rule is wrong for one place, add that place to
   `gate/exceptions.tsv` with a reason. If it is wrong everywhere, change the gate.
-- If a commit removes or changes an assertion or a test, lowers a number in a test, or adds an
-  exception, say why on a line of its message that starts with `Checks: `.
+- If a commit removes or changes an assertion or a test, lowers a number in a test, raises a cap in
+  `gate/surface.tsv`, or adds an exception, say why on a line of its message that starts with
+  `Checks: `. Lower `gate/surface.tsv` caps when you delete or simplify, treat `gate/survivors.tsv`
+  as a deletion backlog, and record the four-number scorecard (throughput, tail latency, peak RSS,
+  net LOC/state) for every performance change.
 - When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one,
   to `regressions_tests.blood` of its package. Once the fix is on `main`, where a push may give it a
   new name, add a line to `gate/bugs.tsv` in a commit of its own.
