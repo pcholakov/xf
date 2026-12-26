@@ -101,7 +101,8 @@ pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
 }
 
 priv fn Memtable.word(m: Memtable, node: u32, i: u64) -> u32 {
-    m.nodes.u32_at(node.to_u64() * NODE_BYTES + i * WORD_BYTES)
+    let at = node.to_u64() * NODE_BYTES
+    std.bytes.load_u32_le(m.nodes.slab(at), at % SLAB_BYTES + i * WORD_BYTES)
 }
 
 priv fn Memtable.set_word(mut m: Memtable, node: u32, i: u64, value: u32) {

@@ -21,12 +21,6 @@ pub struct EntryList {
 /// An empty queue.
 pub fn EntryList.new() -> EntryList { EntryList { bytes: [], slots: [], first: 0 } }
 
-/// Makes room for `count` more entries, whose keys and bodies have `bytes` bytes.
-pub fn EntryList.reserve(mut l: EntryList, count: u64, bytes: u64) {
-    l.bytes.reserve(bytes)
-    l.slots.reserve(count)
-}
-
 /// How many entries are in the queue. The calls below count them from the front, starting at 0.
 pub fn EntryList.len(l: EntryList) -> u64 { l.slots.len() - l.first }
 

@@ -119,15 +119,10 @@ engine/slabs.blood	SlabBytes.keep_together	if left < count { b.end += left }	if 
 engine/slabs.blood	SlabBytes.keep_together	assert count <= SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.piece	assert at + count <= b.end		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.copy_within	assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.		An assertion about the caller, or about the engine. No test can see a trap.
-engine/slabs.blood	SlabBytes.add_room	b.keep_together(count)		Every caller has made sure of the room already: nodes divide a slab evenly.
-engine/entry_list.blood	EntryList.reserve	l.bytes.reserve(bytes)		Only saves copies while the list grows.
-engine/entry_list.blood	EntryList.reserve	l.slots.reserve(count)		Only saves copies while the list grows.
 engine/entry_list.blood	EntryList.extend_key	assert l.slots[last].body_start + piece.len() == l.bytes.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.extend_body	assert l.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Batch.record	r.entries.reserve(b.writes.len(), b.bytes())		Only saves copies while the list grows.
 engine/store.blood	Store.work_for	if s.is_lending && progress < PROGRESS_HALF { return }	if s.is_lending && progress <= PROGRESS_HALF { return }	Waits for a helper for one more record, which changes no result.
 engine/store.blood	Store.start_second	if s.planned.level_growth < planned.level_growth { s.planned = planned }	if s.planned.level_growth <= planned.level_growth { s.planned = planned }	With equal growth, both are the same configuration.
 engine/read_state.blood	ReadState.write	while next < entries.len() && m.bytes() < end {	while next < entries.len() && m.bytes() <= end {	Decides only how many writes go in under one lock.
 engine/read_state.blood	ReadState.write	assert lsn > s.now.lsn		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.write	assert is_there		An assertion about the caller, or about the engine. No test can see a trap.
-engine/read_state.blood	ReadState.end_record	assert lsn > s.now.lsn		An assertion about the caller, or about the engine. No test can see a trap.
