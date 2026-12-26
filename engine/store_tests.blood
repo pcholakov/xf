@@ -753,6 +753,26 @@ test "a flush is spread over its records, and what is visible changes at exact o
     }
 }
 
+/// Without a helper, no record leaves work to the next, not even one that finishes a flush.
+test "a store that lends nothing never falls behind with the first half" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let checked: u64 = 0
+        for (lsn, batch) in log_of(seed, .Uniform, 1200) {
+            publish(mut s)
+            let progress = s.progress_after(batch.bytes())
+            apply(mut s, lsn, batch)?
+            // A checkpoint has gone on to the next cycle.
+            if !batch.is_checkpoint && s.phase is .First(job) {
+                assert job.work_done >= work_due(job, .First, progress)
+                if job.work_done > 0 { checked += 1 }
+            }
+        }
+        assert checked > 0
+    }
+}
+
 test "a record that ends a cycle waits until the last root is published" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?
