@@ -398,7 +398,7 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
         let memtables: u64 = 0
         for cycle in state.memtables.keys_view().to_vec() {
             if cycle == state.now.cycle { continue }
-            if state.memtables.get_view(cycle) is .Some(m) { memtables += m.bytes() }
+            if state.memtables.get_view(cycle) is .Some(m) { memtables += m.memory_bytes() }
         }
         (files, memtables)
     }
@@ -484,10 +484,11 @@ test "a snapshot that may keep nothing lasts until the store moves on" {
 test "a snapshot may keep exactly as much as the limits allow" {
     provide { MemoryTables, Tail } {
         let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
+        // One entry and one node of the memtable. There is no table yet.
+        let kept = HEADER_BYTES + key_of(1).len() + 1 + NODE_BYTES
         for spare in [0u64, 1] {
-            // It keeps a memtable, and no table: there is none yet.
             let options = LocalOptions {
-                snapshot_memory_bytes_max: write.bytes() - 1 + spare,
+                snapshot_memory_bytes_max: kept - 1 + spare,
                 ..local_brief()
             }
             let s = Store.create(tiny(), options)?
@@ -519,20 +520,21 @@ test "memtables that snapshots kept are freed a part at a time" {
         }
         while held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
         publish(mut s)
-        assert s.state.with { mut state => state.retired.len() } > 1
+        // Slabs stay for the next memtable, but no more than the last one had.
+        assert s.state.with { mut state => state.slabs.free.len() } >= 4
         for is_checkpoint in [false, true, false] {
             lsn += 1
-            let before = s.state.with { mut state => state.retired.len() }
+            let before = s.state.with { mut state => state.slabs.free.len() }
             apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint })?
-            let after = s.state.with { mut state => state.retired.len() }
+            let after = s.state.with { mut state => state.slabs.free.len() }
             assert after > 0
-            assert after + 2 > before
+            assert after + 1 >= before
         }
         for _ in 0..20 {
             lsn += 1
             apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: false })?
         }
-        assert s.state.with { mut state => state.retired.len() } == 0
+        assert s.state.with { mut state => state.slabs.free.len() } == 0
     }
 }
 

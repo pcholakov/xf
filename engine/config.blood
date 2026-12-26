@@ -91,9 +91,11 @@ pub fn Config.default() -> Config {
 /// The largest limit a level may have. It leaves room for small multiples below 2^64.
 priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
 
-/// The largest `memtable_bytes_max`, which no record may exceed either. Far above what is useful,
-/// and small enough for a memtable that numbers its bytes in 32 bits, which is to come. Tables
-/// store lengths, and offsets within a block, in 32 bits too.
+/// The largest `memtable_bytes_max`, which no record may exceed either.
+///
+/// A memtable numbers its bytes in 32 bits. It overshoots by up to one record, takes at most 20
+/// bytes for each 9 that are counted, and leaves a few at the end of a slab: less than 2.3 GiB in
+/// all. Tables store lengths, and offsets within a block, in 32 bits too.
 priv const MEMTABLE_BYTES_LIMIT: u64 = 536_870_912
 
 /// Checks the limits the rest of the store relies on.

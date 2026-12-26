@@ -77,7 +77,6 @@ engine/store.blood	Store.start_second	assert job.work <= s.planned.cycle_work_ma
 engine/store.blood	Store.finish_flush	assert job.work <= s.planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.drop_unused	for id in s.defined.manifest.tables.ids() { roots.push(id) }	for id in s.defined.manifest.tables.ids() {}	Every caller has just published that root, or made its tables visible. This is there for the next caller.
 engine/store.blood	Store.mark_published	assert root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
-engine/read_state.blood	ReadState.write	assert false		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.next_cycle	assert s.now.cycle_oldest == s.now.cycle		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.hold_root	for id in tables { assert s.tables.contains(id) }	for id in tables {}	An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.runs_between	if to <= run[at].key_first { break }	if to < run[at].key_first { break }	Goes on to a table that begins where the range ends, and finds nothing there.
@@ -89,8 +88,6 @@ engine/job.blood	Job.outputs	assert j.is_done()		An assertion about the caller, 
 engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done <= work_wanted || work_wanted >= f.work) {	Only decides how much one call does. The tables are the same.
 engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted > f.work) {	Only decides how much one call does. The tables are the same.
 engine/job.blood	Flush.finish	assert f.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
-engine/memtable.blood	Memtable.shrink	while left > 0 {	while left >= 0 {	With nothing left to free, it takes the last key out and puts it back.
-engine/memtable.blood	Memtable.push_back	let start = end - 1	let start = end	The loop below compares the last entry with itself first, and gets to the same place.
 engine/entry_list.blood	EntryList.bytes_between	assert from <= to		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.drop_front	assert count <= l.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.drop_front	if gone < l.bytes.len() - gone { return }	if gone <= l.bytes.len() - gone { return }	Only decides when memory is used again.

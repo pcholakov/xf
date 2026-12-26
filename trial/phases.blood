@@ -16,7 +16,7 @@ priv fn claims() -> Vec<Claim> {
         ("BLAKE3", "xf_xf.ContentId.of std.hash.hash_multi_chunk"),
         ("write", "sys_pwrite64 sys_write sys_fallocate"),
         ("sync", "sys_fsync sys_fdatasync"),
-        ("memtable", "xf_xf.Memtable. xf_xf.push_deciding"),
+        ("memtable", "xf_xf.Memtable. xf_xf.SlabBytes. xf_xf.SlabPool."),
         ("read for compaction", "xf_xf.RunReader."),
         ("merge", "xf_xf.Cutter.push_from xf_xf.Cutter.push_merged xf_xf.Job. xf_xf.Flush."),
         ("merge", "xf_xf.EntryList.combine_versions"),

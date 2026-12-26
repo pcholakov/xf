@@ -4,6 +4,7 @@
 engine/bytes.blood	0
 engine/config.blood	0
 engine/filter.blood	0
+engine/slabs.blood	0
 engine/compress.blood	1
 engine/entry.blood	1
 engine/block.blood	2

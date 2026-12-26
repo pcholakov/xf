@@ -1,6 +1,6 @@
 # Bounded Node Memory: A Proposal
 
-**Status: a proposal for review. Only the allocation ratchets of Step 0 are built (tests and a gate check). Nothing else is built yet, and 0.0.1 does not change.**
+**Status: a proposal for review. The allocation ratchets of Step 0 (tests and a gate check) and the memtable of Step 2 are built. Nothing else is built yet, and 0.0.1 does not change.**
 
 `xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines a node-scoped memory model so an operator can size a server once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or failover bursts—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` shrinks elastic pools, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
@@ -87,7 +87,7 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 - **Arena B+ tree layout with spanning bodies and long keys:**
   - Entries append from the front of a slab (`lsn: u64`, lengths + kind + flags `u64`, key, body—never moved); 256-byte cache-aligned B+ tree nodes grow from the back of dedicated or shared slabs, storing 4-byte `(slab_id, offset)` or flat arena offsets sorted by `(key, age)`.
   - **Bodies span slabs:** the largest valid entry (~4 MiB + header) does not fit in a 1 MiB (or even 4 MiB) slab, and entries over half a slab would otherwise waste up to 50% of slab space. When an entry's body exceeds the bytes left in its starting slab, it continues across chained continuation slabs. Readers already copy entries out under `ReadHandle`, so reassembling a spanning body copies chunk by chunk with zero wasted slack.
-  - **How long keys are stored and compared:** keys up to `KEY_INLINE_MAX` (for example, `64 KiB`) sit contiguously in one slab and compare directly as one `[u8]` slice. A rare key longer than `KEY_INLINE_MAX` (up to `record_bytes_max`) spans chained continuation slabs just like a body, storing an inline 64-byte prefix beside the entry header so B+ tree search resolves on the prefix almost everywhere and compares chained chunks only on prefix ties—with zero heap allocation.
+  - **How long keys are stored and compared:** the header and the first `KEY_TOGETHER_MAX` bytes of a key (4 KiB) sit contiguously in one slab, so nearly every key compares directly as one `[u8]` slice. A longer key (up to `record_bytes_max`) goes on in the next slab just like a body, so B+ tree search resolves on those first 4 KiB almost everywhere and compares the rest piece by piece only on ties—with zero heap allocation. No separate copy of a prefix is needed.
 - **Measured prototype vs. today's `Memtable`** (devbox, single-block prototype, 3 runs differing <5%, hash-verified identical):
 
 | metric | Restate | random | tiny (4 B keys) |
@@ -97,6 +97,8 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 | Heap allocations per write: today / arena | 2.3 / **0** | 3.0 / **0** | 2.1 / **0** |
 | Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
 | Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
+
+- **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*calculated*: ~75 instead of 65 MiB for tiny keys, ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most.
 
 - **Separate memtable cost (Option A in Step 2, Option B in Step 6):**
   - `Entry.bytes_len` (9 B header) also decides `record_bytes_max`, table cuts, level limits, and compaction work. Raising its header from 9 to 26 bytes would change all of those and refuse records that are valid today—so **`Entry.bytes_len` must not change.**
@@ -254,7 +256,7 @@ One unified sequence—each step is useful on its own and changes **no stored by
 |---:|---|:---:|---|
 | 0 | **Done:** allocation ratchets in `engine/tests/allocation_tests.blood` and `gate/allocating.tsv` (`gate/run.sh allocs`). Extend with allocated-byte checks and a 75,000-table `measure` run. | no | Stops regressions immediately and measures large-store pauses. |
 | 1 | **Shared immutable table sets + single-buffer table indexes.** Compare shared copy-on-write `TableSet` levels (preferred first) against 4-byte record IDs; pack each table's ~500 per-block lowest keys into one `Vec<u8>`. | no | Kills the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
-| 2 | **Arena B+ tree memtable (highest priority if only one item ships).** 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit identical to `0.0.1`. Can start per-store before `Env` exists, then plug into `Env`'s `SlabPool` in Step 3. | no | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
+| 2 | **Done, for each store on its own:** the arena B+ tree memtable. 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit identical to `0.0.1`. Each store has its own `SlabPool` until Step 3 puts one in `Env`. | no | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
 | 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
 | 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |

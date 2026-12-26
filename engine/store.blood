@@ -24,31 +24,33 @@ pub struct Batch {
     pub is_checkpoint: bool,
 }
 
-/// The same writes as the memtable takes them, for a caller that has them in another form than
-/// `Batch`. Each is copied once, on its way in.
+/// The same writes in one buffer, for a caller that has them in another form than `Batch`.
 pub struct Record {
-    priv entries: Vec<Entry>,
+    priv entries: EntryList,
     /// The sum of `Entry.bytes_len`: see `Batch.bytes`.
     priv bytes: u64,
     priv is_checkpoint: bool,
 }
 
 /// A record without writes. `is_checkpoint` is that of `Batch`.
-pub fn Record.new(is_checkpoint: bool) -> Record { Record { entries: [], bytes: 0, is_checkpoint } }
+pub fn Record.new(is_checkpoint: bool) -> Record {
+    Record { entries: EntryList.new(), bytes: 0, is_checkpoint }
+}
 
 /// Adds a write. An operand is a merge, and a delete has no body.
 pub fn Record.push(mut r: Record, key: [u8], kind: EntryKind, body: [u8]) {
     assert !(kind is .Delete) || body.len() == 0
     r.bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
-    r.entries.push(Entry { key: bytes_copy(key), kind, body: bytes_copy(body) })
+    r.entries.push(key, kind, body)
 }
 
 /// The writes that were added, in order.
-pub fn Record.entries(r: Record) -> [Entry] { r.entries }
+pub fn Record.entries(r: Record) -> view EntryList { r.entries }
 
 /// The record that `b` stands for.
 pub fn Batch.record(b: Batch) -> Record {
     let r = Record.new(b.is_checkpoint)
+    r.entries.reserve(b.writes.len(), b.bytes())
     for w in b.writes {
         match w {
             .Put { key, value } => r.push(key, .Value, value)
@@ -270,6 +272,7 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
 }
 
 /// The same as `apply`. Takes the writes out of `record`, unless this fails with an `ApplyError`.
+/// `record` keeps its memory, for other writes.
 pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
@@ -289,9 +292,13 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     if is_ending { s.finish_flush()? }
     if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
 
-    let entries = std.mem.take(mut record.entries)
+    let written: u64 = 0
+    while written < record.entries.len() {
+        s.state.with { mut state => written = state.write(lsn, record.entries, written) }
+    }
+    s.state.with { mut state => state.end_record(lsn) }
+    record.entries.clear()
     record.bytes = 0
-    s.state.with { mut state => state.write(lsn, std.mem.take(mut entries)) }
     s.cycle_bytes += bytes
     s.traffic.received += bytes
     s.applied = lsn

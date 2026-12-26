@@ -78,16 +78,16 @@ priv fn visit_all(mut s: Scan) -> u64
 @budget(max_heap_allocs: 1, max_buffer_copies: 0, max_steps: 20_000)
 priv fn seek_once(b: Block, key: [u8]) -> BlockPosition { b.seek(key) }
 
-/// One write. It allocates where the memtable grows, and no block or body is copied.
-@budget(max_heap_allocs: 8, max_buffer_copies: 0, max_steps: 15_000)
+/// One write, which goes straight into a slab. No block or body is copied.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 15_000)
 priv fn apply_one(mut s: Store, lsn: Lsn, mut record: Record)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
     s.apply_record(lsn, mut record)?
 }
 
-/// The same for 32 writes, which allocate less than twice each.
-@budget(max_heap_allocs: 60, max_buffer_copies: 0, max_steps: 350_000)
+/// The same for 32 writes. Some records fill a slab: the next one, and a longer list of them.
+@budget(max_heap_allocs: 2, max_buffer_copies: 0, max_steps: 350_000)
 priv fn apply_many(mut s: Store, lsn: Lsn, mut record: Record)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
@@ -174,8 +174,13 @@ test "a record that finds nothing to compact copies nothing, and does little for
         for count in [1u64, 32] {
             let s = Store.create(Config.default(), local())?
             defer Store.close(move s)
-            // The first record plans the second half, although both are empty.
-            apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: false })?
+            // The first record plans the second half, although both are empty. It also takes the
+            // memtable's first slabs.
+            let first = Batch {
+                writes: [.Put { key: key_of(0), value: [] }],
+                is_checkpoint: false,
+            }
+            apply(mut s, Lsn { raw: 1 }, first)?
             let r = Random { state: 7 }
             for i in 2..1000u64 {
                 let record = Record.new(false)
@@ -232,9 +237,9 @@ priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
 test "tiny keys and rising keys stay within their allocation ceiling" {
     let tiny = measure_apply_allocs(500, false)?
     let rising = measure_apply_allocs(500, true)?
-    // Ratchet down as STATIC_MEMORY.md step 2 (arena B+ tree memtable) lands.
-    assert tiny <= 1_850
-    assert rising <= 2_350
+    // The memtable's first two slabs, and the lists of them.
+    assert tiny <= 4
+    assert rising <= 4
 }
 
 test "multi-cycle apply and lent compaction stay within their allocation ceiling" {
@@ -253,8 +258,8 @@ test "multi-cycle apply and lent compaction stay within their allocation ceiling
         }
         assert h.loans > 0
         assert s.root_defined().lsn.raw > 0
-        // Ratchet down as STATIC_MEMORY.md steps 2 to 4 land.
-        assert allocs <= 7_000
+        // Ratchet down as STATIC_MEMORY.md steps 3 to 5 land.
+        assert allocs <= 5_600
     }
 }
 

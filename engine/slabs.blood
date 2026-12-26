@@ -1,0 +1,126 @@
+/// Memory for memtables, in pieces of one size that are used again.
+namespace xf
+
+/// The size of a slab.
+pub const SLAB_BYTES: u64 = 1_048_576
+
+/// The slabs of one store that no memtable has. A slab keeps the bytes of the memtable that had it
+/// last, so whoever takes one writes each byte before reading it.
+pub struct SlabPool {
+    priv free: Vec<Vec<u8>>,
+    /// How many of them to keep: as many as the memtable had that came back last. The next one is
+    /// about as large, and then needs no new memory.
+    priv kept: u64,
+}
+
+/// A pool without slabs.
+pub fn SlabPool.new() -> SlabPool { SlabPool { free: [], kept: 0 } }
+
+/// A slab, from the system if none is free.
+pub fn SlabPool.take(mut p: SlabPool) -> Vec<u8> {
+    let slab = p.free.pop() catch { std.NotFound => Vec.zeroed_u8(SLAB_BYTES) }
+    assert slab.len() == SLAB_BYTES
+    slab
+}
+
+/// Takes back all slabs of a memtable that nobody reads any more: those of its entries and of its
+/// nodes. This takes no longer for full slabs than for empty ones.
+pub fn SlabPool.give_back(mut p: SlabPool, move entries: SlabBytes, move nodes: SlabBytes) {
+    p.kept = entries.slabs.len() + nodes.slabs.len()
+    for slab in move entries.slabs { p.free.push(slab) }
+    for slab in move nodes.slabs { p.free.push(slab) }
+}
+
+/// Gives the system one slab if there are more than the next memtable is likely to need. Many at
+/// once would hold up readers.
+pub fn SlabPool.shrink(mut p: SlabPool) {
+    if p.free.len() > p.kept { let _ = p.free.pop() catch { std.NotFound => assert false } }
+}
+
+/// Bytes in slabs, which are added at the end and never move. A position counts from the first.
+pub struct SlabBytes {
+    priv slabs: Vec<Vec<u8>>,
+    priv end: u64,
+}
+
+/// No bytes, and no slab.
+pub fn SlabBytes.new() -> SlabBytes { SlabBytes { slabs: [], end: 0 } }
+
+/// Where the next byte goes.
+pub fn SlabBytes.end(b: SlabBytes) -> u64 { b.end }
+
+/// Makes sure that the next `count` bytes go into one slab. It may skip the end of the last one,
+/// and those bytes hold anything.
+pub fn SlabBytes.keep_together(mut b: SlabBytes, count: u64) {
+    assert count <= SLAB_BYTES
+    let left = b.slabs.len() * SLAB_BYTES - b.end
+    if left < count { b.end += left }
+}
+
+/// Only this can take memory, so it is a call of its own that `gate/allocating.tsv` can name.
+@inline(never)
+priv fn SlabBytes.add_slab(mut b: SlabBytes, mut pool: SlabPool) {
+    b.slabs.push(pool.take())
+}
+
+/// Adds `bytes` at the end. They go on in the next slab where one is full.
+pub fn SlabBytes.push(mut b: SlabBytes, mut pool: SlabPool, bytes: [u8]) {
+    let from: u64 = 0
+    while from < bytes.len() {
+        if b.end == b.slabs.len() * SLAB_BYTES { b.add_slab(mut pool) }
+        let at = b.end % SLAB_BYTES
+        let count = std.num.min(SLAB_BYTES - at, bytes.len() - from)
+        let slab = b.end / SLAB_BYTES // Rounds down: `at` is the rest.
+        b.slabs[slab].copy_from_slice(at, bytes, from, count)
+        b.end += count
+        from += count
+    }
+}
+
+/// The bytes from `at` on, up to `count` of them, but only as far as they are in one slab. So there
+/// is at least one, unless `count` is 0.
+pub fn SlabBytes.piece(b: SlabBytes, at: u64, count: u64) -> [u8] {
+    if count == 0 { return [] }
+    assert at + count <= b.end
+    let start = at % SLAB_BYTES
+    let slab = at / SLAB_BYTES // Rounds down: `start` is the rest.
+    b.slabs[slab].view_range(start, std.num.min(start + count, SLAB_BYTES))
+}
+
+/// The slab that the byte at `at` is in, where it is at `at % SLAB_BYTES`. For loops that read much
+/// of one slab.
+pub fn SlabBytes.slab(b: SlabBytes, at: u64) -> [u8] {
+    b.slabs[at / SLAB_BYTES] // Rounds down.
+}
+
+/// Adds room for `count` bytes, all in one slab, and returns their position. They hold anything.
+pub fn SlabBytes.add_room(mut b: SlabBytes, mut pool: SlabPool, count: u64) -> u64 {
+    b.keep_together(count)
+    if b.end == b.slabs.len() * SLAB_BYTES { b.add_slab(mut pool) }
+    let at = b.end
+    b.end += count
+    at
+}
+
+/// The four bytes at `at`, which are in one slab, as a number.
+pub fn SlabBytes.u32_at(b: SlabBytes, at: u64) -> u32 {
+    std.bytes.load_u32_le(b.slabs[at / SLAB_BYTES], at % SLAB_BYTES) // Rounds down.
+}
+
+/// Writes `value` over the four bytes at `at`, which are in one slab.
+pub fn SlabBytes.set_u32(mut b: SlabBytes, at: u64, value: u32) {
+    b.slabs[at / SLAB_BYTES].put_u32_le(at % SLAB_BYTES, value) // Rounds down.
+}
+
+/// Writes `value` over the eight bytes at `at`, which are in one slab.
+pub fn SlabBytes.set_u64(mut b: SlabBytes, at: u64, value: u64) {
+    b.slabs[at / SLAB_BYTES].put_u64_le(at % SLAB_BYTES, value) // Rounds down.
+}
+
+/// Copies `count` bytes from `from` to `to`. Both ranges are in the same slab, and may overlap.
+pub fn SlabBytes.copy_within(mut b: SlabBytes, to: u64, from: u64, count: u64) {
+    if count == 0 { return } // At the end of a slab, `to` can then be in the next one.
+    assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.
+    let slab = to / SLAB_BYTES // Rounds down.
+    b.slabs[slab].copy_within(to % SLAB_BYTES, from % SLAB_BYTES, count)
+}

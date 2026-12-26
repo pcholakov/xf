@@ -11,7 +11,7 @@ outside in:
 | Reads, while records are applied | `snapshot.blood`, `run_reader.blood`, `read_state.blood`, `cache.blood` |
 | Compaction: what to do, doing it, and lending it to another thread | `plan.blood`, `job.blood`, `loan.blood` |
 | Roots, and holding one for an export | `manifest.blood`, `root_hold.blood` |
-| Writes in memory | `memtable.blood`, `entry.blood`, `entry_list.blood` |
+| Writes in memory | `memtable.blood`, `slabs.blood`, `entry.blood`, `entry_list.blood` |
 | Tables, from the file down to the bytes | `table_files.blood`, `table.blood`, `block.blood`, `filter.blood`, `compress.blood`, `bytes.blood` |
 
 A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, and the tests

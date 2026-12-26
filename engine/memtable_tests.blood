@@ -1,47 +1,177 @@
-/// What a memtable promises about how much it does at once. What it returns is checked through the
-/// store, which gives the same answers however long a step takes.
+/// Checks a memtable against a plain list of all writes, which it must answer like.
 namespace xf
 
-test "a memtable is read and freed in steps of the size that was asked for" {
-    let m = Memtable.new()
-    let keys: u64 = 1999
-    // Sweeps over all keys, in an order that is not sorted.
-    for i in 0..keys {
-        let entry = Entry { key: key_of(i * 619 % keys), kind: .Value, body: [1] }
-        m.write(Lsn { raw: i + 1 }, entry)
-    }
-    assert m.fences.len() > keys / 128
-    assert m.fences.len() < keys / 32
-    for i in 1..m.fences.len() { assert is_key_before(m.fences[i - 1], m.fences[i]) }
+/// What the memtable should hold: writes in the order they came, and the LSN of each.
+priv struct Written { priv entries: Vec<Entry>, priv lsns: Vec<Lsn> }
 
-    let (last, size) = (Lsn { raw: keys }, m.bytes() / keys)
-    let next: Option<Vec<u8>> = .Some([])
-    let seen: u64 = 0
-    while next is .Some(from) {
-        let out = EntryList.new()
-        next = m.chunk(last, from, .None, 3 * size, mut out).rest
-        assert out.len() == std.num.min(keys - seen, 3)
-        for i in 0..out.len() { assert std.bytes.eq(out.key(i), key_of(seen + i)) }
-        seen += out.len()
+/// The numbers of the versions that decide what `key` holds at `lsn`, and the bytes of them all.
+priv fn Written.deciding(w: Written, key: [u8], lsn: Lsn) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.entries.len() {
+        if w.entries[i].key != key || w.lsns[i] > lsn { continue }
+        if !(w.entries[i].kind is .Operand) { out.clear() }
+        out.push(i)
     }
-    assert seen == keys
-    let next: Option<Vec<u8>> = .Some(key_of(keys))
-    while next is .Some(to) && seen > 0 {
-        let out = EntryList.new()
-        next = m.chunk_back(last, [], to, 3 * size, mut out)
-        assert out.len() == std.num.min(seen, 3)
-        for i in 0..out.len() { assert std.bytes.eq(out.key(i), key_of(seen - 1 - i)) }
-        seen -= out.len()
-    }
-    assert seen == 0
+    out
+}
 
-    // One key with many writes is freed in parts too.
-    let m = Memtable.new()
-    for i in 0..10u64 {
-        m.write(Lsn { raw: i + 1 }, Entry { key: [1], kind: .Operand, body: [1] })
+priv fn Written.bytes_of(w: Written, key: [u8]) -> u64 {
+    let bytes: u64 = 0
+    for e in w.entries { if e.key == key { bytes += e.bytes_len() } }
+    bytes
+}
+
+/// All keys in `from..to`, sorted.
+priv fn Written.keys(w: Written, from: Vec<u8>, to: Vec<u8>) -> Vec<Vec<u8>> {
+    let some: Set<Vec<u8>> = Set.new()
+    for e in w.entries { if !(e.key < from) && e.key < to { some.insert(e.key.clone()) } }
+    let out = some.items_view().to_vec()
+    out.sort()
+    out
+}
+
+/// Fails unless `out` has what decides `keys` at `lsn`, in the order of `keys`.
+priv fn Written.check(w: Written, out: EntryList, keys: [Vec<u8>], lsn: Lsn)
+    needs { std.test.Asserts }
+{
+    let at: u64 = 0
+    for key in keys {
+        for i in w.deciding(key, lsn) {
+            assert std.bytes.eq(out.key(at), key)
+            assert out.kind(at) == w.entries[i].kind
+            assert std.bytes.eq(out.body(at), w.entries[i].body)
+            at += 1
+        }
     }
-    assert m.shrink(3) == 0
-    assert m.find([1], Lsn { raw: 10 }).len() == 7
-    assert m.shrink(7) == 0
-    assert m.is_empty()
+    assert at == out.len()
+}
+
+/// A key. Some are longer than what a memtable keeps in one piece, and differ only at the end. One
+/// in many is longer than a slab.
+priv fn some_key(mut r: Random, keys: u64, can_be_long: bool) -> Vec<u8> {
+    let key: Vec<u8> = []
+    if can_be_long && r.below(8) == 0 {
+        let len = [KEY_TOGETHER_MAX - 2, KEY_TOGETHER_MAX, 9000, SLAB_BYTES + 5][r.below(4)]
+        key.resize_u8(len, 7)
+    }
+    // Few enough that many keys are there more than once, and one is empty.
+    let n = r.below(keys)
+    if n > 0 { key.push_bytes(key_of(n)) }
+    key
+}
+
+priv fn some_body(mut r: Random, kind: EntryKind, can_be_long: bool) -> Vec<u8> {
+    let body: Vec<u8> = []
+    if kind is .Delete { return body }
+    let len = if can_be_long && r.below(16) == 0 { r.below(3 * SLAB_BYTES) } else { r.below(40) }
+    body.resize_u8(len, r.below(256).to_u8()) // Fits: below 256.
+    body
+}
+
+priv fn check_steps(m: Memtable, w: Written, mut r: Random, keys: u64, is_long: bool)
+    needs { std.test.Asserts }
+{
+    let lsn = Lsn { raw: r.below(w.entries.len() + 1) }
+    let key = some_key(mut r, keys, is_long)
+    let found = m.find(key, lsn)
+    let wanted = w.deciding(key, lsn)
+    assert found.len() == wanted.len()
+    for i in 0..found.len() {
+        assert found[i].key == key
+        assert found[i].kind == w.entries[wanted[i]].kind
+        assert found[i].body == w.entries[wanted[i]].body
+    }
+    let from = some_key(mut r, keys, is_long)
+    let to = some_key(mut r, keys, is_long)
+    let wanted = w.keys(from, to)
+    let bytes_max = r.below(2000)
+    let done: u64 = 0
+    let next: Option<Vec<u8>> = .Some(from.clone())
+    while next is .Some(at) {
+        let out = EntryList.new()
+        let end = m.chunk(lsn, at, .Some(to.clone()), bytes_max, mut out)
+        // As few keys as it takes to get to `bytes_max`.
+        let (first, bytes) = (done, 0u64)
+        while done < wanted.len() && (done == first || bytes < bytes_max) {
+            bytes += w.bytes_of(wanted[done])
+            done += 1
+        }
+        assert end.bytes == bytes
+        w.check(out, wanted[first..done], lsn)
+        next = end.rest
+        if done < wanted.len() { assert next == .Some(wanted[done].clone()) }
+    }
+    assert done == wanted.len()
+    let left = wanted.len()
+    let next: Option<Vec<u8>> = .Some(to.clone())
+    while next is .Some(at) {
+        let out = EntryList.new()
+        next = m.chunk_back(lsn, from, at, bytes_max, mut out)
+        let (last, bytes) = (left, 0u64)
+        while left > 0 && (left == last || bytes < bytes_max) {
+            left -= 1
+            bytes += w.bytes_of(wanted[left])
+        }
+        let some = wanted[left..last].to_vec()
+        some.reverse()
+        w.check(out, some, lsn)
+        if left > 0 { assert next == .Some(wanted[left].clone()) }
+    }
+    assert left == 0
+}
+
+test "a memtable reads like a list of its writes, in steps of the size that was asked for" {
+    let pool = SlabPool.new()
+    for seed in 0..40u64 {
+        let r = Random { state: seed + 1 }
+        let is_long = seed % 4 == 0
+        // From one key with many versions to nearly all different.
+        let keys = [1u64, 30, 3000][seed % 3]
+        let writes = if is_long { 60 } else { 1 + r.below(500) }
+        let m = Memtable.new()
+        let w = Written { entries: [], lsns: [] }
+        assert m.find([], Lsn { raw: 1 }).len() == 0
+        for i in 0..writes {
+            let kind: EntryKind = match r.below(4) {
+                0 => .Value
+                1 => .Delete
+                _ => .Operand
+            }
+            let key = if seed % 5 == 1 { key_of(i) } else { some_key(mut r, keys, is_long) }
+            let body = some_body(mut r, kind, is_long)
+            // Some records have two writes, perhaps to the same key.
+            let lsn = Lsn { raw: i / 2 + 1 }
+            m.write(mut pool, lsn, key, kind, body)
+            w.entries.push(Entry { key, kind, body })
+            w.lsns.push(lsn)
+        }
+        let bytes: u64 = 0
+        for e in w.entries { bytes += e.bytes_len() }
+        assert m.bytes() == bytes
+        for _ in 0..10 { check_steps(m, w, mut r, keys, is_long) }
+        // The next one finds what this one leaves in its slabs.
+        Memtable.release(move m, mut pool)
+        pool.shrink()
+    }
+}
+
+test "a memtable takes little more memory than its writes, however small they are" {
+    let pool = SlabPool.new()
+    for is_rising in [false, true] {
+        let m = Memtable.new()
+        // Enough for more than one slab of nodes.
+        let count: u64 = 300_000
+        for i in 0..count {
+            let key: Vec<u8> = []
+            // Goes over all keys, in an order that is not sorted.
+            let n = if is_rising { i } else { i * 7919 % count }
+            key.push_u32_be(n.to_u32()) // Fits: below `count`.
+            m.write(mut pool, Lsn { raw: i + 1 }, key, .Value, [])
+        }
+        let each = HEADER_BYTES + 4 + if is_rising { 5 } else { 10 }
+        assert m.memory_bytes() <= count * each
+        Memtable.release(move m, mut pool)
+        // The second one needs no more than the first gave back.
+        assert pool.free.len() == 9
+    }
 }
