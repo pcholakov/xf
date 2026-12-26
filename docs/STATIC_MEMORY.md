@@ -98,7 +98,7 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 | Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
 | Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
 
-- **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*measured*: 75 instead of 65 MiB for tiny keys; *calculated*: ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most.
+- **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*measured*: 75 instead of 65 MiB for tiny keys; *calculated*: ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most. One allocation is left for Step 5: a flush or scan copies a key of more than 4 KiB that has several versions in one memtable, to search for the last of them (`Memtable.seek_same`).
 - **Measured for the whole store after Step 2** (`trial measure` in memory on the development machine, the median of 3 runs, before / after). The files are identical:
 
 | metric | Restate | random, 1 GiB | tiny (1,000 writes per record) |

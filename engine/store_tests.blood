@@ -520,7 +520,7 @@ test "memtables that snapshots kept are freed a part at a time" {
         }
         while held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
         publish(mut s)
-        // Slabs stay for the next memtable, but no more than the last one had.
+        // Slabs stay for the next memtable, but no more than the last two had.
         assert s.state.with { mut state => state.slabs.free.len() } >= 4
         for is_checkpoint in [false, true, false] {
             lsn += 1
@@ -530,10 +530,12 @@ test "memtables that snapshots kept are freed a part at a time" {
             assert after > 0
             assert after + 1 >= before
         }
-        for _ in 0..20 {
+        publish(mut s)
+        for i in 0..20 {
             lsn += 1
-            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: false })?
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: i == 0 })?
         }
+        // The last two were empty.
         assert s.state.with { mut state => state.slabs.free.len() } == 0
     }
 }

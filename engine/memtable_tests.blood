@@ -184,3 +184,15 @@ test "a memtable finds many small writes, and takes little more memory than they
         assert pool.free.len() == 10
     }
 }
+
+test "slabs are kept for the next memtable until two in a row were small" {
+    let pool = SlabPool.new()
+    // The slabs of each memtable, and how many are free once the pool has given back the others.
+    for (count, free) in [(5u64, 5u64), (1, 5), (6, 6), (1, 6), (2, 2), (0, 2), (0, 0)] {
+        let bytes = SlabBytes.new()
+        for _ in 0..count { let _ = bytes.add_room(mut pool, SLAB_BYTES) }
+        pool.give_back(move bytes, SlabBytes.new())
+        for _ in 0..8u64 { pool.shrink() }
+        assert pool.free.len() == free
+    }
+}
