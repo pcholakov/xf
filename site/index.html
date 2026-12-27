@@ -155,7 +155,7 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">Embedded Storage for Distributed Systems · Apache 2.0</span>
+    <span class="eyebrow">v0.0.1 · Embedded Storage for Distributed Systems · Apache 2.0</span>
     <h1>A deterministic key-value store<br />built for dependability.</h1>
     <p class="lead">
       <strong><code>xf</code></strong> is an embedded, ordered key-value store for distributed databases and
@@ -219,7 +219,7 @@
       <div class="arch-arrow">↓ apply(lsn, writes, is_checkpoint)</div>
       <div class="arch-box accent">
         <strong>disk/ (xf.disk · FAULTS.md Rules 1–10)</strong>
-        <span>Linear DiskPermit · SyncOnce (EINTR) · OpenFiles · Crash Recovery · Incremental Export</span>
+        <span>Linear DiskPermit · SyncOnce (EINTR) · ReadAhead · OpenFiles · Crash Recovery · Incremental Export</span>
       </div>
       <div class="arch-arrow">↓ provides TableFiles service to</div>
       <div class="arch-box accent">
@@ -321,7 +321,7 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, leaving less room in page cache for <code>xf</code>'s files. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe) by deferring compaction into background debt, while <code>xf</code> completes every cycle on schedule.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores hold 6.2 vs. 3.1 GiB of process memory and 26 vs. 20 GiB of files, leaving less room in page cache for <code>xf</code>'s files. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe) by deferring compaction into background debt, while <code>xf</code> completes every cycle on schedule. Since <code>09c47fe</code>, <code>v0.0.1</code> also adds a slab-backed B+ tree memtable, single-buffer table indexes, and multi-level OS scan read-ahead (<code>Scan.expect</code>), which are measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a>.
       See <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">compare/FINDINGS.md</a> and <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>.
     </p>
   </section>
@@ -369,7 +369,7 @@
   </section>
 
   <footer>
-    <span><code>xf</code> ("Transfusion", or your preferred expansion) · Written in Blood · Rust crate in <code>rust/</code></span>
+    <span><code>xf</code> v0.0.1 (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
     <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
   </footer>
 </div>
