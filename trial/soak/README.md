@@ -80,9 +80,13 @@ counts hardly differ from run to run, so a small leak shows after a minute (`src
 
 There are no limits in seconds, because those depend on the machine.
 
-**What it cannot show:** real disks, power cuts, memory that runs short, sizes above 4 GiB, and how
-long an ordinary record waits. Records are large beside such small cycles. The full soak is for
-these.
+**On a disk.** `./small.sh disk DIR` runs for 40 minutes on the disk that has DIR. Both replicas
+share 256 MiB, page cache included, and some lives of `b` end with a power cut. LazyFS plays those,
+which needs Docker but not root: see `lazyfs.sh`. It has no limits, since the disk decides how far it
+gets.
+
+**What it cannot show:** sizes above 4 GiB, and how long an ordinary record waits. Records are large
+beside such small cycles. The full soak is for these.
 
 ## Many small stores
 
