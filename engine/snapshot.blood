@@ -311,6 +311,12 @@ pub fn Scan.expect(mut s: Scan)
     s.is_expected = true
 }
 
+/// Whether `load` has to read a block for any of the runs.
+priv fn Scan.needs_block(s: Scan) -> bool {
+    for run in s.runs { if run.needs_block() { return true } }
+    false
+}
+
 /// Asks the disk for what `load` is about to read, if at least `missing_min` blocks are not in
 /// memory.
 priv fn Scan.expect_blocks(mut s: Scan, missing_min: u64) needs { TableFiles } fails { Corrupt } {
@@ -331,11 +337,14 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     for i in 0..s.memtables.len() { s.load_memtable(i, bytes_max)? }
-    // `expect` has looked up these blocks already. One block alone is read just as soon without
-    // asking.
-    if !s.is_expected { s.expect_blocks(2)? }
+    // Most pairs are in memory. They must not take the lock, which `apply` waits for too.
+    if s.needs_block() {
+        // `expect` has looked up these blocks already. One block alone is read just as soon without
+        // asking.
+        if !s.is_expected { s.expect_blocks(2)? }
+        for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
+    }
     s.is_expected = false
-    for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
 }
 
 /// Whether the scan comes to key `a` before key `b`.

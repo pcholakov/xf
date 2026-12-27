@@ -730,6 +730,77 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
     }
 }
 
+/// How a scan and a thread that holds the lock wait for each other.
+priv struct Turns {
+    priv may_lock: std.sync.Semaphore,
+    priv has_locked: std.sync.Semaphore,
+    priv is_through: std.sync.Semaphore,
+}
+
+/// Holds the lock that `apply` needs until the scan is through. Returns false if it does not get
+/// there, because it waits for the same lock.
+priv fn hold_lock(
+    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    turns: std.sync.Shared<Turns>,
+) -> bool {
+    turns.with { t => t.may_lock.acquire(1) }
+    std.sync.Shared.with_mutex(state) { mut _s =>
+        turns.with { t =>
+            t.has_locked.release(1)
+            t.is_through.acquire_timeout(1, std.time.seconds(10))
+        }
+    }
+}
+
+test "a scan takes the lock that apply needs for a block, not for a pair" {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let c = tiny()
+        c.memtable_bytes_max = 65_536
+        c.cycle_records_max = 1000
+        c.record_bytes_max = 65_536
+        c.table_bytes_target = 65_536
+        c.block_bytes_target = 65_536
+        c.level_1_bytes_max = 65_536
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        // One block, and a memtable which goes on after the block has run out.
+        for (record, first) in [(1u64, 0u64), (2, 50)] {
+            let writes: Vec<Write> = []
+            for i in first..first + 100 { writes.push(.Put { key: key_of(i), value: [1] }) }
+            apply(mut s, Lsn { raw: record }, Batch { writes, is_checkpoint: record == 1 })?
+        }
+        assert s.tables_visible().all().len() == 1
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+        defer Scan.close(move scan)
+        let state = s.state.shared.share()
+        defer std.sync.Shared.release_mutex(move state)
+        let turns = std.sync.Shared.new(Turns {
+            may_lock: std.sync.Semaphore.new(0),
+            has_locked: std.sync.Semaphore.new(0),
+            is_through: std.sync.Semaphore.new(0),
+        })
+        defer std.sync.Shared.release(move turns)
+        let pairs: u64 = 0
+        scope {
+            let holder = fork { hold_lock(state, turns) }
+            errdefer std.tasks.Task.cancel(move holder)
+            let _ = scan.visit(std.u64.MAX) { _key, _value =>
+                pairs += 1
+                // The block has been read by now.
+                if pairs == 1 {
+                    turns.with { t => t.may_lock.release(1) }
+                    turns.with { t => t.has_locked.acquire(1) }
+                }
+                if pairs == 150 { turns.with { t => t.is_through.release(1) } }
+            }?
+            assert std.tasks.Task.join_ok(move holder)
+        }
+        assert pairs == 150
+    }
+}
+
 /// The files are gone by the time a read asks for them, because every snapshot has just expired.
 priv layer ExpiringTables(
     state: std.sync.Shared<std.sync.Mutex<ReadState>>,

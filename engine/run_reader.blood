@@ -89,6 +89,11 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
     }
 }
 
+/// Whether `load` has anything to do: no entry is in memory, but the run may have more.
+pub fn RunReader.needs_block(r: RunReader) -> bool {
+    r.position.is_end() && (r.blocks_low < r.blocks_high || r.tables_low < r.tables_high)
+}
+
 /// Adds the blocks that `load` will read next to `out`, unless the reader has an entry in memory:
 /// at most `count`, all of one table and in the range.
 pub fn RunReader.next_blocks(
@@ -100,11 +105,8 @@ pub fn RunReader.next_blocks(
     fails { Corrupt }
 {
     r.place = .None
-    if !r.position.is_end() { return }
-    if r.blocks_low == r.blocks_high {
-        if r.tables_low == r.tables_high { return }
-        r.open_table(state)?
-    }
+    if !r.needs_block() { return }
+    if r.blocks_low == r.blocks_high { r.open_table(state)? }
     let is_forward = r.direction is .Forward
     for i in 0..std.num.min(count, r.blocks_high - r.blocks_low) {
         let next = if is_forward { r.blocks_low + i } else { r.blocks_high - 1 - i }
