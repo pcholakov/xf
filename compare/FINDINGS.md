@@ -41,8 +41,8 @@ below](#what-was-compared). One run for each figure, with both disks in use at t
 Blood 0.0.22 compiled `xf` for these runs. The release uses 0.0.23, which needs 1.9% more
 instructions a record on one thread, and took 3.5% longer on a store that fits in memory.
 [TOOLCHAIN.md](../docs/TOOLCHAIN.md#blessed-tools) says why. The release also has a [memtable in
-slabs](../docs/DESIGN.md#concurrent-readers), which needs less memory and time for each write. We
-have not repeated the runs below with either.
+slabs](../docs/DESIGN.md#concurrent-readers), which needs less memory and time for each write, and
+[faster scans from disk](#scans-from-disk). We have not repeated the runs below with any of these.
 
 ### Throughput
 
@@ -689,7 +689,29 @@ the slowest commits.
   of each, which is what the scans of this workload have in common. With 10 bytes, a request takes
   3,945 µs from disk. Files grow by 0.4%, memory by 12 MiB at most, and filling takes 6% more CPU
   time. In memory, scans take a third less time.
-- *Not measured:* NVMe, other EBS volumes, and `F_RDADVISE`, the call that macOS has for this.
+- *Not measured:* `F_RDADVISE`, the call that macOS has for this.
+
+The same on an i7i.4xlarge, both with the memtable from before the one in slabs. The mean of two
+pairs of runs, which differed by up to 3%:
+
+| | NVMe, before | after | EBS, before | after |
+|---|---|---|---|---|
+| records a second | 15,723 | 16,669 | 5,031 | 6,153 |
+| mean of a scan | 102 µs | 83 µs | 390 µs | 275 µs |
+| 99% of scans | 737 µs | 467 µs | 2,687 µs | 1,163 µs |
+| mean of a `get` that finds a value | 10.8 µs | 11.8 µs | 39.7 µs | 40.1 µs |
+| 99.9% of commits | 2,359 µs | 2,884 µs | 942 µs | 1,000 µs |
+| 99.9% of transactions | 3,834 µs | 3,637 µs | 11,665 µs | 9,306 µs |
+| memory at most | 333 MiB | 330 MiB | 327 MiB | 329 MiB |
+
+- **Two blocks are better than one on EBS.** With one, it does 5,918 records a second, and 99% of
+  scans take at most 1,802 µs. The slowest commits are the same: 942 µs for 99.9% of them.
+- **On NVMe the slowest commits take longer,** by a fifth. Transactions as a whole do not.
+- **`Scan.expect` gives the most.** A request from a cold cache takes 1,286 µs on NVMe, 1,083 with
+  two blocks at once, and 732 with all its scans at once too. On EBS it is 6,600, 4,952 and 2,890.
+
+With the memtable in slabs as well, as in 0.0.1, it does 17,755 records a second on NVMe and 6,967
+on EBS, with at most 262 MiB of memory. 99.9% of commits then take at most 3,178 µs and 1,278 µs.
 
 ## Exports
 
