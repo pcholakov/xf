@@ -27,3 +27,4 @@ d94eb1c	review	while a helper keeps up, applying a record deletes one file at mo
 e4b8183	review	while a helper keeps up, applying a record deletes one file at most	The first record after a root was published listed the directory, to find the files that nothing needs any more.
 5a5abe5	review	a scan takes the lock that apply needs for a block, not for a pair	Asking the disk ahead took the lock for every pair of a scan, although most need no block.
 5276846	review	a snapshot that may keep nothing lasts until the store moves on	`Scan.expect` looked at the age of its snapshot only after it had failed.
+13417bb	review	a snapshot counts with all that its tables have in memory	The index of a table became one buffer, and the list beside it of where entries start was not counted.
