@@ -42,6 +42,40 @@ blood test .                                      # run all Blood tests, models,
 
 The tests take about ten minutes the first time, and print nothing until they are done.
 
+## How fast is it
+
+We replayed a recorded workload on `xf` and on RocksDB 11.14.0, on an AWS `i7i.4xlarge`. The
+reference workload is modeled on [Restate](https://restate.dev)'s partition store, no endorsement
+implied.
+
+| | `xf`, NVMe | RocksDB, NVMe | `xf`, EBS | RocksDB, EBS |
+|---|---|---|---|---|
+| one store, records a second | 20,000 | 18,200 | 11,300 | 9,100 |
+| CPU seconds for that | 492 | 714 | 533 | 771 |
+| written for each byte received | 4.3 | 5.8 | 4.3 | 6.4 |
+| 24 stores, records a second | 206,000 | 196,000 | 91,000 | 164,000 |
+| filling one store, seconds | 122 | 66 | 174 | 71 |
+| 99.9% wait at 1,000 records a second | 1.4 ms | 1.1 ms | 4.7 ms | 3.5 ms |
+
+- **Once filled, one store does more with less:** it is ahead on both disks, with 31% less CPU time,
+  and reads a third as much from the disk.
+- **0.0.1 is faster than these runs.** It has a newer memtable, and scans that ask the disk for more
+  at once. In shorter runs of `xf` alone, the two together did [13% more records a second on NVMe and
+  38% on EBS](compare/FINDINGS.md#scans-from-disk), with a fifth less memory.
+- **Next is memory for many stores.** Before those changes, 24 of them took 6.2 GiB, and RocksDB,
+  with a database for each, 3.1. On EBS that memory is missing for Linux's cache of files. We want
+  many stores to share one budget.
+
+Each figure in the table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Version 0.0.1
+uses Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
+[findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
+
+It also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
+million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
+equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
+new table indexes in memory. None of them changes the files, and 0.0.1 passed a 16-minute
+[soak](trial/soak/README.md) at 1/64 of the size.
+
 ## Find your way
 
 | the store | |
@@ -55,8 +89,8 @@ The tests take about ten minutes the first time, and print nothing until they ar
 |---|---|
 | [`engine/tests/`](engine/tests), [`disk/tests/`](disk/tests) | Models, simulation, fuzzing and faulty disks. The tests of a single file are beside it. |
 | [`proof/`](proof) | The proof, in Lean, that compaction keeps up. |
-| [`trial/`](trial) | Runs on real disks: crashes, failing syncs, exports, and a soak of several days. |
-| [`compare/`](compare) | Benchmarks beside RocksDB on a recorded Restate workload, and [what we learned](compare/FINDINGS.md). |
+| [`trial/`](trial) | Runs on real disks: crashes, failing syncs, exports, and a soak that lasts a day. |
+| [`compare/`](compare) | Benchmarks beside RocksDB on a recorded workload, and [what we learned](compare/FINDINGS.md). |
 | [`gate/`](gate) | The rules for the source and for commits. It runs before each commit and push. |
 
 | what to read | |
