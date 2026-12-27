@@ -99,6 +99,11 @@ same roots, come back with what they called durable, and return what a map holds
 the command that runs the same store again. The settings, the records and the kill points are then
 the same, but how the threads take turns is not. So a rare failure may need `repeat=N`.
 
+## Two commits
+
+`./compare.sh OLD NEW` gives both the same records. It compares the roots, bytes written, bytes
+allocated, allocations and tables, and says how much each has changed.
+
 If a full soak finds something new, add a fault like it to `planted/` and make the small one notice
 it. `--features medium` builds a soak at 1/16 without limits, to see whether a number depends on the
 scale.

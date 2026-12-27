@@ -22,6 +22,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `disk.sh` | Measures the disk alone. |
 | `export.sh` | Exports a store while it runs, and compares what a new process makes from an export. |
 | `cost.sh` | Compares what calls cost from Blood and from Rust. |
+| `soak/compare.sh` | Compares two commits: the roots that they define, and what the same records cost them. |
 
 | the program | |
 |---|---|

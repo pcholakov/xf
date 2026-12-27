@@ -5,10 +5,12 @@
 //! minute. Blood's runtime does the counting: see `blood profile`.
 
 use crate::Args;
+use crate::files;
+use crate::life::text_of;
 use crate::limits::most;
 use crate::model::{SCALE, is_checkpoint};
-use std::collections::BTreeMap;
-use std::fs::read_to_string;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, read_to_string};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 
@@ -74,6 +76,59 @@ pub fn run(args: &Args) {
     exit(1);
 }
 
+/// Prints what a store did with the records of `profile`: a name and a number on each line. Leaves
+/// its roots in `roots-0`, and those with a helper in `roots-1`. `compare.sh` does this for two
+/// commits.
+pub fn measure(args: &Args) {
+    let dir = PathBuf::from(args.need("dir"));
+    std::fs::create_dir(&dir).expect("a new directory");
+    let until = (args.number("records", RECORDS)..)
+        .find(|lsn| is_checkpoint(*lsn))
+        .expect("one");
+    for (helper, name) in [(0, "alone"), (1, "with a helper")] {
+        let store = format!("store-{helper}");
+        let mut run = Run::start_with(&dir, &store, &store, until, true, helper);
+        run.wait();
+        let report = run.report();
+        let written = read_to_string(dir.join(format!("{store}.state/written")));
+        let (tables, bytes) = tables_of_root(&dir.join(&store));
+        let output = read_to_string(dir.join(format!("{store}.output"))).expect("its output");
+        let roots: Vec<&str> = output.lines().filter(|l| l.starts_with("root ")).collect();
+        std::fs::write(dir.join(format!("roots-{helper}")), roots.join("\n") + "\n")
+            .expect("the directory");
+        for (what, number) in [
+            (
+                "bytes written",
+                written.expect("it was written").trim().to_string(),
+            ),
+            ("bytes allocated in Blood", report.allocated.to_string()),
+            ("allocations in Blood", report.allocations.to_string()),
+            ("tables of the last root", tables.to_string()),
+            ("their bytes", bytes.to_string()),
+        ] {
+            println!("{what}, {name}\t{number}");
+        }
+    }
+}
+
+/// The tables that the last root needs, and their size. Others still wait to be deleted.
+fn tables_of_root(store: &Path) -> (usize, u64) {
+    let extra: HashSet<String> = files::not_needed(store)
+        .iter()
+        .map(|id| format!("{}.table", text_of(id)))
+        .collect();
+    let sizes: Vec<u64> = std::fs::read_dir(store)
+        .expect("the store")
+        .map(|entry| entry.expect("an entry"))
+        .filter(|entry| {
+            let name = entry.file_name().into_string().expect("our names");
+            name.ends_with(".table") && !extra.contains(&name)
+        })
+        .map(|entry| entry.metadata().expect("a file").len())
+        .collect();
+    (sizes.len(), sizes.iter().sum())
+}
+
 /// From the middle of the run to its end. By the middle, the buffers have grown.
 fn kept_for_each_cycle(rests: &str) -> u64 {
     let rows: Vec<Vec<u64>> = rests
@@ -101,6 +156,17 @@ struct Run {
 
 impl Run {
     fn start(dir: &Path, store: &str, name: &str, until: u64, closes: bool) -> Run {
+        Run::start_with(dir, store, name, until, closes, 1)
+    }
+
+    fn start_with(
+        dir: &Path,
+        store: &str,
+        name: &str,
+        until: u64,
+        closes: bool,
+        helper: u64,
+    ) -> Run {
         let state = dir.join(format!("{store}.state"));
         std::fs::create_dir_all(&state).expect("the directory");
         let report = dir.join(format!("{name}.report"));
@@ -113,12 +179,13 @@ impl Run {
             .arg(format!("state={}", state.display()))
             .arg(format!("until={until}"))
             .arg(format!("close={}", u64::from(closes)))
+            .arg(format!("helper={helper}"))
             .env("REPORT", &report)
             .env("BLOOD_PROFILE_STATS_FD", "3")
             .env("BLOOD_PROFILE_STATS_PPID", std::process::id().to_string())
             .env("BLOOD_PROFILE_HEAP_LIVE", "1")
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(File::create(dir.join(format!("{name}.output"))).expect("a file"))
             .spawn()
             .expect("a process");
         Run { child, report }
@@ -140,6 +207,7 @@ impl Run {
 /// What Blood says about a process at its end.
 #[derive(Debug, Default, PartialEq)]
 struct Report {
+    allocations: u64,
     allocated: u64,
     live: u64,
     /// The live bytes by the place that allocated them.
@@ -153,7 +221,9 @@ impl Report {
         for line in text.lines() {
             let number = |word: &str| word.parse().expect("a number");
             match line.split('\t').collect::<Vec<_>>()[..] {
-                ["blood.profile.stats.v1", _, bytes, ..] => report.allocated = number(bytes),
+                ["blood.profile.stats.v1", count, bytes, ..] => {
+                    (report.allocations, report.allocated) = (number(count), number(bytes));
+                }
                 ["live_total", _, bytes, ..] => {
                     has_live = true;
                     report.live = number(bytes);

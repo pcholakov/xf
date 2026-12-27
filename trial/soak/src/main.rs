@@ -54,6 +54,7 @@ fn main() {
         "run" => supervise::run(&args),
         "life" => life::run(&args),
         "profile" => profile::run(&args),
+        "measure" => profile::measure(&args),
         "cases" => cases::run(&args),
         "short" => short::run(&args),
         _ => usage("no such mode"),
