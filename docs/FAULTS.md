@@ -433,6 +433,9 @@ It ran twice for 24 hours, on ext4 with Linux 7.0. The two replicas shared 16 Gi
 The first run stopped once, after four hours, because of a mistake in the soak itself: it handed an
 import a position of the log that was too old, and the store refused it.
 
+Both ran before the memtable became a B+ tree in slabs. That one has passed the simulator, runs with
+planted bugs, and the [soak of 16 minutes](../trial/soak/README.md), but no day like these.
+
 ## Open question
 
 **Should the store survive losing its newest root?** It could keep the previous root and report

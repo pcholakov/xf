@@ -1,6 +1,6 @@
 # Bounded Node Memory: A Proposal
 
-**Status: a proposal for review. The allocation ratchets of Step 0 (tests and a gate check) and the memtable of Step 2 are built. Nothing else is built yet, and 0.0.1 does not change.**
+**Status: a proposal for review. The allocation ratchets of Step 0 (tests and a gate check) and the memtable of Step 2 are built, and part of 0.0.1. Nothing else is built yet.**
 
 `xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines a node-scoped memory model so an operator can size a server once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or failover bursts—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` shrinks elastic pools, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
@@ -22,7 +22,7 @@ The corrected design splits node memory cleanly under an explicit **`Env`** valu
    - **Shared across stores in `Env`:** the sharded block cache, the elastic snapshot-memtable slab pool, the bounded oversize work/read buffer budget, and the general reader scan pool.
    - **Accounted across stores in `Env`:** table metadata (indexes, Bloom filters, and manifests—counting old tables, new tables in progress, and snapshot-pinned tables), with escalating local relief before refusing writes.
 3. **Account *real* bytes, never optimistic logical bytes.** Three *measurements* show why logical limits and naive heap layouts fail under stress:
-   - **Today's memtable memory is unbounded in practice.** `Config.memtable_bytes_max` (32 MiB) counts 9 header bytes per entry. With 4-byte keys and empty values, one "32 MiB" `BTreeMap` memtable took **746 MiB** and **951 ms** to free (spread over later records today, so no single record waits that long). In a contiguous arena B+ tree, the same entries take **65 MiB** and reset in O(1).
+   - **The memory of a memtable was unbounded in practice, until Step 2.** `Config.memtable_bytes_max` (32 MiB) counts 9 header bytes per entry. With 4-byte keys and empty values, one "32 MiB" `BTreeMap` memtable took **746 MiB** and **951 ms** to free (spread over later records, so no single record waited that long). In a contiguous arena B+ tree, the same entries take **65 MiB** and reset in O(1).
    - **Arena memtables are also twice as fast.** On the recorded Restate workload, writes to a prototype arena B+ tree take half the time (`240 ns` vs. `484 ns`) and half the memory (`36 MiB` vs. `67 MiB`).
    - **Copying table lists creates pauses that grow with store size.** Today the engine clones `TableSet` (including every table's owned first and last key) seven times per cycle. At 75,000 tables (~600 GiB), one copy makes 150,002 allocations and pauses for **7–11 ms** on a single record.
 4. **Local memory pressure never changes stored bytes.** Unlike RocksDB, `xf` never ends a cycle or logs a checkpoint because one node is low on memory. Every relief action preserves byte-identical roots across replicas.
@@ -50,8 +50,8 @@ The corrected design splits node memory cleanly under an explicit **`Env`** valu
 
 | allocation today | module | bounded by | proposed home |
 |---|---|---|---|
-| Key and body copies per write | `store.blood` (`Batch.record`) | `record_bytes_max` | Written straight into reserved memtable slabs |
-| BTreeMap nodes, version lists, fences | `memtable.blood` | Up to 4.2M writes/cycle | Arena B+ tree inside 1 MiB slabs |
+| Key and body copies per write (gone since Step 2) | `store.blood` (`Batch.record`) | `record_bytes_max` | Written straight into reserved memtable slabs |
+| BTreeMap nodes, version lists, fences (gone since Step 2) | `memtable.blood` | Up to 4.2M writes/cycle | Arena B+ tree inside 1 MiB slabs |
 | Snapshot-pinned & retired memtables | `read_state.blood` | `snapshot_memory_bytes_max` | Elastic snapshot slab pool (O(1) return on release) |
 | Flush chunks & merged entries | `job.blood`, `entry_list.blood` | 256 KiB (or all operands of one key) | Per-store work buffers (~4 MiB) + oversize budget |
 | Blocks read and unpacked | `run_reader.blood`, `table_files.blood` | 16 KiB + 1 entry | Per-store work buffers / scan slots + oversize budget |
@@ -88,15 +88,15 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
   - Entries append from the front of a slab (`lsn: u64`, lengths + kind + flags `u64`, key, body—never moved); 256-byte cache-aligned B+ tree nodes grow from the back of dedicated or shared slabs, storing 4-byte `(slab_id, offset)` or flat arena offsets sorted by `(key, age)`.
   - **Bodies span slabs:** the largest valid entry (~4 MiB + header) does not fit in a 1 MiB (or even 4 MiB) slab, and entries over half a slab would otherwise waste up to 50% of slab space. When an entry's body exceeds the bytes left in its starting slab, it continues across chained continuation slabs. Readers already copy entries out under `ReadHandle`, so reassembling a spanning body copies chunk by chunk with zero wasted slack.
   - **How long keys are stored and compared:** the header and the first `KEY_TOGETHER_MAX` bytes of a key (4 KiB) sit contiguously in one slab, so nearly every key compares directly as one `[u8]` slice. A longer key (up to `record_bytes_max`) goes on in the next slab just like a body, so B+ tree search resolves on those first 4 KiB almost everywhere and compares the rest piece by piece only on ties—with zero heap allocation. No separate copy of a prefix is needed.
-- **Measured prototype vs. today's `Memtable`** (devbox, single-block prototype, 3 runs differing <5%, hash-verified identical):
+- **Measured prototype vs. the `Memtable` before Step 2** (devbox, single-block prototype, 3 runs differing <5%, hash-verified identical):
 
 | metric | Restate | random | tiny (4 B keys) |
 |---|---:|---:|---:|
 | Average entry size (`Entry.bytes_len`) | 133 B | 533 B | 13 B |
-| Write latency: today / arena B+ tree | 484 / **240 ns** | 628 / **334 ns** | 1,537 / **457 ns** |
-| Heap allocations per write: today / arena | 2.3 / **0** | 3.0 / **0** | 2.1 / **0** |
-| Full 32 MiB memtable RSS: today / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
-| Drop whole memtable: today / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
+| Write latency: before / arena B+ tree | 484 / **240 ns** | 628 / **334 ns** | 1,537 / **457 ns** |
+| Heap allocations per write: before / arena | 2.3 / **0** | 3.0 / **0** | 2.1 / **0** |
+| Full 32 MiB memtable RSS: before / arena | 67 / **36 MiB** | 54 / **33 MiB** | 746 / **65 MiB** |
+| Drop whole memtable: before / arena | 29 ms / **O(1)** | 16 ms / **O(1)** | 951 ms / **O(1)** |
 
 - **As built in Step 2:** each entry also has 4 bytes for the size of all versions of its key so far, so that a flush never reads the thousands of versions of a key that nearly every record writes. So the figures above grow by 4 bytes per entry (*measured*: 75 instead of 65 MiB for tiny keys; *calculated*: ~138 instead of ~121 MiB to reserve per store under Option A), and `memtable_bytes_max` can be 512 MiB at most. One allocation is left for Step 5: a flush or scan copies a key of more than 4 KiB that has several versions in one memtable, to search for the last of them (`Memtable.seek_same`).
 - **Measured for the whole store after Step 2** (`trial measure` in memory on the development machine, the median of 3 runs, before / after). The files are identical:
@@ -114,7 +114,7 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 
 - **Separate memtable cost (Option A in Step 2, Option B in Step 6):**
   - `Entry.bytes_len` (9 B header) also decides `record_bytes_max`, table cuts, level limits, and compaction work. Raising its header from 9 to 26 bytes would change all of those and refuse records that are valid today—so **`Entry.bytes_len` must not change.**
-  - **Decision:** Step 2 lands under **Option A** (keeping 9-byte cycle counting so the new B+ tree memtable is verified bit-for-bit against `0.0.1`'s root hashes). **Option B** (a separate deterministic 26-byte memtable cycle cost that decides *only* when a cycle ends) lands with the next format version in Step 6.
+  - **Decision:** Step 2 lands under **Option A** (keeping 9-byte cycle counting so the new B+ tree memtable is verified bit-for-bit against the root hashes of the `BTreeMap` one). **Option B** (a separate deterministic 26-byte memtable cycle cost that decides *only* when a cycle ends) lands with the next format version in Step 6.
   - *Calculated* worst-case reservation per store (`1 full memtable + 1/16 cycle + 1 max record`, preset, excluding small slab rounding):
 
 | option | format change? | reservation per store | reservation for 24 stores |
@@ -215,9 +215,9 @@ Because `Env` owns the shared pools—and none of them affect stored bytes—an 
 
 **These proposed figures are *estimates*, not a hard process ceiling.** They omit `TableSet` copies held by open snapshots, compaction job plans, Rust's `Transaction` and encoding buffers, and exact allocator slack.
 
-For 24 stores on the Restate workload (~1.1 GiB on disk per store, 24 GiB cgroup limit including Linux page cache). In "today", the total (6.2 GiB) is *measured* with 24 stores; the rows are one *measured* store times 24 (adding to 5.6 GiB, leaving 0.6 GiB unexplained: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is)). All figures in `MiB` / `GiB` (`1024`-based):
+For 24 stores on the Restate workload (~1.1 GiB on disk per store, 24 GiB cgroup limit including Linux page cache). In the first column, the total (6.2 GiB) is *measured* with 24 stores; the rows are one *measured* store times 24 (adding to 5.6 GiB, leaving 0.6 GiB unexplained: see [FINDINGS.md](../compare/FINDINGS.md#what-the-memory-is)). All figures in `MiB` / `GiB` (`1024`-based):
 
-| component (24 stores combined) | today (`0.0.1`) | `Env` typical (*estimate*) | `Env` reserved / cap (*estimate*) |
+| component (24 stores combined) | `09c47fe`, before Step 2 | `Env` typical (*estimate*) | `Env` reserved / cap (*estimate*) |
 |---|---:|---:|---:|
 | Active + flushing memtables (1 MiB slabs) | ~1,330 MiB | ~700–1,050 MiB | **~1.0 GiB** (Option B) / **~2.8 GiB** (Option A) |
 | Elastic snapshot slab pool | *(in memtables)* | 0–256 MiB | **256 MiB** |
@@ -268,7 +268,7 @@ One unified sequence—each step is useful on its own and changes **no stored by
 |---:|---|:---:|---|
 | 0 | **Done:** allocation ratchets in `engine/tests/allocation_tests.blood` and `gate/allocating.tsv` (`gate/run.sh allocs`). Extend with allocated-byte checks and a 75,000-table `measure` run. | no | Stops regressions immediately and measures large-store pauses. |
 | 1 | **Shared immutable table sets + single-buffer table indexes.** Compare shared copy-on-write `TableSet` levels (preferred first) against 4-byte record IDs; pack each table's ~500 per-block lowest keys into one `Vec<u8>`. | no | Kills the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
-| 2 | **Done, for each store on its own:** the arena B+ tree memtable. 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit identical to `0.0.1`. Each store has its own `SlabPool` until Step 3 puts one in `Env`. | no | Fixes the one limit broken today (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
+| 2 | **Done, for each store on its own:** the arena B+ tree memtable. 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit what they were. Each store has its own `SlabPool` until Step 3 puts one in `Env`. | no | Fixes the one limit that was broken (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
 | 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
 | 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
@@ -285,4 +285,4 @@ One unified sequence—each step is useful on its own and changes **no stored by
 - **Prefault:** **off by default**, opt-in (`prefault: true`) for strict appliances.
 - **Checkpoint advisory:** **dropped** as a memory-relief mechanism (violates determinism across nodes and multiplies write amp to 25×); expose a **quiet-store memtable byte gauge** instead.
 - **Metadata full on a running store:** **escalating relief** (warn + refuse `open`/`import` → shrink cache → expire snapshots → retryable `MemoryFull` on `apply` keeping reads open → stop only as last resort).
-- **Memtable cycle cost (Option A → Option B):** ship Step 2 under **Option A** (no format change, bit-for-bit root verification against `0.0.1`), and flip to **Option B** (separate 26-byte cycle cost; ~42 MiB/store, ~1.0 GiB for 24 stores) in the next format version (Step 6).
+- **Memtable cycle cost (Option A → Option B):** Step 2 shipped under **Option A** (no format change, roots bit-for-bit as before), and flip to **Option B** (separate 26-byte cycle cost; ~42 MiB/store, ~1.0 GiB for 24 stores) in the next format version (Step 6).

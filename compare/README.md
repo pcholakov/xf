@@ -46,7 +46,7 @@ same time, and that does not happen on a real node.
 run, and the branch [`bench-results`][results] has all that they printed, by the commit of `xf` that
 ran. `summary.sh` makes the one from the other.
 
-[`waits.tsv`](waits.tsv) has the distribution of times for the engine of 0.0.1, `xf` at `09c47fe`,
+[`waits.tsv`](waits.tsv) has the distribution of times for `xf` at `09c47fe`, shortly before 0.0.1,
 and RocksDB 11.14.0, for charts. A run has the same name in `summary.tsv`, which has its CPU
 seconds, what it wrote for each byte received, and what it read from the disk. In microseconds:
 

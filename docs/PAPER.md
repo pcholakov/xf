@@ -255,9 +255,9 @@ The gates check specified rules. The Lean proof covers a mathematical model, and
 
 To evaluate `xf` against a realistic log-backed workload rather than synthetic random keys alone, we replay a recorded workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`, used purely as a familiar reference workload with no adoption or endorsement implied): ~900 bytes per log record, 200,000 retained completed requests (~10 KiB each, ~1.1–1.2 GiB compressed), mixed point lookups, range scans, merge operators, and read-your-own-writes transactions.
 
-All `0.0.1` single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB total cgroup memory limit per store for 1 store, 24 GiB total for 24 stores, process memory plus Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
+All single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB total cgroup memory limit per store for 1 store, 24 GiB total for 24 stores, process memory plus Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
 
-Blood `0.0.22` compiled `xf` for these runs; `0.0.1` pins `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)).
+Blood `0.0.22` compiled `xf` for these runs; `0.0.1` pins `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). `0.0.1` also has a memtable in 1 MiB slabs, which these runs do not: it takes less memory and time per write ([STATIC_MEMORY.md](STATIC_MEMORY.md)).
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -325,7 +325,7 @@ On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplifica
 - **Latency:** p99 stayed at about 6 ms per record from the sixth hour to the last. The slowest record took 9.8 s, at a checkpoint, which finishes the cycle's compaction synchronously.
 - **Memory:** a process grew by about 150 MiB per hour at 570 records/s, to 4.4 GiB at most, and a restart resets this. Many small table-index allocations fragment Blood's allocator; nothing leaks. One buffer per index would remove it ([STATIC_MEMORY.md](STATIC_MEMORY.md)).
 
-The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests and mutation runs, not by these soaks.
+The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly the memtable, which is now a B+ tree in slabs, and how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests, simulation, mutation runs and the 16-minute soak, not by these two.
 
 ---
 
