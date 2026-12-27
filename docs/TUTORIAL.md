@@ -2,12 +2,12 @@
 
 This five-step guide walks through embedding `xf` from Rust, from crash recovery to zero-copy scans, merge operators, background helpers, and verified live exports. (For Blood callers, see the [Blood Tutorial](BLOOD_TUTORIAL.md).)
 
-`xf` is built for distributed databases and replicated systems, where **correctness and predictability come first**.
+`xf` is built for distributed databases and replicated systems, where correctness and predictability come first.
 
 ## Five terms used throughout
 
 - **LSN (Log Sequence Number):** the strictly increasing `u64` position of each record in your log (starting above `0`). `xf` has no write-ahead log of its own.
-- **Cycle and checkpoint:** writes collect in an in-memory table until a **cycle** ends—when it hits `memtable_bytes_max`, `cycle_records_max`, or a **checkpoint** record (`is_checkpoint = true`).
+- **Cycle and checkpoint:** writes collect in an in-memory table until a **cycle** ends when it hits `memtable_bytes_max`, `cycle_records_max`, or a checkpoint record (`is_checkpoint = true`).
 - **Root and root hash:** each finished cycle flushes into immutable sorted tables and produces a short **manifest** listing their content hashes and LSN. A **root** is `(lsn, id)`, where `id` is the manifest's BLAKE3 hash (the **root hash**). Replicas applying the same log reach identical root hashes; local caches, threads, and readers never change them.
 - **Defined vs. published:** a root is **defined** once computed in memory, and **published** once its tables and manifest are `fsync`ed to disk (`progress().durable`). Trim your log only up to `progress().durable`.
 - **Operators:** custom merge and compaction-filter callbacks (Step 3). Every manifest records `Operators::id()` so a store cannot reopen with mismatched logic. For plain `Put`/`Delete`, pass the built-in `NoOperators`.
@@ -18,7 +18,7 @@ This five-step guide walks through embedding `xf` from Rust, from crash recovery
 
 `apply` puts a record into memory and returns before it reaches disk. `publish` makes the newest defined root durable.
 
-When creating or opening a store, you pass `LogRange { trimmed, highest }`—the highest LSN your log has trimmed and the highest LSN it holds. `Store::open` checks the durable manifest against that range and fails loudly (`Error::LogTrimmed` or `Error::LogBehind`) instead of silently opening mismatched state.
+When creating or opening a store, you pass `LogRange { trimmed, highest }`: the highest LSN your log has trimmed and the highest LSN it has ever held. `Store::open` checks the durable manifest against that range and fails loudly (`Error::LogTrimmed` or `Error::LogBehind`) instead of silently opening mismatched state. `Config` is the replicated configuration shared across all replicas and saved in the manifest; `LocalOptions` holds node-local settings (cache size, snapshot retention) that never change stored bytes.
 
 ```rust
 use std::path::Path;
@@ -55,7 +55,7 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** `progress().durable` is the only safe point to trim your log. Anything applied after it comes back via replay.
+`progress().durable` is the only safe point to trim your log. Anything applied after it comes back via replay.
 
 ---
 
@@ -63,7 +63,7 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 
 One thread writes through `&mut Store`. Any number of threads read through a cloned `Reader`, which creates immutable `Snapshot` handles pinned to the latest applied LSN.
 
-Reads **lend** memory owned by the store instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
+Reads lend memory owned by the store instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
 
 ```rust
 use std::thread;
@@ -97,7 +97,7 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
         while let Some((k, _v)) = scan.next()? {
             keys.push(k.to_vec());
         }
-        assert_eq!(keys, vec![b"user:1", b"user:2", b"user:3"]);
+        assert_eq!(keys, vec![b"user:1".to_vec(), b"user:2".to_vec(), b"user:3".to_vec()]);
 
         // Backward scan / last key in range.
         assert_eq!(
@@ -123,7 +123,7 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** `Snapshot` and `Scan` cost zero Rust heap allocations per point read or scanned pair, and `get_in_memory` / `next_batch_in_memory` keep async runtimes free of blocking disk reads.
+`Snapshot::get` and `Scan::next` cost zero Rust heap allocations per point read or scanned pair (`Snapshot::last` returns owned bytes), and `get_in_memory` / `next_batch_in_memory` keep async runtimes free of blocking disk reads.
 
 ---
 
@@ -131,9 +131,11 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
 
 Three features work together when your state machine updates values incrementally:
 
-- **Merge operators (`apply` / `combine`):** apply deltas—such as counter increments—without read-modify-write.
+- **Merge operators (`apply` / `combine`):** apply deltas, such as counter increments, without read-modify-write.
 - **Compaction filters (`keep`):** hide dead values immediately on reads and drop them lazily at the bottom level.
 - **Transactions (`store.begin()`):** buffer one or more log records over a snapshot so later records can read earlier uncommitted writes, with savepoints for rollback. Each record still commits separately so replicas end cycles identically.
+
+Because `xf` chooses when to fold operands, `apply`, `combine`, and `keep` must be deterministic, associative, treat filtered values as absent, and never write more bytes than their inputs together (`older.len() + operand.len()`).
 
 ```rust
 use xf::{Error, Operators, Output, Store};
@@ -185,13 +187,13 @@ fn step_three(store: &mut Store) -> Result<(), Error> {
 }
 ```
 
-**Takeaway:** Operators write straight into `Output<'_>` (store memory) and must never outgrow their inputs together (otherwise a few small merges could blow past `xf`'s compaction work bound). Never collapse multiple log records into one `end_record`.
+Operators write straight into `Output<'_>` (store memory) and must never outgrow their inputs together; otherwise a few small merges could blow past `xf`'s compaction work bound. Never collapse multiple log records into one `end_record`.
 
 ---
 
 ## Step 4: Background Helper Thread and Fault Handling
 
-Calling `store.start_helper()?` moves flushing, compaction, and root publishing onto a dedicated thread. `apply` keeps working in memory, paces incoming records smoothly if the helper falls behind, and publishes the last root automatically even if the log goes quiet after a checkpoint.
+Calling `store.start_helper()` (which returns `std::io::Result<()>`) moves flushing, compaction, and root publishing onto a dedicated thread. `apply` keeps working in memory, paces incoming records smoothly if the helper falls behind, and publishes the last root automatically even if the log goes quiet after a checkpoint.
 
 When a disk fails or fills up, `xf` stops taking writes (`Error::Stopped`) rather than retrying an `fsync` whose fate is unknown.
 
@@ -229,7 +231,7 @@ fn apply_safely<O: Operators + Clone>(
 }
 ```
 
-**Takeaway:** Never skip a record on `Stopped`, and never skip an LSN on `RecordTooLarge`—record counts advance cycles, so skipping an LSN would shift cycle boundaries across replicas.
+Never skip a record on `Stopped`, and never skip an LSN on `RecordTooLarge`. Record counts advance cycles, so skipping an LSN shifts cycle boundaries across replicas.
 
 ---
 
@@ -239,7 +241,7 @@ Because tables are immutable and named by BLAKE3 hash, moving a shard or bootstr
 
 1. `store.export()` pins the published root in memory and returns immediately.
 2. `export.copy_to(&export_dir)` runs on another thread while `store` keeps taking writes, copying only tables the newest export in `export_dir` lacks.
-3. A second node calls `Store::import(&export_dir, root, &new_dir, ...)`—verifying every byte against the trusted `Root` hash—and replays the remaining log records.
+3. A second node calls `Store::import(&export_dir, root, &new_dir, ...)`, verifying every byte against the trusted `Root` hash, and replays the remaining log records.
 
 ```rust
 use std::path::Path;
@@ -253,6 +255,7 @@ fn step_five<O: Operators>(
     options: LocalOptions,
     ops: O,
 ) -> Result<(), Error> {
+    // Assumes `primary` has already published a root at LSN 100.
     // Pin the published root and export on a background thread while writes continue.
     let mut export = primary.export()?;
     let exported_root = export.root();

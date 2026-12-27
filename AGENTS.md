@@ -1,4 +1,4 @@
-# Transfusion (`xf`)
+# `xf`
 
 A small, deterministic key-value storage engine in Blood. It runs under an external log and has no
 write-ahead log of its own.

@@ -1,6 +1,6 @@
 # Integrating `xf`
 
-`xf` is an embedded, ordered key-value store built for **distributed databases and replicated systems**. It places **correctness and predictability above all else**. It writes no write-ahead log (WAL), uses no wall clock, and never runs background work that alters stored bytes.
+`xf` is an embedded, ordered key-value store built for distributed databases and replicated systems. It puts correctness and predictability first. It writes no write-ahead log (WAL), uses no wall clock, and never runs background work that alters stored bytes.
 
 Read this page before embedding `xf`. If your caller obeys these six duties, every replica reaches byte-identical roots and survives crashes without silent data loss.
 
@@ -15,7 +15,7 @@ Read this page before embedding `xf`. If your caller obeys these six duties, eve
 ## The Six Caller Duties
 
 1. **Make each record durable in your log before calling `apply`.**
-   `xf` has no WAL. If power fails after `apply` publishes a root but before your log persists the record, `xf` wakes up ahead of your log and `Store::open` refuses with `Error::LogBehind`.
+   `xf` has no WAL. If power fails after the store publishes a root but before your log persists the record, `xf` wakes up ahead of your log and `Store::open` refuses with `Error::LogBehind`.
 
 2. **Pass records one by one, in strictly increasing LSN order.**
    LSNs start above `0` and may have gaps. Never merge multiple log records into one `apply` call; batching belongs inside a `Transaction`, which still ends and applies each record separately. Otherwise replicas that group commits differently end cycles at different records and diverge.
@@ -24,14 +24,14 @@ Read this page before embedding `xf`. If your caller obeys these six duties, eve
    `apply` returns before a record reaches disk. On restart, `Store::open` returns the newest durable root; replay every record with `lsn > progress().durable`. If your log trimmed past that root, `Store::open` refuses with `Error::LogTrimmed`.
 
 4. **Replace a rejected `Error::RecordTooLarge` with an empty record at the same LSN.**
-   Every replica rejects the same oversized record and leaves the store unchanged. Do not skip its LSN—record counts advance cycles, so skipping changes when cycles end. Apply `&[]` at that LSN instead (with the same `is_checkpoint` flag).
+   Every replica rejects the same oversized record and leaves the store unchanged. Do not skip its LSN: record counts advance cycles, so skipping changes when cycles end. Apply `&[]` at that LSN instead (with the same `is_checkpoint` flag).
 
 5. **Write periodic checkpoint records (`is_checkpoint = true`) into the log.**
    A quiet log never fills `memtable_bytes_max` or `cycle_records_max`, so its tail stays unpublished and cannot be trimmed. A checkpoint record ends the cycle deterministically on every replica. Never trigger local flushes on a wall clock.
 
 6. **Keep all replicated state in the log, and keep `Operators` deterministic and non-expanding.**
    - Secondary indexes, migrations, and backfill state that must stay consistent with replicated state belong in log records. Keep node-local state (locks, metrics, local metadata) in a separate local store.
-   - `Operators::apply`, `combine`, and `keep` must depend only on their arguments, satisfy associativity (`apply(apply(v, a), b) == apply(v, combine(a, b))`), treat filtered values as absent (`!keep(k, v) => apply(v, a) == apply(None, a)`), and never write more bytes than their inputs together (`older.len() + operand.len()`). For plain `Put`/`Delete`, pass `NoOperators`.
+   - `Operators::apply`, `combine`, and `keep` must be deterministic (depending only on their arguments), satisfy associativity for both `apply` (`apply(apply(v, a), b) == apply(v, combine(a, b))`) and `combine` (`combine(combine(a, b), c) == combine(a, combine(b, c))`), treat filtered values as absent (`!keep(k, v) => apply(v, a) == apply(None, a)`), and never write more bytes than their inputs together (`older.len() + operand.len()`). For plain `Put`/`Delete`, pass `NoOperators`.
    - Bump `Operators::id()` whenever operator behavior changes; never deploy different operator logic under the same `id`.
 
 ---
@@ -41,6 +41,8 @@ Read this page before embedding `xf`. If your caller obeys these six duties, eve
 Always keep two durable numbers on the log side:
 - `trimmed`: the highest LSN your log has trimmed (`0` if none).
 - `highest`: the highest LSN your log has ever held (`0` for a brand-new log).
+
+`Config` is the replicated configuration shared by all replicas and recorded in the manifest; `LocalOptions` holds node-local settings (cache size, snapshot retention) that never change stored bytes.
 
 ```rust
 let log = LogRange { trimmed, highest };
@@ -75,16 +77,21 @@ for record in log_records_after(start) {
 |---|---|---|
 | `Error::RecordTooLarge` | Record exceeded `Config::record_bytes_max`. Store unchanged. | Apply an empty batch (`&[]`) at the same LSN on every replica. |
 | `Error::OutOfOrder` | `lsn <= applied`. Store unchanged. | Bug in caller replay logic; verify cursor starts at `progress().durable + 1`. |
-| `Error::Outdated` | `Store` applied records after `Transaction::begin`. | Re-run transaction from a fresh `store.begin()`. |
+| `Error::Outdated` | `Store` applied records after `Store::begin`. | Re-run transaction from a fresh `store.begin()`. |
 | `Error::WouldBlock` | `get_in_memory` / `next_batch_in_memory` needs disk I/O. | Dispatch the same read on a blocking thread with `get` / `next_batch`. |
 | `Error::SnapshotTooOld` | Snapshot exceeded `LocalOptions` retention caps or store closed. | Drop snapshot/scan and retry from a fresh `reader.snapshot()`. |
-| `Error::Io` | Disk read failed. Store still healthy. | Retry the read (scans skip nothing on error). |
+| `Error::Io` | Disk read, open, or export I/O failed. Store still healthy. | Retry the operation (scans skip nothing on error). |
+| `Error::Corrupt` | Corrupt or hash-mismatched data read from a table, manifest, or export. | On an export/import, discard the bad export and retry; on a live store, rebuild from a verified `Export` (`Store::import`) or another replica. |
+| `Error::WrongOperators` | Existing store's manifest records a different `Operators::id()`. | Reopen with the matching `Operators` implementation. |
+| `Error::StoreClosed` | Operation attempted on a closed store handle. | Drop remaining handles (`Reader`, `Snapshot`, `Scan`) and reopen if needed. |
 | `Error::Stopped(Stop::DiskFull)` | `ENOSPC` during write or publish. Reads still work. | Drop `Store`, free disk space, reopen via `Store::open`, and replay. |
 | `Error::Stopped(Stop::DiskFailed(_))` | Write, rename, or `fsync` failed (including `EINTR`). Reads still work. | Never retry in place. Drop `Store`, reopen via `Store::open`, and replay. |
 | `Error::Stopped(Stop::Damaged(_))` | Table missing or BLAKE3 hash mismatch. | Reopening cannot fix disk corruption. Rebuild from a verified `Export` (`Store::import`) or another replica. |
 | `Error::Stopped(Stop::OperatorPanicked(_) \| Stop::Trapped(_))` | Host operator panicked or internal assertion tripped. All handles on this store return `Stopped`. | Drop `Store` (closes directory lock). Fix the bug or reopen and replay. Other stores in the same process keep running. |
 | `Error::LogTrimmed` / `Error::LogBehind` | Store root does not match `LogRange`. | `LogTrimmed`: import a newer root from a peer. `LogBehind`: investigate log truncation or mismatched directory. |
 | `Error::Locked` | Another `Store` or process holds the directory lock. | Wait for the other holder to drop or exit, then retry. |
+
+Blood callers handle the same cases through `xf.disk`'s typed errors (`RecordRefused`, `StoreRefused`, `Stopped`, `ExportRefused`, `ExportUnderway`, `xf.SnapshotTooOld`, `xf.Corrupt`, and `std.sys.IoError`).
 
 ---
 

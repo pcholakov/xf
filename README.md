@@ -1,18 +1,19 @@
 # `xf`
 
-An embedded, ordered key-value store built for **distributed databases and replicated systems** that
-already have a log. It places **correctness and predictability above all else**. It is written in
-[Blood](https://github.com/anomalyco/blood), and has a zero-copy crate for Rust.
+An embedded, ordered key-value store for distributed databases and replicated systems that already
+have a log. It puts correctness and predictability first. Written in
+[Blood](https://github.com/anomalyco/blood), with a C interface and a zero-copy Rust crate.
 
 - **Replicas build identical bytes and one root hash.** Each finished cycle flushes immutable
-  tables and writes a short **manifest** naming them by content hash. That manifest's BLAKE3 hash
-  is the **root hash**: replicas applying the same log with the same configuration and operator
-  implementations reach the exact same root hash.
-- **Compaction runs on a deterministic schedule.** Writes buffer in memory until a **cycle** ends
-  (by byte limit, record count, or an explicit **checkpoint** record). Compaction runs in small
-  slices driven only by the log, within a work bound [proved](proof/budget.lean) to keep up.
+  tables and writes a short manifest naming them by content hash. The manifest's BLAKE3 hash is
+  the root hash: replicas applying the same log with the same configuration and operators reach
+  the same root hash.
+- **Compaction runs on a deterministic schedule.** Writes stay in memory until a cycle ends
+  (by byte limit, record count, or a checkpoint record). Small compaction slices follow the log,
+  within a work bound [proved](proof/budget.lean) to keep up.
 - **Your log is the only one.** `xf` has no separate write-ahead log. You feed it ordered records
-  from your own log; after a crash, you replay every record after the last durable checkpoint.
+  from your own log; after a crash, you replay every record after the last durable root
+  (`lsn_durable`).
 - **Exports are small, verified copies.** Bootstrapping another node copies only the tables the
   destination lacks, and the receiver verifies every byte against a trusted root hash.
 
@@ -95,17 +96,17 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 
 | what to read | |
 |---|---|
-| [Paper](docs/PAPER.md) | Concise overview for systems engineers: design, determinism, Lean proof, fault ladder, engineering ratchets, and benchmarks. **Start here.** |
+| [Paper](docs/PAPER.md) | Start here: design, determinism, Lean proof, fault tests, automated gates, and benchmarks. |
 | [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
 | [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
-| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18-layer dependency DAG, and write/read/loan/export data flows. |
+| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18 dependency layers, and how writes, reads, loans, and exports move through the code. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
-| [Survey](docs/SURVEY.md) | Architectural fit notes across twelve log-backed systems—including where `xf` is a poor fit. |
+| [Survey](docs/SURVEY.md) | How `xf` fits twelve log-backed systems, and where it does not. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
-| [Bounded memory](docs/STATIC_MEMORY.md) | A proposal: node-scoped hard memory budgets, uniform slabs, and loud failure instead of OOMs. |
+| [Bounded memory](docs/STATIC_MEMORY.md) | A proposal for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |

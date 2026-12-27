@@ -1,4 +1,4 @@
-/// Transfusion: a deterministic key-value storage engine that runs under an external log.
+/// `xf`: a deterministic key-value storage engine that runs under an external log.
 Package {
     name: "xf"
     version: "0.0.1"

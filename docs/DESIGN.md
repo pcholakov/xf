@@ -1,4 +1,4 @@
-# Transfusion (`xf`): design note
+# `xf`: design note
 
 This is the design of 0.0.1. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
 engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
@@ -6,7 +6,7 @@ binding](#from-rust), with transactions. Object storage is not built.
 
 ## Summary
 
-Transfusion is an embedded, ordered key-value store. It runs under a log that the caller owns, such
+`xf` is an embedded, ordered key-value store. It runs under a log that the caller owns, such
 as a replicated log, and turns log records into immutable tables on disk.
 
 - **Deterministic.** Replicas that apply the same records hold byte-identical tables. Comparing one
