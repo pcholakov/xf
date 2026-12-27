@@ -302,12 +302,10 @@ priv const EXPECTED_BLOCKS: u64 = 2
 pub fn Scan.expect(mut s: Scan)
     needs { TableFiles } fails { SnapshotTooOld, Corrupt }
 {
-    s.expect_blocks(1) catch {
-        e => {
-            s.snapshot.check_age()?
-            fail e
-        }
-    }
+    let found: Result<(), Corrupt> = try s.expect_blocks(1)
+    // It may have failed because the snapshot has expired, or not have noticed.
+    s.snapshot.check_age()?
+    if found is .Err(e) { fail e }
     s.is_expected = true
 }
 

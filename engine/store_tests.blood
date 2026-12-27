@@ -473,7 +473,12 @@ test "a snapshot that may keep nothing lasts until the store moves on" {
                 SnapshotTooOld {} => true
                 e => fail e
             }
+            let is_expect_refused = try { scan.expect()?; false } catch {
+                SnapshotTooOld {} => true
+                e => fail e
+            }
             assert is_scan_refused == (i > 3)
+            assert is_expect_refused == (i > 3)
             apply(mut s, Lsn { raw: i }, Batch { writes: [], is_checkpoint: i == 3 })?
         }
         // What only the snapshot needed went with it.
