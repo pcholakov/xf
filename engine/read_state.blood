@@ -208,7 +208,7 @@ pub fn ReadHandle.write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
 
 /// Adds some writes, from `first` on. Returns the first one that is left, or `None` if the record
 /// is complete.
-priv fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
+pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
     assert lsn > s.now.lsn
     let next = first
     let slabs = std.mem.replace(mut s.slabs, SlabPool.new())

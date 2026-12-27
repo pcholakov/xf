@@ -1,0 +1,28 @@
+/// Checks what readers see between the locks that one record takes.
+namespace xf
+
+/// Everything that `s` lets a reader find for the entries of `record`, now.
+priv fn visible(s: ReadState, record: EntryList) -> u64 {
+    let found: u64 = 0
+    for i in 0..record.len() { found += s.find(s.now(), record.key(i)).versions.len() }
+    found
+}
+
+test "readers see a record that takes several locks only when all of it is there" {
+    let manifest = empty_manifest()
+    let h = ReadHandle.new(manifest, Map.new(), 0)
+    let record = EntryList.new()
+    let body: Vec<u8> = []
+    body.resize_u8(WRITE_SLICE_BYTES / 3, 1)
+    for n in 0..10 { record.push(key_of(n), .Value, body) }
+    let seen: Vec<u64> = []
+    h.with { mut s =>
+        let next: Option<u64> = .Some(0)
+        while next is .Some(first) {
+            next = s.write(Lsn { raw: 1 }, record, first)
+            seen.push(visible(s, record))
+        }
+    }
+    ReadHandle.release(move h)
+    assert seen == [0, 0, 0, record.len()]
+}
