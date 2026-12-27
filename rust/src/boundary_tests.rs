@@ -458,7 +458,7 @@ fn run(seed: u64) {
     };
     let options = LocalOptions {
         snapshot_disk_bytes_max: r.below(200_000),
-        snapshot_memory_bytes_max: r.below(200_000),
+        snapshot_memory_bytes_max: r.below(20 << 20),
         cache_bytes_max: r.below(3) * 32_768,
         open_files_max: r.below(3),
     };

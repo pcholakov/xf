@@ -2,7 +2,7 @@
 namespace xf
 
 /// The size of a slab.
-pub const SLAB_BYTES: u64 = 1_048_576
+priv const SLAB_BYTES: u64 = 1_048_576
 
 /// The slabs of one store that no memtable has. A slab keeps the bytes of the memtable that had it
 /// last, so whoever takes one writes each byte before reading it.
@@ -50,8 +50,8 @@ pub struct SlabBytes {
 /// No bytes, and no slab.
 pub fn SlabBytes.new() -> SlabBytes { SlabBytes { slabs: [], end: 0 } }
 
-/// Where the next byte goes.
-pub fn SlabBytes.end(b: SlabBytes) -> u64 { b.end }
+/// The memory that it takes: whole slabs, however little is in the last one.
+pub fn SlabBytes.memory_bytes(b: SlabBytes) -> u64 { b.slabs.len() * SLAB_BYTES }
 
 /// Makes sure that the next `count` bytes go into one slab. It may skip the end of the last one,
 /// and those bytes hold anything.
@@ -103,6 +103,7 @@ pub fn SlabBytes.add_room(mut b: SlabBytes, mut pool: SlabPool, count: u64) -> u
     if b.end == b.slabs.len() * SLAB_BYTES { b.add_slab(mut pool) }
     let at = b.end
     b.end += count
+    assert b.end <= b.slabs.len() * SLAB_BYTES
     at
 }
 

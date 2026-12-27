@@ -345,7 +345,10 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, roots: Vec
 }
 
 priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
-    for cycle in s.memtables.keys_view().to_vec() {
+    // The pool goes by the memtables that came back last, which should be the newest.
+    let cycles = s.memtables.keys_view().to_vec()
+    cycles.sort()
+    for cycle in cycles {
         if needed.cycles.contains(cycle) { continue }
         let .Some(memtable) = s.memtables.remove(cycle) else { continue }
         Memtable.release(move memtable, mut s.slabs)

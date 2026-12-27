@@ -397,7 +397,7 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
         }
         let memtables: u64 = 0
         for cycle in state.memtables.keys_view().to_vec() {
-            if cycle == state.now.cycle { continue }
+            if cycle >= state.now.cycle_oldest { continue } // The store needs it too.
             if state.memtables.get_view(cycle) is .Some(m) { memtables += m.memory_bytes() }
         }
         (files, memtables)
@@ -423,7 +423,7 @@ test "the oldest snapshots expire once they keep too much, and no others" (seed:
         let r = Random { state: seed }
         let options = LocalOptions {
             snapshot_disk_bytes_max: 4000 + r.below(20_000),
-            snapshot_memory_bytes_max: 4000 + r.below(20_000),
+            snapshot_memory_bytes_max: (3 + r.below(8)) * SLAB_BYTES,
             cache_bytes_max: 0,
             open_files_max: 0,
         }
@@ -484,8 +484,8 @@ test "a snapshot that may keep nothing lasts until the store moves on" {
 test "a snapshot may keep exactly as much as the limits allow" {
     provide { MemoryTables, Tail } {
         let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
-        // One entry and one node of the memtable. There is no table yet.
-        let kept = HEADER_BYTES + key_of(1).len() + 1 + NODE_BYTES
+        // A slab of entries and one of nodes, however small they are. There is no table yet.
+        let kept = 2 * SLAB_BYTES
         for spare in [0u64, 1] {
             let options = LocalOptions {
                 snapshot_memory_bytes_max: kept - 1 + spare,
@@ -537,6 +537,45 @@ test "memtables that snapshots kept are freed a part at a time" {
         }
         // The last two were empty.
         assert s.state.with { mut state => state.slabs.free.len() } == 0
+    }
+}
+
+test "the pool goes by the newest memtables when several come back at once" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(Config.default(), local())?
+        defer Store.close(move s)
+        let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move held)
+        let first: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+        defer release_all(move first)
+        let lsn: u64 = 0
+        for cycle in 1..6u64 {
+            lsn += 1
+            // Only the last one is large.
+            let value = Vec.zeroed_u8(if cycle == 5 { 3 * SLAB_BYTES } else { 1 })
+            let write: Write = .Put { key: key_of(cycle), value }
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [write], is_checkpoint: false })?
+            if cycle > 1 {
+                held.push_linear(s.snapshot())
+            } else {
+                first.push_linear(s.snapshot())
+            }
+            if cycle == 5 {
+                // Dropping one of the others now puts the large one in its place in the map.
+                Snapshot.release(move first.pop_linear()?)
+                publish(mut s)
+            }
+            lsn += 1
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: true })?
+        }
+        while held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
+        publish(mut s)
+        for _ in 0..20 {
+            lsn += 1
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: false })?
+        }
+        // What the large one had.
+        assert s.state.with { mut state => state.slabs.free.len() } == 5
     }
 }
 

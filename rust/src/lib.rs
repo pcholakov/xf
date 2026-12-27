@@ -79,7 +79,8 @@ pub struct LocalOptions {
     /// The most that all snapshots together may keep on disk, and nothing else needs. The oldest
     /// ones expire when a cycle ends with more.
     pub snapshot_disk_bytes_max: u64,
-    /// The same for memory.
+    /// The same for memory. The writes of a cycle that a snapshot keeps in memory take at least
+    /// 2 MiB, however few they are.
     pub snapshot_memory_bytes_max: u64,
     /// The memory for blocks that reads may need again. Zero keeps none.
     pub cache_bytes_max: u64,

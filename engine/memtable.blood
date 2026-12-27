@@ -91,8 +91,10 @@ pub fn Memtable.new() -> Memtable {
 /// The size of everything ever written to it, as `Entry.bytes_len` counts it.
 pub fn Memtable.bytes(m: Memtable) -> u64 { m.bytes }
 
-/// The memory that it uses.
-pub fn Memtable.memory_bytes(m: Memtable) -> u64 { m.entries.end() + m.nodes.end() }
+/// The memory that it takes: after the first write, a slab of entries and one of nodes at least.
+pub fn Memtable.memory_bytes(m: Memtable) -> u64 {
+    m.entries.memory_bytes() + m.nodes.memory_bytes()
+}
 
 /// Gives its memory back, once nobody reads it any more.
 pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
@@ -253,6 +255,7 @@ pub fn Memtable.write(
     kind: EntryKind,
     body: [u8],
 ) {
+    assert lsn > LSN_FIRST // Searches use it for what is before every version.
     if m.root == NONE {
         m.root = m.add_node(mut pool)
         m.set_word(m.root, LEAF_BEFORE, NONE)

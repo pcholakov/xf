@@ -259,7 +259,7 @@ test "multi-cycle apply and lent compaction stay within their allocation ceiling
         }
         assert h.loans > 0
         assert s.root_defined().lsn.raw > 0
-        // Ratchet down as STATIC_MEMORY.md steps 3 to 5 land.
+        // Ratchet down as the steps of STATIC_MEMORY.md land.
         assert allocs <= 5_600
     }
 }
@@ -285,6 +285,7 @@ test "cloning a large table set stays within its allocation ceiling" {
     let copy = set.clone()
     let allocs = std.perf.heap_allocs() - before
     assert copy.levels[3].len() == 2000
-    // Today cloning 2,000 tables allocates ~2 per table (4,000+). Step 3 drops this to O(1).
+    // Today cloning 2,000 tables allocates ~2 per table (4,000+). Shared table sets, in step 1 of
+    // STATIC_MEMORY.md, drop this to O(1).
     assert allocs <= 4_050
 }

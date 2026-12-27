@@ -127,7 +127,8 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
         let is_long = seed % 4 == 0
         // From one key with many versions to nearly all different.
         let keys = [1u64, 30, 3000][seed % 3]
-        let writes = if is_long { 60 } else { 1 + r.below(500) }
+        // Enough for several leaves, also with long keys between them.
+        let writes = if is_long { 130 } else { 1 + r.below(500) }
         let m = Memtable.new()
         let w = Written { entries: [], lsns: [] }
         assert m.find([], Lsn { raw: 1 }).len() == 0
@@ -171,13 +172,36 @@ test "a memtable finds many small writes, and takes little more memory than they
             m.write(mut pool, Lsn { raw: i + 1 }, key, .Value, [])
         }
         let each = HEADER_BYTES + 6 + if is_rising { 5 } else { 10 }
-        assert m.memory_bytes() <= count * each
+        assert m.entries.end + m.nodes.end <= count * each
+        assert m.memory_bytes() == 10 * SLAB_BYTES
         // Enough keys to look into every leaf.
         for n in 0..count / 20 {
             let key: Vec<u8> = []
             key.push_u32_be((20 * n).to_u32()) // Fits: below `count`.
             key.push_bytes([0, 0])
             assert m.find(key, LSN_LAST).len() == 1
+        }
+        // Ranges that go over many leaves, and over the ends of inner nodes.
+        assert m.height >= 2
+        for low in [0u64, 137_911, count - 5000] {
+            let from: Vec<u8> = []
+            from.push_u32_be(low.to_u32()) // Fits: below `count`.
+            let to: Vec<u8> = []
+            to.push_u32_be((low + 5000).to_u32()) // Fits: `count` at most.
+            for is_back in [false, true] {
+                let out = EntryList.new()
+                if is_back {
+                    assert m.chunk_back(LSN_LAST, from, to, count * each, mut out) is .None
+                } else {
+                    let end = m.chunk(LSN_LAST, from, .Some(to.clone()), count * each, mut out)
+                    assert end.rest is .None
+                }
+                assert out.len() == 5000
+                for i in 0..out.len() {
+                    let n = std.bytes.load_u32_be(out.key(i), 0).to_u64()
+                    assert n == if is_back { low + 4999 - i } else { low + i }
+                }
+            }
         }
         Memtable.release(move m, mut pool)
         // The second one needs no more than the first gave back.

@@ -108,6 +108,7 @@ disk/open_files.blood	HeldFiles.put	assert h.files.len() <= h.files_max		An asse
 engine/memtable.blood	Memtable.is_up_to	let order = if len <= KEY_TOGETHER_MAX {	let order = if len < KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
 engine/memtable.blood	Memtable.add_node	assert at % NODE_BYTES == 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/memtable.blood	Memtable.settled	assert c.slot <= count		An assertion about the caller, or about the engine. No test can see a trap.
+engine/memtable.blood	Memtable.write	assert lsn > LSN_FIRST // Searches use it for what is before every version.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/memtable.blood	Memtable.write	assert before.lsn <= lsn		An assertion about the caller, or about the engine. No test can see a trap.
 engine/memtable.blood	Memtable.insert	assert at <= end		An assertion about the caller, or about the engine. No test can see a trap.
 engine/memtable.blood	Memtable.insert	assert (end + words) * WORD_BYTES <= NODE_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
@@ -119,12 +120,11 @@ engine/memtable.blood	Memtable.seek_same	if e.key_len <= KEY_TOGETHER_MAX {	if e
 engine/slabs.blood	SlabPool.take	assert slab.len() == SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.keep_together	if left < count { b.end += left }	if left <= count { b.end += left }	Skips room that is just enough. The next slab is as good.
 engine/slabs.blood	SlabBytes.keep_together	assert count <= SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
+engine/slabs.blood	SlabBytes.add_room	assert b.end <= b.slabs.len() * SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.piece	assert at + count <= b.end		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.copy_within	assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.extend_key	assert l.slots[last].body_start + piece.len() == l.bytes.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.extend_body	assert l.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Store.work_for	if s.is_lending && progress < PROGRESS_HALF { return }	if s.is_lending && progress <= PROGRESS_HALF { return }	Waits for a helper for one more record, which changes no result.
-engine/store.blood	Store.start_second	if s.planned.level_growth < planned.level_growth { s.planned = planned }	if s.planned.level_growth <= planned.level_growth { s.planned = planned }	With equal growth, both are the same configuration.
 engine/read_state.blood	ReadState.write	while next < entries.len() && m.bytes() < end {	while next < entries.len() && m.bytes() <= end {	Decides only how many writes go in under one lock.
 engine/read_state.blood	ReadState.write	assert lsn > s.now.lsn		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.write	assert is_there		An assertion about the caller, or about the engine. No test can see a trap.

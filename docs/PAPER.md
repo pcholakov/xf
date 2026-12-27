@@ -229,7 +229,7 @@ Git hooks run [`gate/run.sh`](../gate/README.md) before every commit and push fo
 | Ratchet | Where it lives | What it blocks |
 |---|---|---|
 | One-way module DAG | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 18 layers of `engine/`, `disk/`, and `embed/`, plus undocumented source files in any package `README.md` |
-| Public surface & file length | `gate/surface.tsv` | Exceeding the cap on total public items or longest non-test file (`engine`: 274 / 625; `disk`: 110 / 651; `embed`: 59 / 845); raising a cap needs a `Checks:` line, and caps are lowered by hand when code simplifies |
+| Public surface & file length | `gate/surface.tsv` | Exceeding the cap on total public items or longest non-test file; raising a cap needs a `Checks:` line, and caps are lowered by hand when code simplifies |
 | Assertion density | `gate/density.tsv` | Letting release-active assertion density fall below the floor per 100 non-trivial functions (`engine` ≥ 40, `disk` ≥ 39, `embed` ≥ 12) or packing multiple conditions into one `assert` |
 | Allocation & step budgets | `gate/allocating.tsv`, `@budget` | Introducing a new allocating function in `engine/` or breaking zero-allocation / zero-copy / step budgets on hot-path functions |
 | Structural & safety rules | `gate/rules.blood`, `gate/run.sh` | Functions over 70 executable lines (tests included), recursion of any cycle length (`blood show --callers`), unchecked narrowing casts, unmarked visibility, or minting a `DiskPermit` outside `disk/directory.blood` |

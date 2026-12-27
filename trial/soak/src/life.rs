@@ -237,10 +237,12 @@ impl Applier {
             trimmed: durable.value,
             highest: reserved.value,
         };
+        // A memtable takes two slabs of 1 MiB at least, so this does not scale like the rest.
+        let snapshot_memory = LocalOptions::default().snapshot_memory_bytes_max / SCALE;
         let options = LocalOptions {
             cache_bytes_max: (args.number("cache_mib", 64) << 20) / SCALE,
             snapshot_disk_bytes_max: (args.number("snapshot_mib", 32 << 10) << 20) / SCALE,
-            snapshot_memory_bytes_max: LocalOptions::default().snapshot_memory_bytes_max / SCALE,
+            snapshot_memory_bytes_max: snapshot_memory.max(16 << 20),
             ..LocalOptions::default()
         };
 

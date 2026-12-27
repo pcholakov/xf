@@ -51,10 +51,11 @@ struct World {
 
 fn options(random: &mut Random) -> LocalOptions {
     // With little room, snapshots expire.
-    let bytes_max = [0, 40_000, u64::MAX][random.below(3) as usize];
+    let limits = [(0, 0), (40_000, 4 << 20), (u64::MAX, u64::MAX)];
+    let (disk, memory) = limits[random.below(3) as usize];
     LocalOptions {
-        snapshot_disk_bytes_max: bytes_max,
-        snapshot_memory_bytes_max: bytes_max,
+        snapshot_disk_bytes_max: disk,
+        snapshot_memory_bytes_max: memory,
         cache_bytes_max: random.below(2) * 65_536,
         open_files_max: random.below(4),
     }

@@ -85,8 +85,8 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
   - Therefore, `Store.open` and `Store.import` **reserve** the full deterministic worst case for that store's active + flushing memtables: **one full previous memtable, plus `1/16` of a cycle, plus one max record**. If `Env` lacks that capacity, `open`/`import` fails loudly with `MemoryFull`.
   - **Only snapshot-pinned memtables share an elastic pool.** Because every open store's own active and flushing memtables are pre-reserved, **`apply` never waits for or fails on the slab pool.**
 - **Arena B+ tree layout with spanning bodies and long keys:**
-  - Entries append from the front of a slab (`lsn: u64`, lengths + kind + flags `u64`, key, body—never moved); 256-byte cache-aligned B+ tree nodes grow from the back of dedicated or shared slabs, storing 4-byte `(slab_id, offset)` or flat arena offsets sorted by `(key, age)`.
-  - **Bodies span slabs:** the largest valid entry (~4 MiB + header) does not fit in a 1 MiB (or even 4 MiB) slab, and entries over half a slab would otherwise waste up to 50% of slab space. When an entry's body exceeds the bytes left in its starting slab, it continues across chained continuation slabs. Readers already copy entries out under `ReadHandle`, so reassembling a spanning body copies chunk by chunk with zero wasted slack.
+  - Entries append from the front of a slab (`lsn: u64`, lengths + kind + flags `u64`, key, body—never moved). 256-byte B+ tree nodes have slabs of their own, which also fill from the front, and store 4-byte positions of entries, sorted by `(key, age)`. A position counts from the start of the first slab.
+  - **Bodies span slabs:** the largest valid entry (~4 MiB + header) does not fit in a 1 MiB (or even 4 MiB) slab, and entries over half a slab would otherwise waste up to 50% of slab space. When an entry's body exceeds the bytes left in its starting slab, it goes on in the memtable's next slab. Readers already copy entries out under `ReadHandle`, so reassembling a spanning body copies chunk by chunk with zero wasted slack.
   - **How long keys are stored and compared:** the header and the first `KEY_TOGETHER_MAX` bytes of a key (4 KiB) sit contiguously in one slab, so nearly every key compares directly as one `[u8]` slice. A longer key (up to `record_bytes_max`) goes on in the next slab just like a body, so B+ tree search resolves on those first 4 KiB almost everywhere and compares the rest piece by piece only on ties—with zero heap allocation. No separate copy of a prefix is needed.
 - **Measured prototype vs. the `Memtable` before Step 2** (devbox, single-block prototype, 3 runs differing <5%, hash-verified identical):
 
@@ -119,7 +119,7 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 
 | option | format change? | reservation per store | reservation for 24 stores |
 |---|:---:|---:|---:|
-| **Option A:** keep 9-byte cycle counting | no | **~121 MiB** | **~2.8 GiB** |
+| **Option A:** keep 9-byte cycle counting | no | **~138 MiB** | **~3.2 GiB** |
 | **Option B:** separate 26-byte memtable cycle cost | **yes** | **~42 MiB** | **~1.0 GiB** |
 
 - **Snapshots and older memtables:**
@@ -219,14 +219,14 @@ For 24 stores on the Restate workload (~1.1 GiB on disk per store, 24 GiB cgroup
 
 | component (24 stores combined) | `09c47fe`, before Step 2 | `Env` typical (*estimate*) | `Env` reserved / cap (*estimate*) |
 |---|---:|---:|---:|
-| Active + flushing memtables (1 MiB slabs) | ~1,330 MiB | ~700–1,050 MiB | **~1.0 GiB** (Option B) / **~2.8 GiB** (Option A) |
+| Active + flushing memtables (1 MiB slabs) | ~1,330 MiB | ~700–1,050 MiB | **~1.0 GiB** (Option B) / **~3.2 GiB** (Option A) |
 | Elastic snapshot slab pool | *(in memtables)* | 0–256 MiB | **256 MiB** |
 | Shared sharded block cache | ~1,900 MiB | 768 MiB | **768 MiB** |
 | Per-store work buffers (24 × 4 MiB) + oversize pool | *(in allocator)* | ~96 MiB | **192 MiB** (96 MiB + 96 MiB oversize) |
 | Scan slots (24 reserved + 32 shared) | *(in allocator)* | ~22 MiB | **~40 MiB** |
 | Table indexes, filters, manifests (24 stores) | ~1,075 MiB | ~960 MiB | **1,280 MiB** (admission cap) |
 | Allocator slack / fragmentation (*estimate*) | ~1,400 MiB | ~150 MiB | ~200 MiB *(unbounded by `Env`)* |
-| **Estimated `xf` process RSS** | **~6.2 GiB** *(unbounded on tiny keys)* | **~2.7–3.3 GiB** | **~3.5 GiB** (B) / **~5.3 GiB** (A) *(plus omitted items above)* |
+| **Estimated `xf` process RSS** | **~6.2 GiB** *(unbounded on tiny keys)* | **~2.7–3.3 GiB** | **~3.5 GiB** (B) / **~5.7 GiB** (A) *(plus omitted items above)* |
 
 Why this matters:
 - Cutting typical 24-store RSS from **6.2 GiB** to **~2.7–3.3 GiB** matches RocksDB (2.9–3.1 GiB) and returns **~3 GiB** to Linux's page cache. On 24-store EBS, `xf` jumped from **91,000 rec/s** (24 GiB cgroup) to **133,000 rec/s** (64 GiB) with more memory; returning ~3 GiB raises the share of the 26 GiB working set that fits in page cache from ~70% to ~80%.
@@ -253,7 +253,7 @@ Checked with Blood 0.0.23:
 ## 8. Verification: Proving Memory Stays Bounded
 
 1. **Per-call allocation AND byte ratchets in simulation:** counting allocations alone does not bound bytes (one 100 MiB allocation is 1 allocation). Check both `heap_allocs()` and allocated bytes around `apply`, `Loan.advance`, `get`, and `Scan.visit` on writer and helper threads, covering 4-byte keys, rising keys, max-size records, single-key merge storms (60k operands), and snapshot storms.
-2. **Hot-path `@budget(max_heap_allocs: 0)`** in [`engine/tests/allocation_tests.blood`](../engine/tests/allocation_tests.blood) (tightening `apply_one` from 8 allocations down to 0).
+2. **Hot-path `@budget(max_heap_allocs: 0)`** in [`engine/tests/allocation_tests.blood`](../engine/tests/allocation_tests.blood) (a record with one write already takes none).
 3. **Static direct-allocator allowlist in `gate/`:** [`gate/allocating.tsv`](../gate/allocating.tsv) (`gate/run.sh allocs`) already blocks any new `engine/` function with a direct allocator call; shrink the list as Steps 1–5 land.
 4. **Exhaustion, trap-reclaim, and lock-order fault tests:** drive every pool to 100% and assert loud typed errors (`MemoryFull`, `TooBusy`, `SnapshotTooOld`) with zero root divergence; trap one store and assert `Env.reclaim(store_id)` restores 100% of its shared resources while sibling stores keep running; test slab zeroing across stores.
 5. **Planted bug checks:** mutants that bypass `FixedBuf` bounds, skip metadata admission, or forget `Env.reclaim` must fail the test suite.
@@ -272,7 +272,7 @@ One unified sequence—each step is useful on its own and changes **no stored by
 | 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
 | 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
-| 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~121 MiB to ~42 MiB and eliminates oversized-block cache misses. |
+| 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~138 MiB to ~42 MiB and eliminates oversized-block cache misses. |
 | 7 | **Optional (100+ GiB stores):** read cold table indexes through the shared block cache. | maybe | Decouples RAM from total disk size. |
 
 **Measure every step** on `trial cost`, `trial measure`, and `compare/` (1 store and 24 stores, NVMe and EBS). Any step that regresses `compare/` throughput by more than 2% or raises 24-store RSS requires an explicit decision before landing.
