@@ -628,6 +628,32 @@ test "the tables of a snapshot keep their files until its last share is released
     }
 }
 
+/// Counts what the disk is asked to start on.
+priv layer CountedAhead(count: std.sync.Shared<std.sync.Mutex<u64>>): ReadAhead {
+    fn start(_fd: i32, _at: u64, _len: u64) {
+        std.sync.Shared.with_mutex(count) { mut n => n += 1 }
+    }
+}
+
+test "a scan that is expected asks the disk before it is read" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        overwrite(mut s, [1, 2])?
+        let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+        defer std.sync.Shared.release_mutex(move count)
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        let scan = snapshot.scan(xf.key_of(0), xf.key_of(9))?
+        defer Scan.close(move scan)
+        provide { CountedAhead(count) } {
+            scan.expect()?
+            assert std.sync.Shared.with_mutex(count) { mut n => n } > 0
+            assert scan.next(100)? == [(xf.key_of(1), [2])]
+        }
+    }
+}
+
 test "a block that was read stays in memory, unless it was damaged" {
     provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let s = wake(Caller.new())?

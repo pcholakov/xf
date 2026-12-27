@@ -740,6 +740,7 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
         let shared = std.sync.Shared.new_mutex(nothing.clone())
         defer std.sync.Shared.release_mutex(move shared)
         let most: u64 = 0
+        let is_early_going_on = false
         for i in 0..40u64 {
             let is_early = i % 2 == 0
             let (from, to) = (key_of(r.below(KEY_SPACE)), key_of(KEY_SPACE))
@@ -750,10 +751,12 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
                 snapshot.scan_back(from, to)?
             }
             defer Scan.close(move scan)
+            let asked_early: u64 = 0
             provide { WatchedTables(shared) } {
                 if is_early { scan.expect()? }
                 let before = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
                 assert before.read.is_empty()
+                asked_early = before.expected.len()
                 let _ = scan.next(1)?
                 let first = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
                 if is_early {
@@ -767,9 +770,11 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
             let all = std.sync.Shared.with_mutex(shared) { mut a =>
                 std.mem.replace(mut a, nothing.clone())
             }
+            if is_early && all.expected.len() > asked_early { is_early_going_on = true }
             for at in all.expected { assert all.read.contains(at) }
         }
         assert most >= 3 // More than the two that one run gives.
+        assert is_early_going_on // `expect` counts for the first blocks only.
     }
 }
 
