@@ -1,12 +1,12 @@
 #!/bin/bash
 # Runs the soak at 1/64 of its size, and judges what it counts: see README.md.
 #
-#   small.sh [profile|soak|all] [DIR]     in memory
-#   small.sh disk DIR                     on a disk, with little memory, and with power cuts for `b`
+#   small.sh [profile|cases|soak|all] [DIR]  in memory
+#   small.sh disk DIR    on a disk, with little memory, and with power cuts for `b`
 #
-# `profile` takes about a minute, and `soak` about 15. DIR must not exist, and needs 10 GiB. It is
-# deleted if all is well, and is kept otherwise. Behind `bench-lock` if others measure on the
-# machine.
+# `profile` takes about a minute, `cases` 3 and `soak` about 15. DIR must not exist, and needs 10
+# GiB. It is deleted if all is well, and is kept otherwise. `cases` needs `strace`. Behind
+# `bench-lock` if others measure on the machine.
 #
 # `disk` needs Docker and a systemd user session, but not root. MEMORY is what both replicas have,
 # page cache included. LazyFS has 4 GiB more for what it may have to forget. It takes MINUTES, 40 by
@@ -15,7 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all} dir=${2:-/dev/shm/xf-small-soak}
-[[ $part =~ ^(profile|soak|all|disk)$ ]] || { sed -n '4,5p' "$0" >&2; exit 2; }
+[[ $part =~ ^(profile|cases|soak|all|disk)$ ]] || { sed -n '4,5p' "$0" >&2; exit 2; }
 cargo build --release --features small --target-dir target/small
 soak=$PWD/target/small/release/xf-soak
 mkdir "$dir"
@@ -33,6 +33,10 @@ run() {
 if [ "$part" = profile ] || [ "$part" = all ]; then
     "$soak" profile dir="$dir/profile"
     rm -r "$dir/profile"
+fi
+if [ "$part" = cases ] || [ "$part" = all ]; then
+    # Others each time. If one fails, this says how to run it again.
+    "$soak" cases dir="$dir/cases" seed="$(date +%s)" seconds=180 jobs=4
 fi
 if [ "$part" = soak ] || [ "$part" = all ]; then
     mkdir "$dir/b"

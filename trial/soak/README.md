@@ -43,8 +43,9 @@ cargo build --release                     # needs blood; the machine of the soak
 ## The small soak
 
 ```sh
-./small.sh            # 16 minutes, in memory: passes or fails by itself
+./small.sh            # 19 minutes, in memory: passes or fails by itself
 ./small.sh profile    # only its first minute, which counts allocations
+./small.sh cases      # only 3 minutes of many small stores: see below
 ./planted.sh          # shows that it notices planted faults
 ```
 
@@ -109,6 +110,10 @@ store, and each of them is killed in the middle of a call to the system. Both st
 same roots, come back with what they called durable, and return what a map holds. A failure prints
 the command that runs the same store again. The settings, the records and the kill points are then
 the same, but how the threads take turns is not. So a rare failure may need `repeat=N`.
+
+`small.sh` does this for 3 minutes, with new seeds each time. Of eight planted faults, the small soak
+missed two that these stores notice within seconds: a table deleted while work still needs it, and
+deleted tables that stay open.
 
 ## Two commits
 
