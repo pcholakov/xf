@@ -79,7 +79,8 @@ try() {
             > "$out/logs/$fault.$name" 2>&1 || verdict=noticed
         printf '%s\t%s\t%s\t%s\t%s\n' "$fault" "$name" "$verdict" $((SECONDS - from)) \
             "$([ $verdict = passed ] || said "$out/logs/$fault.$name")" >> "$out/table.tsv"
-        rm -rf "${copies:?}/$fault.$name"
+        # The replicas of a soak that failed may still be writing, until they see that it is over.
+        until rm -rf "${copies:?}/$fault.$name" 2> /dev/null; do sleep 1; done
     done
     rm -rf "$copy" "$copies/$fault.store"
 }
