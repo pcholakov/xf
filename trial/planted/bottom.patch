@@ -1,0 +1,16 @@
+Whether a delete can go is decided without looking at the deepest level, so what it deleted
+there comes back.
+
+diff --git a/engine/plan.blood b/engine/plan.blood
+index 302f12a..713b7f3 100644
+--- a/engine/plan.blood
++++ b/engine/plan.blood
+@@ -40,7 +40,7 @@ priv fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> V
+ }
+ 
+ priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>) -> bool {
+-    for level in target_level + 1..set.levels.len().to_u8() + 1 { // Fits: at most 8 levels.
++    for level in target_level + 1..set.levels.len().to_u8() { // Fits: at most 8 levels.
+         for t in set.level(level) {
+             if t.key_first <= last && first <= t.key_last { return false }
+         }

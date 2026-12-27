@@ -1,0 +1,17 @@
+A reader learns the LSN of its snapshot after another record may have been applied.
+
+diff --git a/engine/snapshot.blood b/engine/snapshot.blood
+index 1b598a5..2bffa13 100644
+--- a/engine/snapshot.blood
++++ b/engine/snapshot.blood
+@@ -36,7 +36,9 @@ pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
+         if s.is_cleared() { .None } else { .Some((s.pin(), s.now().lsn)) }
+     }
+     let .Some(at) = taken else { fail StoreClosed {} }
+-    Snapshot { lsn: at.1, state: r.state.share(), pin: at.0 }
++    let now = at.1
++    r.state.with { mut s => { now = s.now().lsn } }
++    Snapshot { lsn: now, state: r.state.share(), pin: at.0 }
+ }
+ 
+ /// Gives the reader back. Its snapshots stay.

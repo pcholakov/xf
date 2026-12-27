@@ -1,0 +1,18 @@
+A value that lies in three slabs or more loses its last byte on the way into a table.
+
+diff --git a/engine/memtable.blood b/engine/memtable.blood
+index 2130627..8e00504 100644
+--- a/engine/memtable.blood
++++ b/engine/memtable.blood
+@@ -505,8 +505,9 @@ priv fn Memtable.push_pieces(m: Memtable, e: Held, mut out: EntryList) {
+         done += piece.len()
+     }
+     done = 0
+-    while done < e.body_len {
+-        let piece = m.entries.piece(e.key_at + e.key_len + done, e.body_len - done)
++    let len = if e.body_len > 2 * SLAB_BYTES { e.body_len - 1 } else { e.body_len }
++    while done < len {
++        let piece = m.entries.piece(e.key_at + e.key_len + done, len - done)
+         out.extend_body(piece)
+         done += piece.len()
+     }

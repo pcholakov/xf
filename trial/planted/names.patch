@@ -1,0 +1,15 @@
+A root is published before the names of its tables are durable.
+
+diff --git a/disk/directory.blood b/disk/directory.blood
+index 74cebe8..32afb6a 100644
+--- a/disk/directory.blood
++++ b/disk/directory.blood
+@@ -526,8 +526,6 @@ priv fn DiskPermit.publish_in_turn(
+     // Never puts an older root in the place of a newer one.
+     if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }
+     assert manifest.lsn == root.lsn
+-    // The names of the tables come before the manifest (rule 1).
+-    p.sync_names()?
+     p.write_manifest(manifest)?
+     // Listed here, so that no record waits for it. A failure costs only space: the files are found
+     // with the next root.

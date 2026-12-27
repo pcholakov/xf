@@ -1,0 +1,15 @@
+The last piece of a table is not synced if it has less than 4 KiB.
+
+diff --git a/disk/directory.blood b/disk/directory.blood
+index 74cebe8..0a729d2 100644
+--- a/disk/directory.blood
++++ b/disk/directory.blood
+@@ -433,7 +433,7 @@ priv fn DiskPermit.add_to_table(p: DiskPermit, at: u64, bytes: [u8])
+     defer std.sys.Fs.close_quiet(move fd)
+     write_all_at(fd, at, bytes)?
+     // Before closing, since Linux can forget a failed write after that (rule 2).
+-    std.sys.Fs.sync(fd, .Stable)?
++    if at == 0 || bytes.len() >= 4096 { std.sys.Fs.sync(fd, .Stable)? }
+ }
+ 
+ /// Makes the unfinished file that of table `id`.

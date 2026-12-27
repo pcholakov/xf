@@ -1,0 +1,15 @@
+Releasing one of two shares of a snapshot releases it for both, so a scan can expire.
+
+diff --git a/engine/read_state.blood b/engine/read_state.blood
+index 0ddf337..d823038 100644
+--- a/engine/read_state.blood
++++ b/engine/read_state.blood
+@@ -362,7 +362,7 @@ pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
+ 
+ /// Gives up one holder's claim. What only it needed goes with the next `drop_unused`.
+ pub fn ReadState.unpin(mut s: ReadState, id: u64) {
+-    if s.pins.remove(id) is .Some(pin) && pin.holders > 1 {
++    if s.pins.remove(id) is .Some(pin) && pin.holders > 2 {
+         s.pins.insert(id, Pin { point: pin.point, holders: pin.holders - 1 })
+     }
+ }

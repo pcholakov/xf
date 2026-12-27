@@ -1,0 +1,15 @@
+The filter of a table with more than 1000 entries lacks one key in 1000, which is then not found.
+
+diff --git a/engine/table.blood b/engine/table.blood
+index e9f0126..f4be227 100644
+--- a/engine/table.blood
++++ b/engine/table.blood
+@@ -102,7 +102,7 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body:
+     t.builder.push(key, kind, body)
+     t.entry_bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
+     t.entries += 1
+-    t.hashes.push(filter_hash(key))
++    t.hashes.push(if t.entries % 1000 == 0 { 0 } else { filter_hash(key) })
+     if kind is .Delete { t.deletes += 1 }
+     if kind is .Operand { t.operands += 1 }
+     if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
