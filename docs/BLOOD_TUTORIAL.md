@@ -26,7 +26,7 @@ blood pkg add github:pcholakov/xf@COMMIT --name xf.disk --path disk --caps Fs --
 
 ## Step 1: Pure Engine Without a Disk (`xf`)
 
-`engine/` (`namespace xf`) declares `caps: []`. It touches no clock, no randomness, and no OS filesystem. Its only outside dependency is `xf.TableFiles`—a four-method service that writes and reads immutable table files (backed by a real directory in Step 2, or an in-memory map in tests).
+`engine/` (`namespace xf`) declares `caps: []`. It touches no clock, no randomness, and no OS filesystem. Its only outside dependency is `xf.TableFiles`—a five-method service that writes and reads immutable table files (backed by a real directory in Step 2, or an in-memory map in tests).
 
 ```blood
 /// Apply two records against any `TableFiles` layer and read back a value and root hash.

@@ -1,6 +1,6 @@
 # `xf` C Interface Reference
 
-`embed/store.blood` and `embed/operators.blood` export a stable C ABI compiled into a static library by `blood`. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
+`embed/store.blood` and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
 
 ---
 

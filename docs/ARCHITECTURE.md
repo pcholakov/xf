@@ -22,7 +22,7 @@ flowchart TD
 | Package | Layers | Allowed capabilities | Responsibility |
 |---|---:|---|---|
 | [`engine/`](../engine/README.md) (`xf`) | 0–10 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
-| [`disk/`](../disk/README.md) (`xf.disk`) | 11–15 | `std.sys.Fs`, `SyncCall` (`fsync`), `DiskLock` | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, live exports |
+| [`disk/`](../disk/README.md) (`xf.disk`) | 11–15 | `std.sys.Fs`, `SyncCall` (`fsync`), `AheadCall` (`xf_read_ahead`), `DiskLock` | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, live exports |
 | [`embed/`](../embed/README.md) (`xf.embed`) | 16–17 | `ffi` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
 | [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked zero-copy reads, `Transaction` buffering, background `Helper` thread, panic containment |
 

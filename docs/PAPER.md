@@ -1,6 +1,6 @@
 # Transfusion (`xf`): A Deterministic Embedded Key-Value Store
 
-*Draft for `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
+*For `v0.0.1` · Engine `09c47fe`, benchmarks `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
 
 ## 1. Design Objectives and Thesis
 
@@ -53,7 +53,7 @@ Many systems claim determinism by convention and break it by accident: a hash ma
 | Package | Role | Allowed effects |
 |---|---|---|
 | `engine/` (`xf`) | State machine: memtables, pacing, compaction planning, merging, snapshots, block cache, table format | `caps: []` — no clock, no randomness, no filesystem, no threads. Touches files only through the `TableFiles` service. |
-| `disk/` (`xf.disk`) | Durability: directory locking, write/sync ordering, `fsync` failure handling, recovery, open-file cache, exports | `caps: [.Fs]` + `fsync` FFI (`disk/sync_once.blood`). |
+| `disk/` (`xf.disk`) | Durability: directory locking, write/sync ordering, `fsync` failure handling, recovery, open-file cache, exports | `caps: [.Fs]` + FFI for `fsync` (`disk/sync_once.blood`) and for hints to read ahead (`disk/read_ahead.blood`). |
 
 Blood's effect system enforces the boundary at compile time. Every test of `engine/` runs without providing a clock, RNG, or OS filesystem; adding a clock read anywhere in `engine/` stops the package from compiling.
 
@@ -257,7 +257,7 @@ To evaluate `xf` against a realistic log-backed workload rather than synthetic r
 
 All single-store and 24-store tables below compare `xf` at `09c47fe` (with a helper thread) against RocksDB `11.14.0` (LZ4 on upper levels, Zstd on the bottom level) on the same AWS `i7i.4xlarge` (ext4 on local NVMe and on 16,000-IOPS / 500-MiB/s gp3 EBS, both disks in use; 1 GiB total cgroup memory limit per store for 1 store, 24 GiB total for 24 stores, process memory plus Linux page cache included). All figures are single runs ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and end with identical contents.
 
-Blood `0.0.22` compiled `xf` for these runs; `0.0.1` pins `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). `0.0.1` also has a memtable in 1 MiB slabs, which these runs do not: it takes less memory and time per write ([STATIC_MEMORY.md](STATIC_MEMORY.md)).
+Blood `0.0.22` compiled `xf` for these runs; `0.0.1` pins `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). `0.0.1` also has a memtable in 1 MiB slabs, which these runs do not: it takes less memory and time per write ([STATIC_MEMORY.md](STATIC_MEMORY.md)). And its scans ask the disk for the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)).
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -314,7 +314,7 @@ Measured on earlier commits (`55f17e2` for 10M/4M records, `f820499` for 25M rec
 | Write amplification / disk reads, 25M NVMe | **5.6× / 324 GiB** | 10.0× / 563 GiB | — | — |
 | Latency at 1,000 rec/s (p99 / p99.9 / max, ms) | 3.0 / 4.7 / 12 | **2.3 / 3.1 / 5.2** | 45 / 84 / 133 | **15 / 28 / 50** |
 
-On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplification by 44%, and disk reads by 42%. On EBS, RocksDB is 29% faster (and waits less at 1,000 rec/s) because `xf`'s scans currently fetch one block at a time per level and whole-key Bloom filters do not skip empty prefix scans (1.1 ms vs. 0.6 ms per scan).
+On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplification by 44%, and disk reads by 42%. On EBS, RocksDB is 29% faster (and waits less at 1,000 rec/s) because `xf`'s scans fetched one block at a time per level in these commits, and whole-key Bloom filters do not skip empty prefix scans (1.1 ms vs. 0.6 ms per scan).
 
 ### Day-long soaks with more data than RAM
 
@@ -325,7 +325,7 @@ On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplifica
 - **Latency:** p99 stayed at about 6 ms per record from the sixth hour to the last. The slowest record took 9.8 s, at a checkpoint, which finishes the cycle's compaction synchronously.
 - **Memory:** a process grew by about 150 MiB per hour at 570 records/s, to 4.4 GiB at most, and a restart reset this. Nothing leaked: many small table-index allocations fragmented Blood's allocator. In `0.0.1` each index is one buffer. In the 16-minute soak that allocator now holds 26 MiB at the end instead of 364.
 
-The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly the memtable, which is now a B+ tree in slabs, the table indexes, and how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests, simulation, mutation runs and the 16-minute soak, not by these two.
+The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly the memtable, which is now a B+ tree in slabs, the table indexes, how scans read from disk, and how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests, simulation, mutation runs and the 16-minute soak, not by these two.
 
 ---
 
