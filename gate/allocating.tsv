@@ -64,3 +64,4 @@ xf.push_level_part
 xf.push_sequence
 xf.push_table
 xf.read_run
+xf.push_varint
