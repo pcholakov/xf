@@ -43,7 +43,7 @@ test "the root of a fixed log is pinned" {
 pub fn read_root(m: Manifest) needs { TableFiles } fails { std.sys.IoError, Corrupt } {
     for info in m.tables.all() {
         let table = Table.open(info)?
-        for i in 0..table.blocks.len() { let _ = table.place(i).read()? }
+        for i in 0..table.block_count() { let _ = table.place(i).read()? }
     }
 }
 
@@ -94,7 +94,7 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
     // Each index entry starts with its block's hash. None is read if the damage is in the tail.
     let blocks: Vec<BlockInfo> = []
     let parsed: Option<Table> = try Table.of_tail(bytes[tail_start..bytes.len()], info)
-    if parsed is .Some(table) { blocks = table.blocks.clone() }
+    if parsed is .Some(table) { blocks = blocks_of(table) }
     if at < tail_start && blocks.len() > 0 {
         let entry_at = tail_start
         for block in blocks {
@@ -142,7 +142,7 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 table_write(damaged.id, file)?
                 let opened: Option<Table> = try Table.open(damaged)
             let .Some(table) = opened else { continue }
-                for i in 0..table.blocks.len() {
+                for i in 0..table.block_count() {
                     let read: Option<Block> = try table.place(i).read()
                     let .Some(block) = read else { continue }
                     let at = block.seek([])

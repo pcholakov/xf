@@ -177,7 +177,7 @@ pub struct TableStart { pub block: u64, pub blocks: u64 }
 /// The first block that may hold `key` or one after it. `None` if the table is not held.
 pub fn ReadState.table_seek(s: ReadState, id: ContentId, key: [u8]) -> Option<TableStart> {
     let .Some(t) = s.tables.get_view(id) else { return .None }
-    .Some(TableStart { block: t.block_for(key), blocks: t.blocks.len() })
+    .Some(TableStart { block: t.block_for(key), blocks: t.block_count() })
 }
 
 /// Expires every snapshot and the hold, and lets go of everything, for a store that is closed.
@@ -267,10 +267,8 @@ pub fn ReadState.next_cycle(mut s: ReadState) {
     s.memtables.insert(s.now.cycle, Memtable.new())
 }
 
-/// Roughly what a set takes in memory for each table that it names, and what the index of a table
-/// takes for each block.
+/// Roughly what a set takes in memory for each table that it names.
 priv const SET_TABLE_BYTES: u64 = 256
-priv const INDEX_BLOCK_BYTES: u64 = 128
 
 /// What is still needed, while `drop_unused` finds that out.
 priv struct Needed {
@@ -304,9 +302,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
         if needed.tables.contains(info.id) { continue }
         out.tables.push(info.id)
         out.disk_bytes += info.file_bytes
-        if s.tables.get_view(info.id) is .Some(table) {
-            out.memory_bytes += INDEX_BLOCK_BYTES * table.blocks.len() + table.filter.len()
-        }
+        if s.tables.contains(info.id) { out.memory_bytes += info.tail_bytes }
     }
     out
 }
@@ -435,7 +431,7 @@ pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
         let at = run_seek(run, key)
         if at == run.len() || is_key_before(key, run[at].key_first) { continue }
         let .Some(table) = s.tables.get_view(run[at].id) else { assert false }
-        if !filter_may_have(table.filter, hash) { continue }
+        if !filter_may_have(table.filter(), hash) { continue }
         l.blocks.push(table.place(table.block_for(key)))
     }
     l

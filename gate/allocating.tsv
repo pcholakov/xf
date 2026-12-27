@@ -47,6 +47,7 @@ xf.Store.advance
 xf.Store.drop_unused
 xf.Store.finish_flush
 xf.Table.of_tail
+xf.Table.place
 xf.TableBuilder.end_block
 xf.TableBuilder.finish
 xf.TableBuilder.new

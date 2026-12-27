@@ -74,9 +74,8 @@ counts hardly differ from run to run, so a small leak shows after a minute (`src
   deleted table may still be open.
 - **An old process beside a new one.** `a` ends once, and is opened again with the same data. The old
   process may have only a little more files and heap than the new one.
-- **Slabs.** They may hold a multiple of what is in use. It is far too high, because the index of a
-  table is made of small blocks. It can be about 2 once an index is one buffer: see
-  [STATIC_MEMORY.md](../../docs/STATIC_MEMORY.md).
+- **Slabs.** What Blood's allocator holds for small blocks may be only a few times what is in use.
+  It grows without end if many small blocks live long, as those of the table indexes once did.
 - **Checkpoints.** What one writes, on average, beside the size of a memtable.
 
 There are no limits in seconds, because those depend on the machine.

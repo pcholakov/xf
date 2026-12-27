@@ -45,6 +45,11 @@ priv fn build_table(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
     BuiltTable { table, bytes }
 }
 
+/// What the index says about every block.
+pub fn blocks_of(table: Table) -> Vec<BlockInfo> {
+    [table.place(i).block.clone() for i in 0..table.block_count()]
+}
+
 /// A block of these entries, as it is in memory.
 priv fn block_of_entries(entries: [Entry]) -> Block fails { Corrupt } {
     let builder = BlockBuilder.new()
@@ -61,7 +66,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             let built = build_table(entries, target)
             table_write(built.table.info.id, built.bytes)?
             let table = Table.open(built.table.info)?
-            let blocks = table.blocks.clone()
+            let blocks = blocks_of(table)
             let at: u64 = 0
             for i in 0..blocks.len() {
                 let content = built.bytes[blocks[i].start..blocks[i].end]
@@ -78,7 +83,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
                     assert entry.body == entries[at].body
                     assert entry.kind == entries[at].kind
                     assert table.block_for(entry.key) == i
-                    assert filter_may_have(table.filter, filter_hash(entry.key))
+                    assert filter_may_have(table.filter(), filter_hash(entry.key))
                     at += 1
                 }
                 // A shorter bound would not tell the two blocks apart.
@@ -91,8 +96,8 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             }
             assert at == entries.len()
             // The tables in memory are the same, whether they were just built or read back.
-            assert blocks == built.table.blocks
-            assert table.filter == built.table.filter
+            assert blocks == blocks_of(built.table)
+            assert std.bytes.eq(table.filter(), built.table.filter())
             // The same entries in blocks of another size are another table.
             if blocks.len() > 1 {
                 assert build_table(entries, 1 << 20).table.info.id != table.info.id
@@ -359,7 +364,7 @@ test "a tail is refused if the manifest gives it another length" {
     let built = build_table([Entry { key: [1], kind: .Value, body: [2] }], 100)
     let info = built.table.info.clone()
     let tail = built.bytes[built.bytes.len() - info.tail_bytes..built.bytes.len()]
-    assert Table.of_tail(tail, info)?.blocks == built.table.blocks
+    assert blocks_of(Table.of_tail(tail, info)?) == blocks_of(built.table)
     // The blocks would still fill the file up to the tail.
     info.tail_bytes += 1
     info.file_bytes += 1

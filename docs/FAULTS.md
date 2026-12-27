@@ -425,16 +425,18 @@ It ran twice for 24 hours, on ext4 with Linux 7.0. The two replicas shared 16 Gi
   first.
 - Open files did not add up. A process had at most 14 in the first run. In the second it had 78,
   because the store now keeps up to 64 tables open between reads.
-- The memory of a process keeps growing, by about 150 MiB an hour at 570 records a second, until it
-  is started again. It is not a leak. The index of a table has one small allocation for each block
-  of 16 KiB, and Blood's allocator uses the memory of such pieces again only once a whole group of
-  them is free. The remedy is one buffer for each index: see [STATIC_MEMORY.md](STATIC_MEMORY.md).
+- The memory of a process grew by about 150 MiB an hour at 570 records a second, until it was
+  started again. It was not a leak. The index of a table had one small allocation for each block of
+  16 KiB, and Blood's allocator uses the memory of such pieces again only once a whole group of them
+  is free. In 0.0.1 an index is one buffer. After 420,000 records at 1/64 of this size, that
+  allocator holds 26 MiB instead of 364, and an old process has no more memory than a new one.
 
 The first run stopped once, after four hours, because of a mistake in the soak itself: it handed an
 import a position of the log that was too old, and the store refused it.
 
-Both ran before the memtable became a B+ tree in slabs. That one has passed the simulator, runs with
-planted bugs, and the [soak of 16 minutes](../trial/soak/README.md), but no day like these.
+Both ran before the memtable became a B+ tree in slabs, and before an index was one buffer. Those
+have passed the simulator, runs with planted bugs, and the
+[soak of 16 minutes](../trial/soak/README.md), but no day like these.
 
 ## Open question
 

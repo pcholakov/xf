@@ -9,6 +9,13 @@ pub struct ContentId { pub raw: [u8; 32] }
 /// The name of an object with these bytes.
 pub fn ContentId.of(bytes: [u8]) -> ContentId { ContentId { raw: std.hash.blake3(bytes) } }
 
+/// The name in the 32 bytes at `at`.
+priv fn content_id_at(bytes: [u8], at: u64) -> ContentId {
+    let raw: [u8; 32] = [0; 32]
+    for i in 0..32u64 { raw[i] = bytes[at + i] }
+    ContentId { raw }
+}
+
 /// A stored object does not match its name, or cannot be parsed.
 @derive(Copy)
 pub enum Corrupt { BadHash, BadFormat, Missing }
@@ -80,8 +87,5 @@ pub fn ByteReader.u64(mut r: ByteReader) -> u64 fails { Corrupt } { r.integer(8)
 
 /// The next 32 bytes, as a name.
 pub fn ByteReader.content_id(mut r: ByteReader) -> ContentId fails { Corrupt } {
-    let bytes = r.bytes(32)?
-    let raw: [u8; 32] = [0; 32]
-    for i in 0..32u64 { raw[i] = bytes[i] }
-    ContentId { raw }
+    content_id_at(r.bytes(32)?, 0)
 }

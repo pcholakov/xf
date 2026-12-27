@@ -293,7 +293,8 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
     }
     let again: Vec<u8> = []
     let start: u64 = 0
-    for b in table.blocks {
+    let blocks = blocks_of(table)
+    for b in blocks {
         assert b.start == start
         assert b.end > start
         start = b.end
@@ -303,13 +304,13 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         again.push_bytes(b.lower)
     }
     assert start == info.file_bytes - info.tail_bytes
-    again.push_bytes(table.filter)
+    again.push_bytes(table.filter())
     assert std.bytes.eq(again, tail[0..tail.len() - FOOTER_BYTES])
-    assert table.filter.len() == filter_bytes(info.entries)
-    let _ = filter_may_have(table.filter, t.uint_span(0, std.u64.MAX))
+    assert table.filter().len() == filter_bytes(info.entries)
+    let _ = filter_may_have(table.filter(), t.uint_span(0, std.u64.MAX))
     let probe = t.bytes(4)
     let expected: u64 = 0
-    for i in 0..table.blocks.len() { if table.blocks[i].lower <= probe { expected = i } }
+    for i in 0..blocks.len() { if blocks[i].lower <= probe { expected = i } }
     assert table.block_for(probe) == expected
 }
 

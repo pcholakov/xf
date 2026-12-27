@@ -59,7 +59,9 @@ pub fn table_file(info: TableInfo) -> Vec<u8>
     let file = read_checked(info.id, 0, info.file_bytes)?
     if file.len() != info.file_bytes { fail Corrupt.BadFormat }
     // The blocks fill the file up to the tail, and the tail has the hash of each.
-    for block in Table.of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?.blocks {
+    let table = Table.of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?
+    for i in 0..table.block_count() {
+        let block = table.place(i).block
         if ContentId.of(file[block.start..block.end]) != block.id { fail Corrupt.BadHash }
     }
     file

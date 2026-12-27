@@ -1,13 +1,13 @@
 # What the small soak may measure at most: name, number. `src/limits.rs` and `src/profile.rs` say what
 # each one is. Lower a number when the store gets better. Raising one needs a `Checks: ` line.
 #
-# `slabs` is far too high. The index of a table is made of small blocks, and they leave holes. It can
-# be about 2 once an index is one buffer. A memtable in slabs of its own does not change it.
+# `slabs` was 9.1 while an index had one small block of memory for each block of the table. Now it is
+# about 5, and what is held hardly grows with the life of a process.
 #
 # `blood_kept` has four slabs of 1 MiB. These memtables have 512 KiB, but each takes at least two slabs,
 # one for entries and one for nodes. Right after a checkpoint the pool has those of the last memtable
 # and of the one before it. That is how it should be, and leaves the same 0.2 MB for a leak as before.
-allocated	7400
+allocated	7200
 rust_kept	256
 blood_kept	4800000
 files	1025
@@ -15,5 +15,5 @@ orphans	0
 open_deleted	0
 open_tables	65
 heap	1050
-slabs	11
+slabs	7
 checkpoint	7400

@@ -323,9 +323,9 @@ On NVMe, `xf` stays level with RocksDB while cutting CPU by 35%, write amplifica
 - **Correctness:** all **15,083 roots** that both replicas defined were equal, every read was right (545 million gets, 180 million scans), and a last scan over all data agreed in both.
 - **Faults:** 93 kills, 108 power cuts, and 5 rebuilds of a replica from an export. Each time, the store came back with all that it had called durable.
 - **Latency:** p99 stayed at about 6 ms per record from the sixth hour to the last. The slowest record took 9.8 s, at a checkpoint, which finishes the cycle's compaction synchronously.
-- **Memory:** a process grew by about 150 MiB per hour at 570 records/s, to 4.4 GiB at most, and a restart resets this. Many small table-index allocations fragment Blood's allocator; nothing leaks. One buffer per index would remove it ([STATIC_MEMORY.md](STATIC_MEMORY.md)).
+- **Memory:** a process grew by about 150 MiB per hour at 570 records/s, to 4.4 GiB at most, and a restart reset this. Nothing leaked: many small table-index allocations fragmented Blood's allocator. In `0.0.1` each index is one buffer. In the 16-minute soak that allocator now holds 26 MiB at the end instead of 364.
 
-The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly the memtable, which is now a B+ tree in slabs, and how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests, simulation, mutation runs and the 16-minute soak, not by these two.
+The first run gave the same picture: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). The engine of `0.0.1` is newer than both. What changed since, mainly the memtable, which is now a B+ tree in slabs, the table indexes, and how a loan that comes back unfinished is handled (`7f03ab9`, `c6945c3`), is covered by tests, simulation, mutation runs and the 16-minute soak, not by these two.
 
 ---
 

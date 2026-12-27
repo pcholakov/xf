@@ -19,6 +19,10 @@ namespace xf
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
 pub const TABLE_MAGIC: u32 = 0x3354_4658
 priv const FOOTER_BYTES: u64 = 12
+/// Bytes of an index entry before the lower bound, and where two of its fields are.
+priv const INDEX_ENTRY_BYTES: u64 = 44
+priv const INDEX_END_AT: u64 = 32
+priv const INDEX_LOWER_LEN_AT: u64 = 40
 
 /// What a manifest records about a table.
 @derive(Eq)
@@ -47,12 +51,15 @@ pub struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// A table whose blocks stay in its file. Only the index and the filter are in memory.
+/// A table whose blocks stay in its file. Only the tail is in memory.
+///
+/// It is one buffer, as it is in the file, and not one for each block: many small ones that live
+/// as long as the table would leave holes all over the memory of the process.
 pub struct Table {
     pub info: TableInfo,
-    pub blocks: Vec<BlockInfo>,
-    /// Tells which keys the table does not have: see filter.blood.
-    pub filter: Vec<u8>,
+    priv tail: Vec<u8>,
+    /// Where the index entry of each block starts in `tail`.
+    priv entries_at: Vec<u64>,
 }
 
 /// Everything needed to read one block.
@@ -71,7 +78,11 @@ pub struct BlockBytes {
 pub struct TableBuilder {
     priv block_bytes_target: u64,
     priv builder: BlockBuilder,
-    priv blocks: Vec<BlockInfo>,
+    /// The index entries of the blocks that ended, and where each starts.
+    priv index: Vec<u8>,
+    priv entries_at: Vec<u64>,
+    /// Where the last of those blocks ends.
+    priv blocks_end: u64,
     /// The lower bound of the block in progress.
     priv lower: Vec<u8>,
     priv entry_bytes: u64,
@@ -88,7 +99,9 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
     TableBuilder {
         block_bytes_target,
         builder: BlockBuilder.new(),
-        blocks: [],
+        index: [],
+        entries_at: [],
+        blocks_end: 0,
         lower: [],
         entry_bytes: 0,
         entries: 0,
@@ -105,7 +118,8 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
         t.key_first = bytes_copy(key)
     } else if !t.builder.is_open() {
         let shared = std.bytes.common_prefix_len(t.builder.key_last(), key)
-        t.lower = bytes_copy(key[0..shared + 1]) // The key is after the last, so it goes on.
+        t.lower.clear()
+        t.lower.push_bytes(key[0..shared + 1]) // The key is after the last, so it goes on.
     }
     t.builder.push(key, kind, body)
     t.entry_bytes += ENTRY_HEADER_BYTES + key.len() + body.len()
@@ -118,10 +132,12 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
 
 priv fn TableBuilder.end_block(mut t: TableBuilder) {
     let block = t.builder.end_block()
-    let id = ContentId.of(block)
-    let start: u64 = if t.blocks.len() == 0 { 0 } else { t.blocks[t.blocks.len() - 1].end }
-    let end = start + block.len()
-    t.blocks.push(BlockInfo { id, start, end, lower: std.mem.take(mut t.lower) })
+    t.blocks_end += block.len()
+    t.entries_at.push(t.index.len())
+    t.index.push_bytes(ContentId.of(block).raw)
+    t.index.push_u64_le(t.blocks_end)
+    t.index.push_u32_le(t.lower.len().to_u32()) // Fits: `Config.validate` limits keys.
+    t.index.push_bytes(t.lower)
 }
 
 /// `TableInfo.entry_bytes` so far.
@@ -141,16 +157,9 @@ pub fn TableBuilder.take_finished(mut t: TableBuilder) { t.builder.take_finished
 pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
     assert t.entries > 0
     if t.builder.is_open() { t.end_block() }
-    let tail: Vec<u8> = []
-    for block in t.blocks {
-        tail.push_bytes(block.id.raw)
-        tail.push_u64_le(block.end)
-        tail.push_u32_le(block.lower.len().to_u32()) // Fits: `Config.validate` limits keys.
-        tail.push_bytes(block.lower)
-    }
+    let tail = std.mem.take(mut t.index)
     let index_bytes = tail.len()
     filter_add(t.hashes, mut tail)
-    let filter = bytes_copy(tail[index_bytes..tail.len()])
     tail.push_u64_le(index_bytes)
     tail.push_u32_le(TABLE_MAGIC)
     let info = TableInfo {
@@ -159,15 +168,15 @@ pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
         entries: t.entries,
         deletes: t.deletes,
         operands: t.operands,
-        file_bytes: t.blocks[t.blocks.len() - 1].end + tail.len(),
+        file_bytes: t.blocks_end + tail.len(),
         tail_bytes: tail.len(),
         key_first: t.key_first.clone(),
         key_last: bytes_copy(t.builder.key_last()),
     }
     let rest = bytes_copy(t.builder.finished())
     rest.push_bytes(tail)
-    let TableBuilder { blocks, .. } = move t
-    (Table { info, blocks, filter }, rest)
+    // Copies, because what grew has room to spare.
+    (Table { info, tail: bytes_copy(tail), entries_at: t.entries_at.clone() }, rest)
 }
 
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be
@@ -182,43 +191,71 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     let footer = ByteReader.new(tail[filter_end..tail.len()])
     let index_bytes = footer.u64()?
     if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }
-    let filter = tail[index_bytes..filter_end]
-    if filter.len() != filter_bytes(info.entries) { fail Corrupt.BadFormat }
+    if filter_end - index_bytes != filter_bytes(info.entries) { fail Corrupt.BadFormat }
     let r = ByteReader.new(tail[0..index_bytes])
-    let blocks: Vec<BlockInfo> = []
+    let entries_at: Vec<u64> = []
+    let entry_at: u64 = 0
     let start: u64 = 0
-    // Bounded: every pass reads at least 44 bytes.
+    let before: Vec<u8> = []
+    // Bounded: every pass reads at least `INDEX_ENTRY_BYTES`.
     while !r.is_done() {
-        let block = r.content_id()?
+        let _ = r.content_id()?
         let end = r.u64()?
         if end <= start { fail Corrupt.BadFormat }
         let lower_bytes = r.u32()?
         let lower = r.bytes(lower_bytes.to_u64())?
-        let is_in_order = if blocks.len() == 0 {
-            lower.len() == 0
-        } else {
-            blocks[blocks.len() - 1].lower < lower
-        }
+        let is_in_order = if entries_at.len() == 0 { lower.len() == 0 } else { before < lower }
         if !is_in_order { fail Corrupt.BadFormat }
-        blocks.push(BlockInfo { id: block, start, end, lower })
+        entries_at.push(entry_at)
+        entry_at += INDEX_ENTRY_BYTES + lower.len()
         start = end
+        before = lower
     }
-    if blocks.len() == 0 || start != info.file_bytes - info.tail_bytes { fail Corrupt.BadFormat }
-    Table { info: info.clone(), blocks, filter: bytes_copy(filter) }
+    let blocks_end = info.file_bytes - info.tail_bytes
+    if entries_at.len() == 0 || start != blocks_end { fail Corrupt.BadFormat }
+    Table { info: info.clone(), tail: bytes_copy(tail), entries_at: entries_at.clone() }
 }
+
+/// How many blocks the table has: at least one.
+pub fn Table.block_count(t: Table) -> u64 { t.entries_at.len() }
 
 /// Where block number `block` is.
 pub fn Table.place(t: Table, block: u64) -> BlockPlace {
-    BlockPlace { table: t.info.id, block: t.blocks[block].clone() }
+    BlockPlace {
+        table: t.info.id,
+        block: BlockInfo {
+            id: content_id_at(t.tail, t.entries_at[block]),
+            start: if block == 0 { 0 } else { t.block_end(block - 1) },
+            end: t.block_end(block),
+            lower: bytes_copy(t.lower(block)),
+        },
+    }
+}
+
+priv fn Table.block_end(t: Table, block: u64) -> u64 {
+    std.bytes.load_u64_le(t.tail, t.entries_at[block] + INDEX_END_AT)
+}
+
+/// `BlockInfo.lower`, without a copy.
+priv fn Table.lower(t: Table, block: u64) -> [u8] {
+    let at = t.entries_at[block]
+    let len = std.bytes.load_u32_le(t.tail, at + INDEX_LOWER_LEN_AT).to_u64()
+    t.tail[at + INDEX_ENTRY_BYTES..at + INDEX_ENTRY_BYTES + len]
+}
+
+/// Tells which keys the table does not have: see filter.blood.
+pub fn Table.filter(t: Table) -> [u8] {
+    let end = t.tail.len() - FOOTER_BYTES
+    t.tail[std.bytes.load_u64_le(t.tail, end)..end]
 }
 
 /// The one block that may hold `key`: the last whose lower bound is at or before it.
 pub fn Table.block_for(t: Table, key: [u8]) -> u64 {
     // The first block's bound is empty, so it is at or before any key.
-    loop (low: u64 = 0, high: u64 = t.blocks.len()) {
+    loop (low: u64 = 0, high: u64 = t.block_count()) {
         if high - low == 1 { break low }
         let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
-        if !is_key_before(key, t.blocks[middle].lower) { continue(middle, high) }
+        if !is_key_before(key, t.lower(middle)) { continue(middle, high) }
         continue(low, middle)
     }
 }
