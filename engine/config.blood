@@ -49,7 +49,7 @@ pub struct LocalOptions {
     /// can go over by about what one cycle replaces.
     ///
     /// No single snapshot can keep more on disk than the store's size when it was taken. In memory,
-    /// one keeps up to one memtable and the indexes of its tables. A memtable counts with all the
+    /// one keeps up to two memtables, and the indexes of its tables. A memtable counts with all the
     /// memory that it takes, which is 2 MiB at least.
     pub snapshot_disk_bytes_max: u64,
     pub snapshot_memory_bytes_max: u64,

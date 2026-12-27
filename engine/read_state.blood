@@ -302,7 +302,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
         if needed.tables.contains(info.id) { continue }
         out.tables.push(info.id)
         out.disk_bytes += info.file_bytes
-        if s.tables.contains(info.id) { out.memory_bytes += info.tail_bytes }
+        if s.tables.get_view(info.id) is .Some(table) { out.memory_bytes += table.memory_bytes() }
     }
     out
 }

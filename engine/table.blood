@@ -220,6 +220,9 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
 /// How many blocks the table has: at least one.
 pub fn Table.block_count(t: Table) -> u64 { t.entries_at.len() }
 
+/// What the table takes: its tail, and where the entry of each block starts in it.
+pub fn Table.memory_bytes(t: Table) -> u64 { t.tail.len() + 8 * t.entries_at.len() }
+
 /// Where block number `block` is.
 pub fn Table.place(t: Table, block: u64) -> BlockPlace {
     BlockPlace {

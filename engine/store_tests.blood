@@ -382,7 +382,7 @@ priv fn is_too_old(s: Snapshot) -> bool
     }
 }
 
-/// What `s` holds for its snapshots only: files, and memtables.
+/// What `s` holds for its snapshots only: files, and memory for memtables and indexes.
 priv fn kept_bytes(s: Store) -> (u64, u64) {
     let needed: Set<ContentId> = Set.new()
     for id in s.published.manifest.tables.ids() { needed.insert(id) }
@@ -391,16 +391,19 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
     for id in s.ids_halfway() { needed.insert(id) }
     s.state.with { mut state =>
         let files: u64 = 0
+        let memory: u64 = 0
         for id in state.table_ids() {
             if needed.contains(id) { continue }
-            if state.tables.get_view(id) is .Some(table) { files += table.info.file_bytes }
+            if state.tables.get_view(id) is .Some(table) {
+                files += table.info.file_bytes
+                memory += table.info.tail_bytes + 8 * table.block_count()
+            }
         }
-        let memtables: u64 = 0
         for cycle in state.memtables.keys_view().to_vec() {
             if cycle >= state.now.cycle_oldest { continue } // The store needs it too.
-            if state.memtables.get_view(cycle) is .Some(m) { memtables += m.memory_bytes() }
+            if state.memtables.get_view(cycle) is .Some(m) { memory += m.memory_bytes() }
         }
-        (files, memtables)
+        (files, memory)
     }
 }
 
@@ -505,6 +508,41 @@ test "a snapshot may keep exactly as much as the limits allow" {
             publish(mut s)
             assert is_too_old(snapshot)? == (spare == 0)
         }
+    }
+}
+
+/// Whether a snapshot expires with this limit once its tables are replaced, and what it keeps.
+priv fn replace_kept_tables(limit: u64) -> (bool, u64)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    let options = LocalOptions { snapshot_memory_bytes_max: limit, ..local() }
+    let s = Store.create(tiny(), options)?
+    defer Store.close(move s)
+    let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+    defer release_all(move held)
+    let named: u64 = 0
+    for i in 1..9u64 {
+        let writes: Vec<Write> = []
+        let value = i.to_u8() // Fits: i is below 9.
+        for k in 0..4u64 { writes.push(.Put { key: key_of(k), value: [value] }) }
+        apply(mut s, Lsn { raw: i }, Batch { writes, is_checkpoint: true })?
+        publish(mut s)
+        if i > 1 { continue }
+        held.push_linear(s.snapshot())
+        named = s.tables_visible().all().len()
+    }
+    let (files, memory) = kept_bytes(s)
+    assert (files > 0) == !is_too_old(held.items[0])?
+    // A set takes about 256 bytes for each table that it names.
+    (is_too_old(held.items[0])?, memory + 256 * named)
+}
+
+test "a snapshot counts with all that its tables have in memory" {
+    provide { MemoryTables, Tail } {
+        let (_, kept) = replace_kept_tables(1_000_000_000)?
+        assert !replace_kept_tables(kept)?.0
+        assert replace_kept_tables(kept - 1)?.0
     }
 }
 
