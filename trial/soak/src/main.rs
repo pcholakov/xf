@@ -1,6 +1,7 @@
 //! Runs two replicas of a store for days on one machine, and checks everything that can be checked.
 //! See README.md.
 
+mod cases;
 mod check;
 mod files;
 mod gauge;
@@ -8,6 +9,7 @@ mod life;
 mod limits;
 mod model;
 mod profile;
+mod short;
 mod state;
 mod supervise;
 
@@ -52,6 +54,8 @@ fn main() {
         "run" => supervise::run(&args),
         "life" => life::run(&args),
         "profile" => profile::run(&args),
+        "cases" => cases::run(&args),
+        "short" => short::run(&args),
         _ => usage("no such mode"),
     }
 }

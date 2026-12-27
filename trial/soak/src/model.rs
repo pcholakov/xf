@@ -257,7 +257,7 @@ pub fn merged_number(before: u64, operand: &[u8]) -> u64 {
 }
 
 /// Written apart from the operators that the store gets.
-fn merged(value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
+pub fn merged(value: Option<&[u8]>, operand: &[u8]) -> Vec<u8> {
     let mut out = value.map_or(vec![0; HEADER_BYTES], <[u8]>::to_vec);
     let after = merged_number(number(&out), operand);
     out[..8].copy_from_slice(&after.to_le_bytes());

@@ -84,6 +84,21 @@ There are no limits in seconds, because those depend on the machine.
 long an ordinary record waits. Records are large beside such small cycles. The full soak is for
 these.
 
+## Many small stores
+
+```sh
+cargo build --release --features small
+target/release/xf-soak cases dir=/dev/shm/cases seconds=60 jobs=4
+```
+
+The soak has one configuration. Here each store has others, which follow from its seed
+(`src/cases.rs`): records as large as the limit and one byte larger, tables of a few entries, cycles
+of one record. It needs `strace`. One process applies the whole log. Others apply it to a second
+store, and each of them is killed in the middle of a call to the system. Both stores must define the
+same roots, come back with what they called durable, and return what a map holds. A failure prints
+the command that runs the same store again. The settings, the records and the kill points are then
+the same, but how the threads take turns is not. So a rare failure may need `repeat=N`.
+
 If a full soak finds something new, add a fault like it to `planted/` and make the small one notice
 it. `--features medium` builds a soak at 1/16 without limits, to see whether a number depends on the
 scale.

@@ -45,7 +45,7 @@ macro_rules! say {
     };
 }
 
-struct Affine;
+pub struct Affine;
 
 impl Operators for Affine {
     fn id(&self) -> u64 {

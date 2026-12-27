@@ -14,6 +14,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `fuzz.sh` | Fuzzes everything that decodes bytes, guided by coverage. |
 | `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |
 | [`soak/`](soak/README.md) | Runs two replicas for days, kills them, and checks every read. `small.sh` does it in 16 minutes at 1/64 of the size. |
+| [`xf-soak cases`](soak/README.md#many-small-stores) | Runs many small stores with random settings, and kills their processes in the middle of calls to the system. |
 
 | what it costs | |
 |---|---|
