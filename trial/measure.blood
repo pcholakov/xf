@@ -148,3 +148,75 @@ pub fn measure(dir: str)
         why => fail Failure { what: "the store refused: ${std.text.show(why)}" }
     }
 }
+
+priv const TABLE_KEY_BYTES: u64 = 40
+
+/// A key as long as those of the table in STATIC_MEMORY.md, which sorts like `n`.
+priv fn table_key(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(TABLE_KEY_BYTES)
+    for _ in 0..TABLE_KEY_BYTES / 8 - 1 { out.push_u64_be(0) }
+    out.push_u64_be(n)
+    out
+}
+
+/// A set with `tables` tables in its deepest level. No files stand behind them.
+priv fn deep_table_set(tables: u64) -> xf.TableSet {
+    let levels = xf.Config.default().levels
+    let set = xf.TableSet.new(levels)
+    let deepest = levels.to_u64() - 1
+    for i in 0..tables {
+        let key_first = table_key(2 * i)
+        set.levels[deepest].push(xf.TableInfo {
+            id: xf.ContentId.of(key_first),
+            entry_bytes: 8_388_608,
+            entries: 65_536,
+            deletes: 0,
+            operands: 0,
+            file_bytes: 4_194_304,
+            tail_bytes: 131_072,
+            key_first,
+            key_last: table_key(2 * i + 1),
+        })
+    }
+    set
+}
+
+/// What one clone took and asked for, and a number read from the copy.
+@derive(Copy)
+priv struct CloneCost {
+    priv ns: u64,
+    priv allocs: u64,
+    priv bytes: u64,
+    priv sum: u64,
+}
+
+/// Clones `set` once. Reading `table` of the copy keeps the clone from being optimized away.
+priv fn clone_once(set: xf.TableSet, table: u64) -> CloneCost {
+    let allocs_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    let start = std.perf.now_ns()
+    let copy = set.clone()
+    let ns = std.perf.now_ns() - start
+    let allocs = std.perf.heap_allocs() - allocs_before
+    let bytes = std.perf.heap_bytes() - bytes_before
+    let deepest = copy.levels[copy.levels.len() - 1]
+    CloneCost { ns, allocs, bytes, sum: deepest.len() + deepest[table].key_last[39].to_u64() }
+}
+
+/// Clones a set of `tables` tables `count` times, and prints what one clone costs. Freeing the
+/// copies is not timed.
+pub fn tableset(tables: u64, count: u64) needs { std.sys.Stdio } fails { Failure } {
+    if tables == 0 || count == 0 { fail Failure { what: "TABLES and COUNT must be at least 1" } }
+    let set = deep_table_set(tables)
+    let (ns, allocs, bytes, sum): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..count {
+        let one = clone_once(set, i % tables)
+        ns += one.ns
+        allocs += one.allocs
+        bytes += one.bytes
+        sum += one.sum
+    }
+    say("tables $tables, clones $count, checksum $sum")
+    say("per clone: ${ms(ns / count)} ms (${ns / count} ns)")
+    say("per clone: ${allocs / count} allocations, ${bytes / count} bytes")
+}

@@ -205,9 +205,16 @@ priv fn tiny_key(n: u64) -> Vec<u8> {
     out
 }
 
+/// Heap allocations and allocated bytes measured in a run.
+@derive(Copy)
+priv struct HeapUse {
+    priv allocs: u64,
+    priv bytes: u64,
+}
+
 /// Applies `records` of four writes each under `is_rising` (ascending keys) or tiny 4-byte keys
-/// with empty values, and returns heap allocations made inside `apply_record`.
-priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
+/// with empty values, and returns heap allocations and bytes made inside `apply_record`.
+priv fn measure_apply_allocs(records: u64, is_rising: bool) -> HeapUse
     fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
 {
     provide { MemoryTables, Tail } {
@@ -216,6 +223,7 @@ priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
         apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: false })?
         let r = Random { state: 17 }
         let allocs: u64 = 0
+        let bytes: u64 = 0
         let record = Record.new(false)
         for i in 0..records {
             for j in 0..4u64 {
@@ -226,12 +234,14 @@ priv fn measure_apply_allocs(records: u64, is_rising: bool) -> u64
                 }
             }
             let before = std.perf.heap_allocs()
+            let before_bytes = std.perf.heap_bytes()
             s.apply_record(Lsn { raw: i + 2 }, mut record)?
             allocs += std.perf.heap_allocs() - before
+            bytes += std.perf.heap_bytes() - before_bytes
             assert record.entries().len() == 0 // So that it can hold the next writes.
         }
         assert s.applied() == Lsn { raw: records + 1 }
-        allocs
+        HeapUse { allocs, bytes }
     }
 }
 
@@ -239,8 +249,11 @@ test "tiny keys and rising keys stay within their allocation ceiling" {
     let tiny = measure_apply_allocs(500, false)?
     let rising = measure_apply_allocs(500, true)?
     // The memtable's first two slabs, and the lists of them.
-    assert tiny <= 4
-    assert rising <= 4
+    assert tiny.allocs <= 4
+    assert rising.allocs <= 4
+    // Today 2,097,376 bytes each: nearly all of it is the two slabs.
+    assert tiny.bytes <= 2_310_000
+    assert rising.bytes <= 2_310_000
 }
 
 test "multi-cycle apply and lent compaction stay within their allocation ceiling" {
@@ -251,16 +264,21 @@ test "multi-cycle apply and lent compaction stay within their allocation ceiling
         defer Helper.close(move h, mut s)
         let log = log_of(7, .Hot, 300)
         let allocs: u64 = 0
+        let bytes: u64 = 0
         for entry in log {
             let before = std.perf.heap_allocs()
+            let before_bytes = std.perf.heap_bytes()
             h.work(mut s, entry.1, 4096)?
             apply(mut s, entry.0, entry.1)?
             allocs += std.perf.heap_allocs() - before
+            bytes += std.perf.heap_bytes() - before_bytes
         }
         assert h.loans > 0
         assert s.root_defined().lsn.raw > 0
         // Ratchet down as the steps of STATIC_MEMORY.md land.
         assert allocs <= 5_600
+        // Today 8,350,024 bytes.
+        assert bytes <= 9_200_000
     }
 }
 
@@ -282,10 +300,14 @@ test "cloning a large table set stays within its allocation ceiling" {
         })
     }
     let before = std.perf.heap_allocs()
+    let before_bytes = std.perf.heap_bytes()
     let copy = set.clone()
     let allocs = std.perf.heap_allocs() - before
+    let bytes = std.perf.heap_bytes() - before_bytes
     assert copy.levels[3].len() == 2000
     // Today cloning 2,000 tables allocates ~2 per table (4,000+). Shared table sets, in step 1 of
     // STATIC_MEMORY.md, drop this to O(1).
     assert allocs <= 4_050
+    // Today 384,112 bytes. Step 1 lowers this too.
+    assert bytes <= 423_000
 }
