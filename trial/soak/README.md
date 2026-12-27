@@ -88,6 +88,13 @@ gets.
 **What it cannot show:** sizes above 4 GiB, and how long an ordinary record waits. Records are large
 beside such small cycles. The full soak is for these.
 
+## A kept store
+
+A full soak needs hours to fill its stores. `kept.sh` fills one as fast as the disk allows, keeps it,
+and starts short full-size soaks from clones of it. The clones are hard links, so they take no space
+on any file system. What a store holds depends only on its log, so filling it fast makes the same
+files. What only shows in a process that runs for days still needs a full soak.
+
 ## Many small stores
 
 ```sh
