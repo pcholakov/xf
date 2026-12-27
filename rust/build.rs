@@ -45,7 +45,7 @@ fn main() {
     for sources in ["../engine", "../disk", "../embed"] {
         for entry in std::fs::read_dir(sources).expect("the sources are there") {
             let path = entry.expect("a readable entry").path();
-            if path.extension().is_some_and(|e| e == "blood") {
+            if path.extension().is_some_and(|e| e == "blood" || e == "c") {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
         }

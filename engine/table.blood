@@ -187,6 +187,7 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     if ContentId.of(tail) != info.id { fail Corrupt.BadHash }
     if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
     if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
+    if info.entries == 0 { fail Corrupt.BadFormat }
     let filter_end = tail.len() - FOOTER_BYTES
     let footer = ByteReader.new(tail[filter_end..tail.len()])
     let index_bytes = footer.u64()?
