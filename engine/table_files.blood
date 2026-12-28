@@ -29,10 +29,12 @@ pub fn table_write(id: ContentId, bytes: [u8]) needs { TableFiles } fails { std.
     TableFiles.finish(file, id)?
 }
 
-/// Tells a damaged file from a failed read.
+/// Tells a damaged file from a failed read. No file is as long as a damaged manifest can claim, and
+/// a disk may call such a read invalid, so it is not even asked.
 priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
+    if end > std.sys.MAX_FILE_LEN { fail Corrupt.BadFormat }
     TableFiles.read(id, start, end) catch {
         e => match e.kind {
             .NotFound => fail Corrupt.Missing

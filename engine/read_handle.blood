@@ -51,11 +51,36 @@ pub fn ReadHandle.open(
     }
 }
 
-/// Reserves the memory for the memtables of a store with this `Config`, so that it can write.
-priv fn read_handle_admit(h: ReadHandle, config: Config) fails { MemoryFull } {
+/// Reads the tables of a store that opens. Counts for each what the manifest did not say, before it
+/// reads the next one. `store` is what `env_begin_open` returned for `counted` bytes.
+priv fn read_tables_in(
+    env: Env,
+    store: StoreId,
+    set: TableSet,
+    counted: u64,
+) -> Map<ContentId, Table>
+    needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
+{
+    let tables: Map<ContentId, Table> = Map.new()
+    let bytes = counted
+    for info in set.files() {
+        let table = Table.open(info)?
+        assert table.block_count() > 0
+        bytes += table_offset_bytes(table)
+        env_count_open(env, store, bytes)?
+        tables.insert(info.id, table)
+    }
+    tables
+}
+
+/// Reserves the memory for the memtables of a store with this `Config`, so that it can write, and
+/// counts what its tables take. `store` is what `env_begin_open` returned.
+priv fn read_handle_admit(h: ReadHandle, store: StoreId, config: Config) fails { MemoryFull } {
+    assert h.tenancy.with { t => t.store.load(.Acquire) } == 0
+    let metadata_bytes = h.with { mut s => read_state_metadata_bytes(s) }
     let is_admitted = h.tenancy.with { t =>
-        let id = env_admit(t.env, config) catch { MemoryFull {} => return false }
-        t.store.store(id.raw, .Release)
+        env_admit(t.env, store, config, metadata_bytes) catch { MemoryFull {} => return false }
+        t.store.store(store.raw, .Release)
         true
     }
     if !is_admitted { fail MemoryFull {} }
@@ -259,6 +284,18 @@ priv fn read_handle_unpin_scan(h: ReadHandle, pin: u64, holds_older: bool) {
     }
 }
 
+/// Tells `Env` what the store's tables take, after some were added.
+priv fn read_handle_note_metadata(h: ReadHandle) {
+    let bytes = h.with { mut s => read_state_metadata_bytes(s) }
+    h.tenancy.with { t => env_note_metadata(t.env, t.id(), bytes) }
+}
+
+/// Whether the tables of all stores together take more than they may, even with what the cache can
+/// lend. Takes no lock.
+priv fn read_handle_has_excess(h: ReadHandle) -> bool {
+    h.tenancy.with { t => env_metadata_excess(t.env) > 0 }
+}
+
 /// Whether `read_handle_drop_unused` must follow. Either `Env` wants snapshots gone, since those of
 /// all stores together keep too much. Or a released snapshot or a closed scan has let go of an old
 /// memtable. If others still keep that one, `Env` has to hear which of them is the newest now.
@@ -280,28 +317,40 @@ priv fn read_handle_is_pressed(h: ReadHandle) -> bool {
 }
 
 /// Expires the oldest snapshots until the others stay within the limits in `options` and those of
-/// `Env`. Then drops everything that nothing needs: see `ReadState.drop_unused`.
-priv fn read_handle_drop_unused(h: ReadHandle, options: LocalOptions, root_sets: Vec<RunSet>) {
-    let watermark: u64 = 0
+/// `Env`. Then drops everything that nothing needs: see `ReadState.drop_unused`. For `must_fit` see
+/// `env_press_metadata`.
+priv fn read_handle_drop_unused(
+    h: ReadHandle,
+    options: LocalOptions,
+    root_sets: Vec<RunSet>,
+    must_fit: bool,
+) {
+    // For snapshots that keep memtables, and for those that keep tables.
+    let (watermark, watermark_tables): (u64, u64) = (0, 0)
     // Each pass after the first expires at least one pin, or returns. There can be no more than
     // `pins_before` such passes, and the last pass then finds nothing left.
     let pins_before = h.with { s => s.pins.len() }
     for _ in 0..pins_before + 2 {
         let excess: Vec<OwnedSlab> = []
         let pinned = PinnedOnly { slabs: 0, relief: 0 }
+        let (bytes, relief_tables): (u64, u64) = (0, 0)
         h.with { mut s =>
             read_state_relieve(mut s, watermark)
-            s.drop_unused(options, root_sets)
+            relief_tables = s.drop_unused(options, root_sets, watermark_tables)
             excess = read_state_excess(mut s)
             pinned = read_state_pinned_only(s)
+            bytes = read_state_metadata_bytes(s)
         }
         h.tenancy.with { t =>
             let unused = std.mem.take(mut excess)
             watermark = env_update_snapshots_and_return(
                 t.env, t.id(), pinned.slabs, pinned.relief, move unused,
             )
+            env_note_metadata(t.env, t.id(), bytes)
+            watermark_tables = env_press_metadata(t.env, t.id(), relief_tables, must_fit)
         }
-        if pinned.slabs == 0 || pinned.relief >= watermark { return }
+        let is_settled = pinned.slabs == 0 || pinned.relief >= watermark
+        if is_settled && watermark_tables == 0 { return }
     }
     assert false
 }

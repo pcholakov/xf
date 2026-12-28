@@ -394,7 +394,7 @@ priv fn run_store(
             meet_damage(board, "store")
             .Lost
         }
-        RecordRefused.OutOfOrder | RecordRefused.TooLarge => {
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge | RecordRefused.MemoryFull => {
             blame(board, "a record was refused")
             .Closed
         }
@@ -412,7 +412,7 @@ priv fn takes_more(mut s: Store) -> bool needs { DiskLock, std.sys.Fs, xf.Operat
         true
     } catch {
         Stopped { .. } => false
-        RecordRefused.OutOfOrder | RecordRefused.TooLarge => true
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge | RecordRefused.MemoryFull => true
     }
     is_published || is_applied
 }
@@ -1123,7 +1123,9 @@ priv fn verdict_of(seed: u64) -> Option<str> needs { Alarm, std.tasks.Tasks } {
         xf.ApplyError.RecordTooLarge | xf.Corrupt.Missing | xf.Corrupt.BadHash => {
             return .Some("XF_SIMULATE=$seed:1: did not start")
         }
-        xf.Corrupt.BadFormat => return .Some("XF_SIMULATE=$seed:1: did not start")
+        xf.Corrupt.BadFormat | xf.ApplyError.MemoryFull => {
+            return .Some("XF_SIMULATE=$seed:1: did not start")
+        }
     }
     let .Some(what) = got.wrong else { return .None }
     .Some("XF_SIMULATE=$seed:1: $what, ${got.count}")

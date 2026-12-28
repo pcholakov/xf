@@ -38,6 +38,7 @@ priv fn cost_apply(mut s: xf.disk.Store, move writes: Vec<xf.Write>, is_checkpoi
         xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
             fail Failure { what: "refused" }
         }
+        xf.disk.RecordRefused.MemoryFull => fail Failure { what: "too little memory for tables" }
         xf.disk.Stopped { .. } => fail Failure { what: "stopped" }
     }
 }

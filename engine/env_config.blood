@@ -1,0 +1,141 @@
+/// The limits of an `Env`, and what it says about itself and why it refuses.
+namespace xf
+
+/// How much memory an `Env` gives out. Stores that share it need not know this.
+@derive(Copy)
+pub struct EnvConfig {
+    /// The size of the pieces that memtables grow by. Only 1 MiB for now.
+    pub slab_bytes: u64,
+    /// What all stores together may reserve for their own memtables. The preset takes about 139 MiB
+    /// for each store.
+    pub memtable_bytes_max: u64,
+    /// What memtables may take that only snapshots need. A store lets go of its own only when it
+    /// applies a record, or is closed. Until then, the snapshots of a store without records can
+    /// keep all of this, and those of others go over it by what a few cycles leave behind.
+    pub snapshot_slab_bytes_max: u64,
+    /// The memory for blocks that reads may need again. Zero keeps none.
+    pub cache_bytes_max: u64,
+    /// The most reader scans that may run at once across all stores. Each store also has one scan
+    /// slot reserved for its writer, which this does not count. Zero refuses every reader scan.
+    pub scans_max: u64,
+    /// The memory for flushes and compactions to work with blocks and entries of more than 1 MiB,
+    /// for all stores together. Those that find too little left wait for each other, in the order
+    /// in which they came. A step that needs more than all of it runs alone. 1 MiB at least.
+    ///
+    /// For each large buffer this counts the bytes in it, but not its spare room. It does not count
+    /// what a store keeps between steps: a block that compaction has not used up, and an entry
+    /// that a flush has just copied.
+    pub oversize_bytes_max: u64,
+    /// What the indexes and filters of all open stores' tables may take. Every table that a store
+    /// or one of its snapshots needs counts, and so do the lists of tables. They grow with the data
+    /// on disk: by some 20 MiB for each GiB of entries of 130 bytes, and more for smaller ones.
+    ///
+    /// Beyond this, they take from `cache_bytes_max`. When that is used up too, the oldest
+    /// snapshots that keep old tables expire, and then stores refuse records with `MemoryFull`
+    /// until there is room. A store that is let in has to fit without the cache: see
+    /// `Env.has_room`.
+    pub metadata_bytes_max: u64,
+    /// Whether to take the memory for all slabs of `memtable_bytes_max` and
+    /// `snapshot_slab_bytes_max` from the system at once. Then a machine that has too little for
+    /// those fails here, and not later. While snapshots go over their budget, as that field says,
+    /// further slabs still come from the system.
+    pub prefault: bool,
+}
+
+/// The most that any budget may be: 64 TiB, more than any machine has.
+priv const ENV_BYTES_LIMIT: u64 = 70_368_744_177_664
+
+/// The most stores and free slabs that an `Env` lists. Both are sized once in `Env.new`.
+priv const ENV_STORES_MAX: u64 = 4_096
+priv const ENV_FREE_SLABS_MAX: u64 = 65_536
+/// The most reader scans that an `Env` may allow at once.
+priv const ENV_SCANS_LIMIT: u64 = 65_536
+/// The reader scan slots that `EnvConfig.for_store` allows.
+priv const DEFAULT_SCANS_MAX: u64 = 32
+
+/// Checks the limits that `Env` relies on.
+pub fn EnvConfig.validate(c: EnvConfig) fails { ConfigError } {
+    if c.slab_bytes < SLAB_BYTES || c.memtable_bytes_max < SLAB_BYTES { fail ConfigError.TooSmall }
+    if c.slab_bytes > SLAB_BYTES { fail ConfigError.TooLarge }
+    if c.memtable_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
+    if c.snapshot_slab_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
+    if c.cache_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
+    if c.scans_max > ENV_SCANS_LIMIT { fail ConfigError.TooLarge }
+    if c.oversize_bytes_max < OVERSIZE_STEP_BYTES { fail ConfigError.TooSmall }
+    if c.oversize_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
+    if c.metadata_bytes_max == 0 { fail ConfigError.TooSmall }
+    if c.metadata_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
+    if c.prefault && env_slabs_max(c) > ENV_FREE_SLABS_MAX { fail ConfigError.TooLarge }
+}
+
+/// Just enough for one store with these settings, which must be valid. It never makes a snapshot
+/// expire that the store's own limits let live.
+///
+/// Except for `metadata_bytes_max`, which is as large as it can be. The settings do not say how
+/// much data the store will hold, and a guess that is too low would refuse records later. A host
+/// that wants a limit has to set one.
+pub fn EnvConfig.for_store(c: Config, o: LocalOptions) -> EnvConfig {
+    EnvConfig {
+        slab_bytes: SLAB_BYTES,
+        memtable_bytes_max: memtable_slabs_reserved(c, SLAB_BYTES) * SLAB_BYTES,
+        snapshot_slab_bytes_max: std.num.min(o.snapshot_memory_bytes_max, ENV_BYTES_LIMIT),
+        cache_bytes_max: std.num.min(o.cache_bytes_max, ENV_BYTES_LIMIT),
+        scans_max: DEFAULT_SCANS_MAX,
+        oversize_bytes_max: oversize_step_max(c),
+        metadata_bytes_max: ENV_BYTES_LIMIT,
+        prefault: false,
+    }
+}
+
+/// At least what any one step counts for, with records as large as `c` allows. A merge has two
+/// entries and what they come to. The block that this ends is there three times: as it is,
+/// compressed, and unpacked again for a check. The seventh part is for the rest: a slice of a flush
+/// beside one of the entries, the restarts, and what does not compress.
+priv fn oversize_step_max(c: Config) -> u64 {
+    std.num.max(7 * (c.record_bytes_max + c.block_bytes_target), OVERSIZE_STEP_BYTES)
+}
+
+/// The most slabs that are kept, whether stores have them or nobody. Rounds each budget down.
+priv fn env_slabs_max(c: EnvConfig) -> u64 {
+    c.memtable_bytes_max / SLAB_BYTES + c.snapshot_slab_bytes_max / SLAB_BYTES
+}
+
+/// What an `Env` has given out.
+pub struct EnvStats {
+    /// Also those that still read their tables.
+    pub stores_open: u64,
+    /// The most that the open stores' own memtables can take.
+    pub reserved_memtable_bytes: u64,
+    /// What they take now, with the slabs that each store keeps for its next one.
+    pub active_memtable_bytes: u64,
+    /// The part of `active_memtable_bytes` that belongs to stores without a record since the last
+    /// time that somebody asked for these numbers. Only the log can end their cycles, so only the
+    /// host can free that memory, with a checkpoint or by closing them.
+    pub quiet_memtable_bytes: u64,
+    /// What memtables take that only snapshots need.
+    pub snapshot_slab_bytes: u64,
+    pub cache_bytes: u64,
+    /// What blocks may take now. That is less than the host set while the indexes of tables need
+    /// more than `metadata_bytes_max`.
+    pub cache_bytes_max: u64,
+    /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
+    pub scans_open: u64,
+    /// The part of `EnvConfig.oversize_bytes_max` that is in use now.
+    pub oversize_bytes_in_use: u64,
+    /// What the indexes, filters and lists of all tables take that open stores or their snapshots
+    /// need. Watch this: from four fifths of `metadata_bytes_max` on, no further store is let in. A
+    /// store that still reads its tables counts too, with the least that they will take.
+    pub metadata_bytes: u64,
+    /// The budget for them, as `EnvConfig` or `Env.resize_metadata` set it last.
+    pub metadata_bytes_max: u64,
+}
+
+/// The `Env` has too little memory left for the memtables or the tables of one more store. Trying
+/// again helps only after another store is closed or reclaimed, or after `Env.resize_metadata`.
+@derive(Copy, Eq)
+pub struct MemoryFull {}
+
+/// Every shared reader scan slot is in use. Trying again later helps; the writer's reserved scan
+/// slot is unaffected.
+@derive(Copy, Eq)
+pub struct TooBusy {}

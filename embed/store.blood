@@ -227,8 +227,7 @@ priv fn start(
         xf.disk.StoreRefused.WrongOperators => return WRONG_OPERATORS
         xf.disk.StoreRefused.MemoryFull => return MEMORY_FULL_STATUS
         std.sys.IoError { .. } => return IO
-        xf.ConfigError.TooSmall => return CONFIG
-        xf.ConfigError.TooLarge => return CONFIG
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge => return CONFIG
         xf.ConfigError.TooFewLevels => return CONFIG
     }
     let store_id: u64 = 0
@@ -400,6 +399,7 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
             try { held.apply_record(xf.Lsn { raw: lsn }, mut record)?; OK } catch {
                 xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
                 xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
+                xf.disk.RecordRefused.MemoryFull => MEMORY_FULL_STATUS
                 xf.disk.Stopped { .. } => STOPPED
             }
         }

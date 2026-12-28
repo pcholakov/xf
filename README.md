@@ -106,7 +106,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
-| [Bounded memory](docs/STATIC_MEMORY.md) | A plan for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. Steps 0 to 3 are built, including the shared `Env`. |
+| [Bounded memory](docs/STATIC_MEMORY.md) | A plan for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. Steps 0 to 5 are built, including the shared `Env`. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |

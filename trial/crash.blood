@@ -313,6 +313,7 @@ pub fn live(
         xf.disk.RecordRefused.OutOfOrder | xf.disk.RecordRefused.TooLarge => {
             fail Failure { what: "a record was refused" }
         }
+        xf.disk.RecordRefused.MemoryFull => fail Failure { what: "too little memory for tables" }
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
             fail Failure { what: "a damaged table" }
         }

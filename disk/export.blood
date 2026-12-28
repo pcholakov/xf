@@ -318,7 +318,7 @@ pub fn Store.import_in(
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
     let manifest = Store.import_manifest(from, root, log)?
-    if !env.has_room(manifest.config) { fail StoreRefused.MemoryFull }
+    if !env.has_room(manifest.config, manifest.tables) { fail StoreRefused.MemoryFull }
     let directory = Directory.create_to_fill(path) catch {
         DirectoryLocked {} => fail StoreRefused.Locked
         DirectoryTaken {} => fail StoreRefused.Exists

@@ -1,0 +1,177 @@
+/// The books of an `Env`: which stores are in it, and what each has of the memory that they share.
+///
+/// `Env` keeps them behind its lock. So nothing here can fail: sums saturate, a store that is not
+/// known is ignored, and nothing allocates. The lists have a fixed capacity, set in `Env.new`.
+namespace xf
+
+/// Names a store within its `Env`. No other store there ever gets the same one.
+@derive(Copy, Eq)
+pub struct StoreId { pub raw: u64 }
+
+/// What a store has. Memtables count in slabs.
+priv struct StoreUse {
+    priv store: StoreId,
+    /// What its own memtables can need. 0 while it still opens.
+    priv reserved: u64,
+    /// All that it took and did not give back.
+    priv held: u64,
+    /// Those of `held` that only its snapshots need.
+    priv snapshot: u64,
+    /// The oldest memtable among those goes once all snapshots expire that are not newer than this.
+    priv relief: u64,
+    /// The value of `EnvParts.samples` at its last record.
+    priv sample: u64,
+    /// Reader scans of the store that use a shared scan slot now.
+    priv reader_scans: u64,
+    /// Whether the store's own writer has its reserved scan slot open, as 0 or 1.
+    priv writer_scan: u64,
+    /// What the indexes, filters and lists of its tables take. While it still opens, that is
+    /// `table_set_metadata_min` and the rest of the tables that it has read.
+    priv metadata_bytes: u64,
+    /// The next of those that only snapshots need go once all snapshots expire that are not newer
+    /// than this. 0 if there are none.
+    priv metadata_relief: u64,
+}
+
+/// What the lock of an `Env` protects.
+priv struct EnvBook {
+    /// The slabs that nobody has, in `free[0..free_len]`; the rest are empty slots.
+    priv free: Vec<OwnedSlab>,
+    priv free_len: u64,
+    /// The stores that are open or still open their tables, in `uses[0..uses_len]`. A handful, so
+    /// sums go over all of them.
+    priv uses: Vec<StoreUse>,
+    priv uses_len: u64,
+    priv store_next: u64,
+    /// What the host wants to give to the metadata of tables and to the cache.
+    priv metadata: MetadataBudget,
+}
+
+priv fn no_use() -> StoreUse {
+    StoreUse {
+        store: StoreId { raw: 0 }, reserved: 0, held: 0, snapshot: 0, relief: 0, sample: 0,
+        reader_scans: 0, writer_scan: 0, metadata_bytes: 0, metadata_relief: 0,
+    }
+}
+
+priv fn empty_slab() -> OwnedSlab {
+    OwnedSlab { bytes: [], last_owner: 0, used_bytes: 0 }
+}
+
+/// The sums over all stores.
+priv fn env_book_total(b: EnvBook) -> StoreUse {
+    let all = no_use()
+    for i in 0..b.uses_len {
+        let u = b.uses[i]
+        all.reserved = all.reserved.saturating_add(u.reserved)
+        all.held = all.held.saturating_add(u.held)
+        all.snapshot = all.snapshot.saturating_add(u.snapshot)
+        all.reader_scans = all.reader_scans.saturating_add(u.reader_scans)
+        all.metadata_bytes = all.metadata_bytes.saturating_add(u.metadata_bytes)
+    }
+    all
+}
+
+/// The place of a store in `uses`.
+priv fn env_book_find(b: EnvBook, store: StoreId) -> Option<u64> {
+    for i in 0..b.uses_len { if b.uses[i].store == store { return .Some(i) } }
+    .None
+}
+
+priv fn env_book_forget(mut b: EnvBook, store: StoreId) {
+    let .Some(i) = env_book_find(b, store) else { return }
+    b.uses_len -= 1
+    let last = std.mem.replace(mut b.uses[b.uses_len], no_use())
+    // Nothing is left of the store itself if it was the last one.
+    if i < b.uses_len { b.uses[i] = move last }
+}
+
+/// Whether a store may come in that reserves this many slabs, if all may reserve `max`, and whose
+/// tables take `metadata_bytes`.
+priv fn env_book_has_room(b: EnvBook, reserved: u64, max: u64, metadata_bytes: u64) -> bool {
+    let all = env_book_total(b)
+    b.uses_len < b.uses.len()
+        && all.reserved.saturating_add(reserved) <= max
+        && b.store_next < std.u64.MAX
+        && metadata_admits(b.metadata, all.metadata_bytes, b.uses_len > 0, metadata_bytes)
+}
+
+/// Counts `metadata_bytes` for a store that opens, instead of what it said before, and reserves
+/// this many slabs. That is 0 until it has read all its tables. Returns false, and forgets the
+/// store, if there is no room.
+///
+/// That others have four fifths of the budget does not matter any more, since this one was there
+/// before they had. Forgetting it in the same turn leaves room for the next one that gets here. So
+/// two stores never refuse each other.
+priv fn env_book_admit(
+    mut b: EnvBook,
+    store: StoreId,
+    reserved: u64,
+    max: u64,
+    metadata_bytes: u64,
+) -> bool {
+    let .Some(i) = env_book_find(b, store) else { return false }
+    // So that the store does not count twice.
+    b.uses[i].metadata_bytes = 0
+    let others = env_book_total(b)
+    let has_room = others.reserved.saturating_add(reserved) <= max
+        && metadata_admits(b.metadata, others.metadata_bytes, false, metadata_bytes)
+    if !has_room {
+        env_book_forget(mut b, store)
+        return false
+    }
+    b.uses[i].reserved = reserved
+    b.uses[i].metadata_bytes = metadata_bytes
+    true
+}
+
+/// Counts `count` slabs for a store, and moves those of them into `out` that nobody has. Returns
+/// how many it moved, or `None` if the store may not have them. `out` must have room for them.
+priv fn env_book_take(
+    mut b: EnvBook,
+    store: StoreId,
+    count: u64,
+    mut out: Vec<OwnedSlab>,
+    first: u64,
+) -> Option<u64> {
+    let .Some(i) = env_book_find(b, store) else { return .None }
+    let held = b.uses[i].held.saturating_add(count)
+    if held.saturating_sub(b.uses[i].snapshot) > b.uses[i].reserved { return .None }
+    b.uses[i].held = held
+    let used = std.num.min(count, b.free_len)
+    for j in 0..used {
+        b.free_len -= 1
+        std.mem.swap(mut out[first + j], mut b.free[b.free_len])
+    }
+    .Some(used)
+}
+
+/// Counts `count` slabs as given back by `store`, and returns how many of them to keep, so that
+/// there are at most `max`. The rest stay in the caller's list and go back to the system outside
+/// the lock.
+priv fn env_book_give_back(mut b: EnvBook, store: StoreId, count: u64, max: u64) -> u64 {
+    let .Some(i) = env_book_find(b, store) else { return 0 }
+    b.uses[i].held = b.uses[i].held.saturating_sub(count)
+    let room = std.num.min(max.saturating_sub(env_book_total(b).held), b.free.len())
+        .saturating_sub(b.free_len)
+    std.num.min(count, room)
+}
+
+/// The first stamp from `watermark` on whose snapshots keep a memtable that nothing else needs.
+priv fn env_book_relief_after(b: EnvBook, watermark: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..b.uses_len {
+        let u = b.uses[i]
+        if u.snapshot == 0 || u.relief < watermark { continue }
+        next = .Some(std.num.min(next ?? u.relief, u.relief))
+    }
+    next
+}
+
+/// Whether another store has older snapshots that keep tables.
+priv fn env_book_has_metadata_relief_before(b: EnvBook, relief: u64) -> bool {
+    for i in 0..b.uses_len {
+        if b.uses[i].metadata_relief > 0 && b.uses[i].metadata_relief < relief { return true }
+    }
+    false
+}

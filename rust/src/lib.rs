@@ -200,6 +200,11 @@ impl Store {
     }
 
     /// Makes a new store in `path`, in the memory of `env`. Its parent must exist and be durable.
+    ///
+    /// Without room in `env`, this fails with [`Error::MemoryFull`] and makes nothing. But if the
+    /// room goes while it makes a new directory, that stays with only a lock file in it (reusing
+    /// an unfinished import directory keeps its unfinished marker too). The next `create`,
+    /// `create_in`, `import` or `import_in` there clears it away.
     pub fn create_in(
         env: impl Into<Env>,
         path: &Path,
@@ -311,6 +316,9 @@ impl Store {
     ///
     /// LSNs rise, but may skip numbers. `is_checkpoint` ends the cycle, so that a root covers just
     /// this record. It changes what is stored, so every replica must pass the same.
+    ///
+    /// In a shared [`Env`], this can fail with [`Error::MemoryFull`]. Then apply the same record
+    /// again once there is room.
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
         let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {

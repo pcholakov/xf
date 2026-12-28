@@ -1,0 +1,617 @@
+/// What stores in one `Env` do as the indexes and filters of their tables run out of memory: the
+/// cache gives way, then snapshots expire, and then stores refuse records. No step may change a
+/// root.
+namespace xf
+
+/// What the tables and lists of a store take, counted from what the store says of each.
+priv fn metadata_of(s: Store) -> u64 {
+    let bytes: u64 = 0
+    s.state.with { mut state =>
+        state.tables.for_each { _, t =>
+            bytes += t.info.tail_bytes + 8 * t.block_count()
+            bytes += t.info.key_first.len() + t.info.key_last.len()
+        }
+        state.runs.for_each { _, run => { bytes += level_run_memory_bytes(run) } }
+    }
+    bytes
+}
+
+/// The budget of the cache as it is now, and what blocks take of it.
+priv fn cache_of(env: Env) -> (u64, u64) {
+    let stats = env.stats()
+    (stats.cache_bytes_max, stats.cache_bytes)
+}
+
+/// Whether the store refuses the next record of `t` for want of memory. Fails if it takes it.
+priv fn is_refused(mut t: Tenant) -> bool needs { TableFiles, Operators } {
+    try { let _ = t.go_on(1)?; false } catch {
+        ApplyError.MemoryFull => true
+        ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+/// Whether `env` lets a store with these tables in.
+priv fn is_let_in(env: Env, manifest: Manifest) -> bool needs { TableFiles, Operators } {
+    try {
+        Store.close(Store.open_in(env, manifest.clone(), local())?)
+        true
+    } catch {
+        MemoryFull {} => false
+        std.sys.IoError { .. } | WrongOperators {} => { assert false; false }
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => { assert false; false }
+    }
+}
+
+test "an env counts all tables that its stores and snapshots hold, and forgets them" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let env = env_of(2, 1000, 100_000)
+        defer Env.release(move env)
+        let tenants = Vec.new_linear<Tenant>()
+        defer Vec.drain_with(move tenants) { move t => Tenant.close(move t) }
+        for i in 0..2 { tenants.push(Tenant.create(env, seed * 2 + i)?) }
+        let snapshots = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move snapshots) { move s => Snapshot.release(move s) }
+        let most: u64 = 0
+        for step in 0..2 * TENANT_RECORDS {
+            assert tenants[step % 2].go_on(1)?
+            if r.below(30) == 0 { snapshots.push(tenants[r.below(2)].store.snapshot()) }
+            if snapshots.len() > 5 {
+                Snapshot.release(snapshots.remove(r.below(snapshots.len()))?)
+            }
+            let counted = env.stats().metadata_bytes
+            assert counted == metadata_of(tenants[0].store) + metadata_of(tenants[1].store)
+            most = std.num.max(most, counted)
+        }
+        assert most > 0
+        // One is closed. The other is lost, as if it had trapped.
+        Tenant.close(tenants.remove(0)?)
+        assert env.stats().metadata_bytes == metadata_of(tenants[0].store)
+        env.reclaim(tenants[0].store.id())
+        assert env.stats().metadata_bytes == 0
+    }
+}
+
+test "a store whose tables do not fit is refused before it reads one" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(1, 0, 1_000_000)
+        defer Env.release(move env)
+        let seen = std.sync.Shared.new_mutex<Admissions>(Admissions { reads: 0, reserved: 0 })
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { AdmissionTables(env, seen) } {
+            // The cache has room, but it does not count.
+            env.resize_metadata(table_set_metadata_min(manifest.tables) - 1)
+            assert !env.has_room(manifest.config, manifest.tables)
+            assert !is_let_in(env, manifest)
+            assert std.sync.Shared.with_mutex(seen) { mut a => a.reads } == 0
+            assert env.stats().stores_open == 0
+            assert env.stats().metadata_bytes == 0
+        }
+    }
+}
+
+/// Says on `arrived` that the store has all its tables, and then waits for `go_on`. That is when it
+/// reads the first block of its flush.
+priv layer PausedTables(
+    tables: u64,
+    arrived: std.sync.Shared<std.sync.Semaphore>,
+    go_on: std.sync.Shared<std.sync.Semaphore>,
+): TableFiles needs { TableFiles } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn start() -> u64 fails { std.sys.IoError } { TableFiles.start()? }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        TableFiles.add(file, at, bytes)?
+    }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError } { TableFiles.finish(file, id)? }
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        if reads.fetch_add(1, .AcqRel) == tables {
+            arrived.with { a => a.release(1) }
+            go_on.with { g => g.acquire(1) }
+        }
+        TableFiles.read(id, start, end)?
+    }
+    fn expect(id: ContentId, start: u64, end: u64) { TableFiles.expect(id, start, end) }
+}
+
+/// Opens a store and closes it, with a pause once it has its tables. Returns whether it was let in.
+priv fn open_with_pause(
+    env: Env,
+    manifest: Manifest,
+    arrived: std.sync.Shared<std.sync.Semaphore>,
+    go_on: std.sync.Shared<std.sync.Semaphore>,
+) -> bool needs { TableFiles, Operators } {
+    let tables = manifest.tables.files().len()
+    let is_in = provide { PausedTables(tables, arrived, go_on) } { is_let_in(env, manifest) }
+    if !is_in { arrived.with { a => a.release(1) } }
+    is_in
+}
+
+/// Opens three stores with these tables at the same time. Returns how many were let in, and what
+/// `env` had given out while those had all their tables and the others were refused.
+priv fn open_three(env: Env, manifest: Manifest) -> (u64, EnvStats)
+    needs { TableFiles, Operators, std.tasks.Tasks }
+{
+    let arrived = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move arrived)
+    let go_on = std.sync.Shared.new(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move go_on)
+    let count: u64 = 0
+    let stats = env.stats()
+    scope {
+        let a = fork { open_with_pause(env, manifest, arrived, go_on) }
+        errdefer std.tasks.Task.cancel(move a)
+        let b = fork { open_with_pause(env, manifest, arrived, go_on) }
+        errdefer std.tasks.Task.cancel(move b)
+        let c = fork { open_with_pause(env, manifest, arrived, go_on) }
+        errdefer std.tasks.Task.cancel(move c)
+        arrived.with { a => a.acquire(3) }
+        stats = env.stats()
+        go_on.with { g => g.release(3) }
+        if std.tasks.Task.join_ok(move a) { count += 1 }
+        if std.tasks.Task.join_ok(move b) { count += 1 }
+        if std.tasks.Task.join_ok(move c) { count += 1 }
+    }
+    (count, stats)
+}
+
+test "stores that open at the same time never hold more tables than the budget allows" {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        // So that there is something to read after the last table.
+        assert !level_run_empty(manifest.tables.flush)
+        let env = env_of(3, 0, 1_000_000)
+        defer Env.release(move env)
+        let one = {
+            let s = Store.open_in(env, manifest.clone(), local())?
+            defer Store.close(move s)
+            env.stats().metadata_bytes
+        }
+        let least = table_set_metadata_min(manifest.tables)
+        assert least < one
+        // Room for two stores, then for two only by what their manifests say.
+        for (budget, fitting) in [(2 * one, 2u64), (2 * one - 1, 1), (2 * least, 1), (one, 1)] {
+            env.resize_metadata(budget)
+            let (count, stats) = open_three(env, manifest)
+            assert count == fitting
+            // They had all their tables then, and each byte of them counted.
+            assert stats.stores_open == fitting
+            assert stats.metadata_bytes == fitting * one
+            assert stats.metadata_bytes <= budget
+            assert stats.reserved_memtable_bytes == 0
+            assert env.stats().metadata_bytes == 0
+            assert env.stats().stores_open == 0
+        }
+    }
+}
+
+/// Lowers the budget for tables as soon as a store reads one.
+priv layer ShrinkingTables(env: Env, bytes_max: u64): TableFiles needs { TableFiles } {
+    fn start() -> u64 fails { std.sys.IoError } { TableFiles.start()? }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        TableFiles.add(file, at, bytes)?
+    }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError } { TableFiles.finish(file, id)? }
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        env.resize_metadata(bytes_max)
+        TableFiles.read(id, start, end)?
+    }
+    fn expect(id: ContentId, start: u64, end: u64) { TableFiles.expect(id, start, end) }
+}
+
+test "a store that loses its room while it opens gives all of it back" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(1, 0, 1_000_000)
+        defer Env.release(move env)
+        provide { ShrinkingTables(env, 1) } { assert !is_let_in(env, manifest) }
+        assert env.stats().metadata_bytes == 0
+        assert env.stats().stores_open == 0
+        // Meanwhile the cache had lent what the store counted.
+        assert cache_of(env).0 == 1_000_000
+        env.resize_metadata(ENV_BYTES_LIMIT)
+        assert is_let_in(env, manifest)
+    }
+}
+
+test "two stores that open at the same time never refuse each other" {
+    let env = env_of(2, 0, 0)
+    defer Env.release(move env)
+    env.resize_metadata(100)
+    // The first is small. The second one then takes more than four fifths.
+    let a = env_begin_open(env, tiny(), 5)?
+    let b = env_begin_open(env, tiny(), 90)?
+    env_admit(env, a, tiny(), 10)?
+    // One byte too much, and then nothing is left of it.
+    let is_refused = try { env_admit(env, b, tiny(), 91)?; false } catch { MemoryFull {} => true }
+    assert is_refused
+    assert env.stats().metadata_bytes == 10
+    assert env.stats().stores_open == 1
+    env_admit(env, env_begin_open(env, tiny(), 85)?, tiny(), 90)?
+    assert env.stats().metadata_bytes == 100
+}
+
+test "the keys that a table keeps count too" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = large_env(1)
+        defer Env.release(move env)
+        let key_bytes = 65_536 << (seed % 5)
+        let key: Vec<u8> = Vec.filled(key_bytes, 7)
+        let s = Store.create_in(env, large_config(), local())?
+        defer Store.close(move s)
+        let writes: Vec<Write> = [.Put { key, value: [1] }]
+        apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: true })?
+        // Until the table is in a root.
+        for raw in 2..5 { apply(mut s, Lsn { raw }, Batch { writes: [], is_checkpoint: true })? }
+        publish(mut s)
+        let manifest = s.manifest_defined()
+        let files = manifest.tables.files()
+        assert files.len() == 1
+        assert (files[0].key_first.len(), files[0].key_last.len()) == (key_bytes, key_bytes)
+        let lists: u64 = 0
+        s.state.with { mut state =>
+            state.runs.for_each { _, run => { lists += level_run_memory_bytes(run) } }
+        }
+        // Its first key is its last, and its index has none, because that starts with an empty one.
+        let least = lists + files[0].tail_bytes + 2 * key_bytes
+        assert env.stats().metadata_bytes == least + 8
+        assert table_set_metadata_min(manifest.tables) == least
+    }
+}
+
+test "a manifest that claims absurd sizes is refused, with or without a budget" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 300))?
+        // Together the tables claim more than a number can hold.
+        let count: u64 = 0
+        for depth in 0..manifest.tables.levels.len() {
+            for i in 0..level_run_len(manifest.tables.levels[depth]) {
+                manifest.tables.levels[depth].rows[i].file_bytes = std.u64.MAX
+                manifest.tables.levels[depth].rows[i].tail_bytes = std.u64.MAX
+                count += 1
+            }
+        }
+        assert count > 1
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        assert !is_let_in(env, manifest)
+        let is_refused = try { Store.close(Store.open(manifest, local())?); false } catch {
+            Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => true
+            WrongOperators {} | std.sys.IoError { .. } => false
+        }
+        assert is_refused
+    }
+}
+
+test "a store alone may use the whole budget for tables, and not a byte more" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let exact: u64 = 0
+        {
+            let s = Store.open_in(env, manifest.clone(), local())?
+            defer Store.close(move s)
+            exact = env.stats().metadata_bytes
+        }
+        assert exact >= table_set_metadata_min(manifest.tables)
+        env.resize_metadata(exact)
+        assert is_let_in(env, manifest)
+        env.resize_metadata(exact - 1)
+        assert !is_let_in(env, manifest)
+        assert env.stats().stores_open == 0
+        assert env.stats().reserved_memtable_bytes == 0
+        assert env.stats().metadata_bytes == 0
+    }
+}
+
+test "no store comes in beside one that has four fifths of the budget for tables" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(3, 0, 1_000_000)
+        defer Env.release(move env)
+        let s = Store.open_in(env, manifest, local())?
+        defer Store.close(move s)
+        let in_use = env.stats().metadata_bytes
+        env.resize_metadata(in_use * 5 / 4)
+        let one = tiny()
+        let empty = TableSet.new(one.levels)
+        assert !env.has_room(one, empty)
+        assert is_full(env)?
+        // A little more than that, and an empty store fits.
+        env.resize_metadata(in_use * 5 / 4 + 10)
+        assert env.has_room(one, empty)
+        assert !is_full(env)?
+    }
+}
+
+test "the cache lends to tables what they lack, and has it back when they go" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(1, 0, 1_000_000)
+        defer Env.release(move env)
+        {
+            let s = Store.open_in(env, manifest, local())?
+            defer Store.close(move s)
+            let _ = count_keys(s)?
+            let (whole, blocks) = cache_of(env)
+            assert whole == 1_000_000
+            assert blocks > 0
+            let in_use = env.stats().metadata_bytes
+            env.resize_metadata(in_use - 100)
+            assert cache_of(env).0 == 1_000_000 - 100
+            // The host's own wish counts from now on, less what is lent.
+            env.resize_cache(blocks)
+            let (left, kept) = cache_of(env)
+            assert left == blocks - 100
+            assert kept <= left
+            env.resize_cache(60)
+            assert cache_of(env) == (0, 0)
+            assert env_metadata_excess(env) == 40
+            env.resize_cache(500)
+            assert cache_of(env).0 == 400
+            assert env_metadata_excess(env) == 0
+        }
+        assert cache_of(env).0 == 500
+        assert env.stats().metadata_bytes == 0
+    }
+}
+
+/// Sets the goal of the cache as another thread does that has yet to resize it.
+priv fn begin_resize(env: Env, cache_bytes_max: u64, metadata_bytes_max: u64) {
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            book.metadata.cache_bytes_max = cache_bytes_max
+            book.metadata.bytes_max = metadata_bytes_max
+        }
+    }
+    assert env_set_goal(env)
+    // That is all, so the cache still has what it had.
+    assert cache_of(env).1 > 0
+}
+
+test "a smaller budget is met on return, even if another thread was first to ask for it" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let env = env_of(1, 0, 1_000_000)
+        defer Env.release(move env)
+        let s = Store.open_in(env, manifest, local())?
+        defer Store.close(move s)
+        let _ = count_keys(s)?
+        begin_resize(env, 0, ENV_BYTES_LIMIT)
+        env.resize_cache(0)
+        assert cache_of(env) == (0, 0)
+        // The same if the tables are what the cache has to give way to.
+        env.resize_cache(100)
+        env.resize_cache(1_000_000)
+        let _ = count_keys(s)?
+        begin_resize(env, 1000, 1)
+        env.resize_metadata(1)
+        assert cache_of(env) == (0, 0)
+    }
+}
+
+test "the cache has its memory back once a store is reclaimed, or lets go of a snapshot" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(1, 1000, 1_000_000)
+        defer Env.release(move env)
+        let t = Tenant.create(env, 0)?
+        defer Tenant.close(move t)
+        assert t.go_on(150)?
+        let held = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move held) { move s => Snapshot.release(move s) }
+        held.push(t.store.snapshot())
+        assert t.go_on(100)?
+        env.resize_metadata(1)
+        let lent = cache_of(env).0
+        Snapshot.release(held.remove(0)?)
+        // Not at the end of a cycle, which would drop the tables in any case.
+        let root = t.store.root_defined()
+        assert t.go_on(1)?
+        assert t.store.root_defined() == root
+        assert cache_of(env).0 > lent
+        env.reclaim(t.store.id())
+        assert cache_of(env).0 == 1_000_000
+    }
+}
+
+test "the oldest snapshot that keeps tables expires once the cache has nothing left" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(1, 1000, 1_000)
+        defer Env.release(move env)
+        let t = Tenant.create(env, 0)?
+        defer Tenant.close(move t)
+        // The oldest of all, but it keeps no tables.
+        let empty = t.store.snapshot()
+        defer Snapshot.release(move empty)
+        assert t.go_on(150)?
+        let old = t.store.snapshot()
+        defer Snapshot.release(move old)
+        assert t.go_on(100)?
+        let newer = t.store.snapshot()
+        defer Snapshot.release(move newer)
+        assert t.go_on(100)?
+        let before = env.stats().metadata_bytes
+        // The cache still has what it takes, so both stay.
+        env.resize_metadata(before - 1_000)
+        assert cache_of(env).0 == 0
+        assert t.go_on(1)?
+        assert live_of_two(old, newer)? == (true, true)
+        env.resize_metadata(env.stats().metadata_bytes - 1_001)
+        assert t.go_on(1)?
+        assert live_of_two(old, newer)? == (false, true)
+        assert !is_too_old(empty)?
+        assert env.stats().metadata_bytes < before
+        assert env.stats().metadata_bytes == metadata_of(t.store)
+        assert env_metadata_excess(env) == 0
+    }
+}
+
+priv fn live_of_two(a: Snapshot, b: Snapshot) -> (bool, bool)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    (!is_too_old(a)?, !is_too_old(b)?)
+}
+
+test "at the end of a cycle, only the store with the oldest snapshot lets go of it" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 1000, 0)
+        defer Env.release(move env)
+        let a = Tenant.create(env, 0)?
+        defer Tenant.close(move a)
+        let b = Tenant.create(env, 3)?
+        defer Tenant.close(move b)
+        assert a.go_on(150)?
+        assert b.go_on(150)?
+        let oldest = a.store.snapshot()
+        defer Snapshot.release(move oldest)
+        assert a.go_on(100)?
+        let newer = b.store.snapshot()
+        defer Snapshot.release(move newer)
+        assert b.go_on(100)?
+        env.resize_metadata(env.stats().metadata_bytes - 1)
+        // Its cycle ends, and the snapshot of the other store is older.
+        drop_unused_of(mut b.store, false)
+        assert live_of_two(oldest, newer)? == (true, true)
+        // The other one sees that at its next record. It needs no lock of the first.
+        assert a.go_on(1)?
+        assert live_of_two(oldest, newer)? == (false, true)
+        assert env_metadata_excess(env) == 0
+        assert b.go_on(1)?
+        assert live_of_two(oldest, newer)? == (false, true)
+    }
+}
+
+test "a store lets go of its own snapshots before it refuses a record" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 1000, 0)
+        defer Env.release(move env)
+        let a = Tenant.create(env, 0)?
+        defer Tenant.close(move a)
+        let b = Tenant.create(env, 3)?
+        defer Tenant.close(move b)
+        assert a.go_on(150)?
+        assert b.go_on(150)?
+        let oldest = a.store.snapshot()
+        defer Snapshot.release(move oldest)
+        assert a.go_on(100)?
+        let newer = b.store.snapshot()
+        defer Snapshot.release(move newer)
+        assert b.go_on(100)?
+        // Too little for the tables that both must have.
+        env.resize_metadata(1)
+        assert is_refused(mut b)
+        assert live_of_two(oldest, newer)? == (true, false)
+        assert is_refused(mut a)
+        assert is_too_old(oldest)?
+        let both = metadata_of(a.store) + metadata_of(b.store)
+        assert env.stats().metadata_bytes == both
+        env.resize_metadata(both)
+        assert a.go_on(1)?
+    }
+}
+
+test "a refused record leaves the store as it was, and all that only reads goes on" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 1000, 0)
+        defer Env.release(move env)
+        let t = Tenant.create(env, seed)?
+        defer Tenant.close(move t)
+        assert t.go_on(100 + seed * 37 % 300)?
+        let applied = t.store.applied()
+        let root = t.store.root_defined()
+        let keys = count_keys(t.store)?
+        env.resize_metadata(1)
+        for _ in 0..3 { assert is_refused(mut t) }
+        assert t.store.applied() == applied
+        assert t.store.root_defined() == root
+        assert count_keys(t.store)? == keys
+        let s = t.store.snapshot()
+        defer Snapshot.release(move s)
+        assert !is_too_old(s)?
+        t.store.mark_published(root)
+        env.resize_metadata(ENV_BYTES_LIMIT)
+        while t.at < t.log.len() { assert t.go_on(1)? }
+    }
+}
+
+test "a refused store takes the same record once another one is closed" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 1000, 0)
+        defer Env.release(move env)
+        let t = Tenant.create(env, 0)?
+        defer Tenant.close(move t)
+        {
+            let other = Tenant.create(env, 3)?
+            defer Tenant.close(move other)
+            assert t.go_on(200)?
+            assert other.go_on(200)?
+            // Room for either of them, but not for both.
+            env.resize_metadata(env.stats().metadata_bytes - 1)
+            assert is_refused(mut t)
+            assert t.at == 200
+        }
+        assert t.go_on(1)?
+        assert t.at == 201
+    }
+}
+
+test "stores that are refused again and again end with the roots that each has alone" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let env = env_of(2, 1000, 2_000)
+        defer Env.release(move env)
+        let tenants = Vec.new_linear<Tenant>()
+        defer Vec.drain_with(move tenants) { move t => Tenant.close(move t) }
+        for i in 0..2 { tenants.push(Tenant.create(env, seed * 2 + i)?) }
+        let snapshots = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move snapshots) { move s => Snapshot.release(move s) }
+        let refused: u64 = 0
+        while tenants[0].at < TENANT_RECORDS || tenants[1].at < TENANT_RECORDS {
+            let i = r.below(2)
+            if tenants[i].at == TENANT_RECORDS { continue }
+            if r.below(20) == 0 { snapshots.push(tenants[i].store.snapshot()) }
+            if r.below(10) == 0 { env.resize_metadata(1 + r.below(12_000)) }
+            let at = tenants[i].at
+            let is_right = tenants[i].go_on(1) catch {
+                ApplyError.MemoryFull => {
+                    refused += 1
+                    assert tenants[i].at == at
+                    env.resize_metadata(env.stats().metadata_bytes)
+                    true
+                }
+                e => fail e
+            }
+            assert is_right
+        }
+        assert refused > 0
+        let stats = env.stats()
+        assert stats.cache_bytes <= stats.cache_bytes_max
+    }
+}
+
+/// All that `Env` does for the metadata of a store's tables, while the cache keeps its size.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn note_all(env: Env, store: StoreId, bytes: u64) -> u64 {
+    env_note_metadata(env, store, bytes)
+    let first = env_press_metadata(env, store, 7, false)
+    let second = env_press_metadata(env, store, 0, true)
+    first + second + env_metadata_excess(env)
+}
+
+test "counting the metadata of tables allocates nothing" {
+    let env = env_of(1, 0, 0)
+    defer Env.release(move env)
+    let store = let_in(env, tiny(), 5)?
+    env.resize_metadata(100)
+    assert note_all(env, store, 100) == 0
+    // The snapshots up to 7 have to go, and 50 is the excess.
+    assert note_all(env, store, 150) == 8 + 50
+    env.reclaim(store)
+    assert env.stats().metadata_bytes == 0
+    // Nobody knows the store any more.
+    assert note_all(env, store, 150) == 0
+}

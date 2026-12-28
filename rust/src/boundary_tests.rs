@@ -581,11 +581,11 @@ fn env_numbers_have_the_length_that_the_store_expects() {
     };
     let fits = env_for_store(Config::default(), options).unwrap();
     let env = env_new(fits).unwrap();
-    for len in [0, 8, 10] {
-        let mut stats = [7u64; 10];
+    for len in [0, 9, 10, 12] {
+        let mut stats = [7u64; 12];
         // SAFETY: the pointer covers `len` numbers.
         let status = unsafe { xf_env_stats(env, stats.as_mut_ptr(), len) };
-        assert_eq!((status, stats), (INVALID, [7; 10]));
+        assert_eq!((status, stats), (INVALID, [7; 12]));
     }
     assert_eq!(env_stats(env).unwrap().oversize_bytes_in_use, 0);
     // For a store that has no turn, or that nobody knows, this does nothing.
@@ -606,13 +606,46 @@ fn env_numbers_have_the_length_that_the_store_expects() {
         c.level_growth,
         c.levels,
     ];
-    for len in [0, 5, 7] {
-        let mut out = [7u64; 7];
+    for len in [0, 6, 8] {
+        let mut out = [7u64; 8];
         // SAFETY: the pointers cover the numbers that go with them.
         let status =
             unsafe { xf_env_for_store(config.as_ptr(), config.len(), 0, 0, out.as_mut_ptr(), len) };
-        assert_eq!((status, out), (INVALID, [7; 7]));
+        assert_eq!((status, out), (INVALID, [7; 8]));
     }
+}
+
+#[test]
+fn the_metadata_budget_crosses_the_boundary_in_its_place() {
+    let options = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 5,
+        open_files_max: 0,
+    };
+    let fits = env_for_store(Config::default(), options).unwrap();
+    assert!(fits.metadata_bytes_max > 1 << 40);
+    for metadata_bytes_max in [0, u64::MAX] {
+        let config = EnvConfig {
+            metadata_bytes_max,
+            ..fits
+        };
+        assert_eq!(env_new(config), Err(Error::BadConfig));
+    }
+    let config = EnvConfig {
+        metadata_bytes_max: 3,
+        ..fits
+    };
+    let env = env_new(config).unwrap();
+    let stats = env_stats(env).unwrap();
+    assert_eq!((stats.metadata_bytes, stats.metadata_bytes_max), (0, 3));
+    assert_eq!(stats.cache_bytes_max, 5);
+    env_resize_metadata(env, 7).unwrap();
+    assert_eq!(env_stats(env).unwrap().metadata_bytes_max, 7);
+    env_resize_metadata(env, 0).unwrap();
+    assert_eq!(env_stats(env).unwrap().metadata_bytes_max, 1);
+    env_release(env);
+    assert!(env_resize_metadata(env, 7).is_err());
 }
 
 #[test]

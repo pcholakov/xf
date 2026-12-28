@@ -270,10 +270,13 @@ priv struct KeptOnly {
     priv tables: Vec<ContentId>,
     priv disk_bytes: u64,
     priv memory_bytes: u64,
+    /// The part of `memory_bytes` for tables, and the lists of tables, that nothing else needs. As
+    /// `read_state_metadata_bytes` counts them.
+    priv metadata_bytes: u64,
 }
 
 priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly {
-    let out = KeptOnly { tables: [], disk_bytes: 0, memory_bytes: 0 }
+    let out = KeptOnly { tables: [], disk_bytes: 0, memory_bytes: 0, metadata_bytes: 0 }
     let point = pin.point
     for cycle in pin.oldest_cycle()..point.cycle + 1 {
         if needed.cycles.contains(cycle) { continue }
@@ -287,6 +290,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly 
         let id = run_set_at(set, depth)
         if id == 0 { continue }
         let .Some(run) = s.runs.get_view(id) else { assert false }
+        if !needed.runs.contains(id) { out.metadata_bytes += level_run_memory_bytes(run) }
         for i in 0..level_run_len(run) {
             let row = level_run_row(run, i)
             if !seen.insert(level_run_id(run, row)) { continue }
@@ -296,15 +300,25 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly 
             out.disk_bytes += row.file_bytes
             if s.tables.get_view(level_run_id(run, row)) is .Some(table) {
                 out.memory_bytes += table.memory_bytes()
+                out.metadata_bytes += table.memory_bytes()
             }
         }
     }
     out
 }
 
-/// Expires the oldest snapshots, until the others stay within the limits in `options`. Then drops
-/// everything that neither they, the visible set, the root on hold nor `root_sets` needs.
-pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets: Vec<RunSet>) {
+/// Expires the oldest snapshots, until the others stay within the limits in `options`, and those
+/// with a stamp below `watermark` that keep tables which nothing newer needs. Then drops everything
+/// that neither the others, the visible set, the root on hold nor `root_sets` needs.
+///
+/// Returns the stamp up to which snapshots have to expire before the next tables can go, or 0 if
+/// the snapshots that are left keep none.
+pub fn ReadState.drop_unused(
+    mut s: ReadState,
+    options: LocalOptions,
+    root_sets: Vec<RunSet>,
+    watermark: u64,
+) -> u64 {
     let needed = Needed {
         cycles: Set.new(), sets: Set.new(), runs: Set.new(), tables: Set.new(),
     }
@@ -328,11 +342,16 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets:
     let disk_left = options.snapshot_disk_bytes_max
     let memory_left = options.snapshot_memory_bytes_max
     let is_full = false
+    let relief: u64 = 0
     for id in pins {
         let .Some(pin) = s.pins.get_cloned(id) else { continue }
         if !is_full {
             let kept = s.kept_only(needed, pin)
-            if kept.disk_bytes <= disk_left && kept.memory_bytes <= memory_left {
+            let is_pressed = pin.stamp < watermark && kept.metadata_bytes > 0
+            if is_pressed {
+                // Older ones may stay, if they keep nothing that only they need.
+            } else if kept.disk_bytes <= disk_left && kept.memory_bytes <= memory_left {
+                if kept.metadata_bytes > 0 { relief = pin.stamp }
                 disk_left -= kept.disk_bytes
                 memory_left -= kept.memory_bytes
                 needed.add_cycles(pin.oldest_cycle(), pin.point.cycle)
@@ -343,12 +362,16 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets:
                     needed.add_run_ids(set)
                 }
                 continue
+            } else {
+                is_full = true
             }
-            is_full = true
         }
         let _ = s.pins.remove(id)
     }
     s.drop_all_but(needed)
+    // So a caller that asks again with a later watermark gets somewhere.
+    assert relief == 0 || relief >= watermark
+    relief
 }
 
 priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
@@ -369,6 +392,16 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
     for id in s.runs.keys_view().to_vec() {
         if !needed.runs.contains(id) { let _ = s.runs.remove(id) }
     }
+}
+
+/// What the tables that are held take, and the lists that name them: `Table.memory_bytes` of each,
+/// and every run once. That leaves out tables that a flush or a compaction has not handed over yet,
+/// the writer's copy of the lists, and what `Map` needs.
+priv fn read_state_metadata_bytes(s: ReadState) -> u64 {
+    let bytes: u64 = 0
+    s.tables.for_each { _, table => { bytes += table.memory_bytes() } }
+    s.runs.for_each { _, run => { bytes += level_run_memory_bytes(run) } }
+    bytes
 }
 
 /// The slabs in memtables that only pins need. The oldest of those memtables goes once all pins

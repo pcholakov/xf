@@ -112,6 +112,7 @@ priv fn has_roots(env: Env, seed: u64, wanted: Vec<Root>) -> bool needs { TableF
         ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
         MemoryFull {} => false
         ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        ApplyError.MemoryFull => false
         std.sys.IoError { .. } => false
         Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
     }
@@ -246,6 +247,7 @@ priv fn is_written(env: Env, c: Config, writes: Vec<Batch>) -> bool
         ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
         MemoryFull {} => false
         ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        ApplyError.MemoryFull => false
         std.sys.IoError { .. } => false
         Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
     }

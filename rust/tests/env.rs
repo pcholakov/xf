@@ -101,6 +101,7 @@ fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<
         cache_bytes_max: one.cache_bytes_max,
         scans_max,
         oversize_bytes_max: one.oversize_bytes_max,
+        metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
     })
 }
@@ -801,4 +802,151 @@ fn a_helper_trap_in_shared_env_keeps_its_message_and_frees_oversize() {
 #[test]
 fn a_writer_trap_in_shared_env_keeps_its_message_and_frees_oversize() {
     check_trap_keeps_message("env-trap-writer", false);
+}
+
+/// An environment for two stores whose blocks have no cache, so that nothing can be lent.
+fn env_without_cache() -> Env {
+    let env = tight_env(2, OPTIONS).unwrap();
+    env.resize_cache(0).unwrap();
+    env
+}
+
+/// The root of a store after `records` records, with an environment of its own.
+fn root_alone(dir: &Dir, records: u64) -> Root {
+    let path = dir.0.join("alone");
+    let mut store = Store::create(&path, log_to(records), CONFIG, OPTIONS, TriggerOps).unwrap();
+    apply_range(&mut store, 1, records).unwrap();
+    root_of(&mut store).unwrap()
+}
+
+#[test]
+fn table_indexes_borrow_from_the_cache_and_give_it_back() {
+    let dir = Dir::new("metadata-cache");
+    let env = tight_env(1, OPTIONS).unwrap();
+    let whole = OPTIONS.cache_bytes_max;
+    assert_eq!(env.stats().unwrap().metadata_bytes, 0);
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(300), CONFIG, OPTIONS, TriggerOps);
+    apply_range(store.as_mut().unwrap(), 1, 300).unwrap();
+    let in_use = env.stats().unwrap().metadata_bytes;
+    assert!(in_use > 100, "{in_use}");
+    env.resize_metadata(in_use - 100).unwrap();
+    let stats = env.stats().unwrap();
+    assert_eq!(stats.metadata_bytes_max, in_use - 100);
+    assert_eq!(stats.cache_bytes_max, whole - 100);
+    env.resize_cache(50).unwrap();
+    assert_eq!(env.stats().unwrap().cache_bytes_max, 0);
+    env.resize_cache(whole).unwrap();
+    assert_eq!(env.stats().unwrap().cache_bytes_max, whole - 100);
+    drop(store);
+    let stats = env.stats().unwrap();
+    assert_eq!((stats.metadata_bytes, stats.cache_bytes_max), (0, whole));
+}
+
+#[test]
+fn a_store_opens_only_if_its_table_indexes_fit() {
+    let dir = Dir::new("metadata-open");
+    let env = tight_env(2, OPTIONS).unwrap();
+    let (path, log) = (dir.0.join("a"), log_to(300));
+    let mut store = Store::create_in(&env, &path, log, CONFIG, OPTIONS, TriggerOps).unwrap();
+    apply_range(&mut store, 1, 300).unwrap();
+    store.publish().unwrap();
+    drop(store);
+    env.resize_metadata(100).unwrap();
+    let refused = Store::open_in(&env, &path, log, OPTIONS, TriggerOps);
+    assert!(matches!(refused, Err(Error::MemoryFull)));
+    assert_eq!(env.stats().unwrap().stores_open, 0);
+
+    env.resize_metadata(1 << 20).unwrap();
+    let store = Store::open_in(&env, &path, log, OPTIONS, TriggerOps).unwrap();
+    // It has the whole budget now, so there is no room beside it.
+    env.resize_metadata(env.stats().unwrap().metadata_bytes)
+        .unwrap();
+    let beside = dir.0.join("b");
+    let refused = Store::create_in(&env, &beside, log, CONFIG, OPTIONS, TriggerOps);
+    assert!(matches!(refused, Err(Error::MemoryFull)));
+    assert!(!beside.exists());
+    drop(store);
+    Store::open_in(&env, &path, log, OPTIONS, TriggerOps).unwrap();
+}
+
+#[test]
+fn a_snapshot_that_keeps_old_tables_expires_before_a_record_is_refused() {
+    let dir = Dir::new("metadata-snapshot");
+    let env = env_without_cache();
+    let path = dir.0.join("a");
+    let mut store =
+        Store::create_in(&env, &path, log_to(700), CONFIG, OPTIONS, TriggerOps).unwrap();
+    apply_range(&mut store, 1, 300).unwrap();
+    let mut old = store.snapshot().unwrap();
+    apply_range(&mut store, 301, 600).unwrap();
+    assert!(old.get(b"old-key").unwrap().is_some());
+    env.resize_metadata(env.stats().unwrap().metadata_bytes - 1)
+        .unwrap();
+    apply_record(&mut store, 601, false).unwrap();
+    assert_eq!(old.get(b"old-key"), Err(Error::SnapshotTooOld));
+    let stats = env.stats().unwrap();
+    assert!(
+        stats.metadata_bytes <= stats.metadata_bytes_max,
+        "{stats:?}"
+    );
+}
+
+/// Checks a store that refuses record `lsn`: it can still be read and published.
+fn check_refused(store: &mut Store, lsn: u64) {
+    for _ in 0..3 {
+        assert_eq!(apply_record(store, lsn, false), Err(Error::MemoryFull));
+    }
+    assert_eq!(store.progress().unwrap().applied, lsn - 1);
+    let mut snapshot = store.snapshot().unwrap();
+    assert_eq!(
+        snapshot.get(b"old-key").unwrap(),
+        Some(b"old-value".as_slice())
+    );
+    let mut scan = snapshot.scan(b"key-", b"key-~").unwrap();
+    let mut keys = 0;
+    while scan.next().unwrap().is_some() {
+        keys += 1;
+    }
+    assert_eq!(keys, 80);
+    store.publish().unwrap();
+}
+
+fn check_refused_record_is_retried(name: &str, has_helper: bool) {
+    let dir = Dir::new(name);
+    let wanted = root_alone(&dir, 600);
+    let env = env_without_cache();
+    let (path_a, path_b, log) = (dir.0.join("a"), dir.0.join("b"), log_to(600));
+    let mut a = Store::create_in(&env, &path_a, log, CONFIG, OPTIONS, TriggerOps).unwrap();
+    let mut b = Store::create_in(&env, &path_b, log, CONFIG, OPTIONS, TriggerOps).unwrap();
+    if has_helper {
+        a.start_helper().unwrap();
+    }
+    apply_range(&mut a, 1, 250).unwrap();
+    apply_range(&mut b, 1, 250).unwrap();
+    env.resize_metadata(1).unwrap();
+    check_refused(&mut a, 251);
+    env.resize_metadata(1 << 20).unwrap();
+    apply_range(&mut a, 251, 400).unwrap();
+
+    // What `a` has fits, but not with `b` beside it.
+    env.resize_metadata(1).unwrap();
+    check_refused(&mut a, 401);
+    drop(b);
+    env.resize_metadata(env.stats().unwrap().metadata_bytes)
+        .unwrap();
+    apply_record(&mut a, 401, false).unwrap();
+    env.resize_metadata(1 << 20).unwrap();
+    apply_range(&mut a, 402, 600).unwrap();
+    assert_eq!(root_of(&mut a).unwrap(), wanted);
+}
+
+#[test]
+fn a_refused_record_is_applied_again_with_the_same_root() {
+    check_refused_record_is_retried("metadata-retry", false);
+}
+
+#[test]
+fn a_refused_record_is_applied_again_with_a_helper() {
+    check_refused_record_is_retried("metadata-retry-helper", true);
 }

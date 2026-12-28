@@ -11,7 +11,7 @@ outside in:
 | Reads, while records are applied | `snapshot.blood`, `lookup.blood`, `run_reader.blood`, `read_handle.blood`, `read_state.blood`, `table_runs.blood`, `cache.blood`, `cache_shards.blood` |
 | Compaction: what to do, doing it, and lending it to another thread | `plan.blood`, `job.blood`, `loan.blood` |
 | Roots, and holding one for an export | `manifest.blood`, `root_hold.blood` |
-| The memory that several stores share, and what each may take | `env.blood`, `oversize.blood` |
+| The memory that several stores share, and what each may take | `env.blood`, `env_config.blood`, `env_book.blood`, `metadata.blood`, `oversize.blood` |
 | Writes in memory | `memtable.blood`, `memtable_read.blood`, `slabs.blood`, `buf.blood`, `entry.blood`, `entry_list.blood` |
 | Tables, from the file down to the bytes | `table_files.blood`, `table.blood`, `block.blood`, `filter.blood`, `compress.blood`, `bytes.blood` |
 

@@ -137,6 +137,11 @@ priv fn level_run_entry_bytes(r: LevelRun) -> u64 {
     total
 }
 
+/// What the run takes in memory, but for spare room.
+priv fn level_run_memory_bytes(r: LevelRun) -> u64 {
+    r.keys.len() + r.rows.len() * std.mem.size_of<TableRow>()
+}
+
 /// The tables a read consults, newest first: the last cycle's flush, then each level.
 pub struct TableSet {
     /// The last cycle's writes, not yet merged into level 1. Sorted, with distinct keys.
@@ -207,6 +212,20 @@ pub fn TableSet.files(s: TableSet) -> Vec<TableInfo> {
     out
 }
 
+/// The least that a store counts for the metadata of these tables once it has read them. That is
+/// 8 bytes less for each block than `read_state_metadata_bytes`, because the manifest does not say
+/// how many blocks a table has.
+priv fn table_set_metadata_min(s: TableSet) -> u64 {
+    let bytes = level_run_memory_bytes(s.flush)
+    for level in s.levels { bytes += level_run_memory_bytes(level) }
+    // Saturates, because a damaged manifest can claim anything.
+    for t in s.files() {
+        bytes = bytes.saturating_add(t.tail_bytes).saturating_add(t.key_first.len())
+            .saturating_add(t.key_last.len())
+    }
+    bytes
+}
+
 /// The configuration that this set is compacted with: see `Config.grown_for`.
 pub fn TableSet.grown(s: TableSet, c: Config) -> Config {
     c.grown_for(level_run_entry_bytes(s.levels[c.levels.to_u64() - 1]))
@@ -267,6 +286,17 @@ pub struct Manifest {
     pub lsn: Lsn,
     pub cycle: u64,
     pub tables: TableSet,
+}
+
+/// The manifest of an empty store.
+priv fn manifest_empty(config: Config) -> Manifest needs { Operators } {
+    Manifest {
+        config,
+        operators_id: Operators.id(),
+        lsn: Lsn { raw: 0 },
+        cycle: 0,
+        tables: TableSet.new(config.levels),
+    }
 }
 
 /// A root's name, and the last record it covers.

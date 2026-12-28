@@ -1,6 +1,11 @@
 /// Random use of the block cache against what it promises: right contents, and a bound on bytes.
 namespace xf
 
+/// Gives the cache another budget, as `Env` does with one that others can change too.
+priv fn sharded_cache_resize(c: ShardedBlockCache, bytes_max: u64) {
+    sharded_cache_follow(c, std.sync.Atomic.new(bytes_max))
+}
+
 priv fn block_of(n: u64) -> Vec<u8> {
     let r = Random { state: n }
     let bytes: Vec<u8> = []

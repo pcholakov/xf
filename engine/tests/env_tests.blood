@@ -18,8 +18,16 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
         cache_bytes_max,
         scans_max: DEFAULT_SCANS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
+        metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault,
     }) catch { _ => assert false }
+}
+
+/// Lets a store in whose tables take `metadata_bytes`, as `Store.start` does.
+priv fn let_in(env: Env, config: Config, metadata_bytes: u64) -> StoreId fails { MemoryFull } {
+    let store = env_begin_open(env, config, metadata_bytes)?
+    env_admit(env, store, config, metadata_bytes)?
+    store
 }
 
 /// An env for `stores` stores with `tiny()` and `scans_max` shared reader scan slots.
@@ -31,6 +39,7 @@ priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
         cache_bytes_max: 0,
         scans_max,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
+        metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
     }) catch { _ => assert false }
     assert env.stats().scans_open == 0
@@ -72,18 +81,20 @@ priv fn roots_alone(log: Vec<(Lsn, Batch)>) -> Vec<Root>
 }
 
 /// A store among others, and what it must do as if it were alone.
-priv struct Tenant {
-    priv store: Store,
-    priv log: Vec<(Lsn, Batch)>,
-    priv alone: Vec<Root>,
+pub struct Tenant {
+    pub store: Store,
+    pub log: Vec<(Lsn, Batch)>,
+    /// The root after each record of the log.
+    pub alone: Vec<Root>,
     /// How many records of the log it has, and how many it ever had.
-    priv at: u64,
-    priv at_most: u64,
+    pub at: u64,
+    pub at_most: u64,
 }
 
 priv const TENANT_RECORDS: u64 = 400
 
-priv fn Tenant.create(env: Env, seed: u64) -> Tenant
+/// An empty store in `env`, with the log that `seed` gives.
+pub fn Tenant.create(env: Env, seed: u64) -> Tenant
     needs { TableFiles, Operators }
     fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
 {
@@ -97,7 +108,7 @@ priv fn Tenant.create(env: Env, seed: u64) -> Tenant
 /// Applies up to `count` more records. Returns whether every root was the right one. A store that
 /// was opened again has its root before the record at which the log defines it, so it is compared
 /// only from there on.
-priv fn Tenant.go_on(mut t: Tenant, count: u64) -> bool
+pub fn Tenant.go_on(mut t: Tenant, count: u64) -> bool
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
     let is_right = true
@@ -112,7 +123,7 @@ priv fn Tenant.go_on(mut t: Tenant, count: u64) -> bool
 }
 
 /// Goes back to the last root in a new store.
-priv fn Tenant.open_again(env: Env, manifest: Manifest, seed: u64, at_most: u64) -> Tenant
+pub fn Tenant.open_again(env: Env, manifest: Manifest, seed: u64, at_most: u64) -> Tenant
     needs { TableFiles, Operators }
     fails { ConfigError, WrongOperators, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
 {
@@ -124,7 +135,8 @@ priv fn Tenant.open_again(env: Env, manifest: Manifest, seed: u64, at_most: u64)
     Tenant { store, log, alone, at, at_most }
 }
 
-priv fn Tenant.close(move t: Tenant) {
+/// Closes the store.
+pub fn Tenant.close(move t: Tenant) {
     let Tenant { store, .. } = move t
     Store.close(move store)
 }
@@ -293,6 +305,8 @@ test "a store that cannot be opened takes no memory" {
         }
         assert is_lost
         assert env.stats().reserved_memtable_bytes == 0
+        assert env.stats().metadata_bytes == 0
+        assert env.stats().stores_open == 0
         let s = Store.open_in(env, manifest, local())?
         Store.close(move s)
     }
@@ -333,7 +347,7 @@ test "what one store wrote is gone before another gets the slab" {
             }
         }
         assert dirty >= 2
-        let b = env_admit(env, c)?
+        let b = let_in(env, c, 0)?
         let count = free_slabs(env)
         let slabs: Vec<OwnedSlab> = []
         env_take_slabs(env, b, count, mut slabs)
@@ -348,8 +362,8 @@ test "what one store wrote is gone before another gets the slab" {
 test "a slab is zeroed as far as any memtable wrote, not only the last" {
     let env = env_of(2, 0, 0)
     defer Env.release(move env)
-    let a = env_admit(env, tiny())?
-    let b = env_admit(env, tiny())?
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
     let pool = slab_pool_for(1)
     env_take_slabs(env, a, 1, mut pool.free)
     for bytes in [300_000u64, 10] {
@@ -441,8 +455,8 @@ test "stores share one cache, which can shrink, and outlives each of them" {
 test "the oldest memtable that snapshots keep goes first, or that of a store that goes on" {
     let env = env_of(2, 2, 0)
     defer Env.release(move env)
-    let a = env_admit(env, tiny())?
-    let b = env_admit(env, tiny())?
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
     assert env_note_snapshots(env, a, 2, 5) == 0
     assert env_watermark(env) == 0
     // Too much, and what `a` has is older.
@@ -594,6 +608,7 @@ priv fn end_cycle_beside(mut a: Store, b: Store) -> bool needs { TableFiles, Ope
     b.state.with { mut _locked =>
         is_done = try { end_cycle(mut a, TO_FLUSH)?; true } catch {
             ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+            ApplyError.MemoryFull => false
             std.sys.IoError { .. } => false
             Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
         }
@@ -699,6 +714,9 @@ test "an env refuses limits that it cannot keep" {
     assert refusal(EnvConfig { oversize_bytes_max: step, ..good }) is .None
     assert refusal(EnvConfig { oversize_bytes_max: limit, ..good }) is .None
     assert refusal(EnvConfig { oversize_bytes_max: limit + 1, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { metadata_bytes_max: 0, ..good }) is .Some(.TooSmall)
+    assert refusal(EnvConfig { metadata_bytes_max: 1, ..good }) is .None
+    assert refusal(EnvConfig { metadata_bytes_max: limit + 1, ..good }) is .Some(.TooLarge)
     let is_refused = try {
         Env.release(Env.new(EnvConfig { slab_bytes: 1, ..good })?)
         false
@@ -732,6 +750,7 @@ priv fn run_beside_others(env: Env, seed: u64) -> bool needs { TableFiles, Opera
         ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
         MemoryFull {} | std.NotFound => false
         ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        ApplyError.MemoryFull => false
         std.sys.IoError { .. } => false
         Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
     }
@@ -808,7 +827,7 @@ test "a store that waits for its env keeps no reader waiting" {
 /// slabs that nobody has. `out` has room for two. Returns how many stores were open.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn use_all_of(env: Env, mut out: Vec<OwnedSlab>) -> u64 {
-    let store = env_admit(env, tiny()) catch { MemoryFull {} => return 0 }
+    let store = let_in(env, tiny(), 0) catch { MemoryFull {} => return 0 }
     env_take_slabs(env, store, 2, mut out)
     let _ = env_note_snapshots(env, store, 1, 1)
     assert env_take_scan_slot(env, store, true) is .Writer
@@ -850,7 +869,7 @@ test "the fixed lists of an env keep what they may, and lose nothing" {
     let stores: Vec<StoreId> = []
     let taken: Vec<Vec<OwnedSlab>> = []
     for i in 0..6 {
-        stores.push(env_admit(env, tiny())?)
+        stores.push(let_in(env, tiny(), 0)?)
         assert env.stats().stores_open == i + 1
         assert rooms(env).0 >= i + 1
         let slabs: Vec<OwnedSlab> = []
@@ -877,6 +896,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
+        metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
     }
     assert refusal(EnvConfig { prefault: true, ..config }) is .Some(.TooLarge)
@@ -892,7 +912,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
 }
 
 priv fn is_admitted(env: Env) -> bool {
-    let _ = env_admit(env, tiny()) catch { MemoryFull {} => return false }
+    let _ = let_in(env, tiny(), 0) catch { MemoryFull {} => return false }
     true
 }
 
@@ -902,7 +922,7 @@ test "an env that has given out its last name lets no store in" {
     env.shared.with { parts =>
         std.sync.Shared.with_mutex(parts.book) { mut book => { book.store_next = std.u64.MAX - 1 } }
     }
-    assert env_admit(env, tiny())?.raw == std.u64.MAX - 1
+    assert let_in(env, tiny(), 0)?.raw == std.u64.MAX - 1
     assert !is_admitted(env)
     assert !is_admitted(env)
     assert env.stats().stores_open == 1
@@ -933,7 +953,7 @@ priv layer AdmissionTables(
     fn expect(id: ContentId, start: u64, end: u64) { TableFiles.expect(id, start, end) }
 }
 
-test "a store reserves memory only once it has read its tables, and reads none without room" {
+test "a store reserves memtables only once it has read its tables, and reads none without room" {
     provide { MemoryTables, Tail } {
         let manifest = manifest_of(log_of(1, .Uniform, 300))?
         let env = env_of(1, 0, 0)
@@ -1095,7 +1115,7 @@ test "env_take_slabs reserves the output list once outside the lock" {
     assert reserved >= 10
     let env = env_of_slabs(reserved, 0, 0, true)
     defer Env.release(move env)
-    let id = env_admit(env, c)?
+    let id = let_in(env, c, 0)?
     let out: Vec<OwnedSlab> = []
     let before = std.perf.heap_allocs()
     env_take_slabs(env, id, 10, mut out)
@@ -1418,8 +1438,8 @@ test "an unadmitted store cannot open an uncounted scan" {
 test "reclaiming a store frees its scan slots for others" {
     let env = env_of_scans(2, 2)
     defer Env.release(move env)
-    let a = env_admit(env, tiny())?
-    let b = env_admit(env, tiny())?
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
     assert env_take_scan_slot(env, a, true) is .Writer
     assert env_take_scan_slot(env, a, false) is .Reader
     assert env_take_scan_slot(env, b, false) is .Reader
@@ -1503,12 +1523,13 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
+        metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
     }
     let env = Env.new(c)?
     defer Env.release(move env)
-    let a = env_admit(env, tiny())?
-    let b = env_admit(env, tiny())?
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
     // Simulate `a` holding ENV_FREE_SLABS_MAX snapshot slabs while `b` returns one active slab.
     env.shared.with { parts =>
         std.sync.Shared.with_mutex(parts.book) { mut book =>

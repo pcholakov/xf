@@ -46,7 +46,7 @@ priv fn go_on(mut s: Store) -> bool needs { DiskLock, std.sys.Fs, xf.Operators }
         false
     } catch {
         Stopped { .. } => true
-        RecordRefused.OutOfOrder | RecordRefused.TooLarge => {
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge | RecordRefused.MemoryFull => {
             assert false // It is a small record, and the next one.
             true
         }

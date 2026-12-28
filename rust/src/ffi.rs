@@ -113,12 +113,14 @@ unsafe extern "C" {
         cache_bytes_max: u64,
         scans_max: u64,
         oversize_bytes_max: u64,
+        metadata_bytes_max: u64,
         prefault: u32,
         env: *mut u64,
     ) -> i32;
     fn xf_env_share(env: u64, copy: *mut u64) -> i32;
     fn xf_env_release(env: u64) -> i32;
     fn xf_env_resize_cache(env: u64, bytes_max: u64) -> i32;
+    fn xf_env_resize_metadata(env: u64, bytes_max: u64) -> i32;
     fn xf_env_stats(env: u64, stats: *mut u64, stats_len: usize) -> i32;
     fn xf_env_reclaim(env: u64, store_id: u64) -> i32;
     fn xf_env_release_oversize(env: u64, store_id: u64) -> i32;
@@ -414,6 +416,7 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
             config.cache_bytes_max,
             config.scans_max,
             config.oversize_bytes_max,
+            config.metadata_bytes_max,
             config.prefault.into(),
             &mut raw,
         )
@@ -440,8 +443,13 @@ pub fn env_resize_cache(env: u64, bytes_max: u64) -> Result<(), Error> {
     status_result(unsafe { xf_env_resize_cache(env, bytes_max) })
 }
 
+pub fn env_resize_metadata(env: u64, bytes_max: u64) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    status_result(unsafe { xf_env_resize_metadata(env, bytes_max) })
+}
+
 pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
-    let mut fields = [0u64; 9];
+    let mut fields = [0u64; 11];
     // SAFETY: the pointer covers the array.
     let status = unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) };
     status_result(status)?;
@@ -455,6 +463,8 @@ pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
         cache_bytes_max: fields[6],
         scans_open: fields[7],
         oversize_bytes_in_use: fields[8],
+        metadata_bytes: fields[9],
+        metadata_bytes_max: fields[10],
     })
 }
 
@@ -479,7 +489,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         config.level_growth,
         config.levels,
     ];
-    let mut out = [0u64; 6];
+    let mut out = [0u64; 7];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
         xf_env_for_store(
@@ -499,6 +509,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         cache_bytes_max: out[3],
         scans_max: out[4],
         oversize_bytes_max: out[5],
+        metadata_bytes_max: out[6],
         prefault: false,
     })
 }

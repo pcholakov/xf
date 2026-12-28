@@ -117,7 +117,12 @@ pub fn ReadHandle.new(
     let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch { _ => assert false }
     defer Env.release(move env)
     let state = ReadHandle.open(env, true, manifest, move tables)
-    read_handle_admit(state, manifest.config) catch { MemoryFull {} => assert false }
+    try {
+        let store = env_begin_open(env, manifest.config, 0)?
+        read_handle_admit(state, store, manifest.config)?
+    } catch {
+        MemoryFull {} => assert false
+    }
     state
 }
 

@@ -182,6 +182,7 @@ priv fn live(mut c: Caller, r: Reference) -> LifeEnd
         std.sys.IoError { .. } => .Died
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => .Damaged
         RecordRefused.OutOfOrder | RecordRefused.TooLarge => { assert false; .Died }
+        RecordRefused.MemoryFull => { assert false; .Died }
         std.NotFound => { assert false; .Died }
     }
 }
@@ -475,6 +476,7 @@ test "a stopped store takes no more records, and still answers" {
             assert try { s.apply(xf.Lsn { raw: 2 }, next)?; false } catch {
                 Stopped { .. } => true
                 RecordRefused.OutOfOrder | RecordRefused.TooLarge => false
+                RecordRefused.MemoryFull => false
             }
         }
         assert s.applied() == xf.Lsn { raw: 1 }

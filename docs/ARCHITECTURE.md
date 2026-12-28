@@ -49,10 +49,13 @@ Pure data structures with no state-machine logic and no I/O services.
 | 0 | `engine/config.blood` | `Config`, `LocalOptions`, `Lsn`, `Progress` (`<= 65,536`), work-budget math |
 | 0 | `engine/filter.blood` | Split-block Bloom filter (`filter_hash`, `filter_add`, `filter_may_have`) |
 | 0 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: reused 1 MiB slabs for memtables |
+| 0 | `engine/metadata.blood` | `MetadataBudget`: how table indexes and the block cache share memory |
 | 1 | `engine/buf.blood` | `FixedBuf`, and how many slabs the memtables of a store can need |
 | 1 | `engine/compress.blood` | Deterministic LZ4 `Compressor` and strict `decompress` |
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
 | 2 | `engine/block.blood` | Prefix-compressed 16 KiB `Block`, `BlockBuilder`, `BlockPosition` |
+| 1 | `engine/env_book.blood` | `EnvBook` and `StoreId`: what each store in an `Env` has, as numbers only |
+| 2 | `engine/env_config.blood` | `EnvConfig`, `EnvStats`, and the errors `MemoryFull` and `TooBusy` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
 | 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
 | 3 | `engine/memtable.blood` | `Memtable`: one cycle's writes, sorted by a B+ tree in slabs |

@@ -289,7 +289,7 @@ priv layer ExpiringAppend(state: std.sync.Shared<std.sync.Mutex<ReadState>>): Op
     fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         std.sync.Shared.with_mutex(state) { mut s =>
             s.pins = Map.new()
-            s.drop_unused(local_brief(), [])
+            let _ = s.drop_unused(local_brief(), [], 0)
         }
         joined(older, newer)
     }

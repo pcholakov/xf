@@ -1,0 +1,43 @@
+/// Tests of the arithmetic between the budget for tables and the one for blocks.
+namespace xf
+
+test "the cache gives up exactly what tables take beyond their budget" {
+    let b = MetadataBudget { bytes_max: 100, cache_bytes_max: 30 }
+    let deficits: Vec<u64> = []
+    let left: Vec<u64> = []
+    let excesses: Vec<u64> = []
+    for in_use in [0u64, 100, 101, 130, 131, std.u64.MAX] {
+        deficits.push(metadata_deficit(b, in_use))
+        left.push(metadata_cache_left(b, in_use))
+        excesses.push(metadata_excess(b, in_use))
+    }
+    assert deficits == [0, 0, 1, 30, 31, std.u64.MAX - 100]
+    assert left == [30, 30, 29, 0, 0, 0]
+    assert excesses == [0, 0, 0, 0, 1, std.u64.MAX - 130]
+}
+
+test "tables and blocks together stay within both budgets until there is an excess" (seed: u64) {
+    let r = Random { state: seed }
+    let b = MetadataBudget { bytes_max: 1 + r.below(1000), cache_bytes_max: r.below(1000) }
+    let both = b.bytes_max + b.cache_bytes_max
+    for _ in 0..100 {
+        let in_use = r.below(3000)
+        let excess = metadata_excess(b, in_use)
+        assert (excess > 0) == (in_use > both)
+        assert in_use + metadata_cache_left(b, in_use) <= both + excess
+    }
+}
+
+test "a store alone may fill the budget for tables, and one beside others needs a fifth free" {
+    let b = MetadataBudget { bytes_max: 100, cache_bytes_max: 1000 }
+    assert metadata_admits(b, 0, false, 100)
+    assert !metadata_admits(b, 0, false, 101)
+    assert metadata_admits(b, 79, true, 21)
+    assert !metadata_admits(b, 79, true, 22)
+    assert !metadata_admits(b, 80, true, 0)
+    assert !metadata_admits(b, std.u64.MAX, true, 1)
+    // A fifth rounds down, so the smallest budgets refuse a second store only once they are used.
+    let least = MetadataBudget { bytes_max: 1, cache_bytes_max: 0 }
+    assert metadata_admits(least, 0, true, 1)
+    assert !metadata_admits(least, 1, true, 0)
+}

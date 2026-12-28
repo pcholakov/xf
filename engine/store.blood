@@ -20,6 +20,11 @@ pub enum ApplyError {
     /// The record ends a cycle while the last root still waits to be published. Publish it, then
     /// apply the same record again. This call may have been the one that defined that root.
     RootWaiting,
+    /// The tables of all stores in the `Env` need more memory than it may give, even without the
+    /// cache and the snapshots that this store has now let go of. Only this machine is short of it,
+    /// so never skip the record: apply it again once there is room. Until then the store can be
+    /// read.
+    MemoryFull,
 }
 
 /// The root was written with other operators.
@@ -95,8 +100,8 @@ priv const LEAD: u64 = 2
 
 /// Opens the tables of a store, and lets it into `env`: see `ReadHandle.open` for `is_private`.
 ///
-/// It reserves memory last. Before that, the disk, the host's code or an assertion can stop this,
-/// and nobody would know which store to reclaim.
+/// It reserves its memtables last. Before that, an assertion can stop this, and nobody would know
+/// which store to reclaim. Then only the room for its tables is lost, until `env` goes.
 priv fn Store.start(
     env: Env,
     is_private: bool,
@@ -105,9 +110,11 @@ priv fn Store.start(
 ) -> Store
     needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
 {
-    env_has_room(env, manifest.config)? // Reads no table in vain.
-    let tables: Map<ContentId, Table> = Map.new()
-    for info in manifest.tables.files() { tables.insert(info.id, Table.open(info)?) }
+    // An `Env` of its own lacks room only for what a damaged manifest claims, so it does not ask.
+    let expected = if is_private { 0 } else { table_set_metadata_min(manifest.tables) }
+    let store = env_begin_open(env, manifest.config, expected)?
+    errdefer env.reclaim(store)
+    let tables = read_tables_in(env, store, manifest.tables, expected)?
     let state = ReadHandle.open(env, is_private, manifest, tables)
     errdefer ReadHandle.release(move state)
     let Manifest { config, operators_id, lsn, cycle, tables: visible } = move manifest
@@ -119,7 +126,7 @@ priv fn Store.start(
     let job = Job.new(move parts, work_buffers_new(config))
     let planned = visible.grown(config)
     assert job.work <= planned.cycle_work_max()
-    read_handle_admit(state, config)?
+    read_handle_admit(state, store, config)?
     Store {
         config,
         options,
@@ -157,7 +164,7 @@ pub fn Store.create(
 }
 
 /// An empty store that shares the memory of `env`, which decides about the cache instead of
-/// `options`. Fails with `MemoryFull` if `env` has no room for its memtables.
+/// `options`. Fails with `MemoryFull` if `env` has no room for it: see `Env.has_room`.
 pub fn Store.create_in(
     env: Env,
     config: Config,
@@ -167,16 +174,6 @@ pub fn Store.create_in(
 {
     config.validate()?
     Store.start(env, false, manifest_empty(config), options)?
-}
-
-priv fn manifest_empty(config: Config) -> Manifest needs { Operators } {
-    Manifest {
-        config,
-        operators_id: Operators.id(),
-        lsn: Lsn { raw: 0 },
-        cycle: 0,
-        tables: TableSet.new(config.levels),
-    }
 }
 
 /// The store as of a root that was published before. Checks the index of every table, but a block
@@ -264,6 +261,10 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let bytes = record.bytes()
     let is_checkpoint = record.is_checkpoint
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+    if read_handle_has_excess(s.state) {
+        drop_unused_of(mut s, true)
+        if read_handle_has_excess(s.state) { fail ApplyError.MemoryFull }
+    }
     let from = s.config.progress_at(s.cycle_bytes, s.cycle_records)
     let progress = s.progress_after(bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
@@ -286,7 +287,7 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let steps = if is_ending { PROGRESS_FULL - from } else { progress - from }
     assert s.work.record <= s.planned.record_work_max(steps)
     if is_checkpoint { s.finish_flush()? }
-    if read_handle_is_pressed(s.state) { s.drop_unused() }
+    if read_handle_is_pressed(s.state) { drop_unused_of(mut s, false) }
 }
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
@@ -401,6 +402,7 @@ pub fn Store.start_second(mut s: Store, move first: Job) {
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, changed | 1) }
+    read_handle_note_metadata(s.state)
     let job = Job.new(plan(s.config, .Second, s.visible, []), move buffers)
     let planned = s.visible.grown(s.config)
     if s.planned.level_growth < planned.level_growth { s.planned = planned }
@@ -472,7 +474,7 @@ priv fn Store.end_cycle(mut s: Store)
     s.lead_from = Progress(0)
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
-    s.drop_unused()
+    drop_unused_of(mut s, false)
 }
 
 /// Writes the last cycle's memtable until `work_wanted` of it is done. Does nothing unless there is
@@ -509,7 +511,7 @@ priv fn Store.finish_flush(mut s: Store)
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, 1) }
     s.defined = root_meta_new(s.config, Operators.id(), lsn, cycle, set.clone(), s.visible)
     s.state.with { mut state => read_state_show_flush_set(mut state, set, std.mem.take(mut added)) }
-    s.drop_unused()
+    drop_unused_of(mut s, false)
     let job = Job.new(plan(s.config, .First, s.visible, shares), move buffers)
     s.planned = s.visible.grown(s.config)
     assert job.work <= s.planned.cycle_work_max()
@@ -517,10 +519,11 @@ priv fn Store.finish_flush(mut s: Store)
 }
 
 /// Expires snapshots that keep too much, then drops every table and memtable that nothing needs.
-priv fn Store.drop_unused(mut s: Store) {
+/// For `must_fit` see `env_press_metadata`.
+priv fn drop_unused_of(mut s: Store, must_fit: bool) {
     let root_sets: Vec<RunSet> = [s.published.tables.clone(), s.defined.tables.clone()]
     if s.halfway_set() is .Some(set) { root_sets.push(set) }
-    read_handle_drop_unused(s.state, s.options, root_sets)
+    read_handle_drop_unused(s.state, s.options, root_sets, must_fit)
 }
 
 priv fn Store.halfway_set(s: Store) -> Option<RunSet> {
@@ -548,7 +551,7 @@ pub fn Store.unpublished(s: Store) -> Option<Manifest> {
 pub fn Store.mark_published(mut s: Store, root: Root) {
     assert root == s.defined.root
     s.published = s.defined.clone()
-    s.drop_unused()
+    drop_unused_of(mut s, false)
 }
 
 /// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all

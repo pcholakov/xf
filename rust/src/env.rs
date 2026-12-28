@@ -25,12 +25,23 @@ pub struct EnvConfig {
     /// for all stores together. Those that find too little left wait for each other in turn, and a
     /// step that needs more than all of it runs alone. At least 1 MiB.
     pub oversize_bytes_max: u64,
+    /// The most that the indexes and filters of all open stores' tables may take, before the block
+    /// cache gives way. They grow with the data on disk: by some 20 MiB for each GiB of entries of
+    /// 130 bytes, and more for smaller ones.
+    ///
+    /// When the cache has nothing left to give, the oldest snapshots that keep old tables expire,
+    /// and then [`Store::apply`](crate::Store::apply) fails with [`Error::MemoryFull`] until there
+    /// is room. A store must fit without the cache to be let in. At least 1.
+    pub metadata_bytes_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
 }
 
 impl EnvConfig {
     /// The smallest environment that fits one store with `config` and `options`.
+    ///
+    /// Only `metadata_bytes_max` is as large as it can be, because the settings do not say how much
+    /// data the store will hold. Set it yourself to limit that memory.
     pub fn for_store(config: Config, options: LocalOptions) -> Result<EnvConfig, Error> {
         ffi::env_for_store(config, options)
     }
@@ -39,7 +50,7 @@ impl EnvConfig {
 /// What an [`Env`] has given out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvStats {
-    /// How many stores are open in the environment.
+    /// How many stores are open in the environment, or still read their tables to open.
     pub stores_open: u64,
     /// The most memtable memory that open stores may reserve.
     pub reserved_memtable_bytes: u64,
@@ -54,12 +65,20 @@ pub struct EnvStats {
     pub snapshot_slab_bytes: u64,
     /// Block cache memory in use now.
     pub cache_bytes: u64,
-    /// The block cache budget.
+    /// The block cache budget now: [`EnvConfig::cache_bytes_max`], or what [`Env::resize_cache`]
+    /// made it, less what the indexes and filters of tables take beyond their own budget.
     pub cache_bytes_max: u64,
     /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
     pub scans_open: u64,
     /// The part of [`EnvConfig::oversize_bytes_max`] in use now.
     pub oversize_bytes_in_use: u64,
+    /// What the indexes and filters of tables take now, for all tables that a store or one of its
+    /// snapshots needs. A store that still reads its tables counts too, with the least that they
+    /// will take. From four fifths of `metadata_bytes_max` on, no other store is let in.
+    pub metadata_bytes: u64,
+    /// The budget for them: [`EnvConfig::metadata_bytes_max`], or what [`Env::resize_metadata`]
+    /// made it.
+    pub metadata_bytes_max: u64,
 }
 
 /// Memory shared by several stores. Cloning a handle keeps the same memory alive.
@@ -130,10 +149,18 @@ impl Env {
         })))
     }
 
-    /// Changes the block cache budget. A smaller budget is met before this returns.
+    /// Changes the block cache budget. A smaller budget is met before this returns. Blocks get less
+    /// than this while the indexes and filters of tables need some of it.
     pub fn resize_cache(&self, bytes_max: u64) -> Result<(), Error> {
         let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         ffi::env_resize_cache(self.0.raw, bytes_max)
+    }
+
+    /// Changes [`EnvConfig::metadata_bytes_max`]. Zero counts as 1. After a store has refused a
+    /// record with [`Error::MemoryFull`], a larger budget lets it take the same one.
+    pub fn resize_metadata(&self, bytes_max: u64) -> Result<(), Error> {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        ffi::env_resize_metadata(self.0.raw, bytes_max)
     }
 
     /// What the environment has given out now.

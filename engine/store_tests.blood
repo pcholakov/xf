@@ -411,6 +411,7 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
             if state.tables.get_view(id) is .Some(table) {
                 files += table.info.file_bytes
                 memory += table.info.tail_bytes + 8 * table.block_count()
+                memory += table.info.key_first.len() + table.info.key_last.len()
             }
         }
         for cycle in state.memtables.keys_view().to_vec() {
@@ -1033,7 +1034,7 @@ test "a record that ends a cycle waits until the last root is published" {
         let is_waiting = try { s.apply(Lsn { raw: 2 }, next)?; false } catch {
             ApplyError.RootWaiting => true
             ApplyError.OutOfOrder => false
-            ApplyError.RecordTooLarge => false
+            ApplyError.RecordTooLarge | ApplyError.MemoryFull => false
             e => fail e
         }
         assert is_waiting

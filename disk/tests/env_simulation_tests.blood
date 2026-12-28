@@ -29,6 +29,7 @@ priv fn env_for(stores: u64) -> xf.Env {
         cache_bytes_max: one.cache_bytes_max,
         scans_max: one.scans_max,
         oversize_bytes_max: one.oversize_bytes_max,
+        metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
     }) catch { _ => assert false }
 }
@@ -184,6 +185,94 @@ test "stores lost mid-work open in a fresh env and replay to solo roots" (seed: 
         finish_and_close(again.remove(0)?, log_c, solo_c)?
         assert xf.Env.stats(fresh).stores_open == 0
         assert xf.Env.stats(fresh).reserved_memtable_bytes == 0
+    }
+}
+
+/// How two stores live through a crash with too little memory for their tables.
+@derive(Copy)
+priv struct TightLife {
+    /// How many records were refused for want of memory.
+    priv refused: u64,
+    priv is_done: bool,
+}
+
+/// The index of the first record after `applied`.
+priv fn next_in(log: Vec<(xf.Lsn, xf.Batch)>, applied: xf.Lsn) -> u64 {
+    let at: u64 = 0
+    while at < log.len() && log[at].0 <= applied { at += 1 }
+    at
+}
+
+/// Applies the rest of both logs in turns, while the budget for tables changes at random. It is
+/// often less than the two need. Every refused record is applied again once there is room. Ends
+/// after `records_max` steps, or when a disk fault stops a store.
+priv fn live_tight(
+    env: xf.Env,
+    mut stores: Vec<Store>,
+    logs: Vec<Vec<(xf.Lsn, xf.Batch)>>,
+    mut r: xf.Random,
+    records_max: u64,
+) -> TightLife needs { DiskLock, std.sys.Fs, xf.Operators } {
+    let refused: u64 = 0
+    for _ in 0..records_max {
+        let i = r.below(2)
+        let applied = stores[i].applied()
+        let at = next_in(logs[i], applied)
+        if at == logs[i].len() { continue }
+        if r.below(8) == 0 { env.resize_metadata(1 + r.below(8_000)) }
+        try { stores[i].apply(logs[i][at].0, logs[i][at].1)? } catch {
+            Stopped { .. } => return TightLife { refused, is_done: false }
+            RecordRefused.MemoryFull => {
+                refused += 1
+                assert stores[i].applied() == applied
+                assert stores[i].stop_cause() is .None
+                env.resize_metadata(env.stats().metadata_bytes)
+            }
+            RecordRefused.OutOfOrder | RecordRefused.TooLarge => assert false
+        }
+    }
+    let is_done = next_in(logs[0], stores[0].applied()) == logs[0].len()
+        && next_in(logs[1], stores[1].applied()) == logs[1].len()
+    TightLife { refused, is_done }
+}
+
+test "stores short of memory for tables reach their solo roots across crashes" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let r = xf.Random { state: seed }
+        let logs: Vec<Vec<(xf.Lsn, xf.Batch)>> = []
+        for keys in [xf.Keys.Uniform, xf.Keys.Rising] { logs.push(xf.log_of(r.next(), keys, 300)) }
+        let paths: Vec<str> = ["/a", "/b"]
+        for i in 0..2 {
+            Store.close(Store.create(paths[i], range_of(logs[i]), xf.tiny(), xf.local())?)
+        }
+        let refused: u64 = 0
+        let (lives, is_done): (u64, bool) = (0, false)
+        while !is_done {
+            lives += 1
+            // The last life has no faults, and enough records to finish.
+            let is_last = lives == 5
+            let env = env_for(2)
+            defer xf.Env.release(move env)
+            let stores: Vec<Store> = Vec.new_linear<Store>()
+            defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+            for i in 0..2 {
+                stores.push_linear(Store.open_in(env, paths[i], range_of(logs[i]), xf.local())?)
+                assert stores[i].applied() == stores[i].lsn_durable()
+            }
+            if !is_last { Nemesis.inject(.SyncFails, 5 + r.below(60)) }
+            let records = if is_last { 100_000 } else { r.below(400) }
+            let life = live_tight(env, mut stores, logs, mut r, records)
+            Nemesis.calm()
+            refused += life.refused
+            is_done = life.is_done
+            assert is_done || !is_last
+            if is_done {
+                for i in 0..2 { assert stores[i].root_defined() == solo_root(logs[i])? }
+            } else {
+                Nemesis.power_loss()
+            }
+        }
+        assert refused > 0
     }
 }
 
@@ -404,5 +493,220 @@ test "a call that fails with io error leaves the env reservation unchanged" (see
         assert xf.Env.stats(env).reserved_memtable_bytes == one
         Store.close(move s)
         assert xf.Env.stats(env).reserved_memtable_bytes == 0
+    }
+}
+
+test "a store publishes a waiting root before it refuses a record for want of memory" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let log = xf.log_of(1, .Uniform, 400)
+        let env = env_for(1)
+        defer xf.Env.release(move env)
+        env.resize_cache(0)
+        let s = Store.create_in(env, "/a", range_of(log), xf.tiny(), xf.local())?
+        defer Store.close(move s)
+        let (freed, refused): (u64, u64) = (0, 0)
+        for record in log {
+            if s.root_defined() != s.root_published() && env.stats().metadata_bytes > 1 {
+                env.resize_metadata(env.stats().metadata_bytes - 1)
+                let is_applied = try { s.apply(record.0, record.1)?; true } catch {
+                    RecordRefused.MemoryFull => false
+                    e => fail e
+                }
+                // It cannot do more for itself than this, whether that was enough or not.
+                assert s.root_published().lsn == s.lsn_durable()
+                if is_applied { freed += 1 } else {
+                    refused += 1
+                    assert s.root_published() == s.root_defined()
+                }
+                env.resize_metadata(1_000_000)
+                if is_applied { continue }
+            }
+            s.apply(record.0, record.1)?
+        }
+        assert freed > 0
+        assert refused > 0
+        assert s.root_defined() == solo_root(log)?
+    }
+}
+
+/// A way to bring a store into an environment.
+@derive(Copy)
+priv enum Entrance { Open, Create, Import { root: xf.Root } }
+
+/// Whether `env` has too little memory for one more store: the one in `/a`, a new one in `/new`, or
+/// a copy of `/exports` there.
+priv fn is_out_of_memory(env: xf.Env, entrance: Entrance, log: Vec<(xf.Lsn, xf.Batch)>) -> bool
+    needs { std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    let (range, options) = (range_of(log), xf.local())
+    try {
+        Store.close(match entrance {
+            .Open => Store.open_in(env, "/a", range, options)?
+            .Create => Store.create_in(env, "/new", range, xf.tiny(), options)?
+            .Import { root } => Store.import_in(env, "/exports", root, "/new", range, options)?
+        })
+        false
+    } catch {
+        StoreRefused.MemoryFull => true
+        e => fail e
+    }
+}
+
+test "a store without room for its tables leaves the disk as it was" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let log = xf.log_of(1, .Uniform, 200)
+        let root = {
+            let s = Store.create("/a", range_of(log), xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            finish_log(mut s, log)?
+            export_root(s, "/exports")?
+        }
+        let env = env_for(2)
+        defer xf.Env.release(move env)
+        env.resize_metadata(100)
+        let before = Nemesis.state().names.keys_cloned()
+        assert is_out_of_memory(env, .Open, log)?
+        assert is_out_of_memory(env, .Import { root }, log)?
+        assert Nemesis.state().names.keys_cloned() == before
+        assert env.stats().stores_open == 0
+        env.resize_metadata(1_000_000)
+        let a = Store.open_in(env, "/a", range_of(log), xf.local())?
+        defer Store.close(move a)
+        // Now that store has the whole budget, so not even an empty one may come in beside it.
+        env.resize_metadata(env.stats().metadata_bytes)
+        let opened = Nemesis.state().names.keys_cloned()
+        assert is_out_of_memory(env, .Create, log)?
+        assert is_out_of_memory(env, .Import { root }, log)?
+        assert Nemesis.state().names.keys_cloned() == opened
+        assert env.stats().stores_open == 1
+        env.resize_metadata(1_000_000)
+        assert !is_out_of_memory(env, .Import { root }, log)?
+    }
+}
+
+/// Lowers the budget for tables once `Store.create_in` has made its directory, and asks the engine
+/// for a store, which needs the version of the operators first.
+priv layer RoomLost(env: xf.Env): xf.Operators needs { xf.Operators } {
+    fn id() -> u64 {
+        env.resize_metadata(1)
+        xf.Operators.id()
+    }
+    fn apply(key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        xf.Operators.apply(key, value, operand)
+    }
+    fn combine(key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        xf.Operators.combine(key, older, newer)
+    }
+    fn keep(key: [u8], value: [u8]) -> bool { xf.Operators.keep(key, value) }
+}
+
+test "a directory that lost its room while it was made can be made again" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let log = xf.log_of(1, .Uniform, 200)
+        let root = {
+            let s = Store.create("/a", range_of(log), xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            finish_log(mut s, log)?
+            export_root(s, "/exports")?
+        }
+        let env = env_for(2)
+        defer xf.Env.release(move env)
+        let a = Store.open_in(env, "/a", range_of(log), xf.local())?
+        defer Store.close(move a)
+        let in_use = env.stats().metadata_bytes
+        for entrance in [Entrance.Create, Entrance.Import { root }] {
+            env.resize_metadata(1_000_000)
+            provide { RoomLost(env) } { assert is_out_of_memory(env, .Create, log)? }
+            assert env.stats().stores_open == 1
+            assert env.stats().metadata_bytes == in_use
+            let left = std.sys.Fs.list("/new")?
+            assert left.len() == 1
+            assert left[0].name == LOCK_NAME
+            // Either way in clears that away.
+            env.resize_metadata(1_000_000)
+            assert !is_out_of_memory(env, entrance, log)?
+            std.sys.Fs.remove_tree("/new")?
+        }
+    }
+}
+
+/// Writes the root in `path` again, but each of its tables claims `bytes`, all of it for its index.
+/// The hash of the manifest is right. Leaves out the flush.
+priv fn claim_sizes(path: str, bytes: u64)
+    needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, DirectoryLocked, xf.Corrupt }
+{
+    let d = Directory.open(path)?
+    defer Directory.close(move d)
+    let manifest = d.read_manifest()?
+    let claimed = xf.TableSet.new(manifest.config.levels)
+    for level in 1..=manifest.config.levels {
+        for info in manifest.tables.level(level) {
+            let damaged = xf.TableInfo { file_bytes: bytes, tail_bytes: bytes, ..info }
+            claimed.levels[level.to_u64() - 1].push(damaged)
+        }
+    }
+    assert claimed.files().len() > 0
+    manifest.tables = claimed
+    d.permit.write_manifest(manifest)?
+}
+
+/// Why the store in `path` cannot be opened, in `env` or in an environment of its own.
+priv fn open_refusal(path: str, env: xf.Env, is_shared: bool, log: LogRange) -> Option<StoreRefused>
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    try {
+        Store.close(if is_shared {
+            Store.open_in(env, path, log, xf.local())?
+        } else {
+            Store.open(path, log, xf.local())?
+        })
+        .None
+    } catch {
+        StoreRefused.Corrupt => .Some(.Corrupt)
+        StoreRefused.MemoryFull => .Some(.MemoryFull)
+        e => fail e
+    }
+}
+
+/// Makes a store in `path`, and fails the test unless impossible sizes in its manifest count as
+/// damage.
+priv fn check_claims(path: str)
+    needs { DiskLock, std.sys.Fs, xf.Operators, std.test.Asserts }
+    fails {
+        std.sys.IoError, StoreRefused, RecordRefused, Stopped, xf.ConfigError, xf.Corrupt,
+        DirectoryLocked,
+    }
+{
+    let log = xf.log_of(1, .Uniform, 200)
+    let s = Store.create(path, range_of(log), xf.tiny(), xf.local())?
+    {
+        defer Store.close(move s)
+        finish_log(mut s, log)?
+    }
+    let env = env_for(1)
+    defer xf.Env.release(move env)
+    let longest = std.sys.MAX_FILE_LEN
+    for bytes in [std.u64.MAX, longest + 1, longest] {
+        claim_sizes(path, bytes)?
+        assert open_refusal(path, env, false, range_of(log))? == .Some(.Corrupt)
+        // No budget is that large, so here the claim is refused before anything is read.
+        assert open_refusal(path, env, true, range_of(log))? == .Some(.MemoryFull)
+        assert env.stats().stores_open == 0
+        assert env.stats().metadata_bytes == 0
+    }
+}
+
+test "a manifest that claims impossible sizes counts as damaged, not as a failed read" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        check_claims("/a")?
+    }
+}
+
+test "the same on a real file system" {
+    provide { DiskLock.Real, std.sys.Host, xf.Tail } {
+        let t = std.r#test.TempDir.with_prefix("xf-claims")?
+        defer std.r#test.TempDir.close(move t)?
+        check_claims(t.join("store")?)?
     }
 }

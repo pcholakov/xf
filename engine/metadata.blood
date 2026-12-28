@@ -1,0 +1,49 @@
+/// How the indexes and filters of tables share memory with the block cache.
+///
+/// Every open store keeps those of all its tables in memory. How much that is depends on the data,
+/// so nobody can reserve it in advance. All stores of an `Env` count it against one budget. What
+/// exceeds that comes out of the cache, and only what the cache cannot give is too much. So these
+/// tables and the cache together stay within the sum of both budgets, unless `excess` says how far
+/// they do not.
+///
+/// This file only calculates. `Env` keeps the numbers.
+namespace xf
+
+/// The two budgets, as the host set them.
+@derive(Copy)
+priv struct MetadataBudget {
+    /// What the indexes and filters may take before the cache has to give way. At least 1.
+    priv bytes_max: u64,
+    /// What the cache may take while they stay within `bytes_max`.
+    priv cache_bytes_max: u64,
+}
+
+/// By how much `in_use` exceeds the budget for tables, whether the cache can lend that or not.
+priv fn metadata_deficit(b: MetadataBudget, in_use: u64) -> u64 {
+    in_use.saturating_sub(b.bytes_max)
+}
+
+/// What is left for the cache.
+priv fn metadata_cache_left(b: MetadataBudget, in_use: u64) -> u64 {
+    b.cache_bytes_max.saturating_sub(metadata_deficit(b, in_use))
+}
+
+/// By how much `in_use` exceeds both budgets together.
+priv fn metadata_excess(b: MetadataBudget, in_use: u64) -> u64 {
+    metadata_deficit(b, in_use).saturating_sub(b.cache_bytes_max)
+}
+
+/// Whether a store may come in whose tables take `bytes`, beside others that take `in_use`.
+///
+/// The cache lends nothing for that. Beside others there is also none while they take four fifths
+/// of the budget or more, because all of them still grow.
+priv fn metadata_admits(
+    b: MetadataBudget,
+    in_use: u64,
+    has_others: bool,
+    bytes: u64,
+) -> bool {
+    // Rounds up, and cannot overflow.
+    let is_nearly_full = in_use >= b.bytes_max - b.bytes_max / 5
+    in_use.saturating_add(bytes) <= b.bytes_max && !(has_others && is_nearly_full)
+}

@@ -232,7 +232,9 @@ impl Transaction {
     ///
     /// `Error::Outdated` means that the store has applied other records since the transaction
     /// began. Nothing was applied then, and the caller has to begin again. After any other
-    /// error the store may have applied some of the records, and it takes no more.
+    /// error the store may have applied some of the records. After `Error::MemoryFull` it goes on:
+    /// `Store::progress` says how far it got, and the caller has to apply the other records from
+    /// its log once there is room. After the others it takes no more.
     ///
     /// Panics if there are writes after the last record.
     pub fn commit(self, store: &mut Store) -> Result<(), Error> {

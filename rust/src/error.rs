@@ -30,9 +30,18 @@ pub enum Error {
     /// The record writes more than `Config::record_bytes_max`. Every replica refuses it. Apply one
     /// without writes at its LSN instead.
     RecordTooLarge,
-    /// The shared [`Env`](crate::Env) has no room for this store's memtables. Retry after another
-    /// store is closed or reclaimed. This can persist indefinitely if even an empty `Env` cannot
-    /// fit the store's reservation.
+    /// The shared [`Env`](crate::Env) has too little memory. Retry after another store is closed or
+    /// reclaimed, or after [`Env::resize_metadata`](crate::Env::resize_metadata).
+    ///
+    /// A store that cannot be created, opened or imported finds no room for its memtables, or for
+    /// the indexes and filters of its tables. This can persist indefinitely if even an empty `Env`
+    /// cannot fit the store.
+    ///
+    /// From [`Store::apply`](crate::Store::apply), it means that the tables of all stores need too
+    /// much. The record is not applied: the applied LSN and all keys and values are as before, and
+    /// the store can still be read. To make room, the call may have expired snapshots, shrunk the
+    /// shared cache, or published a root that was waiting. Other replicas may have taken the
+    /// record, so never skip or replace it: apply the same one again.
     MemoryFull,
     /// Every shared reader scan slot in the [`Env`](crate::Env) is in use. Retry later; the
     /// writer's reserved scan slot is unaffected.
@@ -102,7 +111,7 @@ impl fmt::Display for Error {
             Error::Unexpected(status) => return write!(f, "unexpected status {status}"),
             Error::OutOfOrder => "the LSN is not above the last one",
             Error::RecordTooLarge => "the record is too large",
-            Error::MemoryFull => "the shared environment has no room for the store",
+            Error::MemoryFull => "the shared environment has too little memory",
             Error::TooBusy => "every shared reader scan slot is in use",
             Error::SnapshotTooOld => "the snapshot has expired",
             Error::StoreClosed => "the store is closed",

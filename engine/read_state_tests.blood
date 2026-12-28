@@ -144,7 +144,7 @@ test "drop_unused sweeps run ids that no set or root names" {
         }
         let roots: Vec<RunSet> = []
         if old_root is .Some(set) { roots.push(set) }
-        s.drop_unused(local_brief(), roots)
+        let _ = s.drop_unused(local_brief(), roots, 0)
         sets_left = s.sets.len()
         has_oldest = s.runs.contains(ids[0])
         has_dead = s.runs.contains(ids[3])

@@ -146,9 +146,11 @@ priv fn ShardedBlockCache.stats(c: ShardedBlockCache) -> (u64, u64) {
     (bytes, bytes_max)
 }
 
-/// Resizes all shards under the shared resize lock.
-priv fn ShardedBlockCache.resize(c: ShardedBlockCache, new_bytes_max: u64) {
+/// Makes `goal` the budget, as it is once no other resize runs. So if two threads change the goal
+/// and then call this, the budget is the last goal, whoever comes first.
+priv fn ShardedBlockCache.follow(c: ShardedBlockCache, goal: std.sync.Atomic<u64>) {
     std.sync.Shared.with_mutex(c.resize_lock) { mut budget =>
+        let new_bytes_max = goal.load(.Acquire)
         resize_shards(c, budget, new_bytes_max)
         budget = new_bytes_max
     }
@@ -206,5 +208,5 @@ priv fn sharded_cache_add(c: ShardedBlockCache, id: ContentId, move block: Block
 }
 priv fn sharded_cache_bytes(c: ShardedBlockCache) -> u64 { c.bytes() }
 priv fn sharded_cache_stats(c: ShardedBlockCache) -> (u64, u64) { c.stats() }
-priv fn sharded_cache_resize(c: ShardedBlockCache, new_bytes_max: u64) { c.resize(new_bytes_max) }
+priv fn sharded_cache_follow(c: ShardedBlockCache, goal: std.sync.Atomic<u64>) { c.follow(goal) }
 priv fn sharded_cache_clear(c: ShardedBlockCache) { c.clear() }

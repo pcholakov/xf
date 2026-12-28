@@ -14,13 +14,20 @@ pub struct LogRange {
     pub highest: xf.Lsn,
 }
 
-/// The record itself is at fault, and every replica refuses it alike. The store is unchanged.
+/// Why the store did not take a record. Its keys and values are unchanged, and it goes on.
 @derive(Copy, Eq)
 pub enum RecordRefused {
     /// The LSN is at or below the applied one. The caller has lost its place.
     OutOfOrder,
-    /// The record writes more than `record_bytes_max`. Apply an empty batch at its LSN instead.
+    /// The record writes more than `record_bytes_max`. Every replica refuses it alike, so apply an
+    /// empty batch at its LSN instead.
     TooLarge,
+    /// The tables of all stores in the `Env` need more memory than it may give. Only this machine
+    /// is short of it, so never skip the record or replace it: apply the same one again once there
+    /// is room. That is after another store is closed, or after `xf.Env.resize_metadata`.
+    ///
+    /// To make room, snapshots may have expired, and a waiting root may have been published.
+    MemoryFull,
 }
 
 /// What stopped a store.
@@ -66,8 +73,9 @@ pub enum StoreRefused {
     Corrupt,
     /// The root was written with other operators.
     WrongOperators,
-    /// The shared `Env` has no room for this store's memtables. Retry after another store is closed
-    /// or reclaimed.
+    /// The shared `Env` has no room for this store's memtables, or for the metadata of its tables:
+    /// see `xf.Env.has_room`. Retry after another store is closed or reclaimed, or after
+    /// `xf.Env.resize_metadata`.
     MemoryFull,
 }
 
@@ -139,6 +147,9 @@ pub fn Store.create(
 
 /// Makes a store in `path` in the memory of `env`, and its empty root durable. The other rules are
 /// those of `Store.create`.
+///
+/// Without room in `env` it makes nothing. But if the room goes while it makes the directory, that
+/// stays, as if this had not finished. The next `create` or `import` there clears it away.
 pub fn Store.create_in(
     env: xf.Env,
     path: str,
@@ -150,7 +161,7 @@ pub fn Store.create_in(
 {
     config.validate()?
     if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
-    if !env.has_room(config) { fail StoreRefused.MemoryFull }
+    if !env.has_room(config, xf.TableSet.new(config.levels)) { fail StoreRefused.MemoryFull }
     let directory = Store.new_directory(path, log)?
     errdefer Directory.close(move directory)
     let engine = provide { TablesToRead(path) } {
@@ -308,6 +319,7 @@ pub fn Store.apply(mut s: Store, lsn: xf.Lsn, batch: xf.Batch)
 }
 
 /// The same as `apply`. Takes the writes out of `record`, unless this fails with `RecordRefused`.
+/// So after `RecordRefused.MemoryFull`, the same `record` can be applied again.
 pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
@@ -327,7 +339,9 @@ pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
     if s.turn.is_free() { let _ = s.delete_leftover() }
 }
 
-/// Applies a record, unless it has to wait until a root is published. Returns whether it did.
+/// Applies a record, unless it has to wait until a root is published. Returns whether it did. If
+/// the `Env` is short of memory, publishing can help too, since the tables of the root before it
+/// can go.
 priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
@@ -338,6 +352,10 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bo
         true
     } catch {
         xf.ApplyError.RootWaiting => false
+        xf.ApplyError.MemoryFull => {
+            if s.root_defined() == s.root_published() { fail RecordRefused.MemoryFull }
+            false
+        }
         xf.ApplyError.OutOfOrder => fail RecordRefused.OutOfOrder
         xf.ApplyError.RecordTooLarge => fail RecordRefused.TooLarge
         xf.Corrupt.Missing => fail s.stop(.Damaged { how: .Missing })

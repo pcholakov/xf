@@ -126,7 +126,9 @@ priv fn publish_once(mut t: Told) needs { DiskLock, std.sys.Fs, Director, xf.Ope
         let _ = Director.reach(.Done)
     } catch {
         Stopped { .. } => { let _ = Director.reach(.Stopped) }
-        RecordRefused.OutOfOrder | RecordRefused.TooLarge => { let _ = Director.reach(.Astray) }
+        RecordRefused.OutOfOrder | RecordRefused.TooLarge | RecordRefused.MemoryFull => {
+            let _ = Director.reach(.Astray)
+        }
     }
 }
 

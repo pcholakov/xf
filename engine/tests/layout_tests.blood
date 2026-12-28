@@ -16,8 +16,10 @@ test "pooled and high-count structs keep their exact layout" {
     assert std.mem.size_of<RunSet>() == 80
     // One Vec (24) plus two u64 fields.
     assert std.mem.size_of<OwnedSlab>() == 40
-    // Eight u64 fields.
-    assert std.mem.size_of<StoreUse>() == 64
+    // Ten u64 fields.
+    assert std.mem.size_of<StoreUse>() == 80
+    // Two u64 fields.
+    assert std.mem.size_of<MetadataBudget>() == 16
     // Three u64 fields (24), SeatState (1), and seven bytes of padding. Two for each store.
     assert std.mem.size_of<OversizeSeat>() == 32
     // ContentId (32) plus BlockInfo (32 + two u64 + one Vec = 72).

@@ -674,6 +674,13 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
     lost its place. Replay starts exactly after `lsn_durable`.
   - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
     it and applies the record again, so its callers never see this.
+  - `MemoryFull`: the tables of all stores in the `Env` need more memory than they may take. The
+    record is not applied: the applied LSN, the keys and the values stay as they were, and the store
+    goes on. But the store has tried to make room first. So the shared cache can be smaller,
+    snapshots can have expired (`SnapshotTooOld`), and `xf.disk` can have published a root that was
+    waiting, which moves `lsn_durable` forward. None of this changes a root. Only this machine is
+    short of memory, so the caller must never skip the record. It applies the same one again once
+    there is room.
   - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full, a
     sync failed or a table is damaged. The record is still valid. The caller must reopen the store
     and replay, and never skip the record.
