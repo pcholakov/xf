@@ -66,6 +66,8 @@ priv fn apply_next(mut s: xf.disk.Store, mut steps: StepReader, mut lsn: u64) ->
     }
     if next is .Some(batch) { s.apply(xf.Lsn { raw: lsn }, batch)? }
     s.publish()?
+    assert s.applied().raw == lsn
+    assert s.root_published().lsn.raw <= s.applied().raw
     .Some(s.traffic().received - received)
 }
 

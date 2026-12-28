@@ -74,6 +74,11 @@ test "each rule for source files catches what breaks it" {
     assert broken_in("disk/directory.blood", "f(DiskPermit { dir })") == []
 }
 
+test "multibyte text in a multiline string does not break the rules" {
+    let source = "priv fn f() -> str {\n    let s = \"\"\"\n\"é\n\"\"\"\n    s\n}\n"
+    assert broken_in("a.blood", source) == []
+}
+
 test "a function may have 70 lines that run, and any number of others" {
     let blank = "${repeated("    // Why.\n", 9)}${repeated("\n", 9)}"
     let others = "$blank${repeated("    assert a\n", 9)}"
@@ -153,6 +158,15 @@ priv fn diff_of(path: str, lines: str) -> str {
 }
 
 priv const WHY: str = "Keep files open\n\nOpening them took time."
+
+test "a literal hash does not crash the number comparison" {
+    for lines in ["-// 1 #\n+// 1 2", "-// 1 2\n+// 1 #"] {
+        assert broken_by(WHY, diff_of("a_tests.blood", lines)) == []
+    }
+    for lines in ["-# 1 #\n+# 1 2", "-# 1 2\n+# 1 #"] {
+        assert broken_by(WHY, diff_of("trial/soak/limits.tsv", lines)) == []
+    }
+}
 
 test "a check that goes away or gets weaker needs a reason" {
     let weakened: Vec<str> = [

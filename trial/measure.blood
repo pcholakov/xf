@@ -200,6 +200,7 @@ priv fn clone_once(set: xf.TableSet, table: u64) -> CloneCost {
     let allocs = std.perf.heap_allocs() - allocs_before
     let bytes = std.perf.heap_bytes() - bytes_before
     let levels = copy.levels.len()
+    assert levels == set.levels.len()
     let deepest = copy.level(levels.to_u8()) // Fits: at most 8 levels.
     CloneCost { ns, allocs, bytes, sum: deepest.len() + deepest[table].key_last[39].to_u64() }
 }

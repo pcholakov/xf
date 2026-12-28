@@ -222,6 +222,7 @@ priv fn is_lowered(c: Commit, r: Change) -> bool {
         if a.path != r.path { continue }
         let new = Numbers.of(a.text)
         if new.rest != old.rest { continue }
+        if new.values.len() != old.values.len() { continue }
         for i in 0..old.values.len() { if new.values[i] < old.values[i] { return true } }
     }
     false
@@ -235,6 +236,7 @@ priv fn is_raised(c: Commit, r: Change) -> bool {
         if a.path != r.path { continue }
         let new = Numbers.of(a.text)
         if new.rest != old.rest { continue }
+        if new.values.len() != old.values.len() { continue }
         for i in 0..old.values.len() { if new.values[i] > old.values[i] { return true } }
     }
     false

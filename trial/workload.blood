@@ -71,6 +71,7 @@ priv fn push_step(mut out: Vec<u8>, step: Step) -> u64 {
         }
     }
     push_part(mut out, body)
+    assert bytes <= body.len()
     bytes
 }
 

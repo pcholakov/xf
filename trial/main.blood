@@ -168,7 +168,10 @@ pub fn Random.next(mut r: Random) -> u64 {
 }
 
 /// A number below `limit`. Small numbers are slightly more likely.
-pub fn Random.below(mut r: Random, limit: u64) -> u64 { r.next() % limit }
+pub fn Random.below(mut r: Random, limit: u64) -> u64 {
+    assert limit > 0
+    r.next() % limit
+}
 
 /// The next `count` bytes.
 pub fn Random.bytes(mut r: Random, count: u64) -> Vec<u8> {

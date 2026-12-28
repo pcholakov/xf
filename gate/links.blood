@@ -125,5 +125,6 @@ priv fn anchor_of(title: str) -> str {
             out.push_scalar(c)
         }
     }
+    assert !out.contains(" ")
     out
 }

@@ -35,9 +35,14 @@ priv fn line_of(text: str) -> Line {
             break
         }
         let end = literal_end(bytes, at)
+        assert end > at
+        assert end <= bytes.len()
         code.push_byte(b)
         // A literal leaves its quotes only.
-        if end > at + 1 { code.push_byte(bytes[end - 1]) }
+        if end > at + 1 {
+            let last = bytes[end - 1]
+            if last == '"' || last == '\'' { code.push_byte(last) }
+        }
         at = end
     }
     let indent: u64 = 0
@@ -180,6 +185,7 @@ pub fn items_of(lines: Vec<Line>) -> Vec<Item> {
             out.push(Item { open, end: end_of(lines, item.start, open), ..item })
         }
     }
+    for i in 1..out.len() { assert out[i - 1].start < out[i].start }
     out
 }
 

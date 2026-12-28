@@ -114,17 +114,16 @@ pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushSha
     let out = FlushShares.new(set.levels[0])
     let flush = RunReader.new_run(set.flush)
     let entries = EntryList.new()
-    loop {
+    flush.load(state)?
+    while !flush.is_end() {
+        entries.push(flush.key(), flush.kind(), flush.body())
+        flush.skip()
         flush.load(state)?
-        if !flush.is_end() {
-            entries.push(flush.key(), flush.kind(), flush.body())
-            flush.skip()
-            if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
-        }
-        if entries.len() == 0 { break }
+        if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
         out.add(entries)
         entries.clear()
     }
+    out.add(entries)
     let bytes: u64 = 0
     for share in out.shares { bytes += share.bytes }
     if bytes != level_run_entry_bytes(set.flush) { fail Corrupt.BadFormat }

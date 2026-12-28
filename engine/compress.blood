@@ -86,13 +86,13 @@ priv fn push_length(mut out: Vec<u8>, length: u64) {
 priv fn length_at(input: [u8], mut at: u64, token: u64) -> u64 fails { Corrupt } {
     let length = token
     if token < 15 { return length }
-    loop {
-        if at >= input.len() { fail Corrupt.BadFormat }
+    while at < input.len() {
         let byte = input[at].to_u64()
         at += 1
         length += byte
         if byte < 255 { return length }
     }
+    fail Corrupt.BadFormat
 }
 
 /// Undoes `Compressor.add`. The result must have `bytes` bytes, and `input` may be anything.
@@ -107,8 +107,8 @@ priv fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } 
     assert out.len() == 0
     out.write_spare_u8(bytes) { mut w =>
         let at: u64 = 0
-        loop {
-            if at >= input.len() { fail Corrupt.BadFormat }
+        let is_end = false
+        while at < input.len() {
             let token = input[at].to_u64()
             at += 1
             let literals = length_at(input, mut at, token / 16)?
@@ -118,6 +118,7 @@ priv fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } 
             if at == input.len() {
                 // No match follows, so the token must not give one a length.
                 if token % 16 != 0 { fail Corrupt.BadFormat }
+                is_end = true
                 break
             }
             if input.len() - at < 2 { fail Corrupt.BadFormat }
@@ -129,6 +130,7 @@ priv fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } 
             }
             w.copy_within(distance, count)
         }
+        if !is_end { fail Corrupt.BadFormat }
     }
     if out.len() != bytes { fail Corrupt.BadFormat }
 }

@@ -65,7 +65,9 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | Pre- and postconditions | `requires` and `ensures` on free functions, checked at runtime. They count as assertions. |
 | Integers with limits | `type Progress = u64 where self <= PROGRESS_FULL`. A value that the compiler cannot prove to be one is refused, unless `Progress(x)` checks it at runtime. Two such types with the same limits are still interchangeable, so different quantities need structs. |
 | Compile-time checks | A `const` whose initializer asserts. `blood check` does not evaluate it. `blood test` and `blood build` do, if what they reach uses it, so put the assertion into a constant that is in use. |
-| No allocation, no copies, few steps | A private test wrapper with `@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: ..)`, in `engine/tests/allocation_tests.blood`. It traps when the budget is exceeded. |
+| No allocation, no copies, few steps | A private test wrapper with `@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: ..)`, in `engine/tests/allocation_tests.blood`. Each wrapper sets budgets for its own scenario and path, and traps when it exceeds them. |
+| Bounded loops and work per cycle | `for` over a bounded range, or `while` whose iterations are bounded by `input.len()` or a named cap, even if it ends early. A gate rule that refuses `loop` and `while true` is deferred; see [below](#enforced-now-or-deferred). |
+| Struct size and constant pins | `std.mem.size_of<T>()` in `engine/tests/layout_tests.blood` pins the exact sizes of the pooled, high-count and hot-path structs, and the tests pin the slab, node and cache-table relationships that depend on them. |
 | No defaults | No struct field defaults and no `default()` for such options. |
 | Fallback values | `??`. |
 | Unreachable code | `assert false`, which never returns since Blood 0.0.22: `let .Some(x) = y else { assert false }`. No exit after it, because nothing could test that. In tests, let the failure out with `?`. |
@@ -106,8 +108,15 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 
 An `expect` in Rust is an assertion if its message names what must hold, so it stays allowed.
 
-**Assertions** may not become rarer. The gate prints how many each package has for each function that
-is not trivial, and fails below the number in [`gate/density.tsv`](../gate/density.tsv).
+**Assertions** may not become rarer. The gate counts assertions per function that is not trivial,
+and fails a package below its number in [`gate/density.tsv`](../gate/density.tsv). It counts
+assertion lines, not their quality; review checks that each is an independent invariant rather than
+a restated bound. The `gate` and `trial` packages themselves are covered, so their harnesses carry
+invariant assertions too.
+
+**Layouts and constants** are pinned in `engine/tests/layout_tests.blood`. `std.mem.size_of<T>()` is
+a compiler-provided constant, so a change in padding or field size breaks that test before it
+changes a memory budget. Add a pin when a new pooled or high-count type lands.
 
 **Allocating functions** in `engine/` may not grow unseen. `gate/run.sh allocs` runs
 `blood profile --alloc` and fails on any `engine/` function with an allocator relocation that is not
@@ -169,6 +178,8 @@ Breaking any other rule needs a fix, not an entry here.
 |---|---|---|
 | Core packages do not allocate; allocate at startup, never on the hot path | the engine allocates for each operation | each hot path, when it is optimized |
 | Tests check for allocation on hot paths | `engine/tests/allocation_tests.blood` covers the paths that were optimized: writing, walking, searching and compressing blocks, asking filters, copying entries, and applying a record that finds nothing to compact | the same: the change that optimizes a path adds its budget |
+| Every loop has a visibly bounded exit | `engine/compress.blood` and `engine/plan.blood` use bounded `while` loops. `loop` and `while true` still compile and the gate does not reject them yet: `engine/env.blood` and `engine/store_tests.blood` still have `loop`s, and `engine/read_handle.blood` has a `while true` | when those loops are bounded and the gate adds the rule |
+| Every pooled or high-count struct has a pinned size | `engine/tests/layout_tests.blood` pins the current types; a new one is caught in review, not by a gate rule | now for the listed types; an automatic check for new types is deferred |
 | Critical qualities meet their target technique | the assurance table in DESIGN.md records each gap | before production; [most gaps are being closed now](DESIGN.md#stronger-checks) |
 
 ## Golden stores

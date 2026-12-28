@@ -257,6 +257,7 @@ priv fn after_record(
         durable = s.lsn_durable()
         write_promise(trace, "durable ${durable.raw}")?
     }
+    assert root.lsn.raw <= s.applied().raw
 }
 
 /// Where a store comes from.

@@ -52,6 +52,8 @@ pub fn check_recursion(report: str, mut out: Vec<Finding>) fails { std.json.Bad 
             c.callees[n].push(callee)
         }
     }
+    assert c.callees.len() == c.names.len()
+    assert c.numbers.len() == c.names.len()
     for start in 0..c.names.len() {
         if !c.returns_to(start) { continue }
         let item = c.names[start].clone()

@@ -144,7 +144,9 @@ priv fn write_all_at(disk: std.os.Fd, at: u64, bytes: [u8])
 {
     let done: u64 = 0
     while done < bytes.len() {
-        done += std.sys.Fs.write_at(disk, at + done, bytes[done..bytes.len()])?
+        let written = std.sys.Fs.write_at(disk, at + done, bytes[done..bytes.len()])?
+        if written == 0 { fail std.sys.io(.UnexpectedEof, "") }
+        done += written
     }
 }
 

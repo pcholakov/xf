@@ -82,6 +82,7 @@ pub fn check_blood(s: Source, mut out: Vec<Finding>) {
         check_minting(s, at, mut out)
     }
     for item in s.items {
+        assert item.start <= item.open
         check_visibility(s, item, mut out)
         check_docs(s, item, mut out)
         if item.kind != .Function && item.kind != .Test { continue }
@@ -157,6 +158,7 @@ priv fn check_minting(s: Source, at: u64, mut out: Vec<Finding>) {
 
 /// Blood takes an item that says nothing for a public one.
 priv fn check_visibility(s: Source, item: Item, mut out: Vec<Finding>) {
+    assert item.start < s.lines.len()
     if s.lines[item.start].indent > 0 || item.kind == .Test { return }
     if !item.is_marked {
         out.push(s.finding("visibility", item.start, "neither `pub` nor `priv`"))
@@ -180,6 +182,7 @@ priv fn check_docs(s: Source, item: Item, mut out: Vec<Finding>) {
 
 /// Lines between the braces that do something.
 priv fn executable_lines(s: Source, item: Item) -> u64 {
+    assert item.open <= item.end
     let count: u64 = 0
     for at in item.open + 1..item.end {
         let code = s.lines[at].code

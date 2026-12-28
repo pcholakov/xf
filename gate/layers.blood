@@ -143,21 +143,28 @@ pub fn described(modules: Vec<Module>, layers: Map<str, u64>) -> Vec<str> {
     let sorted = [ m.clone() for m in modules if layers.contains(m.path) ]
     // Stable, so files of one layer stay in the order of their paths.
     sorted.sort_by_key { m => layers.get(m.path) ?? 0 }
+    let last_layer: u64 = 0
     for m in sorted {
+        let layer = layers.get(m.path) ?? 0
+        assert layer >= last_layer
+        last_layer = layer
         let used = ""
         for u in m.uses { used = if used.is_empty() { u.path.clone() } else { "$used, ${u.path}" } }
-        out.push("| ${layers.get(m.path) ?? 0} | ${m.path} | $used |")
+        out.push("| $layer | ${m.path} | $used |")
     }
     out.push("")
     out.push("# What each file offers")
+    let offers: u64 = 0
     for m in sorted {
         out.push("")
         out.push("## ${m.path}")
         out.push("")
         out.push("```text")
+        offers += m.offers.len()
         for signature in m.offers { out.push(signature.clone()) }
         out.push("```")
     }
+    assert out.len() == 6 + 6 * sorted.len() + offers
     out
 }
 
@@ -222,6 +229,7 @@ pub fn check_surface(
                 longest_path = m.path.clone()
             }
         }
+        if longest > 0 { assert file_lines.contains(longest_path) }
         if pub_items > cap.items {
             let what = "$pub_items public items, above cap ${cap.items} in $SURFACE_PATH"
             out.push(surface_finding(pkg, 0, "", what))

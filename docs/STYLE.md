@@ -159,12 +159,15 @@ A proof is only as good as its assumptions.
 
 ### Subtract first
 
-Adding code is easy; deleting it is where simplicity comes from. Follow four habits before adding
+Adding code is easy; deleting it is where simplicity comes from. Follow these habits before adding
 new abstractions or optimizations:
 
 - **Question every requirement.** Every configuration field, public error variant, and gate
   exception must name the concrete workload, fault, or proof that breaks if it is removed. If
   nothing breaks, delete it.
+- **Prefer a fixed capacity to growth machinery.** A bound sized once at startup removes retry
+  loops, growth branches, fragmentation and untested failure paths. Delete them rather than
+  keeping them as fallbacks.
 - **Treat surviving mutants as a deletion backlog.** A surviving mutant in `gate/survivors.tsv` is
   either a missing test or dead defensive code that should be deleted—never an ignore list that
   grows unchecked.
@@ -326,6 +329,10 @@ no loaded footguns lying around.
   - Identify the minimum work the common case must do, and design the data structures around it.
   - Move special cases off the hot path.
 - **Batch,** to amortise network, disk, memory and CPU costs.
+- **Bound algorithmic cost as explicitly as memory.** Every operation states its worst-case cost
+  per record: either a strict per-record cap (`O(1)` or a named bound) or an amortised bound paired
+  with the cap that limits any burst. A hidden scan or retry whose length depends on the data is a
+  complexity defect, not an optimisation detail.
 - **Keep the control plane apart from the data plane.** Batching makes room for safety checks in
   the control plane without slowing the data plane.
 - **Give the CPU large, predictable chunks of work,** without data-dependent branches in hot
@@ -357,6 +364,8 @@ Stop and redesign on any of these:
 - pass-through method or variable
 - repetition
 - special-purpose code mixed into a general-purpose mechanism
+- an unbounded loop, scan or retry
+- a hidden dynamic budget
 - conjoined methods: one cannot be understood without reading the other
 - a comment that repeats the code
 - implementation detail in an interface comment
@@ -444,8 +453,12 @@ Replicas that apply the same log must produce the same bytes. This is a critical
 
 ### Limits
 
-- **Every loop, queue, batch, buffer and retry has a fixed upper bound,** named as a constant and
-  asserted.
+- **Every loop, retry, queue, batch, buffer, scan step and per-record work slice has a demonstrable
+  upper bound,** from named constants or the input's length, and it is asserted where the bound is
+  not obvious. A loop may end early on the data, as a scan or binary search does, but it cannot
+  iterate past that bound. This limits instructions per logical cycle as well as memory, and
+  requires every algorithm to state its cost per record: a strict cap or an amortised bound with
+  its burst cap.
 - **A loop that must never end, such as an event loop, visibly has no exit.** The work in each
   iteration is still bounded.
 - **Data and wire formats use explicitly sized integers.** Integers sized by the platform are only
@@ -481,7 +494,10 @@ Assertions turn correctness bugs into crashes, and they make every test and fuzz
 - **Split compound assertions:** assert `a`, then `b`, rather than `a && b`, so a failure says which
   one broke.
 - **Write implications** as a condition around an assertion: if `a`, assert `b`.
-- **Check layout and the relationships between constants at compile time.**
+- **Pin layout and constant relationships.** Assert the byte size of high-count and pooled structs,
+  alignment and divisibility invariants, and the arithmetic between related constants. Check them
+  at compile time where the language allows, or in the first test run, so drift breaks immediately
+  rather than a memory budget.
 - **Assertions are for our bugs.** Input from outside the process is validated and reported,
   never asserted. Validate external lengths and limits before any assertion that relies on them.
 
@@ -500,11 +516,20 @@ Assertions turn correctness bugs into crashes, and they make every test and fuzz
 
 ### Memory
 
-- **Allocate at startup, never on the hot path.** Size every buffer from named limits. A prototype
-  may defer this; see "Prototype fast, ship proven".
+- **Allocate at startup, never on the hot path.** Size every buffer from named limits and allocate
+  it once. Static sizing does more than cap RSS: it removes runtime growth branches, retry loops,
+  fragmentation and untested out-of-memory paths. Prefer an explicit capacity cap sized once at
+  startup to grow-and-retry machinery. A prototype may defer this; see "Prototype fast, ship
+  proven".
   - Code that must not allocate is prevented from doing so, or a test fails when it does.
   - Other code checks for allocation on hot paths in debug and simulation builds.
-- **Pass large values by reference, avoid moving them, and assert their size at compile time.**
+- **No allocation stays dynamic by accident.** Every allocation that remains dynamic after startup,
+  such as a data-proportional table index, is explicitly budgeted, accounted and documented. This
+  includes allocations across a foreign or host boundary. An implicit default or library growth
+  policy is a dynamic budget that nobody chose.
+- **Pass large values by reference, avoid moving them, and pin their layout.** Assert the byte
+  sizes, and the alignment or divisibility invariants, of high-count and pooled types. Silent
+  padding or field growth then breaks the first test run instead of blowing up a memory budget.
 - **Zero padding and unused buffer space** before a buffer leaves the process or reaches disk.
   Stale bytes leak information and break determinism.
 - **Tie each resource's release to its owner's lifetime.** Forgetting to release it should not
@@ -692,6 +717,9 @@ that this was done.
 
 Tests cover what proofs and checkers do not reach.
 
+- **Test and verification tools are production infrastructure.** Gates, simulators, fuzzers and
+  benchmarks have a long half-life. Apply the same bounds, explicit capacities and assertions to
+  them as to the store, so a harness bug cannot silently weaken a guarantee.
 - **Test through the public abstraction against a simple reference model.** Avoid tests that pin
   implementation details; they break on every refactor and prove nothing new.
 - **Test both failure directions.**

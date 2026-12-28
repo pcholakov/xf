@@ -1,0 +1,66 @@
+/// Pins the layout of pooled, high-count and hot-path types, and the constants derived from them.
+///
+/// These sizes are for the 64-bit targets that `xf` builds for: a pointer, length and capacity
+/// (`Vec`) take 24 bytes, and every struct is aligned to its widest field. The exact numbers catch
+/// padding or field growth when they happen, before an allocation budget is lost to them.
+namespace xf
+
+test "pooled and high-count structs keep their exact layout" {
+    // SlotState and uses sit in the padding around ContentId and Block.
+    assert std.mem.size_of<CacheSlot>() == 72
+    assert std.mem.size_of<KeySlot>() == 48
+    assert std.mem.size_of<GhostEntry>() == 40
+    // ContentId (32) plus nine u64 fields.
+    assert std.mem.size_of<TableRow>() == 104
+    // flush (8) plus eight level ids (64), padded for alignment after count (1).
+    assert std.mem.size_of<RunSet>() == 80
+    // One Vec (24) plus two u64 fields.
+    assert std.mem.size_of<OwnedSlab>() == 40
+    // Six u64 fields.
+    assert std.mem.size_of<StoreUse>() == 48
+    // ContentId (32) plus BlockInfo (32 + two u64 + one Vec = 72).
+    assert std.mem.size_of<BlockPlace>() == 104
+    // Two Vec fields (48), EntryKind (1), and seven bytes of padding.
+    assert std.mem.size_of<Entry>() == 56
+    assert std.mem.size_of<Lsn>() == 8
+    assert std.mem.size_of<ContentId>() == 32
+    assert std.mem.size_of<Root>() == 40
+    // ContentId (32) plus six u64 fields (48) plus two Vec keys (48).
+    assert std.mem.size_of<TableInfo>() == 128
+    // Three u64 positions (24), EntryKind (1), and seven bytes of padding.
+    assert std.mem.size_of<EntrySlot>() == 32
+}
+
+test "root layout is its name and its lsn, with no padding between them" {
+    assert std.mem.size_of<Root>() == std.mem.size_of<ContentId>() + std.mem.size_of<Lsn>()
+}
+
+test "slab size is a multiple of the node size" {
+    assert SLAB_BYTES == 1_048_576
+    // MEM_NODE_BYTES divides SLAB_BYTES.
+    assert SLAB_BYTES % MEM_NODE_BYTES == 0
+    assert MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX < SLAB_BYTES
+}
+
+test "buffer reservation constants match the memtable tree" {
+    assert MEM_HEADER_BYTES == HEADER_BYTES
+    assert MEM_NODE_BYTES == NODE_BYTES
+    assert MEM_KEY_TOGETHER_MAX == KEY_TOGETHER_MAX
+    // A leaf splits at LEAF_MAX into floor(LEAF_MAX / 2) and the rest.
+    assert MEM_LEAF_MIN == LEAF_MAX / 2
+    // An inner node has one more child than its pairs; 15 pairs leave 16 children.
+    assert MEM_INNER_MIN == PAIRS_MAX / 2 + 1
+    assert MEM_HEIGHT_MAX == HEIGHT_MAX
+    // The memtable header is 11 bytes larger than `Entry.bytes_len`'s header.
+    assert MEM_HEADER_BYTES == ENTRY_HEADER_BYTES + 11
+}
+
+test "cache shard and entry-table constants keep their crossover exact" {
+    assert CACHE_SHARDS > 0
+    assert CACHE_SHARDS & (CACHE_SHARDS - 1) == 0
+    assert CACHE_BYTES_PER_ENTRY % CACHE_BLOCK_OVERHEAD == 0
+    assert CACHE_BLOCK_OVERHEAD * CACHE_SMALL_ENTRIES_MAX == CACHE_BYTES_PER_ENTRY
+    assert CACHE_SHARD_BYTES_MIN % CACHE_BYTES_PER_ENTRY == 0
+    assert CACHE_SHARD_BYTES_MIN / CACHE_BYTES_PER_ENTRY == CACHE_SMALL_ENTRIES_MAX
+    assert CACHE_SHARD_BYTES_MIN > CACHE_SMALL_BUDGET_MAX
+}
