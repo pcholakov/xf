@@ -1,0 +1,265 @@
+/// Lets few stores at a time work with blocks and entries of more than 1 MiB.
+///
+/// Every store keeps small buffers of its own. What a rare large record needs beyond those is
+/// counted here, for all stores of an `Env` together. A step that needs more than is left waits.
+/// Whoever came first goes first, even if a later one would fit, so that none waits for ever.
+///
+/// Waiting always ends:
+/// - A store has one turn at a time, for one step. It holds no lock then, and waits for nothing but
+///   the disk: not for slabs, not for a scan slot, and not for another store.
+/// - A step that needs more than the whole budget waits until nobody else has a turn, and then runs
+///   alone.
+/// - `oversize_release_held` ends the turn of a store that trapped, and lets the next ones go on.
+///
+/// Under the lock there is only bookkeeping, which cannot trap and does not allocate. Each place in
+/// the queue has a semaphore of its own, made in advance. A thread that waits for one cannot be
+/// cancelled, so nobody leaves the queue halfway.
+namespace xf
+
+/// A step whose buffers have no more than this each uses only what its store keeps anyway.
+priv const OVERSIZE_STEP_BYTES: u64 = WORK_BUF_KEPT_BYTES
+
+/// What a buffer of `bytes` counts for: all of it, or nothing if a store may keep one so large.
+priv fn oversize_of(bytes: u64) -> u64 { if bytes > OVERSIZE_STEP_BYTES { bytes } else { 0 } }
+
+/// How far a store has come with its turn.
+@derive(Copy, Eq)
+priv enum SeatState {
+    Free,
+    Queued,
+    /// The bytes are counted, but the thread that waits has not seen it yet.
+    Granted,
+    Held,
+    /// The store was forgotten while its thread waits. That thread frees the seat when it wakes up,
+    /// so that nobody else gets its signal.
+    Gone,
+}
+
+/// A store that has a turn, or waits for one.
+@derive(Copy)
+priv struct OversizeSeat {
+    priv store: u64,
+    /// The bytes that it has, or waits for: never more than the budget.
+    priv need: u64,
+    /// Rises with every turn that is asked for, so the lowest one is next. Zero if free.
+    priv ticket: u64,
+    priv state: SeatState,
+}
+
+/// What the lock protects.
+priv struct OversizeBook {
+    /// Only `seats[0..seats_len]` were ever used.
+    priv seats: Vec<OversizeSeat>,
+    priv seats_len: u64,
+    priv in_use: u64,
+    priv queued: u64,
+    priv ticket_next: u64,
+}
+
+/// The budget of an `Env`.
+priv struct OversizeGate {
+    priv bytes_max: u64,
+    priv book: std.sync.Shared<std.sync.Mutex<OversizeBook>>,
+    /// One for each seat. It has a permit once whoever waits there may go on.
+    priv wakes: Vec<std.sync.Semaphore>,
+}
+
+/// Names a turn. No other one of the same `Env` has the same ticket. Zero stands for a step that
+/// needs no turn.
+priv linear struct OversizeTurn { priv seat: u64, priv ticket: u64 }
+
+/// What `OversizeBook.enter` found.
+@derive(Copy)
+priv enum Entered {
+    Granted { seat: u64, ticket: u64 },
+    Queued { seat: u64, ticket: u64 },
+    /// The store has a seat already, or no seat or ticket is left. The caller has a bug.
+    Refused,
+}
+
+/// A budget of `bytes_max`, which is not zero, for this many stores.
+///
+/// A store needs one seat. `Env.reclaim` wants no thread to be in the store, so one seat for each
+/// would do. If a host breaks that rule while a thread waits, the seat stays taken until the thread
+/// wakes up, which it does at once. There are twice as many seats as stores, so that a new store
+/// does not pay for this.
+priv fn oversize_gate_new(bytes_max: u64, stores_max: u64) -> OversizeGate {
+    assert bytes_max > 0
+    let seats_max = 2 * stores_max
+    let wakes: Vec<std.sync.Semaphore> = Vec.with_capacity<std.sync.Semaphore>(seats_max)
+    for _ in 0..seats_max { wakes.push(std.sync.Semaphore.new(0)) }
+    let book = OversizeBook {
+        seats: Vec.filled<OversizeSeat>(seats_max, free_seat()),
+        seats_len: 0,
+        in_use: 0,
+        queued: 0,
+        ticket_next: 1,
+    }
+    OversizeGate { bytes_max, book: std.sync.Shared.new_mutex<OversizeBook>(book), wakes }
+}
+
+/// Frees the budget of an `Env` that is gone.
+priv fn oversize_gate_release(move g: OversizeGate) {
+    let OversizeGate { book, .. } = move g
+    std.sync.Shared.release_mutex(move book)
+}
+
+priv fn free_seat() -> OversizeSeat { OversizeSeat { store: 0, need: 0, ticket: 0, state: .Free } }
+
+/// The turn of a step that needs none.
+priv fn oversize_no_turn() -> OversizeTurn { OversizeTurn { seat: 0, ticket: 0 } }
+
+/// Waits until `store` may use `bytes` more. It must hold no lock, and have no other turn.
+priv fn oversize_take(g: OversizeGate, store: u64, bytes: u64) -> OversizeTurn {
+    assert bytes > 0
+    let need = std.num.min(bytes, g.bytes_max)
+    let entered: Entered = .Refused
+    std.sync.Shared.with_mutex(g.book) { mut b => { entered = b.enter(store, need, g.bytes_max) } }
+    match entered {
+        .Granted { seat, ticket } => OversizeTurn { seat, ticket }
+        .Queued { seat, ticket } => {
+            g.wakes[seat].acquire(1)
+            std.sync.Shared.with_mutex(g.book) { mut b => b.wake_up(seat) }
+            OversizeTurn { seat, ticket }
+        }
+        .Refused => assert false
+    }
+}
+
+/// Ends a turn. Does nothing if its store was forgotten since.
+priv fn oversize_give_back(g: OversizeGate, move turn: OversizeTurn) {
+    let OversizeTurn { seat, ticket } = move turn
+    if ticket == 0 { return }
+    std.sync.Shared.with_mutex(g.book) { mut b => b.leave(seat, ticket) }
+    oversize_grant(g)
+}
+
+/// Ends the turn of a store whose thread trapped with it. Does nothing if it has none, so doing it
+/// twice is safe, and so is `oversize_forget` after it.
+///
+/// If a thread of the store still waits in the queue, it is alive. So it keeps its place, and gives
+/// back its turn itself.
+priv fn oversize_release_held(g: OversizeGate, store: u64) {
+    std.sync.Shared.with_mutex(g.book) { mut b => b.release_held(store) }
+    oversize_grant(g)
+}
+
+/// Takes back what a store has, and its place in the queue. Does nothing for one that has neither.
+priv fn oversize_forget(g: OversizeGate, store: u64) {
+    let woken: Option<u64> = .None
+    std.sync.Shared.with_mutex(g.book) { mut b => { woken = b.forget(store) } }
+    if woken is .Some(seat) { g.wakes[seat].release(1) }
+    oversize_grant(g)
+}
+
+/// The bytes that all turns count for now.
+priv fn oversize_in_use(g: OversizeGate) -> u64 {
+    let bytes: u64 = 0
+    std.sync.Shared.with_mutex(g.book) { mut b => { bytes = b.in_use } }
+    assert bytes <= g.bytes_max
+    bytes
+}
+
+/// Lets those go on who are next and fit.
+///
+/// Whoever makes room calls this. If it stops at its bound, those that it let go on will.
+priv fn oversize_grant(g: OversizeGate) {
+    for _ in 0..g.wakes.len() {
+        let granted: Option<u64> = .None
+        std.sync.Shared.with_mutex(g.book) { mut b => { granted = b.grant_next(g.bytes_max) } }
+        let .Some(seat) = granted else { return }
+        // Nobody else can get this seat before the thread that waits there has taken the permit.
+        g.wakes[seat].release(1)
+    }
+}
+
+/// Gives `store` a seat, and its turn too if nobody waits and it fits.
+priv fn OversizeBook.enter(mut b: OversizeBook, store: u64, need: u64, max: u64) -> Entered {
+    let seat = b.seats_len
+    for i in 0..b.seats_len {
+        let s = b.seats[i]
+        if s.state is .Free {
+            seat = std.num.min(seat, i)
+        } else if s.store == store {
+            return .Refused
+        }
+    }
+    if seat == b.seats.len() { return .Refused }
+    if b.ticket_next == std.u64.MAX { return .Refused }
+    b.seats_len = std.num.max(b.seats_len, seat + 1)
+    let ticket = b.ticket_next
+    b.ticket_next += 1
+    if b.queued > 0 || need > max.saturating_sub(b.in_use) {
+        b.queued += 1
+        b.seats[seat] = OversizeSeat { store, need, ticket, state: .Queued }
+        return .Queued { seat, ticket }
+    }
+    b.in_use += need
+    b.seats[seat] = OversizeSeat { store, need, ticket, state: .Held }
+    .Granted { seat, ticket }
+}
+
+/// Counts the bytes of whoever is next, if they fit, and returns its seat.
+priv fn OversizeBook.grant_next(mut b: OversizeBook, max: u64) -> Option<u64> {
+    if b.queued == 0 { return .None }
+    let first: Option<u64> = .None
+    for i in 0..b.seats_len {
+        if !(b.seats[i].state is .Queued) { continue }
+        if first is .Some(f) && b.seats[f].ticket < b.seats[i].ticket { continue }
+        first = .Some(i)
+    }
+    let .Some(seat) = first else { return .None }
+    if b.seats[seat].need > max.saturating_sub(b.in_use) { return .None }
+    b.in_use += b.seats[seat].need
+    b.queued -= 1
+    b.seats[seat].state = .Granted
+    .Some(seat)
+}
+
+/// Notes that the thread in this seat has its signal.
+priv fn OversizeBook.wake_up(mut b: OversizeBook, seat: u64) {
+    if b.seats[seat].state is .Granted { b.seats[seat].state = .Held }
+    if b.seats[seat].state is .Gone { b.seats[seat] = free_seat() }
+}
+
+/// Ends a turn, unless `forget` did.
+priv fn OversizeBook.leave(mut b: OversizeBook, seat: u64, ticket: u64) {
+    if b.seats[seat].ticket != ticket || !(b.seats[seat].state is .Held) { return }
+    b.in_use = b.in_use.saturating_sub(b.seats[seat].need)
+    b.seats[seat] = free_seat()
+}
+
+/// Ends the turn that a store has. It has one at most.
+priv fn OversizeBook.release_held(mut b: OversizeBook, store: u64) {
+    for i in 0..b.seats_len {
+        let s = b.seats[i]
+        if s.store == store && s.state is .Held { b.leave(i, s.ticket) }
+    }
+}
+
+/// Returns the seat to wake up, if the store waits in one.
+priv fn OversizeBook.forget(mut b: OversizeBook, store: u64) -> Option<u64> {
+    for i in 0..b.seats_len {
+        let s = b.seats[i]
+        if s.store != store { continue }
+        match s.state {
+            .Held => {
+                b.leave(i, s.ticket)
+                return .None
+            }
+            .Granted => {
+                // Its signal is on the way already.
+                b.in_use = b.in_use.saturating_sub(s.need)
+                b.seats[i].state = .Gone
+                return .None
+            }
+            .Queued => {
+                b.queued = b.queued.saturating_sub(1)
+                b.seats[i].state = .Gone
+                return .Some(i)
+            }
+            .Free | .Gone => continue
+        }
+    }
+    .None
+}

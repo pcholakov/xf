@@ -24,7 +24,7 @@ pub enum Corrupt { BadHash, BadFormat, Missing }
 pub fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }
 
 /// Whether `a` sorts before `b`. Equal keys do not.
-pub fn is_key_before(a: [u8], b: [u8]) -> bool { key_cmp(a, b) is .Less }
+priv fn is_key_before(a: [u8], b: [u8]) -> bool { key_cmp(a, b) is .Less }
 
 /// A copy of `bytes`. `to_vec` gives the same, but copies one byte at a time.
 pub fn bytes_copy(bytes: [u8]) -> Vec<u8> {
@@ -41,6 +41,15 @@ priv const WORK_BUF_KEPT_BYTES: u64 = 1_048_576
 priv fn work_buf_reset<T>(mut buf: Vec<T>, kept_max: u64) {
     buf.clear()
     if buf.cap() * std.mem.size_of<T>() > kept_max { buf = [] }
+}
+
+/// Makes room for `bytes` in an empty buffer for work. The next use can need a little more, so this
+/// takes twice as much, unless the buffer then could not be kept.
+priv fn work_buf_make_room(mut buf: Vec<u8>, bytes: u64) {
+    assert buf.len() == 0
+    if buf.cap() >= bytes { return }
+    let room = std.num.max(std.num.min(2 * bytes, WORK_BUF_KEPT_BYTES), bytes)
+    buf = Vec.with_capacity_u8(room)
 }
 
 /// The most bytes `push_varint` writes.

@@ -404,3 +404,60 @@ test "a block is stored compressed if that saves an eighth, and no less" {
     }
     assert has_exact
 }
+
+/// What a block counts for that ends with `bytes` in memory, restarts and all.
+priv fn end_of(bytes: u64) -> u64 { 3 * bytes + 4 + bytes / 255 + 16 }
+
+test "a step counts the block that it ends three times, and small ones not at all" {
+    let t = TableBuilder.new(2_000_000)
+    // An entry can take six bytes more in a block than its size says: three varints of five each.
+    assert table_builder_push_oversize(t, OVERSIZE_STEP_BYTES - 6) == 0
+    assert table_builder_push_oversize(t, OVERSIZE_STEP_BYTES - 5) == OVERSIZE_STEP_BYTES + 1
+    assert table_builder_push_oversize(t, 1_999_993) == 1_999_999
+    // One restart and their number take eight bytes.
+    assert table_builder_push_oversize(t, 1_999_994) == end_of(2_000_008)
+    assert table_builder_end_oversize(t) == 0
+    t.push(key_of(1), .Value, [7 for _ in 0..1_500_000u64])
+    let bytes = t.builder.bytes_len()
+    assert bytes > 1_500_000
+    assert table_builder_push_oversize(t, 10) == 0
+    assert table_builder_push_oversize(t, 1_000_000) == end_of(bytes + 1_000_006 + 12)
+    assert table_builder_end_oversize(t) == end_of(bytes + 8)
+}
+
+/// Adds an entry. If a block ends with it, checks that what was counted is enough for that block,
+/// and returns how large it is in memory.
+priv fn push_counted(mut b: TableBuilder, key: [u8], body: [u8]) -> u64 fails { Corrupt } {
+    let counted = table_builder_push_oversize(b, ENTRY_HEADER_BYTES + key.len() + body.len())
+    let before = b.blocks_end
+    b.push(key, .Value, body)
+    if b.blocks_end == before { return 0 }
+    let packed = b.finished()[before..b.blocks_end]
+    let bytes = block_unpacked_bytes(packed)?
+    let needed = oversize_of(bytes + 4) + oversize_of(packed.len()) + oversize_of(bytes)
+    assert counted >= needed
+    assert bytes <= OVERSIZE_STEP_BYTES || counted > 0
+    bytes
+}
+
+test "an entry of 1 MiB counts, since its block is a little larger" {
+    let r = Random { state: 3 }
+    for is_noise in [true, false] {
+        let body: Vec<u8> = [7 for _ in 0..OVERSIZE_STEP_BYTES - ENTRY_HEADER_BYTES - 4]
+        if is_noise { for byte in mut body { byte = r.below(256).to_u8() } } // Fits: below 256.
+        let t = TableBuilder.new(4096)
+        assert push_counted(mut t, [0, 0, 0, 1], body)? == 1_048_581
+    }
+}
+
+test "many small entries count once their restarts make the block large" {
+    let t = TableBuilder.new(1_005_000)
+    let bytes: u64 = 0
+    for i in 0..240_000u32 {
+        let key: Vec<u8> = []
+        key.push_u32_be(i)
+        assert bytes == 0
+        bytes = push_counted(mut t, key, [])?
+    }
+    assert bytes == 1_005_000 + 60_004
+}

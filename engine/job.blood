@@ -8,19 +8,29 @@ priv const TABLE_PIECES: u64 = 4
 /// The memory that a store works with when it writes tables.
 ///
 /// It goes from each flush to the two halves of compaction after it, and on to the next flush, so
-/// that none of them allocates its own. It is empty between tables, and between slices of a flush.
+/// that none of them allocates its own. What builds tables is empty between them, and the lists are
+/// empty between slices of a flush.
 priv struct WorkBuffers {
     priv builder: TableBuilder,
     /// What a flush copied from the memtable, and one entry for each key that is made from that.
     priv entries: EntryList,
     priv combined: EntryList,
+    /// For the two runs that compaction reads. Its readers have them meanwhile.
+    priv source: RunBuffers,
+    priv target: RunBuffers,
 }
 
 /// Buffers that have grown for nothing yet.
 priv fn work_buffers_new(c: Config) -> WorkBuffers {
     let builder = TableBuilder.new(c.block_bytes_target)
     builder.builder.bytes_kept_max = finished_kept_max(c)
-    WorkBuffers { builder, entries: EntryList.new(), combined: EntryList.new() }
+    WorkBuffers {
+        builder,
+        entries: EntryList.new(),
+        combined: EntryList.new(),
+        source: run_buffers_new(),
+        target: run_buffers_new(),
+    }
 }
 
 /// The most memory that the builder keeps for finished blocks. `Cutter.cut` lets them grow to one
@@ -43,7 +53,31 @@ priv fn Cutter.new(move buffers: WorkBuffers) -> Cutter {
     Cutter { buffers, file: .None, file_bytes: 0, tables: [] }
 }
 
-/// Adds an entry. Call `cut` before adding another.
+/// The same as `push`, for an entry that is in memory already. Waits for a turn if it is large.
+priv fn Cutter.push_alone(
+    mut cutter: Cutter,
+    key: [u8],
+    kind: EntryKind,
+    body: [u8],
+    c: Config,
+    state: ReadHandle,
+) {
+    let bytes = ENTRY_HEADER_BYTES + key.len() + body.len()
+    let oversize = table_builder_push_oversize(cutter.buffers.builder, bytes)
+    let turn = read_handle_take_oversize(state, oversize)
+    defer read_handle_return_oversize(state, move turn)
+    cutter.push(key, kind, body, c)
+}
+
+/// What `oversize_of` says of a merge: copies of entries with `inputs` bytes together, what they
+/// come to, and the block that takes it.
+priv fn cutter_merge_oversize(cutter: Cutter, inputs: u64, c: Config) -> u64 {
+    let result = std.num.min(inputs, c.record_bytes_max)
+    oversize_of(inputs) + oversize_of(result)
+        + table_builder_push_oversize(cutter.buffers.builder, result)
+}
+
+/// Adds an entry. Call `cut` before adding another. A large one needs a turn.
 priv fn Cutter.push(mut cutter: Cutter, key: [u8], kind: EntryKind, body: [u8], c: Config) {
     // Only operators that break their laws make an entry larger than a record.
     assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max
@@ -82,7 +116,7 @@ priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
     if cutter.buffers.builder.entry_bytes() == 0 { return }
-    let table = table_builder_end(mut cutter.buffers.builder)
+    let table = cutter.end_table(state)
     let id = table.info.id
     let is_held = state.with { mut s => s.claim(id) }
     if !is_held {
@@ -94,6 +128,14 @@ priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     cutter.file = .None
     cutter.file_bytes = 0
     cutter.tables.push(table)
+}
+
+/// The turn ends here, since what follows takes the lock of the state.
+priv fn Cutter.end_table(mut cutter: Cutter, state: ReadHandle) -> Table {
+    let oversize = table_builder_end_oversize(cutter.buffers.builder)
+    let turn = read_handle_take_oversize(state, oversize)
+    defer read_handle_return_oversize(state, move turn)
+    table_builder_end(mut cutter.buffers.builder)
 }
 
 /// The compaction of one half of a cycle.
@@ -116,6 +158,9 @@ pub struct Job {
 /// A job that has read nothing yet.
 pub fn Job.new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
     let work = parts_work(parts)
+    let (source, target) = (RunReader.new([]), RunReader.new([]))
+    run_reader_adopt(mut source, std.mem.replace(mut buffers.source, run_buffers_new()))
+    run_reader_adopt(mut target, std.mem.replace(mut buffers.target, run_buffers_new()))
     Job {
         parts,
         work,
@@ -123,8 +168,8 @@ pub fn Job.new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
         part: 0,
         is_started: false,
         part_end: 0,
-        source: RunReader.new([]),
-        target: RunReader.new([]),
+        source,
+        target,
         cutter: Cutter.new(move buffers),
         outputs: [],
     }
@@ -149,9 +194,9 @@ pub fn Job.advance(
             // The parts of a flush share one reader, so that each block is read once. It is where
             // the part before stopped.
             if j.parts[j.part].source_level > 0 || j.part == 0 {
-                j.source = RunReader.new(j.parts[j.part].sources)
+                next_run(mut j.source, j.parts[j.part].sources)
             }
-            j.target = RunReader.new(j.parts[j.part].targets)
+            next_run(mut j.target, j.parts[j.part].targets)
             j.part_end += j.parts[j.part].work
             j.is_started = true
         }
@@ -164,6 +209,13 @@ pub fn Job.advance(
         }
     }
     if j.is_done() { assert j.work_done == j.work }
+}
+
+/// Starts on another run with the same memory.
+priv fn next_run(mut r: RunReader, run: [TableInfo]) {
+    let buffers = run_reader_take_buffers(mut r)
+    r = RunReader.new(run)
+    run_reader_adopt(mut r, move buffers)
 }
 
 /// Merges the next key of the current part. Returns false when the part has no more input.
@@ -189,9 +241,29 @@ priv fn Job.merge_next(
     } else {
         key_cmp(j.source.key(), j.target.key())
     }
-    if !(order is .Greater) { j.work_done += j.source.bytes_len() }
-    if !(order is .Less) { j.work_done += j.target.bytes_len() }
+    let newer = if order is .Greater { 0 } else { j.source.bytes_len() }
+    let older = if order is .Less { 0 } else { j.target.bytes_len() }
+    j.work_done += newer + older
+    j.push_next(order, newer + older, c, state)
+    j.cutter.cut(j.part_end - j.work_done, c, state)?
+    true
+}
+
+/// Adds what the next key comes to. `order` says which readers have it, and `inputs` how many bytes
+/// they have of it. If that is a lot, waits for a turn, which ends before the table is written.
+priv fn Job.push_next(
+    mut j: Job,
+    order: std.Ordering,
+    inputs: u64,
+    c: Config,
+    state: ReadHandle,
+)
+    needs { Operators }
+{
+    assert inputs > 0
     let is_bottom = j.parts[j.part].is_bottom
+    let turn = read_handle_take_oversize(state, cutter_merge_oversize(j.cutter, inputs, c))
+    defer read_handle_return_oversize(state, move turn)
     match order {
         .Less => j.cutter.push_from(mut j.source, is_bottom, c)
         .Greater => j.cutter.push_from(mut j.target, is_bottom, c)
@@ -202,8 +274,6 @@ priv fn Job.merge_next(
             j.cutter.push_from(mut j.source, is_bottom, c)
         }
     }
-    j.cutter.cut(j.part_end - j.work_done, c, state)?
-    true
 }
 
 /// Takes the next entry of `reader`. At the bottom, resolves it first.
@@ -236,8 +306,10 @@ priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: boo
 /// there. Returns the new tables, the depths whose runs changed, and the buffers for other work.
 pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuffers) {
     assert j.is_done()
-    let Job { parts, outputs, cutter, .. } = move j
+    let Job { parts, outputs, cutter, source, target, .. } = move j
     let Cutter { buffers, .. } = move cutter
+    buffers.source = run_reader_take_buffers(mut source)
+    buffers.target = run_reader_take_buffers(mut target)
     let new: Vec<Table> = []
     let changed: u64 = 0
     let gone: Vec<Set<ContentId>> = [Set.new() for _ in 0..set.levels.len()]
@@ -358,17 +430,9 @@ priv fn Flush.write(mut f: Flush, entries: EntryList, c: Config, state: ReadHand
     let from: u64 = 0
     match std.mem.take(mut f.pending) {
         .Some(older) => {
-            let (entry, end) = entry_list_fold(entries, 0, older)
-            if goes_on && end == entries.len() {
-                f.pending = .Some(entry)
-                return
-            }
-            // It can be as large as a record. So it does not go into `combined`, where the largest
-            // entry of this slice may have to fit too.
-            flush_shares_add_entry(mut f.divided, entry)
-            f.cutter.push(entry.key, entry.kind, entry.body, c)
+            from = f.push_pending(move older, entries, goes_on, c, state)
+            if f.pending is .Some(_) { return }
             f.cutter.cut(std.u64.MAX, c, state)?
-            from = end
         }
         .None => if !goes_on && !entry_list_has_versions(entries) {
             f.write_combined(entries, c, state)?
@@ -376,12 +440,47 @@ priv fn Flush.write(mut f: Flush, entries: EntryList, c: Config, state: ReadHand
         }
     }
     let combined = std.mem.replace(mut f.cutter.buffers.combined, EntryList.new())
-    f.pending = entry_list_combine(entries, from, goes_on, mut combined)
+    {
+        // The list, and at most as much again for copies of versions and for what they come to.
+        let oversize = 3 * oversize_of(entries.bytes_between(from, entries.len()))
+        let turn = read_handle_take_oversize(state, oversize)
+        defer read_handle_return_oversize(state, move turn)
+        f.pending = entry_list_combine(entries, from, goes_on, mut combined)
+    }
     // Operators never make more bytes than they get, so this list is as small as the slice.
     assert combined.bytes_between(0, combined.len()) <= entries.bytes_between(0, entries.len())
     f.write_combined(combined, c, state)?
     entry_list_reset(mut combined)
     f.cutter.buffers.combined = combined
+}
+
+/// Combines `older` with the first entries, as far as they have its key, and adds the result to the
+/// table. If that key goes on in the next slice, keeps it in `pending` instead. Returns where the
+/// next key starts.
+priv fn Flush.push_pending(
+    mut f: Flush,
+    move older: Entry,
+    entries: EntryList,
+    goes_on: bool,
+    c: Config,
+    state: ReadHandle,
+) -> u64
+    needs { Operators }
+{
+    let inputs = older.bytes_len() + entries.bytes_between(0, entries.len())
+    let turn = read_handle_take_oversize(state, cutter_merge_oversize(f.cutter, inputs, c))
+    defer read_handle_return_oversize(state, move turn)
+    let (entry, end) = entry_list_fold(entries, 0, older)
+    assert end <= entries.len()
+    if goes_on && end == entries.len() {
+        f.pending = .Some(entry)
+        return end
+    }
+    // It can be as large as a record. So it does not go into `combined`, where the largest entry of
+    // this slice may have to fit too.
+    flush_shares_add_entry(mut f.divided, entry)
+    f.cutter.push(entry.key, entry.kind, entry.body, c)
+    end
 }
 
 /// Adds the next entries, one for each key.
@@ -390,7 +489,7 @@ priv fn Flush.write_combined(mut f: Flush, entries: EntryList, c: Config, state:
 {
     f.divided.add(entries)
     for i in 0..entries.len() {
-        f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
+        f.cutter.push_alone(entries.key(i), entries.kind(i), entries.body(i), c, state)
         f.cutter.cut(std.u64.MAX, c, state)?
     }
 }

@@ -1,5 +1,12 @@
 namespace xf
 
+/// What `decompress` makes, in memory of its own.
+priv fn decompressed(input: [u8], bytes: u64) -> Vec<u8> fails { Corrupt } {
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes)
+    decompress(input, bytes, mut out)?
+    out
+}
+
 /// Bytes with repeats at any distance, long and short, between ones that do not compress.
 priv fn some_input(mut r: Random, bytes_max: u64) -> Vec<u8> {
     let out: Vec<u8> = []
@@ -16,6 +23,21 @@ priv fn some_input(mut r: Random, bytes_max: u64) -> Vec<u8> {
         }
     }
     out
+}
+
+test "nothing gets larger than `compressed_bytes_max` says" (seed: u64) {
+    let r = Random { state: seed }
+    for bytes in [0u64, 1, 14, 15, 16, 269, 270, 271, 5000, 70_000] {
+        let input: Vec<u8> = [r.below(256).to_u8() for _ in 0..bytes] // Fits: below 256.
+        let out: Vec<u8> = []
+        let compressor = Compressor.new()
+        compressor.add(input, mut out)
+        assert out.len() <= compressed_bytes_max(bytes)
+        let mixed = some_input(mut r, bytes + 1)
+        out.clear()
+        compressor.add(mixed, mut out)
+        assert out.len() <= compressed_bytes_max(mixed.len())
+    }
 }
 
 test "what is compressed comes back, and depends on nothing but the input" (seed: u64) {

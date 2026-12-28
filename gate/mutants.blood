@@ -41,7 +41,7 @@ priv const NOT_CALLS: [str; 16] = [
 ]
 
 /// The files that hold data, or decide where it goes.
-pub const MUTATED: [str; 32] = [
+pub const MUTATED: [str; 33] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
     "disk/open_files.blood", "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
     "engine/snapshot.blood", "engine/loan.blood", "engine/table.blood", "engine/block.blood",
@@ -50,7 +50,7 @@ pub const MUTATED: [str; 32] = [
     "engine/table_files.blood", "engine/entry.blood", "engine/cache.blood", "engine/config.blood",
     "engine/run_reader.blood", "engine/env.blood", "engine/read_handle.blood",
     "engine/record.blood", "engine/buf.blood", "engine/cache_shards.blood",
-    "engine/memtable_read.blood", "engine/lookup.blood",
+    "engine/memtable_read.blood", "engine/lookup.blood", "engine/oversize.blood",
 ]
 
 /// All mutants of a file's functions, in the order of its lines.

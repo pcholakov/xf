@@ -24,7 +24,6 @@ engine/table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() 
 engine/table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.
 engine/table.blood	Table.of_tail	if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }	if footer.u32()? != TABLE_MAGIC || index_bytes > filter_end { fail Corrupt.BadFormat }	The filter would be empty, and a table with an entry has a longer one.
 engine/block.blood	BlockBuilder.push	assert b.is_new || is_key_before(b.key_last, key)		An assertion about the caller, or about the engine. No test can see a trap.
-engine/block.blood	BlockBuilder.check_packed	if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	if b.unpacked.cap() <= bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }	Makes room again when there is just enough. The bytes are the same.
 engine/block.blood	BlockBuilder.check_packed	assert is_read		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.check_packed	assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.end_block	assert b.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
@@ -34,10 +33,10 @@ engine/block.blood	BlockBuilder.end_block	let is_mostly_free = b.bytes.len() < b
 engine/block.blood	BlockBuilder.end_block	if is_mostly_free && b.bytes.cap() > b.bytes_kept_max { b.bytes = bytes_copy(b.bytes) }	if is_mostly_free && b.bytes.cap() >= b.bytes_kept_max { b.bytes = bytes_copy(b.bytes) }	Only decides whether a buffer exactly at the limit is copied. Its bytes are the same.
 engine/block.blood	BlockBuilder.finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.take_finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
-engine/block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
-engine/block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
-engine/block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
-engine/block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
+engine/block.blood	block_unpacked_bytes	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
+engine/block.blood	block_unpacked_bytes	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
+engine/block.blood	block_entries_end	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
+engine/block.blood	block_entries_end	if restart < restarts && restart_at(bytes, entries_end, restart) == start {	if restart <= restarts && restart_at(bytes, entries_end, restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
 engine/block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	block_builder_add_tail	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
@@ -154,3 +153,15 @@ engine/buf.blood	memtable_slabs_reserved	assert slab_bytes % MEM_NODE_BYTES == 0
 engine/cache_shards.blood	resize_shards	if new_used < old_used { c.used.with { used => used.store(new_used, .Release) } }	if new_used <= old_used { c.used.with { used => used.store(new_used, .Release) } }	Stores the same number again.
 engine/cache_shards.blood	resize_shards	if new_used > old_used { c.used.with { used => used.store(new_used, .Release) } }	if new_used >= old_used { c.used.with { used => used.store(new_used, .Release) } }	Stores the same number again.
 engine/cache_shards.blood	resize_shards	if old == new || (old < new) != is_growing { continue }	if old == new || (old <= new) != is_growing { continue }	Equal budgets were skipped before that.
+engine/block.blood	block_unpack_into	assert b.bytes.len() == bytes_len		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Job.push_next	assert inputs > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Flush.push_pending	assert end <= entries.len()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/run_reader.blood	run_reader_adopt	assert r.position.is_end()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/run_reader.blood	run_reader_take_buffers	assert r.position.is_end()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/run_reader.blood	RunReader.read_block	assert r.position.is_end()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/run_reader.blood	RunReader.let_go	assert r.position.is_end()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/read_handle.blood	read_handle_take_oversize	assert !h.shared.with { lock => lock.is_held_by_current_task() }		An assertion about the caller, or about the engine. No test can see a trap.
+engine/oversize.blood	oversize_gate_new	assert bytes_max > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/oversize.blood	oversize_take	assert bytes > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/oversize.blood	oversize_in_use	assert bytes <= g.bytes_max		An assertion about the caller, or about the engine. No test can see a trap.
+engine/oversize.blood	OversizeBook.grant_next	if first is .Some(f) && b.seats[f].ticket < b.seats[i].ticket { continue }	if first is .Some(f) && b.seats[f].ticket <= b.seats[i].ticket { continue }	No two seats have the same ticket.

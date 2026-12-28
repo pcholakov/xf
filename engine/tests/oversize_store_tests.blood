@@ -1,0 +1,372 @@
+/// Stores with records of more than 1 MiB, which share a budget that is too small for all of them.
+namespace xf
+
+/// Room for records of up to 3 MiB. A cycle has a few of them.
+priv fn large_config() -> Config {
+    Config {
+        memtable_bytes_max: 8_388_608,
+        cycle_records_max: 10,
+        record_bytes_max: 3_145_728,
+        table_bytes_target: 1_048_576,
+        block_bytes_target: 4096,
+        level_1_bytes_max: 8_388_608,
+        level_growth: 4,
+        levels: 3,
+    }
+}
+
+/// Memory for `stores` stores with `large_config`, and as little as can be for large steps.
+priv fn large_env(stores: u64) -> Env {
+    let one = EnvConfig.for_store(large_config(), local())
+    let memtable_bytes_max = stores * one.memtable_bytes_max
+    let config = EnvConfig { memtable_bytes_max, oversize_bytes_max: 1_500_000, ..one }
+    Env.new(config) catch { _ => assert false }
+}
+
+/// A body of which half can be compressed, or nothing, or nearly all.
+priv fn large_body(mut r: Random, bytes: u64) -> Vec<u8> {
+    let drawn = [bytes / 2, bytes, 1000][r.below(3)]
+    let body = hot_body(mut r, drawn)
+    body.resize_u8(bytes, 7)
+    body
+}
+
+/// Small writes, and in every other record a large value, operand or key.
+priv fn large_log(seed: u64) -> Vec<(Lsn, Batch)> {
+    let r = Random { state: seed }
+    let out: Vec<(Lsn, Batch)> = []
+    for i in 0..34u64 {
+        let writes: Vec<Write> = []
+        for _ in 0..4u64 {
+            writes.push(.Put { key: key_of(r.below(KEY_SPACE)), value: hot_body(mut r, 50) })
+        }
+        if i % 2 == 0 {
+            let key = key_of(r.below(6) * 200)
+            let body = large_body(mut r, 1_100_000 + r.below(400_000))
+            match i % 8 {
+                0 | 4 => writes.push(.Put { key, value: body })
+                2 => writes.push(.Merge { key, operand: body })
+                _ => writes.push(.Put { key: body, value: [1] })
+            }
+        }
+        out.push((Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false }))
+    }
+    out
+}
+
+/// The latest 1.5 MB that were merged, so that merges are as large as what goes in.
+priv layer LargeTail: Operators {
+    fn id() -> u64 { 79 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { large_tail(v, operand) } else { bytes_copy(operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> { large_tail(older, newer) }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+priv fn large_tail(older: [u8], newer: [u8]) -> Vec<u8> {
+    let all = joined(older, newer)
+    bytes_copy(all[all.len().saturating_sub(1_500_000)..all.len()])
+}
+
+/// The bytes that turns had whenever a store read a file: the most, and how often there were any.
+@derive(Copy)
+priv struct Seen { priv most: u64, priv count: u64 }
+
+priv layer BudgetWatch(env: Env, seen: std.sync.Shared<std.sync.Mutex<Seen>>): TableFiles
+    needs { TableFiles }
+{
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        // A turn is not held together with the lock of `Env`, or this would never return.
+        let in_use = env.stats().oversize_bytes_in_use
+        std.sync.Shared.with_mutex(seen) { mut now =>
+            now.most = std.num.max(now.most, in_use)
+            if in_use > 0 { now.count += 1 }
+        }
+        TableFiles.read(id, start, end)?
+    }
+    ..
+}
+
+/// Runs the log in `env`, half of it with work lent out. Returns the root after each record.
+priv fn large_roots(env: Env, seed: u64) -> Vec<Root>
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create_in(env, large_config(), local())?
+    defer Store.close(move s)
+    let h = Helper.new()
+    defer Helper.close(move h, mut s)
+    let roots: Vec<Root> = []
+    for (lsn, batch) in large_log(seed) {
+        if seed % 2 == 0 { h.work(mut s, batch, 700_000)? }
+        apply(mut s, lsn, batch)?
+        roots.push(s.root_defined())
+    }
+    assert s.work().total > 4_000_000 // So compaction has read large entries too.
+    roots
+}
+
+priv fn has_roots(env: Env, seed: u64, wanted: Vec<Root>) -> bool needs { TableFiles, Operators } {
+    try { large_roots(env, seed)? == wanted } catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
+        MemoryFull {} => false
+        ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+test "stores that wait for each other's large steps write what each writes alone" {
+    provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
+        let wanted: Vec<Vec<Root>> = []
+        for seed in 0..3u64 {
+            let own = Env.new(EnvConfig.for_store(large_config(), local()))?
+            defer Env.release(move own)
+            wanted.push(large_roots(own, seed)?)
+            assert own.stats().oversize_bytes_in_use == 0
+        }
+        let env = large_env(3)
+        defer Env.release(move env)
+        let seen = std.sync.Shared.new_mutex(Seen { most: 0, count: 0 })
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { BudgetWatch(env, seen) } {
+            scope {
+                let a = fork { has_roots(env, 0, wanted[0]) }
+                errdefer std.tasks.Task.cancel(move a)
+                let b = fork { has_roots(env, 1, wanted[1]) }
+                errdefer std.tasks.Task.cancel(move b)
+                assert has_roots(env, 2, wanted[2])
+                assert std.tasks.Task.join_ok(move a)
+                assert std.tasks.Task.join_ok(move b)
+            }
+        }
+        std.sync.Shared.with_mutex(seen) { mut now =>
+            assert now.count > 0
+            assert now.most > OVERSIZE_STEP_BYTES
+            assert now.most <= 1_500_000
+        }
+        assert env.stats().oversize_bytes_in_use == 0
+        assert env.stats().stores_open == 0
+    }
+}
+
+/// Fails to read any block of more than 1 MiB.
+priv layer NoLargeReads: TableFiles needs { TableFiles } {
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        if end - start > OVERSIZE_STEP_BYTES { fail std.sys.io(std.sys.IoKind.TimedOut, "") }
+        TableFiles.read(id, start, end)?
+    }
+    ..
+}
+
+test "a large read that fails ends its turn" {
+    provide { MemoryTables, LargeTail } {
+        let env = large_env(1)
+        defer Env.release(move env)
+        let is_failed = false
+        provide { NoLargeReads } {
+            is_failed = try { let _ = large_roots(env, 1)?; false } catch {
+                std.sys.IoError { .. } => true
+                e => fail e
+            }
+        }
+        assert is_failed
+        assert env.stats().oversize_bytes_in_use == 0
+        // The next store has all of it.
+        assert large_roots(env, 1)?.len() == 34
+    }
+}
+
+test "a store that trapped with a turn holds up others only until it is reclaimed" {
+    provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
+        let alone = large_env(1)
+        defer Env.release(move alone)
+        let wanted = large_roots(alone, 1)?
+        let env = large_env(2)
+        defer Env.release(move env)
+        let trapped = Store.create_in(env, large_config(), local())?
+        defer Store.close(move trapped)
+        // As after a trap, nothing ends this turn.
+        let OversizeTurn { ticket, .. } = read_handle_take_oversize(trapped.state, 5_000_000)
+        assert ticket > 0
+        assert env.stats().oversize_bytes_in_use == 1_500_000
+        scope {
+            let other = fork { has_roots(env, 1, wanted) }
+            errdefer std.tasks.Task.cancel(move other)
+            assert env.shared.with { parts => oversize_wait_for(parts.oversize, 1) }
+            env.reclaim(trapped.id())
+            assert std.tasks.Task.join_ok(move other)
+        }
+        assert env.stats().oversize_bytes_in_use == 0
+    }
+}
+
+/// Whether a store with these settings waits for a turn while it writes `writes`, which one that
+/// trapped has, and goes on once that turn ends. The other stays open.
+priv fn check_takes_turn(c: Config, writes: Vec<Batch>)
+    needs { TableFiles, Operators, std.test.Asserts, std.tasks.Tasks }
+    fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
+{
+    let one = EnvConfig.for_store(c, local())
+    let memtable_bytes_max = 2 * one.memtable_bytes_max
+    let env = Env.new(EnvConfig { memtable_bytes_max, ..one })?
+    defer Env.release(move env)
+    let trapped = Store.create_in(env, c, local())?
+    defer Store.close(move trapped)
+    let OversizeTurn { ticket, .. } = read_handle_take_oversize(trapped.state, std.u64.MAX)
+    assert ticket > 0
+    scope {
+        let other = fork { is_written(env, c, writes) }
+        errdefer std.tasks.Task.cancel(move other)
+        assert env.shared.with { parts => oversize_wait_for(parts.oversize, 1) }
+        env.release_oversize(trapped.id())
+        assert std.tasks.Task.join_ok(move other)
+    }
+    assert env.stats().oversize_bytes_in_use == 0
+    // It gave back nothing else, and can be reclaimed after that.
+    assert env.stats().stores_open == 1
+    env.release_oversize(trapped.id())
+    env.reclaim(trapped.id())
+    assert env.stats().oversize_bytes_in_use == 0
+}
+
+/// Writes these records, and flushes them.
+priv fn is_written(env: Env, c: Config, writes: Vec<Batch>) -> bool
+    needs { TableFiles, Operators }
+{
+    try {
+        let s = Store.create_in(env, c, local())?
+        defer Store.close(move s)
+        for i in 0..writes.len() { apply(mut s, Lsn { raw: i + 1 }, writes[i])? }
+        let end = Batch { writes: [], is_checkpoint: true }
+        apply(mut s, Lsn { raw: writes.len() + 1 }, end)?
+        s.root_defined().lsn.raw > writes.len()
+    } catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
+        MemoryFull {} => false
+        ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+test "a store takes a turn for an entry of 1 MiB, whose block is a little larger" {
+    provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
+        let r = Random { state: 5 }
+        let value = hot_body(mut r, OVERSIZE_STEP_BYTES - ENTRY_HEADER_BYTES - 4)
+        let writes: Vec<Write> = [.Put { key: [0, 0, 0, 1], value }]
+        check_takes_turn(large_config(), [Batch { writes, is_checkpoint: false }])?
+    }
+}
+
+test "a store takes a turn for many small entries whose restarts make the block large" {
+    provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
+        let base = large_config()
+        let c = Config {
+            table_bytes_target: 4_194_304,
+            block_bytes_target: 1_005_000,
+            cycle_records_max: 1000,
+            ..base
+        }
+        let batches: Vec<Batch> = []
+        for i in 0..24u32 {
+            let writes: Vec<Write> = []
+            for j in 0..10_000u32 {
+                let key: Vec<u8> = []
+                key.push_u32_be(10_000 * i + j)
+                writes.push(.Put { key, value: [] })
+            }
+            batches.push(Batch { writes, is_checkpoint: false })
+        }
+        check_takes_turn(c, batches)?
+    }
+}
+
+test "closing a store ends its turn" {
+    provide { MemoryTables, LargeTail } {
+        let env = large_env(1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, large_config(), local())?
+        let OversizeTurn { ticket, .. } = read_handle_take_oversize(s.state, 1_200_000)
+        assert ticket > 0
+        assert env.stats().oversize_bytes_in_use == 1_200_000
+        Store.close(move s)
+        assert env.stats().oversize_bytes_in_use == 0
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn take_turns_alone(h: ReadHandle, env: Env) -> u64 {
+    let most: u64 = 0
+    for bytes in [0u64, OVERSIZE_STEP_BYTES + 1, 0, std.u64.MAX] {
+        let turn = read_handle_take_oversize(h, bytes)
+        most = std.num.max(most, env.stats().oversize_bytes_in_use)
+        read_handle_return_oversize(h, move turn)
+    }
+    most
+}
+
+test "a turn that nobody else wants allocates nothing" {
+    provide { MemoryTables, LargeTail } {
+        let env = large_env(1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, large_config(), local())?
+        defer Store.close(move s)
+        assert take_turns_alone(s.state, env) == 1_500_000
+        assert env.stats().oversize_bytes_in_use == 0
+        assert oversize_of(OVERSIZE_STEP_BYTES) == 0
+        assert oversize_of(OVERSIZE_STEP_BYTES + 1) == OVERSIZE_STEP_BYTES + 1
+    }
+}
+
+/// What a reader holds on to.
+priv fn reader_memory(r: RunReader) -> u64 {
+    r.block.bytes.cap() + r.position.key.cap() + r.checked_key.cap()
+}
+
+test "a reader lets go of a large block after its last entry, and uses small ones again" {
+    provide { MemoryTables } {
+        let r = Random { state: 9 }
+        // A large body that is stored compressed or as it is, and a large key.
+        for kind in 0..3u64 {
+            let t = TableBuilder.new(4096)
+            for i in 0..400u64 {
+                let body = hot_body(mut r, 40)
+                if i % 2 == 0 { body = [5 for _ in 0..40u64] }
+                if i == 200 {
+                    body = hot_body(mut r, if kind == 0 { 1_200_000 } else { 3_000_000 })
+                }
+                if i == 200 && kind == 0 { body.resize_u8(3_000_000, 1) }
+                if i == 200 && kind == 2 {
+                    t.push(joined(key_of(i), body), .Value, [1])
+                } else {
+                    t.push(key_of(i), .Value, body)
+                }
+            }
+            let (table, rest) = TableBuilder.finish(move t)
+            let info = table.info.clone()
+            table_write(info.id, rest)?
+            let tables: Map<ContentId, Table> = Map.new()
+            tables.insert(info.id, table)
+            let state = ReadHandle.new(empty_manifest(), tables, 0)
+            defer ReadHandle.release(move state)
+            let reader = RunReader.new([info])
+            let (at, largest) = (0u64, 0u64)
+            for i in 0..400u64 {
+                reader.load(state)?
+                assert std.bytes.eq(reader.key()[0..key_of(i).len()], key_of(i))
+                assert reader.checked_key.cap() <= 65_536
+                largest = std.num.max(largest, reader_memory(reader))
+                if i == 200 { assert reader_memory(reader) > 3_000_000 }
+                reader.skip()
+                if i >= 200 { assert reader_memory(reader) <= 65_536 }
+                at += 1
+            }
+            reader.load(state)?
+            assert reader.is_end()
+            assert at == 400
+            assert largest < if kind == 2 { 9_100_000 } else { 3_100_000 }
+        }
+    }
+}

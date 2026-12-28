@@ -28,6 +28,7 @@ priv fn env_for(stores: u64) -> xf.Env {
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,
         scans_max: one.scans_max,
+        oversize_bytes_max: one.oversize_bytes_max,
         prefault: false,
     }) catch { _ => assert false }
 }

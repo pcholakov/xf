@@ -57,6 +57,10 @@ pub fn Compressor.add(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
     push_sequence(mut out, input[literals..input.len()], .None)
 }
 
+/// The most that `Compressor.add` makes of `bytes`. A match never takes more than it saves, and
+/// literals take a byte for each 255 of them, and a few more.
+priv fn compressed_bytes_max(bytes: u64) -> u64 { bytes + bytes / 255 + 16 } // Rounds down.
+
 /// Writes literals, and then a match, except at the end: its distance, and how many bytes it has
 /// beyond the fewest.
 priv fn push_sequence(mut out: Vec<u8>, literals: [u8], match_: Option<(u64, u64)>) {
@@ -95,14 +99,8 @@ priv fn length_at(input: [u8], mut at: u64, token: u64) -> u64 fails { Corrupt }
     fail Corrupt.BadFormat
 }
 
-/// Undoes `Compressor.add`. The result must have `bytes` bytes, and `input` may be anything.
-priv fn decompressed(input: [u8], bytes: u64) -> Vec<u8> fails { Corrupt } {
-    let out: Vec<u8> = Vec.with_capacity_u8(bytes)
-    decompress(input, bytes, mut out)?
-    out
-}
-
-/// The same, into `out`, which must be empty.
+/// Undoes `Compressor.add`, into `out`, which must be empty. The result must have `bytes` bytes.
+/// `input` may be anything.
 priv fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
     assert out.len() == 0
     out.write_spare_u8(bytes) { mut w =>

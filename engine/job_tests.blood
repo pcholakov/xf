@@ -379,3 +379,52 @@ test "large keys and shared prefixes do not stay in builder buffers past their b
     assert t.builder.key_last.cap() <= WORK_BUF_KEPT_BYTES
     assert t.lower.cap() <= WORK_BUF_KEPT_BYTES
 }
+
+test "compaction reads with the memory that it gets, and gives it back" {
+    let buffers = work_buffers_new(frozen_config())
+    buffers.source.block = Vec.with_capacity_u8(50_000)
+    buffers.target.block = Vec.with_capacity_u8(60_000)
+    let job = Job.new([], move buffers)
+    for _ in 0..2 {
+        assert job.source.block.bytes.cap() >= 50_000
+        assert job.target.block.bytes.cap() >= 60_000
+        next_run(mut job.source, [])
+        next_run(mut job.target, [])
+    }
+    let set = TableSet.new(3)
+    let (_, _, back) = Job.install(move job, mut set)
+    assert back.source.block.cap() >= 50_000
+    assert back.target.block.cap() >= 60_000
+}
+
+test "a merge counts what goes in, what comes out, and the block that takes it" {
+    let c = frozen_config()
+    let cutter = Job.new([], work_buffers_new(c)).cutter
+    assert cutter_merge_oversize(cutter, 1_000_000, c) == 0
+    // Alone it would not count, but its block is a little larger.
+    assert cutter_merge_oversize(cutter, OVERSIZE_STEP_BYTES, c) > 3 * OVERSIZE_STEP_BYTES
+    assert cutter_merge_oversize(cutter, 2_000_000, c) == 2 * 2_000_000 + end_of(2_000_014)
+    // What comes out is never larger than a record.
+    let largest = c.record_bytes_max
+    assert cutter_merge_oversize(cutter, 8_000_000, c) == 8_000_000 + largest + end_of(largest + 14)
+}
+
+test "the budget for one store has room for its largest step" {
+    // Blocks of small entries, which have the most restarts, until just before one ends.
+    for (record, block) in [(400_000u64, 32u64), (1_100_000, 4096), (4_194_304, 131_072)] {
+        let base = frozen_config()
+        let c = Config { record_bytes_max: record, block_bytes_target: block, ..base }
+        c.validate()?
+        let job = Job.new([], work_buffers_new(c))
+        let i: u32 = 0
+        while job.cutter.buffers.builder.builder.bytes_len() + 8 < block {
+            let key: Vec<u8> = []
+            key.push_u32_be(i)
+            job.cutter.buffers.builder.push(key, .Value, [])
+            i += 1
+        }
+        let max = EnvConfig.for_store(c, local()).oversize_bytes_max
+        assert cutter_merge_oversize(job.cutter, 2 * record + FLUSH_SLICE_BYTES, c) <= max
+        assert 3 * oversize_of(record + FLUSH_SLICE_BYTES) <= max
+    }
+}

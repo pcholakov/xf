@@ -7,7 +7,9 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use xf::{
     Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Root, Stop, Store,
@@ -98,6 +100,7 @@ fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,
         scans_max,
+        oversize_bytes_max: one.oversize_bytes_max,
         prefault: false,
     })
 }
@@ -528,4 +531,274 @@ fn panic_reclaims_a_stopped_stores_scan_slot_for_a_sibling() {
     drop(reader_b);
     drop(b);
     assert_eq!(env.stats().unwrap().stores_open, 0);
+}
+
+/// Room for records of up to 3 MiB, of which a few make a cycle.
+const LARGE: Config = Config {
+    memtable_bytes_max: 8 << 20,
+    cycle_records_max: 8,
+    record_bytes_max: 3 << 20,
+    table_bytes_target: 1 << 20,
+    block_bytes_target: 4096,
+    level_1_bytes_max: 8 << 20,
+    level_growth: 4,
+    levels: 3,
+};
+
+/// An environment for `stores` stores with `LARGE`, where only one large step runs at a time.
+fn tight_large_env(stores: u64) -> Env {
+    let one = EnvConfig::for_store(LARGE, OPTIONS).unwrap();
+    Env::new(EnvConfig {
+        memtable_bytes_max: one.memtable_bytes_max * stores,
+        oversize_bytes_max: 1 << 20,
+        ..one
+    })
+    .unwrap()
+}
+
+/// Bytes that do not compress.
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 56) as u8
+        })
+        .collect()
+}
+
+/// Writes 30 records, of which each has a value of more than 1 MiB.
+fn write_large(env: &Env, dir: &Dir, name: &str, seed: u64) -> Root {
+    let path = dir.0.join(name);
+    let mut store = Store::create_in(env, &path, log_to(30), LARGE, OPTIONS, TriggerOps).unwrap();
+    for lsn in 1..=30 {
+        let value = noise(seed * 100 + lsn, 1_100_000 + lsn as usize);
+        let key = format!("key-{}", lsn % 7);
+        write_value(&mut store, lsn, key.as_bytes(), &value).unwrap();
+    }
+    store.publish().unwrap();
+    root_of(&mut store).unwrap()
+}
+
+#[test]
+fn the_oversize_budget_has_bounds_and_a_default_for_one_store() {
+    let small = EnvConfig::for_store(CONFIG, OPTIONS).unwrap();
+    assert_eq!(small.oversize_bytes_max, 1 << 20);
+    let large = EnvConfig::for_store(LARGE, OPTIONS).unwrap();
+    assert_eq!(large.oversize_bytes_max, 7 * ((3 << 20) + 4096));
+    for oversize_bytes_max in [0, (1 << 20) - 1, u64::MAX] {
+        let refused = Env::new(EnvConfig {
+            oversize_bytes_max,
+            ..small
+        });
+        assert_eq!(refused.err(), Some(Error::BadConfig));
+    }
+    assert_eq!(
+        Env::new(small)
+            .unwrap()
+            .stats()
+            .unwrap()
+            .oversize_bytes_in_use,
+        0
+    );
+}
+
+#[test]
+fn stores_with_large_records_take_turns_and_write_the_same_roots() {
+    let dir = Dir::new("env-large");
+    let alone: Vec<Root> = (0..3)
+        .map(|seed| write_large(&tight_large_env(1), &dir, &format!("alone-{seed}"), seed))
+        .collect();
+    let env = tight_large_env(3);
+    let together: Vec<Root> = thread::scope(|scope| {
+        let (env, dir) = (&env, &dir);
+        let threads: Vec<_> = (0..3)
+            .map(|seed| scope.spawn(move || write_large(env, dir, &format!("tight-{seed}"), seed)))
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(together, alone);
+    let stats = env.stats().unwrap();
+    assert_eq!((stats.oversize_bytes_in_use, stats.stores_open), (0, 0));
+}
+
+/// Says when it meets the trigger key, and then panics.
+struct SignalOps(mpsc::Sender<()>);
+
+impl Operators for SignalOps {
+    fn id(&self) -> u64 {
+        1
+    }
+
+    fn apply(&self, key: &[u8], value: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        if key == TRIGGER_KEY {
+            let _ = self.0.send(());
+        }
+        TriggerOps.apply(key, value, operand, out);
+    }
+
+    fn combine(&self, key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        if key == TRIGGER_KEY {
+            let _ = self.0.send(());
+        }
+        TriggerOps.combine(key, older, newer, out);
+    }
+
+    fn keep(&self, _key: &[u8], _value: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A store in `env` whose operator has panicked in a large step, and what the calls returned until
+/// then. It is not dropped.
+fn stop_in_large_step(env: &Env, dir: &Dir, has_helper: bool) -> (Store, Result<(), Error>) {
+    let (sender, met) = mpsc::channel();
+    let path = dir.0.join("stops");
+    let operators = SignalOps(sender);
+    let mut store = Store::create_in(env, &path, log_to(99), LARGE, OPTIONS, operators).unwrap();
+    if has_helper {
+        store.start_helper().unwrap();
+    }
+    let operand = noise(1, 1_200_000);
+    let write = Write::Merge {
+        key: TRIGGER_KEY,
+        operand: &operand,
+    };
+    // The seventh fills the memtable, so the first cycle ends and its flush begins. Without a
+    // helper, the next ones have to do some of that.
+    let records = if has_helper { 7 } else { 50 };
+    let result = (1..=records).try_for_each(|lsn| store.apply(lsn, &[write], false));
+    met.recv_timeout(Duration::from_secs(60))
+        .expect("the trigger key reaches the operator");
+    (store, result)
+}
+
+/// Fails, instead of hanging, if a store in `env` cannot write large records.
+fn write_large_in_time(env: &Env, dir: &Dir, seed: u64) -> Root {
+    let (sender, root) = mpsc::channel();
+    let (env, path) = (env.clone(), dir.0.clone());
+    thread::spawn(move || {
+        // `dir` is deleted by its owner.
+        let dir = std::mem::ManuallyDrop::new(Dir(path));
+        let _ = sender.send(write_large(&env, &dir, "goes-on", seed));
+    });
+    root.recv_timeout(Duration::from_secs(60))
+        .expect("nobody holds up the store")
+}
+
+/// Another store goes on although one that stopped in a large step is still there.
+fn check_others_go_on(name: &str, has_helper: bool) {
+    let dir = Dir::new(name);
+    let expected = write_large(&tight_large_env(1), &dir, "alone", 9);
+    let env = tight_large_env(2);
+    let (mut stopped, result) = stop_in_large_step(&env, &dir, has_helper);
+    // The host has not heard of it yet if that was the helper.
+    assert_eq!(result.is_ok(), has_helper, "{result:?}");
+    assert_eq!(write_large_in_time(&env, &dir, 9), expected);
+
+    // It gave back its turn, and nothing else.
+    let error = stopped.publish().unwrap_err();
+    assert!(
+        matches!(error, Error::Stopped(Stop::OperatorPanicked(_))),
+        "{error:?}"
+    );
+    let one = EnvConfig::for_store(LARGE, OPTIONS).unwrap();
+    let stats = env.stats().unwrap();
+    assert_eq!((stats.oversize_bytes_in_use, stats.stores_open), (0, 1));
+    assert_eq!(stats.reserved_memtable_bytes, one.memtable_bytes_max);
+    drop(stopped);
+    let stats = env.stats().unwrap();
+    assert_eq!((stats.oversize_bytes_in_use, stats.stores_open), (0, 0));
+    assert_eq!(stats.reserved_memtable_bytes, 0);
+}
+
+#[test]
+fn a_helper_that_panics_in_a_large_step_holds_up_no_other_store() {
+    check_others_go_on("env-large-helper", true);
+}
+
+#[test]
+fn a_writer_that_panics_in_a_large_step_holds_up_no_other_store() {
+    check_others_go_on("env-large-writer", false);
+}
+
+/// Operator that breaks the non-growing law on `TRIGGER_KEY`, triggering a Blood trap.
+#[derive(Clone)]
+struct OvergrowOnTrigger {
+    met: mpsc::Sender<()>,
+}
+
+impl Operators for OvergrowOnTrigger {
+    fn id(&self) -> u64 {
+        0x5452_4150_454E_5601
+    }
+
+    fn combine(&self, key: &[u8], older: &[u8], newer: &[u8], out: &mut Output<'_>) {
+        if key == TRIGGER_KEY {
+            let _ = self.met.send(());
+            out.extend_from_slice(&vec![0; older.len() + newer.len() + 1]);
+            return;
+        }
+        out.extend_from_slice(newer);
+    }
+
+    fn apply(&self, key: &[u8], base: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        if key == TRIGGER_KEY {
+            let _ = self.met.send(());
+            let extra = base.map_or(0, <[u8]>::len) + operand.len() + 1;
+            out.extend_from_slice(&vec![0; extra]);
+            return;
+        }
+        out.extend_from_slice(operand);
+    }
+
+    fn keep(&self, _key: &[u8], _value: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A Blood trap in a shared `Env` preserves its non-empty message and frees its oversize turn.
+fn check_trap_keeps_message(name: &str, has_helper: bool) {
+    let dir = Dir::new(name);
+    let expected = write_large(&tight_large_env(1), &dir, "alone", 11);
+    let env = tight_large_env(2);
+    let (sender, met) = mpsc::channel();
+    let ops = OvergrowOnTrigger { met: sender };
+    let mut stopped =
+        Store::create_in(&env, &dir.0.join("trapped"), log_to(1), LARGE, OPTIONS, ops).unwrap();
+    if has_helper {
+        stopped.start_helper().unwrap();
+    }
+    let operand = noise(2, 1_200_000);
+    let write = Write::Merge {
+        key: TRIGGER_KEY,
+        operand: &operand,
+    };
+    let records = if has_helper { 7 } else { 50 };
+    let result = (1..=records).try_for_each(|lsn| stopped.apply(lsn, &[write], false));
+    met.recv_timeout(Duration::from_secs(60))
+        .expect("the trigger key reaches the operator");
+    assert_eq!(result.is_ok(), has_helper, "{result:?}");
+    assert_eq!(write_large_in_time(&env, &dir, 11), expected);
+
+    let error = stopped.publish().unwrap_err();
+    match error {
+        Error::Stopped(Stop::Trapped(message)) => {
+            assert!(!message.is_empty(), "trap message was cleared");
+        }
+        other => panic!("expected Stop::Trapped with message, got {other:?}"),
+    }
+    assert_eq!(env.stats().unwrap().oversize_bytes_in_use, 0);
+}
+
+#[test]
+fn a_helper_trap_in_shared_env_keeps_its_message_and_frees_oversize() {
+    check_trap_keeps_message("env-trap-helper", true);
+}
+
+#[test]
+fn a_writer_trap_in_shared_env_keeps_its_message_and_frees_oversize() {
+    check_trap_keeps_message("env-trap-writer", false);
 }

@@ -1,0 +1,275 @@
+/// Turns for large steps, on threads that wait for each other.
+namespace xf
+
+/// What the threads of a test share.
+priv struct Queue {
+    priv gate: OversizeGate,
+    /// The stores that got a turn, in that order.
+    priv order: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    /// What those that have a turn now asked for, as far as the budget allows it.
+    priv used: std.sync.Atomic<u64>,
+}
+
+priv struct SharedQueue { priv q: std.sync.Shared<Queue> }
+
+priv fn queue_of(bytes_max: u64, stores: u64) -> SharedQueue {
+    SharedQueue {
+        q: std.sync.Shared.new(Queue {
+            gate: oversize_gate_new(bytes_max, stores),
+            order: std.sync.Shared.new_mutex<Vec<u64>>([]),
+            used: std.sync.Atomic.new(0),
+        }),
+    }
+}
+
+priv fn SharedQueue.release(move s: SharedQueue) {
+    let SharedQueue { q } = move s
+    std.sync.Shared.release_with(move q) { move last =>
+        let Queue { gate, order, .. } = move last
+        oversize_gate_release(move gate)
+        std.sync.Shared.release_mutex(move order)
+    }
+}
+
+/// Takes a turn, notes that it has it, and gives it back.
+priv fn SharedQueue.turn(s: SharedQueue, store: u64, bytes: u64) -> bool {
+    let is_right = true
+    s.q.with { q =>
+        let counted = std.num.min(bytes, q.gate.bytes_max)
+        let turn = oversize_take(q.gate, store, bytes)
+        let used = q.used.fetch_add(counted, .AcqRel) + counted
+        std.sync.Shared.with_mutex(q.order) { mut order => order.push(store) }
+        is_right = used <= q.gate.bytes_max && oversize_in_use(q.gate) >= counted
+        let _ = q.used.fetch_sub(counted, .AcqRel)
+        oversize_give_back(q.gate, move turn)
+    }
+    is_right
+}
+
+priv fn SharedQueue.order(s: SharedQueue) -> Vec<u64> {
+    let found: Vec<u64> = []
+    s.q.with { q => std.sync.Shared.with_mutex(q.order) { mut order => { found = order.clone() } } }
+    found
+}
+
+priv fn SharedQueue.queued(s: SharedQueue) -> u64 { s.q.with { q => queued_at(q.gate) } }
+
+priv fn SharedQueue.in_use(s: SharedQueue) -> u64 { s.q.with { q => oversize_in_use(q.gate) } }
+
+/// How many wait for their turn.
+priv fn queued_at(g: OversizeGate) -> u64 {
+    let count: u64 = 0
+    std.sync.Shared.with_mutex(g.book) { mut b => { count = b.queued } }
+    count
+}
+
+/// Waits until `count` threads are in the queue. Returns false if they are not after ten seconds.
+priv fn oversize_wait_for(g: OversizeGate, count: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..10_000u64 {
+        if queued_at(g) == count { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => return false }
+    }
+    false
+}
+
+priv fn SharedQueue.wait_for(s: SharedQueue, count: u64) -> bool needs { std.tasks.Tasks } {
+    s.q.with { q => oversize_wait_for(q.gate, count) }
+}
+
+/// Has a turn that nobody will ever give back, as a store that trapped does.
+priv fn SharedQueue.trap_with(s: SharedQueue, store: u64, bytes: u64) {
+    s.q.with { q =>
+        let OversizeTurn { ticket, .. } = oversize_take(q.gate, store, bytes)
+        assert ticket > 0
+    }
+}
+
+priv fn SharedQueue.release_held(s: SharedQueue, store: u64) {
+    s.q.with { q => oversize_release_held(q.gate, store) }
+}
+
+priv fn SharedQueue.forget(s: SharedQueue, store: u64) {
+    s.q.with { q => oversize_forget(q.gate, store) }
+}
+
+test "whoever came first goes first, even if a later one would fit" {
+    provide { std.tasks.PoolTasks } {
+        let s = queue_of(10, 8)
+        defer SharedQueue.release(move s)
+        s.trap_with(1, 6)
+        scope {
+            // Four are left. The first wants more, and the second would fit.
+            let a = fork { s.turn(2, 8) }
+            errdefer std.tasks.Task.cancel(move a)
+            assert s.wait_for(1)
+            let b = fork { s.turn(3, 3) }
+            errdefer std.tasks.Task.cancel(move b)
+            assert s.wait_for(2)
+            let c = fork { s.turn(4, 9) }
+            errdefer std.tasks.Task.cancel(move c)
+            assert s.wait_for(3)
+            let d = fork { s.turn(5, 10) }
+            errdefer std.tasks.Task.cancel(move d)
+            assert s.wait_for(4)
+            assert s.order().len() == 0
+            assert s.in_use() == 6
+            s.forget(1)
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move c)
+            assert std.tasks.Task.join_ok(move d)
+        }
+        assert s.order() == [2, 3, 4, 5]
+        assert s.queued() == 0
+        assert s.in_use() == 0
+    }
+}
+
+test "a step that needs more than there is runs alone" {
+    provide { std.tasks.PoolTasks } {
+        for bytes_max in [1u64, 10] {
+            let s = queue_of(bytes_max, 4)
+            defer SharedQueue.release(move s)
+            assert s.turn(1, std.u64.MAX)
+            s.trap_with(1, 1)
+            scope {
+                let large = fork { s.turn(2, 1_000_000) }
+                errdefer std.tasks.Task.cancel(move large)
+                assert s.wait_for(1)
+                let small = fork { s.turn(3, 1) }
+                errdefer std.tasks.Task.cancel(move small)
+                assert s.wait_for(2)
+                assert s.in_use() == 1
+                s.forget(1)
+                assert std.tasks.Task.join_ok(move large)
+                assert std.tasks.Task.join_ok(move small)
+            }
+            assert s.order() == [1, 2, 3]
+            assert s.in_use() == 0
+        }
+    }
+}
+
+test "a store that is forgotten while it waits lets the next ones go on" {
+    provide { std.tasks.PoolTasks } {
+        let s = queue_of(10, 4)
+        defer SharedQueue.release(move s)
+        s.trap_with(1, 6)
+        scope {
+            let first = fork { s.q.with { q => {
+                // Nobody may use the store any more, but its thread must not hang or harm others.
+                oversize_give_back(q.gate, oversize_take(q.gate, 2, 9))
+            } } }
+            errdefer std.tasks.Task.cancel(move first)
+            assert s.wait_for(1)
+            let next = fork { s.turn(3, 4) }
+            errdefer std.tasks.Task.cancel(move next)
+            assert s.wait_for(2)
+            assert s.order().len() == 0
+            s.forget(2)
+            std.tasks.Task.join_ok(move first)
+            assert std.tasks.Task.join_ok(move next)
+        }
+        assert s.order() == [3]
+        assert s.in_use() == 6 // That of the first store, which nobody has forgotten.
+        for _ in 0..2 { s.forget(1) }
+        s.forget(99)
+        assert s.in_use() == 0
+        // Each seat is free again, and none has a signal left over.
+        for store in 10..14u64 { s.trap_with(store, 2) }
+        assert s.in_use() == 8
+        for store in 10..14u64 { s.forget(store) }
+        assert s.in_use() == 0
+    }
+}
+
+test "ending the turn of a store that trapped lets others go on, and wakes none of its own" {
+    provide { std.tasks.PoolTasks } {
+        let s = queue_of(10, 4)
+        defer SharedQueue.release(move s)
+        s.trap_with(1, 8)
+        scope {
+            let next = fork { s.turn(2, 5) }
+            errdefer std.tasks.Task.cancel(move next)
+            assert s.wait_for(1)
+            // The thread of store 2 is alive. It keeps its place, and has no turn that could end.
+            s.release_held(2)
+            assert s.queued() == 1
+            assert s.in_use() == 8
+            s.release_held(1)
+            assert std.tasks.Task.join_ok(move next)
+        }
+        assert s.order() == [2]
+        assert s.in_use() == 0
+        // Again, and before or after the store is forgotten.
+        s.trap_with(3, 4)
+        s.trap_with(1, 6)
+        for _ in 0..2 { s.release_held(1) }
+        assert s.in_use() == 4
+        s.forget(1)
+        s.release_held(1)
+        assert s.in_use() == 4
+        s.forget(3)
+        assert s.in_use() == 0
+        assert s.turn(1, 10)
+    }
+}
+
+test "a turn that was taken back does not end that of the next store in its seat" {
+    let g = oversize_gate_new(10, 1)
+    let late = oversize_take(g, 1, 4)
+    oversize_forget(g, 1)
+    let next = oversize_take(g, 2, 7)
+    oversize_give_back(g, move late)
+    assert oversize_in_use(g) == 7
+    oversize_give_back(g, move next)
+    assert oversize_in_use(g) == 0
+    oversize_give_back(g, oversize_no_turn())
+    assert oversize_in_use(g) == 0
+    oversize_gate_release(move g)
+}
+
+/// Many turns of one store. Every seventh time it is forgotten while it has one.
+priv fn many_turns(s: SharedQueue, store: u64, seed: u64) -> bool {
+    let r = Random { state: seed * 100 + store }
+    let is_right = true
+    for i in 0..300u64 {
+        if !s.turn(store, 1 + r.below(130)) { is_right = false }
+        if i % 7 > 0 { continue }
+        s.trap_with(store, 1 + r.below(130))
+        s.forget(store)
+    }
+    is_right
+}
+
+test "no turns together exceed the budget, and all of them end" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let s = queue_of(100, 6)
+        defer SharedQueue.release(move s)
+        scope {
+            let a = fork { many_turns(s, 1, seed) }
+            errdefer std.tasks.Task.cancel(move a)
+            let b = fork { many_turns(s, 2, seed) }
+            errdefer std.tasks.Task.cancel(move b)
+            let c = fork { many_turns(s, 3, seed) }
+            errdefer std.tasks.Task.cancel(move c)
+            let d = fork { many_turns(s, 4, seed) }
+            errdefer std.tasks.Task.cancel(move d)
+            assert many_turns(s, 5, seed)
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move c)
+            assert std.tasks.Task.join_ok(move d)
+        }
+        assert s.order().len() == 5 * 300
+        assert s.in_use() == 0
+        assert s.queued() == 0
+    }
+}
+
+test "there are seats for new stores while those of forgotten ones are still taken" {
+    let s = queue_of(100, 4)
+    defer SharedQueue.release(move s)
+    for store in 1..=8u64 { s.trap_with(store, 1) }
+    assert s.in_use() == 8
+}

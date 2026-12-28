@@ -275,9 +275,9 @@ test "multi-cycle apply and lent compaction stay within their allocation ceiling
         }
         assert h.loans > 0
         assert s.root_defined().lsn.raw > 0
-        // Measured: 3,735 allocations and 4,645,304 bytes. About 10% above.
-        assert allocs <= 4_109
-        assert bytes <= 5_110_000
+        // Measured: 3,515 allocations and 4,639,032 bytes. About 10% above.
+        assert allocs <= 3_867
+        assert bytes <= 5_103_000
     }
 }
 

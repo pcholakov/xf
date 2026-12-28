@@ -1,6 +1,6 @@
 //! Memory shared by several stores in one process.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::{Config, Error, LocalOptions, ffi};
 
@@ -21,6 +21,10 @@ pub struct EnvConfig {
     /// The most reader scans that may run at once across all stores. Each store also reserves one
     /// scan slot for its writer, which this does not count. Zero refuses every reader scan.
     pub scans_max: u64,
+    /// The memory for flushes and compactions to work with blocks and entries of more than 1 MiB,
+    /// for all stores together. Those that find too little left wait for each other in turn, and a
+    /// step that needs more than all of it runs alone. At least 1 MiB.
+    pub oversize_bytes_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
 }
@@ -54,6 +58,8 @@ pub struct EnvStats {
     pub cache_bytes_max: u64,
     /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
     pub scans_open: u64,
+    /// The part of [`EnvConfig::oversize_bytes_max`] in use now.
+    pub oversize_bytes_in_use: u64,
 }
 
 /// Memory shared by several stores. Cloning a handle keeps the same memory alive.
@@ -78,6 +84,21 @@ impl Drop for HostEnv {
 impl From<&Env> for Env {
     fn from(env: &Env) -> Env {
         env.clone()
+    }
+}
+
+/// A store's place in an environment.
+pub(crate) struct Tenancy {
+    env: Weak<HostEnv>,
+    store_id: u64,
+}
+
+impl Tenancy {
+    pub(crate) fn release_oversize(&self) {
+        // The store has a handle of its own. Without one, it is closed and has no turn.
+        if let Some(env) = self.env.upgrade() {
+            Env(env).release_oversize(self.store_id);
+        }
     }
 }
 
@@ -131,7 +152,22 @@ impl Env {
         Ok(SharedEnv { raw })
     }
 
-    /// Gives back what a stopped store reserved.
+    /// What a store needs for [`Env::release_oversize`]. It does not keep the environment alive.
+    pub(crate) fn tenancy(&self, store_id: u64) -> Tenancy {
+        Tenancy {
+            env: Arc::downgrade(&self.0),
+            store_id,
+        }
+    }
+
+    /// Ends the large step in which a store trapped. It keeps all else until `reclaim`.
+    fn release_oversize(&self, store_id: u64) {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        // It fails only if `raw` is no environment, and then there is nothing to free.
+        let _ = ffi::env_release_oversize(self.0.raw, store_id);
+    }
+
+    /// Gives back what a stopped store reserved. No thread may be in a call on the store.
     pub(crate) fn reclaim(&self, store_id: u64) {
         let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         // During drop or unwind, a failed FFI call must never abort the process.

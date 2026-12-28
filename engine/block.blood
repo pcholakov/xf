@@ -61,6 +61,20 @@ pub fn BlockBuilder.new() -> BlockBuilder {
 /// The bytes that the entries of the block in progress take.
 pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() - b.start }
 
+/// The most that one entry takes in a block, if `Entry.bytes_len` says `bytes`.
+priv fn block_entry_bytes_max(bytes: u64) -> u64 {
+    bytes.saturating_sub(ENTRY_HEADER_BYTES) + 3 * VARINT_BYTES_MAX
+}
+
+/// What `oversize_of` says of the buffers that end the block in progress, after one more entry that
+/// takes `more` there, or none if that is zero. The whole block with its restarts is there three
+/// times: as it is, with its size after it, then compressed, and unpacked again for a check.
+priv fn block_builder_end_oversize(b: BlockBuilder, more: u64) -> u64 {
+    let restarts = b.restarts.len() + if more > 0 { 1 } else { 0 } // One more at most.
+    let block = b.bytes_len() + more + 4 * (restarts + 1)
+    oversize_of(block + 4) + oversize_of(compressed_bytes_max(block)) + oversize_of(block)
+}
+
 /// Adds an entry, whose key is after the last one added.
 pub fn BlockBuilder.push(mut b: BlockBuilder, key: [u8], kind: EntryKind, body: [u8]) {
     assert b.is_new || is_key_before(b.key_last, key)
@@ -89,8 +103,7 @@ pub fn BlockBuilder.push(mut b: BlockBuilder, key: [u8], kind: EntryKind, body: 
 /// The entries are gone once their block is compressed. So it has to come back as it was.
 priv fn BlockBuilder.check_packed(mut b: BlockBuilder) {
     let bytes_len = b.bytes_len()
-    // With room to spare, since the next blocks can be a little larger.
-    if b.unpacked.cap() < bytes_len { b.unpacked = Vec.with_capacity_u8(2 * bytes_len) }
+    work_buf_make_room(mut b.unpacked, bytes_len)
     let is_read = try { decompress(b.packed, bytes_len, mut b.unpacked)?; true } catch {
         Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => false
     }
@@ -227,34 +240,61 @@ priv fn entry_layout(entries: [u8], start: u64) -> EntryLayout fails { Corrupt }
 
 /// The block that `end_block` packed. Checks everything that a reader relies on.
 pub fn Block.unpack(move packed: Vec<u8>) -> Block fails { Corrupt } {
+    let block = Block.empty()
+    let key: Vec<u8> = []
+    block_unpack_into(mut block, move packed, mut key)?
+    block
+}
+
+/// How large the block in `packed` is in memory.
+priv fn block_unpacked_bytes(packed: [u8]) -> u64 fails { Corrupt } {
     if packed.len() < 4 { fail Corrupt.BadFormat }
     let end = packed.len() - 4
     let bytes_len = std.bytes.load_u32_le(packed, end).to_u64()
-    if bytes_len == end {
-        packed.truncate(end)
-        return Block.check(move packed)?
-    }
     // One byte stands for at most 255. So a damaged size cannot ask for much memory.
     if bytes_len / 255 > end { fail Corrupt.BadFormat }
-    Block.check(decompressed(packed[0..end], bytes_len)?)?
+    bytes_len
+}
+
+/// The same as `Block.unpack`, in the memory of `b`, whose entries nobody may need any more. `key`
+/// is memory for the check. After a failure `b` is of no use until another block is unpacked there.
+priv fn block_unpack_into(mut b: Block, move packed: Vec<u8>, mut key: Vec<u8>) fails { Corrupt } {
+    let bytes_len = block_unpacked_bytes(packed)?
+    let end = packed.len() - 4
+    if bytes_len == end {
+        packed.truncate(end)
+        b.bytes = packed
+    } else {
+        b.bytes.clear()
+        decompress(packed[0..end], bytes_len, mut b.bytes)?
+    }
+    assert b.bytes.len() == bytes_len
+    b.entries_end = block_entries_end(b.bytes, mut key)?
 }
 
 /// Checks everything that a reader of the block relies on. It does not check that the entries are
 /// spelled the way `BlockBuilder` would.
 pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
+    let key: Vec<u8> = []
+    let entries_end = block_entries_end(bytes, mut key)?
+    Block { bytes, entries_end }
+}
+
+/// Where the entries end in the bytes of a block, once all of it is checked. `key` is memory to
+/// work with. The first entry shares nothing, so it does not matter what was in there.
+priv fn block_entries_end(bytes: [u8], mut key: Vec<u8>) -> u64 fails { Corrupt } {
     if bytes.len() < 4 { fail Corrupt.BadFormat }
     let restarts = std.bytes.load_u32_le(bytes, bytes.len() - 4).to_u64()
     if restarts == 0 || restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
-    let block = Block { entries_end: bytes.len() - 4 * (restarts + 1), bytes }
-    let entries = block.bytes[0..block.entries_end]
+    let entries_end = bytes.len() - 4 * (restarts + 1)
+    let entries = bytes[0..entries_end]
     if entries.len() == 0 { fail Corrupt.BadFormat }
-    let key: Vec<u8> = []
     let start: u64 = 0
     let restart: u64 = 0
     // Bounded: every pass reads at least three bytes.
     while start < entries.len() {
         let e = entry_layout(entries, start)?
-        if restart < restarts && block.restart(restart) == start {
+        if restart < restarts && restart_at(bytes, entries_end, restart) == start {
             if e.shared > 0 { fail Corrupt.BadFormat }
             restart += 1
         }
@@ -270,8 +310,9 @@ pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
         start = e.end
     }
     // Each was met in turn, so they increase. A search needs the first to be the first entry.
-    if restart != restarts || block.restart(0) != 0 { fail Corrupt.BadFormat }
-    block
+    if restart != restarts || restart_at(bytes, entries_end, 0) != 0 { fail Corrupt.BadFormat }
+    work_buf_reset(mut key, WORK_BUF_KEPT_BYTES)
+    entries_end
 }
 
 /// A block without entries, to stand in where none was read yet. Only `check` makes real ones.
@@ -283,8 +324,10 @@ pub fn Block.bytes_len(b: Block) -> u64 { b.bytes.len() }
 priv fn Block.restarts(b: Block) -> u64 { (b.bytes.len() - b.entries_end) / 4 - 1 } // Exact.
 
 /// Where the entry of a restart begins.
-priv fn Block.restart(b: Block, i: u64) -> u64 {
-    std.bytes.load_u32_le(b.bytes, b.entries_end + 4 * i).to_u64()
+priv fn Block.restart(b: Block, i: u64) -> u64 { restart_at(b.bytes, b.entries_end, i) }
+
+priv fn restart_at(bytes: [u8], entries_end: u64, i: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, entries_end + 4 * i).to_u64()
 }
 
 /// Moves to the entry at `start`, which must be a restart or follow the position's entry.
@@ -339,11 +382,16 @@ pub fn Block.between(b: Block, from: [u8], to: [u8]) -> Block {
 
 /// The first entry whose key is at or after `key`.
 pub fn Block.seek(b: Block, key: [u8]) -> BlockPosition {
-    let p = BlockPosition { at: .None, key: [] }
-    // The last restart before `key`, or the first one.
+    let p = BlockPosition.end()
+    block_seek_into(mut p, b, key)
+    p
+}
+
+/// The same, in the memory of a position that nobody needs any more.
+priv fn block_seek_into(mut p: BlockPosition, b: Block, key: [u8]) {
+    // The last restart before `key`, or the first one. It shares nothing with what `p` has.
     b.enter(mut p, b.restart(b.restart_after(0, key) - 1))
     while p.at is .Some(_) && is_key_before(p.key, key) { b.advance(mut p) }
-    p
 }
 
 /// Moves to the next entry. The position must not be at the end.

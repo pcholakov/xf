@@ -27,8 +27,40 @@ pub struct RunReader {
     /// near side of the range are passed over, but those on the far side can still appear.
     priv from: Vec<u8>,
     priv to: Option<Vec<u8>>,
+    /// Memory to check a block with.
+    priv checked_key: Vec<u8>,
     /// Whether blocks come from the cache and go into it.
     priv is_cached: bool,
+}
+
+/// The memory that a reader for compaction works with, for the next one. A block that was stored
+/// as it is brings its own.
+priv struct RunBuffers {
+    priv block: Vec<u8>,
+    priv key: Vec<u8>,
+    priv checked_key: Vec<u8>,
+}
+
+/// Buffers that have grown for nothing yet.
+priv fn run_buffers_new() -> RunBuffers { RunBuffers { block: [], key: [], checked_key: [] } }
+
+/// Lets `r`, which has read nothing yet, work with `buffers`.
+priv fn run_reader_adopt(mut r: RunReader, move buffers: RunBuffers) {
+    assert r.position.is_end()
+    let RunBuffers { block, key, checked_key } = move buffers
+    r.block = Block { bytes: block, entries_end: 0 }
+    r.position.key = key
+    r.checked_key = checked_key
+}
+
+/// Takes the buffers from a reader whose entries are all used.
+priv fn run_reader_take_buffers(mut r: RunReader) -> RunBuffers {
+    assert r.position.is_end()
+    RunBuffers {
+        block: std.mem.take(mut r.block.bytes),
+        key: std.mem.take(mut r.position.key),
+        checked_key: std.mem.take(mut r.checked_key),
+    }
 }
 
 /// A reader at the run's first entry, for compaction. It leaves the cache alone, since it uses each
@@ -61,6 +93,7 @@ pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
         position: BlockPosition.end(),
         from: from.clone(),
         to: .None,
+        checked_key: [],
         is_cached: false,
     }
 }
@@ -171,21 +204,46 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle)
         r.blocks_high = next
         return
     }
-    let block = if r.is_cached {
+    if r.is_cached {
         let .Some(to) = r.to else { assert false } // `between` sets both.
-        state.block_between(place, r.from, to)?
+        r.block = state.block_between(place, r.from, to)?
     } else {
-        place.read()?
+        r.read_block(place, state)?
     }
     if is_forward {
-        r.position = block.seek(r.from)
+        block_seek_into(mut r.position, r.block, r.from)
         r.blocks_low = next + 1
     } else {
-        r.position = block.seek_before(r.to ?? [])
+        r.position = r.block.seek_before(r.to ?? [])
         // The blocks before this one have only keys before its lower bound.
         r.blocks_high = if is_key_before(r.from, place.block.lower) { next } else { 0 }
     }
-    r.block = block
+}
+
+/// Reads a block into the memory of the one before, past the cache. One of more than 1 MiB waits
+/// for its turn, once to read it, and once to unpack it: how large it gets is only known then.
+priv fn RunReader.read_block(mut r: RunReader, place: BlockPlace, state: ReadHandle)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    assert r.position.is_end()
+    let packed_bytes = oversize_of(place.block.end - place.block.start)
+    let packed: Vec<u8> = []
+    {
+        let turn = read_handle_take_oversize(state, packed_bytes)
+        defer read_handle_return_oversize(state, move turn)
+        packed = block_place_read_packed(place)?
+    }
+    let unpacked_bytes = oversize_of(block_unpacked_bytes(packed)?)
+    let turn = read_handle_take_oversize(state, packed_bytes + unpacked_bytes)
+    defer read_handle_return_oversize(state, move turn)
+    block_unpack_into(mut r.block, move packed, mut r.checked_key)?
+}
+
+/// Frees what a large block took, once its last entry is used.
+priv fn RunReader.let_go(mut r: RunReader) {
+    assert r.position.is_end()
+    work_buf_reset(mut r.block.bytes, WORK_BUF_KEPT_BYTES)
+    work_buf_reset(mut r.position.key, WORK_BUF_KEPT_BYTES)
 }
 
 /// Whether the run has no more entries. `load` must have succeeded since the last `skip`. So it
@@ -212,6 +270,7 @@ pub fn RunReader.skip(mut r: RunReader) {
         .Forward => r.block.advance(mut r.position)
         .Backward => r.block.retreat(mut r.position)
     }
+    if r.position.is_end() { r.let_go() }
 }
 
 /// A copy of the entry at the reader's position. Moves past it.

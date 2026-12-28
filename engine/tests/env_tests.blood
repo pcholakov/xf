@@ -17,6 +17,7 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
         snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
         cache_bytes_max,
         scans_max: DEFAULT_SCANS_MAX,
+        oversize_bytes_max: OVERSIZE_STEP_BYTES,
         prefault,
     }) catch { _ => assert false }
 }
@@ -29,6 +30,7 @@ priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
         scans_max,
+        oversize_bytes_max: OVERSIZE_STEP_BYTES,
         prefault: false,
     }) catch { _ => assert false }
     assert env.stats().scans_open == 0
@@ -691,6 +693,12 @@ test "an env refuses limits that it cannot keep" {
     assert refusal(EnvConfig { scans_max: 0, ..good }) is .None
     assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT, ..good }) is .None
     assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT + 1, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { oversize_bytes_max: 0, ..good }) is .Some(.TooSmall)
+    let step = OVERSIZE_STEP_BYTES
+    assert refusal(EnvConfig { oversize_bytes_max: step - 1, ..good }) is .Some(.TooSmall)
+    assert refusal(EnvConfig { oversize_bytes_max: step, ..good }) is .None
+    assert refusal(EnvConfig { oversize_bytes_max: limit, ..good }) is .None
+    assert refusal(EnvConfig { oversize_bytes_max: limit + 1, ..good }) is .Some(.TooLarge)
     let is_refused = try {
         Env.release(Env.new(EnvConfig { slab_bytes: 1, ..good })?)
         false
@@ -868,6 +876,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
+        oversize_bytes_max: OVERSIZE_STEP_BYTES,
         prefault: false,
     }
     assert refusal(EnvConfig { prefault: true, ..config }) is .Some(.TooLarge)
@@ -1493,6 +1502,7 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
         snapshot_slab_bytes_max: ENV_FREE_SLABS_MAX * SLAB_BYTES,
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
+        oversize_bytes_max: OVERSIZE_STEP_BYTES,
         prefault: false,
     }
     let env = Env.new(c)?

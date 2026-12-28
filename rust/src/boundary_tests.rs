@@ -570,3 +570,70 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
         assert_eq!(refused, Err(Error::BadConfig), "{config:?}");
     }
 }
+
+#[test]
+fn env_numbers_have_the_length_that_the_store_expects() {
+    let options = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 0,
+        open_files_max: 0,
+    };
+    let fits = env_for_store(Config::default(), options).unwrap();
+    let env = env_new(fits).unwrap();
+    for len in [0, 8, 10] {
+        let mut stats = [7u64; 10];
+        // SAFETY: the pointer covers `len` numbers.
+        let status = unsafe { xf_env_stats(env, stats.as_mut_ptr(), len) };
+        assert_eq!((status, stats), (INVALID, [7; 10]));
+    }
+    assert_eq!(env_stats(env).unwrap().oversize_bytes_in_use, 0);
+    // For a store that has no turn, or that nobody knows, this does nothing.
+    for store_id in [0, 1, u64::MAX] {
+        assert_eq!(env_release_oversize(env, store_id), Ok(()));
+    }
+    env_release(env);
+    assert!(env_release_oversize(env, 1).is_err());
+    // The numbers of `Config::default()`, in the order of its fields, are valid.
+    let c = Config::default();
+    let config = [
+        c.memtable_bytes_max,
+        c.cycle_records_max,
+        c.record_bytes_max,
+        c.table_bytes_target,
+        c.block_bytes_target,
+        c.level_1_bytes_max,
+        c.level_growth,
+        c.levels,
+    ];
+    for len in [0, 5, 7] {
+        let mut out = [7u64; 7];
+        // SAFETY: the pointers cover the numbers that go with them.
+        let status =
+            unsafe { xf_env_for_store(config.as_ptr(), config.len(), 0, 0, out.as_mut_ptr(), len) };
+        assert_eq!((status, out), (INVALID, [7; 7]));
+    }
+}
+
+#[test]
+fn an_env_without_room_for_a_large_step_is_refused() {
+    let options = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 0,
+        open_files_max: 0,
+    };
+    let fits = env_for_store(Config::default(), options).unwrap();
+    for oversize_bytes_max in [0, 1, (1 << 20) - 1, u64::MAX] {
+        let config = EnvConfig {
+            oversize_bytes_max,
+            ..fits
+        };
+        assert_eq!(env_new(config), Err(Error::BadConfig));
+    }
+    let least = EnvConfig {
+        oversize_bytes_max: 1 << 20,
+        ..fits
+    };
+    env_release(env_new(least).unwrap());
+}

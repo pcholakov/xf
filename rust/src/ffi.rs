@@ -112,6 +112,7 @@ unsafe extern "C" {
         snapshot_slab_bytes_max: u64,
         cache_bytes_max: u64,
         scans_max: u64,
+        oversize_bytes_max: u64,
         prefault: u32,
         env: *mut u64,
     ) -> i32;
@@ -120,6 +121,7 @@ unsafe extern "C" {
     fn xf_env_resize_cache(env: u64, bytes_max: u64) -> i32;
     fn xf_env_stats(env: u64, stats: *mut u64, stats_len: usize) -> i32;
     fn xf_env_reclaim(env: u64, store_id: u64) -> i32;
+    fn xf_env_release_oversize(env: u64, store_id: u64) -> i32;
     fn xf_env_for_store(
         config: *const u64,
         config_len: usize,
@@ -298,6 +300,22 @@ fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
     Err(failure(shared, status))
 }
 
+/// The same as `call`, for calls that may flush or compact, on any thread. If one traps in a step
+/// with a large entry, other stores wait for that memory. The host may not know of it for long, as
+/// nobody asks a helper thread. So this frees the memory at once.
+fn work(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
+    let mut trapped = false;
+    let out = call(shared, || {
+        let status = f();
+        trapped = status == TRAPPED;
+        status
+    });
+    if trapped {
+        shared.release_oversize();
+    }
+    out
+}
+
 /// Why a call failed.
 #[cold]
 fn failure(shared: &Shared, status: i32) -> Error {
@@ -395,6 +413,7 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
             config.snapshot_slab_bytes_max,
             config.cache_bytes_max,
             config.scans_max,
+            config.oversize_bytes_max,
             config.prefault.into(),
             &mut raw,
         )
@@ -422,7 +441,7 @@ pub fn env_resize_cache(env: u64, bytes_max: u64) -> Result<(), Error> {
 }
 
 pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
-    let mut fields = [0u64; 8];
+    let mut fields = [0u64; 9];
     // SAFETY: the pointer covers the array.
     let status = unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) };
     status_result(status)?;
@@ -435,12 +454,18 @@ pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
         cache_bytes: fields[5],
         cache_bytes_max: fields[6],
         scans_open: fields[7],
+        oversize_bytes_in_use: fields[8],
     })
 }
 
 pub fn env_reclaim(env: u64, store_id: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
     status_result(unsafe { xf_env_reclaim(env, store_id) })
+}
+
+pub fn env_release_oversize(env: u64, store_id: u64) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    status_result(unsafe { xf_env_release_oversize(env, store_id) })
 }
 
 pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig, Error> {
@@ -454,7 +479,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         config.level_growth,
         config.levels,
     ];
-    let mut out = [0u64; 5];
+    let mut out = [0u64; 6];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
         xf_env_for_store(
@@ -473,6 +498,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         snapshot_slab_bytes_max: out[2],
         cache_bytes_max: out[3],
         scans_max: out[4],
+        oversize_bytes_max: out[5],
         prefault: false,
     })
 }
@@ -808,7 +834,7 @@ pub fn apply(
     is_checkpoint: bool,
 ) -> Result<(), Error> {
     // SAFETY: as in `create`.
-    call(shared, || unsafe {
+    work(shared, || unsafe {
         let context = context_of(shared);
         xf_apply(
             store,
@@ -845,7 +871,7 @@ pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
 
 pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
-    call(shared, || unsafe { xf_publish(store) }).map_err(|e| explained(shared, store, e))?;
+    work(shared, || unsafe { xf_publish(store) }).map_err(|e| explained(shared, store, e))?;
     Ok(())
 }
 
@@ -858,14 +884,14 @@ pub fn is_waiting(error: &Error) -> bool {
 pub fn lend(shared: &Shared, store: u64) -> Result<Option<u64>, Error> {
     let mut loan = 0;
     // SAFETY: the pointer goes to `loan`.
-    let status = call(shared, || unsafe { xf_lend(store, &mut loan) })?;
+    let status = work(shared, || unsafe { xf_lend(store, &mut loan) })?;
     Ok((status == OK).then_some(loan))
 }
 
 /// Does about `bytes` of the work. Returns whether some is left.
 pub fn loan_advance(shared: &Shared, loan: u64, bytes: u64) -> Result<bool, Error> {
     // SAFETY: takes no pointers, except `context`, whose `shared` outlives the call.
-    let status = call(shared, || unsafe {
+    let status = work(shared, || unsafe {
         xf_loan_advance(loan, context_of(shared), bytes)
     })?;
     Ok(status == OK)
@@ -874,7 +900,7 @@ pub fn loan_advance(shared: &Shared, loan: u64, bytes: u64) -> Result<bool, Erro
 /// Gives a loan back. If it is not over, the store can only be closed after this.
 pub fn take_back(shared: &Shared, store: u64, loan: u64, is_over: bool) -> Result<(), Error> {
     // SAFETY: takes no pointers.
-    call(shared, || unsafe {
+    work(shared, || unsafe {
         xf_take_back(store, loan, is_over.into())
     })
     .map_err(|e| explained(shared, store, e))?;

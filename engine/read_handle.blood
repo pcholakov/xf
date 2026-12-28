@@ -103,6 +103,34 @@ priv fn read_handle_return_scan_slot(h: ReadHandle, slot: ScanSlot) {
     h.tenancy.with { t => { env_return_scan_slot(t.env, t.id(), slot) } }
 }
 
+/// Waits until the store may work with `bytes` more than it keeps, for one step: the sum of what
+/// `oversize_of` says of its buffers. Nearly always that is zero, and then this takes no lock.
+///
+/// Until `read_handle_return_oversize`, the caller may not lock the state of the store or take
+/// anything else from `Env`. A store that `Env` has not let in yet has no turns. While it opens, it
+/// reads one block at a time, which nobody counts.
+priv fn read_handle_take_oversize(h: ReadHandle, bytes: u64) -> OversizeTurn {
+    if bytes == 0 { return oversize_no_turn() }
+    assert !h.shared.with { lock => lock.is_held_by_current_task() }
+    let store = h.tenancy.with { t => t.id().raw }
+    if store == 0 { return oversize_no_turn() }
+    let (seat, ticket): (u64, u64) = (0, 0)
+    h.tenancy.with { t =>
+        let turn = env_take_oversize(t.env, StoreId { raw: store }, bytes)
+        let OversizeTurn { seat: s, ticket: n } = move turn
+        seat = s
+        ticket = n
+    }
+    OversizeTurn { seat, ticket }
+}
+
+/// Ends what `read_handle_take_oversize` began.
+priv fn read_handle_return_oversize(h: ReadHandle, move turn: OversizeTurn) {
+    let OversizeTurn { seat, ticket } = move turn
+    if ticket == 0 { return }
+    h.tenancy.with { t => env_return_oversize(t.env, OversizeTurn { seat, ticket }) }
+}
+
 priv fn Tenancy.id(t: Tenancy) -> StoreId { StoreId { raw: t.store.load(.Acquire) } }
 
 /// The place of a block. `None` if the table is not held.

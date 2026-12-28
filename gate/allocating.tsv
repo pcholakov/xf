@@ -3,17 +3,11 @@
 # Nothing called under the lock of `Env` allocates: its lists are fixed capacity and filled once in
 # `Env.new`, so `env_admit`, `Env.settle` and `EnvBook.take` need no entry here.
 xf.Block.between
-xf.Block.check
 xf.Block.enter
-xf.Block.entry
-xf.Block.unpack
-xf.BlockBuilder.check_packed
 xf.BlockBuilder.end_block
 xf.BlockBuilder.push
 xf.BlockCache.allocated
 xf.BlockTable.new
-xf.ByteReader.bytes
-xf.ByteReader.new
 xf.Compressor.new
 xf.Cutter.finish
 xf.EntryList.drop_front
@@ -55,10 +49,10 @@ xf.TableSet.files
 xf.TableSet.ids
 xf.TableSet.new
 xf.block_builder_add_tail
+xf.block_entries_end
 xf.bytes_copy
 xf.choose
 xf.decompress
-xf.decompressed
 xf.env_take_slabs
 xf.filter_add
 xf.flush_shares_count
@@ -80,3 +74,4 @@ xf.slab_new
 xf.slab_pool_for
 xf.slab_pool_trim
 xf.table_builder_end
+xf.work_buf_make_room

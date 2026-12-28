@@ -10,6 +10,9 @@
 //! `open`, or `import` before a store handle is returned leaves the directory locked until the
 //! process exits.
 //!
+//! In a shared [`Env`], a stopped store never holds up another one. What it reserved there is free
+//! once it is dropped.
+//!
 //! The store itself is written in Blood, and `docs/DESIGN.md` in its repository describes it. Reads
 //! lend memory of the store instead of copying it, so they cost little more than from Blood.
 //!
@@ -135,6 +138,8 @@ struct Shared {
     /// What `operators` says, asked once.
     id: u64,
     stop: OnceLock<Stop>,
+    /// The store's place in its shared environment, if it has one. Set before it does any work.
+    tenancy: OnceLock<env::Tenancy>,
 }
 
 /// A store in a directory that it has locked. Dropping it closes it.
@@ -284,6 +289,9 @@ impl Store {
         env: Option<Env>,
         store_id: u64,
     ) -> Result<Store, Error> {
+        if let Some(env) = &env {
+            let _ = shared.tenancy.set(env.tenancy(store_id));
+        }
         let mut store = Store {
             raw,
             lock,
@@ -502,7 +510,15 @@ impl Shared {
             id: operators.id(),
             operators: Box::new(operators),
             stop: OnceLock::new(),
+            tenancy: OnceLock::new(),
         })
+    }
+
+    /// Ends the large step in which a call on the store trapped. No other store waits for it then.
+    fn release_oversize(&self) {
+        if let Some(tenancy) = self.tenancy.get() {
+            tenancy.release_oversize();
+        }
     }
 
     /// Runs operators for Rust code, unless the store has stopped. Stops it if one panics.

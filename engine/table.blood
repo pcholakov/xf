@@ -130,6 +130,19 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
     if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
 }
 
+/// What `oversize_of` says of the buffers that take one more entry, if `Entry.bytes_len` says
+/// `bytes`: those of the block in progress if that may end with it, and else only the entry.
+priv fn table_builder_push_oversize(t: TableBuilder, bytes: u64) -> u64 {
+    let entry = block_entry_bytes_max(bytes)
+    if t.builder.bytes_len() + entry < t.block_bytes_target { return oversize_of(entry) }
+    block_builder_end_oversize(t.builder, entry)
+}
+
+/// The same for ending the table, and with it the block in progress.
+priv fn table_builder_end_oversize(t: TableBuilder) -> u64 {
+    block_builder_end_oversize(t.builder, 0)
+}
+
 priv fn TableBuilder.end_block(mut t: TableBuilder) {
     let block = t.builder.end_block()
     t.blocks_end += block.len()

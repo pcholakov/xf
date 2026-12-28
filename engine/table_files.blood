@@ -71,7 +71,14 @@ pub fn table_file(info: TableInfo) -> Vec<u8>
 pub fn BlockPlace.read(p: BlockPlace) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
+    Block.unpack(block_place_read_packed(p)?)?
+}
+
+/// The same, as it is in the file.
+priv fn block_place_read_packed(p: BlockPlace) -> Vec<u8>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
     let bytes = read_checked(p.table, p.block.start, p.block.end)?
     if ContentId.of(bytes) != p.block.id { fail Corrupt.BadHash }
-    Block.unpack(move bytes)?
+    bytes
 }

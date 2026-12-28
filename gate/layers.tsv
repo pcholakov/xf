@@ -21,6 +21,7 @@ engine/manifest.blood	4
 engine/table_files.blood	4
 # The memory that stores share, and the state of one store. Neither uses the other, so that no
 # thread holds the locks of both.
+engine/oversize.blood	1
 engine/env.blood	5
 engine/read_state.blood	5
 engine/read_handle.blood	6
