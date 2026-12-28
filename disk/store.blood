@@ -312,7 +312,7 @@ pub fn Store.open_in(
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
 /// The host can then close this, so that the store can be opened again. Whatever the call was doing
-/// is left as after a crash. Nobody may use the lost store, except to read.
+/// is left as after a crash. Nobody may use the trapped store again, not even to read.
 pub fn Store.lock_raw(s: Store) -> i32 { s.directory.lock_raw() }
 
 /// What stopped the store. `None` while it takes records.

@@ -3,10 +3,10 @@ Where a flush is cut into tables depends on how its work was sliced, so replicas
 diff --git a/engine/job.blood b/engine/job.blood
 --- a/engine/job.blood
 +++ b/engine/job.blood
-@@ -375,6 +375,7 @@
-     f.divided.add(entries)
+@@ -486,6 +486,7 @@
+     flush_shares_add(mut f.divided, entries)
      for i in 0..entries.len() {
-         f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
+         f.cutter.push_alone(entries.key(i), entries.kind(i), entries.body(i), c, state)
 -        f.cutter.cut(std.u64.MAX, c, state)?
 +        let is_last = i + 1 == entries.len()
 +        f.cutter.cut(if is_last { 0 } else { std.u64.MAX }, c, state)?

@@ -50,8 +50,8 @@ priv struct EnvBook {
     /// The slabs that nobody has, in `free[0..free_len]`; the rest are empty slots.
     priv free: Vec<OwnedSlab>,
     priv free_len: u64,
-    /// The stores that are open or still open their tables, in `uses[0..uses_len]`. A handful, so
-    /// sums go over all of them.
+    /// The stores that are open or still open their tables, in `uses[0..uses_len]`. The list is
+    /// sized once in `Env.new`, and sums walk all of it.
     priv uses: Vec<StoreUse>,
     priv uses_len: u64,
     priv store_next: u64,

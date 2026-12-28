@@ -1,0 +1,15 @@
+Closing a scan keeps its scan slot, so slots leak until the store is closed.
+
+diff --git a/engine/snapshot.blood b/engine/snapshot.blood
+--- a/engine/snapshot.blood
++++ b/engine/snapshot.blood
+@@ -209,8 +209,7 @@
+
+ /// Gives the scan back, before or after its end.
+ pub fn Scan.close(move s: Scan) {
+-    let Scan { state, pin, holds_older, slot, .. } = move s
++    let Scan { state, pin, holds_older, .. } = move s
+     read_handle_unpin_scan(state, pin, holds_older)
+-    read_handle_return_slot(state, .Scan, slot)
+     ReadHandle.release(move state)
+ }

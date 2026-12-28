@@ -54,8 +54,22 @@ list_uses() {
     blood show --callers --json $(blood map 'xf.*' --all --names | grep -v ' ') > "$scratch/uses"
 }
 
+# Every planted fault is a patch on the current source; a rotted patch must stop the gate.
+planted() {
+    local dir patch count=0
+    for dir in trial/planted trial/soak/planted; do
+        [ -d "$dir" ] || { fail "planted directory $dir missing"; return; }
+    done
+    while IFS= read -r -d '' patch; do
+        count=$((count + 1))
+        git apply --check "$patch" || fail "planted patch $patch"
+    done < <(find trial/planted trial/soak/planted -type f -name '*.patch' -print0)
+    [ "$count" -gt 0 ] || fail "no planted patches found"
+}
+
 quick() {
     blood check || { fail "blood check"; exit 1; }
+    planted
     list_uses
     "$scratch/gate" structure "$scratch/map" "$scratch/uses" "$scratch/all" || fail structure
     "$scratch/gate" links "$scratch/all" || fail links
@@ -169,7 +183,8 @@ dependent() {
         export BLOOD_TOOLCHAIN
         { echo "namespace demo"
           sed -n '/^```blood$/,/^```$/{/^```/d;p}' docs/BLOOD_TUTORIAL.md; } > "$scratch/demo.blood"
-        blood new "$scratch/demo" && cd "$scratch/demo" && mv "$scratch/demo.blood" main.blood &&
+        blood new "$scratch/demo" && git init -q "$scratch/demo" &&
+            cd "$scratch/demo" && mv "$scratch/demo.blood" main.blood &&
             blood pkg add "$repository" --rev "$head" --name xf --path engine &&
             blood pkg add "$repository" --rev "$head" --name xf.disk --path disk \
                 --caps Fs --allow-ffi &&

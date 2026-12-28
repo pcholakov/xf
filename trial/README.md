@@ -15,7 +15,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |
 | [`soak/`](soak/README.md) | Runs two replicas for days, kills them, and checks every read. `small.sh` does it in 16 minutes at 1/64 of the size, after 3 minutes of small random stores. |
 | [`xf-soak cases`](soak/README.md#many-small-stores) | Runs many small stores with random settings, and kills their processes in the middle of calls to the system. |
-| `planted.sh` | Plants the faults in `planted/`, and shows which of the checks notice each of them. |
+| `planted.sh` | Plants the faults in `planted/`, and shows which of the checks notice each of them. `gate/run.sh quick` checks that every patch in `planted/` and `soak/planted/` still applies. |
 
 | what it costs | |
 |---|---|

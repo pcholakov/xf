@@ -307,11 +307,13 @@ value that `keep` rejects reads as absent. When compaction drops it is therefore
 Table indexes and filters stay in memory, so a lookup reads at most one block from the flush table
 and one per level, and mostly none from a table that lacks the key.
 
-Blocks that reads use stay in a cache with a fixed budget, `LocalOptions.cache_bytes_max`
-(`engine/cache.blood`). Each is held under its hash, so the cache cannot return the wrong block,
-even after a table was deleted and built again. The policy is S3-FIFO: blocks used only once, as in
-a scan, leave soon and do not push out the ones that are used often. Compaction leaves the cache
-alone.
+Blocks that reads use stay in a shared cache (`engine/cache.blood`, `engine/cache_shards.blood`).
+One `Env` bounds its cache with `EnvConfig.cache_bytes_max`, which `Env.resize_cache` can change at
+runtime; table metadata can borrow from it. A store with a private `Env` uses
+`LocalOptions.cache_bytes_max` for that budget. Each block is held under its hash, so the cache
+cannot return the wrong block, even after a table was deleted and built again. The policy is
+S3-FIFO: blocks used only once, as in a scan, leave soon and do not push out the ones that are used
+often. Compaction leaves the cache alone.
 
 A scan needs a block of every level before it can return the first pair. So before it reads, it looks
 up the next two blocks of each level in the cache, and tells the disk which of them are missing
@@ -592,7 +594,56 @@ switches at the same LSN. The caller sends it only once every replica runs code 
 new version.
 
 Settings that do not change stored bytes are local: `LocalOptions` has how much snapshots may
-keep and how much memory the block cache may take. Replicas may differ in them.
+keep and how much memory a private store's block cache may take. Replicas may differ in them.
+
+### Shared memory: `Env`
+
+Several stores in one process share memory through an explicit counted handle, `Env`, never a
+process singleton. A host may put all stores in one `Env` or isolate workloads in separate `Env`s;
+their configured budgets sum. `Env` budgets bound the accounted engine pools described below; they
+are not a hard process RSS ceiling, because Section 8 of
+[STATIC_MEMORY.md](STATIC_MEMORY.md#8-uncounted-items-and-known-limits) lists memory outside them.
+`Store.create_in`, `Store.open_in` and `Store.import_in` put a store in an `Env`. Without one,
+`Store.create` and `Store.open` make a private `Env` sized for that store
+(`EnvConfig.for_store`).
+
+[STATIC_MEMORY.md](STATIC_MEMORY.md) is the full reference. In brief, `EnvConfig` sets:
+
+- **`memtable_bytes_max`:** total slabs all stores may reserve for active and flushing memtables.
+  Slabs are fixed at 1 MiB. Under `Config.default()`, each store reserves 139 MiB
+  (`memtable_slabs_reserved` in [`engine/slabs.blood`](../engine/slabs.blood)): one full previous
+  memtable plus one maximum record, and `1/16` of a cycle plus one maximum record. Both components
+  allow that one-record overshoot. A store that cannot reserve them is refused at open with
+  `MemoryFull`; `apply` never waits for slabs.
+- **`snapshot_slab_bytes_max`:** shared slab budget for memtables that only snapshots need. When all
+  stores exceed it, the oldest such memtables across stores expire (`SnapshotTooOld`). A store
+  without records cannot let go until its next record or close.
+- **`cache_bytes_max`:** one shared S3-FIFO block cache, split into at most 64 shards with
+  variable-size blocks. It is keyed by BLAKE3, so sharing never changes a read or a root. Table
+  metadata beyond its own budget borrows from it.
+- **`scans_max` and `snapshots_max`:** shared reader slots: 32 scans and 1,024 snapshots with
+  `EnvConfig.for_store`. Each store also has one reserved scan slot and one reserved snapshot slot
+  for its writer, so one store holds at most `snapshots_max + scans_max + 2` pins. When a shared
+  pool is exhausted, reads fail with retryable `TooBusy`; `apply` is unaffected.
+- **`oversize_bytes_max`:** shared FIFO budget for flush and compaction steps on blocks and entries
+  larger than 1 MiB. The one-store default is `7 * (record_bytes_max + block_bytes_target)`, about
+  28.1 MiB. A store waits its turn with no store lock; a trap ends its turn through
+  `Env.release_oversize`.
+- **`metadata_bytes_max`:** one budget for table indexes, filters, footers, first and last keys,
+  and table lists of all stores. Beyond it, tables take from the cache; beyond both, each store
+  expires its own oldest snapshots that keep replaced tables (per store, not globally ordered), and
+  then `apply` returns retryable `MemoryFull`. That `MemoryFull` is global to the `Env`: tables kept
+  by any store can make any store's `apply` fail. It clears once enough tables are freed—when the
+  owning store runs cleanup (`apply`, or `publish` when a root waits), closes, or is reclaimed—or
+  when the operator raises `metadata_bytes_max` or `cache_bytes_max` sufficiently. Releasing a
+  snapshot alone does not free its table metadata immediately. It never stops a store. A new store
+  is refused with
+  `MemoryFull` if it does not fit or other stores hold four fifths of the budget.
+
+`Env.resize_cache` and `Env.resize_metadata` change their budgets at runtime. The snapshot slab
+budget, `scans_max`, `snapshots_max` and `oversize_bytes_max` are fixed when the `Env` is created.
+`Env.reclaim(store_id)` returns a trapped store's share of `Env`; `Env.release_oversize` ends its
+large step first. `prefault` is off by default.
 
 ## Interface
 
@@ -675,12 +726,16 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
   - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
     it and applies the record again, so its callers never see this.
   - `MemoryFull`: the tables of all stores in the `Env` need more memory than they may take. The
-    record is not applied: the applied LSN, the keys and the values stay as they were, and the store
-    goes on. But the store has tried to make room first. So the shared cache can be smaller,
-    snapshots can have expired (`SnapshotTooOld`), and `xf.disk` can have published a root that was
-    waiting, which moves `lsn_durable` forward. None of this changes a root. Only this machine is
-    short of memory, so the caller must never skip the record. It applies the same one again once
-    there is room.
+    condition is global to the `Env`, not local to the store. The record is not applied: the applied
+    LSN, the keys and the values stay as they were, and the store goes on. But the store has tried
+    to make room first. So the shared cache can be smaller, snapshots can have expired
+    (`SnapshotTooOld`), and `xf.disk` can have published a root that was waiting, which moves
+    `lsn_durable` forward. None of this changes a root. Only this machine is short of memory, so the
+    caller must never skip the record. It clears once enough tables are freed—when the owning store
+    runs cleanup (`apply`, or `publish` when a root waits), closes, or is reclaimed—or when the
+    operator raises `metadata_bytes_max` or `cache_bytes_max` sufficiently. Releasing a snapshot
+    alone does not free its table metadata immediately. Then the caller applies the same record
+    again.
   - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full, a
     sync failed or a table is damaged. The record is still valid. The caller must reopen the store
     and replay, and never skip the record.
@@ -1053,13 +1108,20 @@ Preset `Config.default()`:
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. The
   filters avoid most of these for keys that a table does not have.
-- **Memory.** The active memtable, and the last one until it is in tables. Its slabs then go to the
-  active one, so both together take little more than one: about 40 MiB for entries of 130 bytes. A
-  memtable of 32 MiB takes at most 120 MiB, if no entry has a key or a body. The block cache adds
-  64 MiB in the preset. Table
-  indexes, filters and snapshots add to this. *Calculated* from the code, for 100 GiB of entries in
-  16 KiB blocks: 0.8 GiB of indexes, and filters of 1.3 bytes for each key. Opening reads all of
-  that. Thousands of large stores in one process would need indexes that are loaded when used.
+- **Memory.** Each store reserves 139 MiB of 1 MiB slabs for its active and flushing memtables
+  under `Config.default()` (`memtable_slabs_reserved` in
+  [`engine/slabs.blood`](../engine/slabs.blood): one full previous memtable plus one maximum
+  record, and `1/16` of a cycle plus one maximum record). Its slabs go to the active memtable and
+  the last one until that is in
+  tables, so typical use is little more than one: about 40 MiB for entries of 130 bytes. `Env`
+  shares one block cache (64 MiB preset for one store), one snapshot slab budget (256 MiB), the
+  `oversize_bytes_max` and `metadata_bytes_max` budgets, and the reader
+  `scans_max`/`snapshots_max` slots. Per-store `WorkBuffers` grow at first use and keep about
+  5.0 MiB after an ordinary default flush. Table indexes, filters and snapshots add to this.
+  *Calculated* from the code, for 100 GiB of entries in 16 KiB blocks: 0.8 GiB of indexes, and
+  filters of 1.3 bytes for each key. Opening reads all of that. Thousands of large stores in one
+  process would need indexes that are loaded when used; [STATIC_MEMORY.md](STATIC_MEMORY.md) has
+  the budgets and the uncounted limits.
 - **Size.** The deepest level has no limit. A store past its planned size writes more for each byte
   it receives, and more slowly than it grows: at ten times the preset's size, the growth factor is
   15 instead of 8, and a cycle's budget is 1.5 times as large.
@@ -1329,14 +1391,15 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
-**The first two targets after 0.0.1,** in this order. Neither is started, and both come after the
-final measurements of 0.0.1.
+**The first two targets after 0.0.1,** in this order. Target 4 is partly built: Steps 0–5 of
+[STATIC_MEMORY.md](STATIC_MEMORY.md) are done, including `Env`, the shared cache, and the
+accounted memory pools; Steps 6–7 remain. Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0
    to 3.3: see [FINDINGS.md](../compare/FINDINGS.md#many-partitions). The stores should share one
    budget, but only what is local may depend on it:
-   - **Share the cache.** That is safe. Blocks go by their hash, and what is held never changes a
-     root. The branch `tenant-groups` has such a cache.
+   - **Share the cache.** That is safe and built (`engine/cache_shards.blood`). Blocks go by their
+     hash, and what is held never changes a root.
    - **Never let the budget end a cycle.** RocksDB flushes a memtable when all databases together
      hold too much. Here the record at which a cycle ends decides the bytes of the root. The other
      stores on a node, and how far each of them is, differ between replicas. So replicas would end

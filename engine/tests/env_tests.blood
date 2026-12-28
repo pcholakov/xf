@@ -867,6 +867,23 @@ priv fn rooms(env: Env) -> (u64, u64) {
     found
 }
 
+test "a store may not take more slabs than it reserved" {
+    let env = env_of(1, 0, 0)
+    defer Env.release(move env)
+    let store = let_in(env, tiny(), 0)?
+    let slabs: Vec<OwnedSlab> = []
+    env_take_slabs(env, store, tiny_slabs(), mut slabs)
+    let taken: Option<u64> = .None
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            taken = env_book_take(mut book, store, 1, mut slabs, 0)
+        }
+    }
+    assert taken is .None
+    env_return_slabs(env, store, move slabs)
+    env.reclaim(store)
+}
+
 test "the fixed lists of an env keep what they may, and lose nothing" {
     let env = env_of(6, 0, 0)
     defer Env.release(move env)

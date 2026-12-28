@@ -1,0 +1,23 @@
+Newcomers and later waiters overtake earlier ones in the oversize queue, so a large request can wait forever.
+
+diff --git a/engine/oversize.blood b/engine/oversize.blood
+--- a/engine/oversize.blood
++++ b/engine/oversize.blood
+@@ -189,7 +189,7 @@
+     b.seats_len = std.num.max(b.seats_len, seat + 1)
+     let ticket = b.ticket_next
+     b.ticket_next += 1
+-    if b.queued > 0 || need > max.saturating_sub(b.in_use) {
++    if need > max.saturating_sub(b.in_use) {
+         b.queued += 1
+         b.seats[seat] = OversizeSeat { store, need, ticket, state: .Queued }
+         return .Queued { seat, ticket }
+@@ -205,7 +205,7 @@
+     let first: Option<u64> = .None
+     for i in 0..b.seats_len {
+         if !(b.seats[i].state is .Queued) { continue }
+-        if first is .Some(f) && b.seats[f].ticket < b.seats[i].ticket { continue }
++        if first is .Some(f) && b.seats[f].ticket > b.seats[i].ticket { continue }
+         first = .Some(i)
+     }
+     let .Some(seat) = first else { return .None }

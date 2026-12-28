@@ -1,0 +1,18 @@
+An oversize checkout release keeps its turn, so the next large step waits for a store that is still open.
+
+diff --git a/engine/env.blood b/engine/env.blood
+--- a/engine/env.blood
++++ b/engine/env.blood
+@@ -186,7 +186,11 @@
+ /// Gives back what `env_take_oversize` took. Safe after the store was closed or reclaimed.
+ priv fn env_return_oversize(e: Env, move turn: OversizeTurn) {
+     let OversizeTurn { seat, ticket } = move turn
+-    e.shared.with { parts => oversize_give_back(parts.oversize, OversizeTurn { seat, ticket }) }
++    let _ = seat
++    let _ = ticket
++    e.shared.with { parts =>
++        oversize_give_back(parts.oversize, OversizeTurn { seat: 0, ticket: 0 })
++    }
+ }
+
+ /// See `env_book_take_slot`.

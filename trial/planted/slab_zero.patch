@@ -1,0 +1,12 @@
+A slab that moves from one store to another keeps its old bytes, so stale data can leak into the next store.
+
+diff --git a/engine/slabs.blood b/engine/slabs.blood
+--- a/engine/slabs.blood
++++ b/engine/slabs.blood
+@@ -31,6 +31,5 @@
+ priv fn slab_hand_over(mut slab: OwnedSlab, owner: u64) {
+     assert slab.bytes.len() == SLAB_BYTES
+     if slab.last_owner == owner { return }
+-    slab_zero_used(mut slab)
+     slab.last_owner = owner
+ }

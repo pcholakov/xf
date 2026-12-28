@@ -1,0 +1,13 @@
+A store whose tables exceed the metadata budget applies records instead of refusing them.
+
+diff --git a/engine/store.blood b/engine/store.blood
+--- a/engine/store.blood
++++ b/engine/store.blood
+@@ -164,7 +164,6 @@
+     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+     if read_handle_has_excess(s.state) {
+         drop_unused_of(mut s)
+-        if read_handle_has_excess(s.state) { fail ApplyError.MemoryFull }
+     }
+     let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
+     let progress = store_progress_after(s, entries, bytes)

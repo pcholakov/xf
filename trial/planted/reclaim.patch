@@ -1,0 +1,12 @@
+Reclaiming a trapped store gives back its oversize turn but leaves its slabs, slots and metadata taken.
+
+diff --git a/engine/env.blood b/engine/env.blood
+--- a/engine/env.blood
++++ b/engine/env.blood
+@@ -158,6 +158,5 @@
+ /// The slabs that a trapped store had are not used again. Their memory is free once the last
+ /// handle of that store is, or never if the host lost one. The same goes for its table indexes.
+ pub fn Env.reclaim(e: Env, store: StoreId) {
+-    env_change(e) { mut book => env_book_forget(mut book, store) }
+     e.shared.with { parts => oversize_forget(parts.oversize, store.raw) }
+ }

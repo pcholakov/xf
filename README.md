@@ -63,9 +63,10 @@ implied.
 - **0.0.1 is faster than these runs.** It has a newer memtable, and scans that ask the disk for more
   at once. In shorter runs of `xf` alone, the two together did [13% more records a second on NVMe and
   38% on EBS](compare/FINDINGS.md#scans-from-disk), with a fifth less memory.
-- **Next is memory for many stores.** Before those changes, 24 of them took 6.2 GiB, and RocksDB,
-  with a database for each, 3.1. On EBS that memory is missing for Linux's cache of files. We want
-  many stores to share one budget.
+- **Memory for many stores is built through `Env` (Steps 0–5).** Before those changes, 24 of them
+  took 6.2 GiB, and RocksDB, with a database for each, 3.1. On EBS that memory is missing for
+  Linux's cache of files. Stores can now share one accounted budget; Steps 6–7 remain. See
+  [Bounded memory](docs/STATIC_MEMORY.md).
 
 Each figure in the table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Version 0.0.1
 uses Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
@@ -106,7 +107,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
-| [Bounded memory](docs/STATIC_MEMORY.md) | A plan for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. Steps 0 to 5 are built, including the shared `Env`. |
+| [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the Steps 6–7 plan. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |

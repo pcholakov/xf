@@ -1,0 +1,14 @@
+Tables beyond their budget do not take room from the shared block cache.
+
+diff --git a/engine/metadata.blood b/engine/metadata.blood
+--- a/engine/metadata.blood
++++ b/engine/metadata.blood
+@@ -25,7 +25,7 @@
+
+ /// What is left for the cache.
+ priv fn metadata_cache_left(b: MetadataBudget, in_use: u64) -> u64 {
+-    b.cache_bytes_max.saturating_sub(metadata_deficit(b, in_use))
++    b.cache_bytes_max
+ }
+
+ /// By how much `in_use` exceeds both budgets together.
