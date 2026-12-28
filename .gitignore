@@ -1,0 +1,10 @@
+*.mp4
+*.wav
+*.aiff
+*.mov
+.venv/
+__pycache__/
+bloodshot/
+launch_v4_audio/
+kokoro_audio/
+.DS_Store

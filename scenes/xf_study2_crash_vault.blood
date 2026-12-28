@@ -1,0 +1,921 @@
+/// Crash Vault: Page Cache over Disk — Study 2 v2 (3D MetalRT Motion Study + Architectural Callouts).
+///
+/// Two-layer engineering cross-section:
+///   UPPER LAYER: Suspended translucent smoked-glass shelf ("PAGE CACHE — VOLATILE RAM")
+///   LOWER LAYER: Solid honed-basalt vault directly beneath ("DISK — DURABLE STORAGE")
+///   TRANSFER CHUTE: Vertical machined-brass guideway with horizontal crimson/brass STOPPED deadbolt
+///   MANIFEST POINTER: Machined brass needle mounted on DISK that points ONLY to blocks seated on DISK
+///   EXTERNAL LOG RAIL: Copper log-blades on the right stanchion that replay Batch 2 cleanly after restart
+///
+/// Choreography (24.6s, synced to Kokoro bf_isabella VO + 148 BPM Dark Synthwave / Drill-&-Bass):
+///   0.0 -  5.4s: Batch 1 drops cleanly from PAGE CACHE through the chute into DISK Bay 1; MANIFEST locks Bay 1.
+///   5.4 -  8.1s: Batch 2 arrives on PAGE CACHE and starts descending into Bay 2 chute.
+///   8.1 - 12.1s: fsync -> EIO! Fault spark flashes; heavy STOPPED deadbolt slams across chute.
+///                Dirty Batch 2 blocks stay trapped in PAGE CACHE; a torn fragment sits outside DISK Bay 2.
+///                MANIFEST pointer NEVER moves — locked firmly on Batch 1 in DISK!
+///  12.1 - 16.5s: Power cut! Lights flicker & cut; PAGE CACHE glass shelf goes dark and COMPLETELY EMPTY!
+///                When light returns, Batch 1 remains rock-solid in DISK (plus the orphaned torn fragment).
+///  16.5 - 24.6s: Restart: STOPPED deadbolt clears, torn fragment sweeps cleanly off the DISK deck,
+///                copper WAL log blades replay Batch 2 down into DISK Bay 2, and MANIFEST swings home!
+namespace bloodshot.xf_study2_crash_vault
+
+priv const VO_DIR: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/kokoro_audio"
+priv const BED_WAV: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/study2_v2_bed.wav"
+priv const T_TOTAL: u64 = 24_600
+
+priv const FACE_DIDOT_BOLD: u8 = 16u8
+priv const FACE_MENLO_BOLD: u8 = 18u8
+
+priv const INK_IVORY: ui.Color = ui.Color.srgb(232u8, 224u8, 206u8, 1.0)
+priv const INK_MUTED: ui.Color = ui.Color.srgb(154u8, 152u8, 146u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(138u8, 214u8, 240u8, 1.0)
+priv const INK_GOLD: ui.Color = ui.Color.srgb(245u8, 196u8, 98u8, 1.0)
+priv const INK_COPPER: ui.Color = ui.Color.srgb(244u8, 148u8, 86u8, 1.0)
+priv const INK_CRIMSON: ui.Color = ui.Color.srgb(255u8, 88u8, 72u8, 1.0)
+priv const PILL_BG: ui.Color = ui.Color.srgb(12u8, 14u8, 18u8, 0.72)
+priv const PILL_BORDER: ui.Color = ui.Color.srgb(198u8, 168u8, 108u8, 0.42)
+priv const PILL_CYAN_BORDER: ui.Color = ui.Color.srgb(112u8, 194u8, 224u8, 0.42)
+priv const PILL_CRIMSON_BG: ui.Color = ui.Color.srgb(46u8, 10u8, 10u8, 0.84)
+priv const PILL_CRIMSON_BORDER: ui.Color = ui.Color.srgb(255u8, 82u8, 64u8, 0.78)
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 4.0 * x * x * x } else {
+        let f = -2.0 * x + 2.0
+        1.0 - f * f * f * 0.5
+    }
+}
+
+priv fn ease_snap(u: f32) -> f32 {
+    let x = clamp01(u)
+    let inv = 1.0 - x
+    1.0 - inv * inv * inv * inv
+}
+
+priv fn ease_drop(u: f32) -> f32 {
+    let x = clamp01(u)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn a_col(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a * clamp01(a) }
+}
+
+// ============================================================================
+// PROCEDURAL HOROLOGICAL ARCHITECTURE MESHES
+// ============================================================================
+
+// Heavy obsidian studio plinth extending cleanly below the vault.
+priv fn make_plinth() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(7.4, 0.16, 3.2), 0.025, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.15, -0.08, 0.0)))
+    m
+}
+
+// Lower Layer: Solid Honed-Basalt DISK Vault (X = -1.85..+1.85, Y = 0.0..0.82, Z = -0.72..+0.72)
+// Sculpted with two unmistakable recessed pocket bays on top (Bay 1 left, Bay 2 right)
+// plus an external right apron where the torn unreferenced fragment lands!
+priv fn make_disk_vault() -> bloodshot.Mesh3D {
+    // Solid lower vault monolith (Y = 0.0 .. 0.56).
+    let base = bloodshot.Mesh3D.slab_segs(v(3.76, 0.56, 1.40), 0.028, 2u64)
+    bloodshot.mesh_transform(mut base, bloodshot.Transform3D.at(v(0.0, 0.28, 0.0)))
+
+    // Rear retaining wall behind both bays (Y = 0.56 .. 0.88, Z = -0.44).
+    let back = bloodshot.Mesh3D.slab_segs(v(3.76, 0.34, 0.48), 0.020, 2u64)
+    bloodshot.mesh_transform(mut back, bloodshot.Transform3D.at(v(0.0, 0.72, -0.46)))
+    bloodshot.mesh_append(mut base, back)
+
+    // Left buttress wall (X = -1.68).
+    let left_w = bloodshot.Mesh3D.slab_segs(v(0.40, 0.32, 0.92), 0.018, 1u64)
+    bloodshot.mesh_transform(mut left_w, bloodshot.Transform3D.at(v(-1.68, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, left_w)
+
+    // Center basalt divider pier separating Bay 1 (left) and Bay 2 (right) at X = -0.10.
+    let mid_w = bloodshot.Mesh3D.slab_segs(v(0.24, 0.32, 0.92), 0.016, 1u64)
+    bloodshot.mesh_transform(mut mid_w, bloodshot.Transform3D.at(v(-0.10, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, mid_w)
+
+    // Right committed-boundary wall separating Bay 2 from the uncommitted outer apron (X = +1.18).
+    let right_w = bloodshot.Mesh3D.slab_segs(v(0.16, 0.32, 0.92), 0.014, 1u64)
+    bloodshot.mesh_transform(mut right_w, bloodshot.Transform3D.at(v(1.18, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, right_w)
+
+    // Low front retaining lip along the front of Bay 1 & Bay 2 (so seated blocks are visibly nestled INSIDE DISK!).
+    let lip = bloodshot.Mesh3D.slab_segs(v(2.74, 0.11, 0.12), 0.010, 1u64)
+    bloodshot.mesh_transform(mut lip, bloodshot.Transform3D.at(v(-0.22, 0.61, 0.64)))
+    bloodshot.mesh_append(mut base, lip)
+
+    base
+}
+
+// Brushed-brass architectural columns + vertical transfer chute rails connecting DISK below to PAGE CACHE above.
+priv fn make_brass_frame() -> bloodshot.Mesh3D {
+    // 4 slender vertical brushed-brass support columns at the corners (holding up the floating glass shelf!).
+    let col_fl = bloodshot.Mesh3D.cylinder(0.036, 1.72, 20u64, true)
+    bloodshot.mesh_transform(mut col_fl, bloodshot.Transform3D.at(v(-1.76, 0.86, 0.56)))
+    let col_bl = bloodshot.Mesh3D.cylinder(0.036, 1.72, 20u64, true)
+    bloodshot.mesh_transform(mut col_bl, bloodshot.Transform3D.at(v(-1.76, 0.86, -0.56)))
+    let col_fr = bloodshot.Mesh3D.cylinder(0.036, 1.72, 20u64, true)
+    bloodshot.mesh_transform(mut col_fr, bloodshot.Transform3D.at(v(1.76, 0.86, 0.56)))
+    let col_br = bloodshot.Mesh3D.cylinder(0.036, 1.72, 20u64, true)
+    bloodshot.mesh_transform(mut col_br, bloodshot.Transform3D.at(v(1.76, 0.86, -0.56)))
+    bloodshot.mesh_append(mut col_fl, col_bl)
+    bloodshot.mesh_append(mut col_fl, col_fr)
+    bloodshot.mesh_append(mut col_fl, col_br)
+
+    // Bay 1 Transfer Chute vertical guide rods (X = -1.36 and X = -0.26, spanning Y = 0.86..1.72).
+    let b1_l = bloodshot.Mesh3D.cylinder(0.018, 0.86, 14u64, true)
+    bloodshot.mesh_transform(mut b1_l, bloodshot.Transform3D.at(v(-1.36, 1.29, 0.16)))
+    let b1_r = bloodshot.Mesh3D.cylinder(0.018, 0.86, 14u64, true)
+    bloodshot.mesh_transform(mut b1_r, bloodshot.Transform3D.at(v(-0.26, 1.29, 0.16)))
+    bloodshot.mesh_append(mut col_fl, b1_l)
+    bloodshot.mesh_append(mut col_fl, b1_r)
+
+    // Bay 2 Transfer Chute vertical guide rods (X = +0.06 and X = +1.04, spanning Y = 0.86..1.72).
+    let b2_l = bloodshot.Mesh3D.cylinder(0.020, 0.86, 14u64, true)
+    bloodshot.mesh_transform(mut b2_l, bloodshot.Transform3D.at(v(0.06, 1.29, 0.16)))
+    let b2_r = bloodshot.Mesh3D.cylinder(0.020, 0.86, 14u64, true)
+    bloodshot.mesh_transform(mut b2_r, bloodshot.Transform3D.at(v(1.04, 1.29, 0.16)))
+    bloodshot.mesh_append(mut col_fl, b2_l)
+    bloodshot.mesh_append(mut col_fl, b2_r)
+
+    // Brushed-brass deadbolt housing collar mounted to right of Bay 2 chute (Y = 1.28, X = +1.28).
+    let housing = bloodshot.Mesh3D.slab_segs(v(0.32, 0.18, 0.42), 0.018, 1u64)
+    bloodshot.mesh_transform(mut housing, bloodshot.Transform3D.at(v(1.30, 1.28, 0.16)))
+    bloodshot.mesh_append(mut col_fl, housing)
+
+    // Horizontal brushed-brass MANIFEST slide rail bolted across the front face of DISK (Y = 0.25, Z = +0.73).
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m_rail = bloodshot.Mesh3D.cylinder(0.026, 2.84, 20u64, true)
+    bloodshot.mesh_transform(mut m_rail, bloodshot.Transform3D.at(v(-0.22, 0.24, 0.74)).compose(rot_x))
+    bloodshot.mesh_append(mut col_fl, m_rail)
+
+    // Left & right brass end-caps on the MANIFEST rail.
+    let cap_l = bloodshot.Mesh3D.slab_segs(v(0.09, 0.13, 0.11), 0.012, 1u64)
+    bloodshot.mesh_transform(mut cap_l, bloodshot.Transform3D.at(v(-1.66, 0.24, 0.73)))
+    let cap_r = bloodshot.Mesh3D.slab_segs(v(0.09, 0.13, 0.11), 0.012, 1u64)
+    bloodshot.mesh_transform(mut cap_r, bloodshot.Transform3D.at(v(1.22, 0.24, 0.73)))
+    bloodshot.mesh_append(mut col_fl, cap_l)
+    bloodshot.mesh_append(mut col_fl, cap_r)
+
+    // Subtle brass rim strips framing Bay 1 and Bay 2 mouths on DISK.
+    let b1_rim = bloodshot.Mesh3D.slab_segs(v(1.16, 0.024, 0.04), 0.004, 1u64)
+    bloodshot.mesh_transform(mut b1_rim, bloodshot.Transform3D.at(v(-0.82, 0.675, 0.67)))
+    let b2_rim = bloodshot.Mesh3D.slab_segs(v(1.06, 0.024, 0.04), 0.004, 1u64)
+    bloodshot.mesh_transform(mut b2_rim, bloodshot.Transform3D.at(v(0.55, 0.675, 0.67)))
+    bloodshot.mesh_append(mut col_fl, b1_rim)
+    bloodshot.mesh_append(mut col_fl, b2_rim)
+
+    col_fl
+}
+
+// Upper Layer: Suspended Translucent Glass Shelf (PAGE CACHE, Y = 1.72).
+priv fn make_glass_shelf() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(3.64, 0.055, 1.24), 0.012, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 1.72, 0.0)))
+    m
+}
+
+// Razor-thin luminous edge-lit perimeter rim around the floating glass PAGE CACHE shelf!
+// Turns cool cyan when powered, snaps pitch-black during the power cut!
+priv fn make_glass_rim() -> bloodshot.Mesh3D {
+    let f = bloodshot.Mesh3D.slab_segs(v(3.68, 0.022, 0.024), 0.004, 1u64)
+    bloodshot.mesh_transform(mut f, bloodshot.Transform3D.at(v(0.0, 1.72, 0.625)))
+    let b = bloodshot.Mesh3D.slab_segs(v(3.68, 0.022, 0.024), 0.004, 1u64)
+    bloodshot.mesh_transform(mut b, bloodshot.Transform3D.at(v(0.0, 1.72, -0.625)))
+    let l = bloodshot.Mesh3D.slab_segs(v(0.024, 0.022, 1.26), 0.004, 1u64)
+    bloodshot.mesh_transform(mut l, bloodshot.Transform3D.at(v(-1.84, 1.72, 0.0)))
+    let r = bloodshot.Mesh3D.slab_segs(v(0.024, 0.022, 1.26), 0.004, 1u64)
+    bloodshot.mesh_transform(mut r, bloodshot.Transform3D.at(v(1.84, 1.72, 0.0)))
+    bloodshot.mesh_append(mut f, b)
+    bloodshot.mesh_append(mut f, l)
+    bloodshot.mesh_append(mut f, r)
+    f
+}
+
+// Heavy horizontal machined STOPPED deadbolt bar (centered at origin; slides along X across Bay 2 chute!).
+priv fn make_deadbolt_body() -> bloodshot.Mesh3D {
+    let bar = bloodshot.Mesh3D.slab_segs(v(1.16, 0.11, 0.30), 0.016, 1u64)
+    let head = bloodshot.Mesh3D.slab_segs(v(0.14, 0.16, 0.36), 0.016, 1u64)
+    bloodshot.mesh_transform(mut head, bloodshot.Transform3D.at(v(-0.56, 0.0, 0.0)))
+    bloodshot.mesh_append(mut bar, head)
+    bar
+}
+
+priv fn make_deadbolt_stripe() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.slab_segs(v(1.06, 0.036, 0.315), 0.006, 1u64)
+}
+
+// Unmistakable Machined Brass MANIFEST Pointer Carriage + Vertical Needle Arrow (mounted on front of DISK!).
+// Local origin at rail height (Y = 0.24, Z = +0.78).
+priv fn make_manifest_pointer() -> bloodshot.Mesh3D {
+    // Heavy machined brass slider collar riding the rail.
+    let carriage = bloodshot.Mesh3D.slab_segs(v(0.34, 0.14, 0.14), 0.018, 2u64)
+    // Stepped upward-pointing horological needle stem + arrowhead pointing squarely at the DISK bay above!
+    let stem = bloodshot.Mesh3D.slab_segs(v(0.075, 0.26, 0.075), 0.010, 1u64)
+    bloodshot.mesh_transform(mut stem, bloodshot.Transform3D.at(v(0.0, 0.18, 0.02)))
+    // Diamond pointer crown (45-deg rotated square prism) right beneath the DISK bay seam!
+    let tip = bloodshot.Mesh3D.slab_segs(v(0.13, 0.13, 0.068), 0.012, 1u64)
+    bloodshot.mesh_transform(
+        mut tip,
+        bloodshot.Transform3D.at(v(0.0, 0.33, 0.03)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.25),
+    )
+    bloodshot.mesh_append(mut carriage, stem)
+    bloodshot.mesh_append(mut carriage, tip)
+    carriage
+}
+
+// External durable WAL LOG stanchion on the right side (X = +2.38, Z = +0.05) carrying 3 copper log blades.
+priv fn make_log_stanchion() -> bloodshot.Mesh3D {
+    let base = bloodshot.Mesh3D.slab_segs(v(0.56, 0.22, 0.96), 0.020, 2u64)
+    bloodshot.mesh_transform(mut base, bloodshot.Transform3D.at(v(0.0, 0.11, 0.0)))
+    let spine = bloodshot.Mesh3D.slab_segs(v(0.16, 1.56, 0.42), 0.018, 1u64)
+    bloodshot.mesh_transform(mut spine, bloodshot.Transform3D.at(v(0.16, 0.88, -0.10)))
+    bloodshot.mesh_append(mut base, spine)
+    base
+}
+
+// Single beveled data slab (ivory ceramic body + copper crown bar, unit 0.28 x 0.30 x 0.42).
+priv fn make_block_body() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.slab_segs(v(0.27, 0.29, 0.42), 0.022, 2u64)
+}
+
+priv fn make_block_cap() -> bloodshot.Mesh3D {
+    let cap = bloodshot.Mesh3D.slab_segs(v(0.28, 0.055, 0.43), 0.010, 1u64)
+    bloodshot.mesh_transform(mut cap, bloodshot.Transform3D.at(v(0.0, 0.155, 0.0)))
+    cap
+}
+
+// Torn unreferenced partial block (jaggedly sheared shorter slab sitting skewed outside Bay 2!).
+priv fn make_torn_shard() -> bloodshot.Mesh3D {
+    let a = bloodshot.Mesh3D.slab_segs(v(0.22, 0.16, 0.34), 0.014, 1u64)
+    let b = bloodshot.Mesh3D.slab_segs(v(0.12, 0.10, 0.22), 0.010, 1u64)
+    bloodshot.mesh_transform(mut b, bloodshot.Transform3D.at(v(0.09, 0.08, 0.05)).rotated_about(v(0.0, 0.0, 1.0), -0.35))
+    bloodshot.mesh_append(mut a, b)
+    a
+}
+
+@derive(Copy)
+pub struct CrashVaultRig {
+    pub plinth: bloodshot.MeshId
+    pub disk_vault: bloodshot.MeshId
+    pub brass_frame: bloodshot.MeshId
+    pub glass_shelf: bloodshot.MeshId
+    pub glass_rim: bloodshot.MeshId
+    pub deadbolt_body: bloodshot.MeshId
+    pub deadbolt_stripe: bloodshot.MeshId
+    pub manifest_ptr: bloodshot.MeshId
+    pub manifest_jewel: bloodshot.MeshId
+    pub seam_strip: bloodshot.MeshId
+    pub log_stanchion: bloodshot.MeshId
+    pub log_blade: bloodshot.MeshId
+    pub block_body: bloodshot.MeshId
+    pub block_cap: bloodshot.MeshId
+    pub torn_shard: bloodshot.MeshId
+    pub spark_orb: bloodshot.MeshId
+    pub sweep: bloodshot.MeshId
+    pub card: bloodshot.MeshId
+}
+
+// ============================================================================
+// CAMERA: WIDE, UNMISTAKABLE 3/4 ARCHITECTURAL CROSS-SECTION
+// Keeps PAGE CACHE shelf above, DISK vault below, MANIFEST pointer in front,
+// and WAL LOG rail on the right ALL clearly visible together at every moment!
+// ============================================================================
+priv fn camera_at(t: f32) -> bloodshot.Camera3D {
+    let u = ease_in_out(t / 24.6)
+    // Gentle subtle horological breathing arc — never crops too close!
+    let eye_x = -0.35 + 0.55 * u
+    let eye_y = 1.92 - 0.10 * std.f32.sin(u * std.f32.PI)
+    let eye_z = 5.45 - 0.18 * u
+
+    let aim_x = 0.08 + 0.08 * u
+    let aim_y = 0.96
+    let aim_z = 0.04
+
+    let eye = v(eye_x, eye_y, eye_z)
+    let aim = v(aim_x, aim_y, aim_z)
+    let dist = aim.sub(eye).length()
+    bloodshot.Camera3D.photograph(eye, aim, dist, 0.24, 0.36, 7.1)
+}
+
+// Ambient light multiplier: full brightness normally, flickers 12.10..12.60s,
+// cuts to dim emergency blackout 12.60..14.35s, restores smoothly 14.35..15.20s!
+priv fn power_level(t: f32) -> f32 {
+    if t < 12.10 {
+        1.0
+    } else if t < 12.60 {
+        let u = (t - 12.10) / 0.50
+        let flk = 0.5 + 0.5 * std.f32.sin(u * 38.0)
+        (1.0 - 0.55 * u) * (0.45 + 0.55 * flk)
+    } else if t < 14.35 {
+        0.10 // Power cut! Deep dark studio blackout so RAM wipe is unmistakable!
+    } else if t < 15.20 {
+        0.10 + 0.90 * ease_snap((t - 14.35) / 0.85)
+    } else {
+        1.0
+    }
+}
+
+priv fn expose(r: CrashVaultRig, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    let pwr = power_level(t)
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 8u32, bounces: 5u32, sample_key: .Some(12288u64)
+        denoise_passes: 2u32, split_glass: true, coverage_filter: 0.62
+        environment: v(0.015 * pwr + 0.002, 0.018 * pwr + 0.003, 0.025 * pwr + 0.005)
+        exposure: 1.22
+    })
+
+    // Horological material palette (matching Studies 1 & 3):
+    let obsidian = bloodshot.Material3D {
+        albedo: v(0.018, 0.020, 0.026), roughness: 0.50, base_ior: 1.48
+    }
+    let basalt = bloodshot.Material3D {
+        albedo: v(0.048, 0.052, 0.064), roughness: 0.34, clearcoat: 0.22, coat_roughness: 0.20
+    }
+    let brass = bloodshot.Material3D {
+        albedo: v(0.92, 0.74, 0.34), metallic: 1.0, roughness: 0.20
+    }
+    let copper = bloodshot.Material3D {
+        albedo: v(0.95, 0.52, 0.24), metallic: 1.0, roughness: 0.13, clearcoat: 0.40, coat_roughness: 0.08
+    }
+    let copper_hot = bloodshot.Material3D {
+        albedo: v(0.98, 0.60, 0.28), metallic: 1.0, roughness: 0.11
+        emission: v(2.4, 1.05, 0.28)
+    }
+    let ceramic_ivory = bloodshot.Material3D {
+        albedo: v(0.86, 0.82, 0.74), roughness: 0.22, clearcoat: 0.38, coat_roughness: 0.14
+    }
+    let ceramic_slate = bloodshot.Material3D {
+        albedo: v(0.54, 0.60, 0.68), roughness: 0.24, clearcoat: 0.34, coat_roughness: 0.16
+    }
+    let ceramic_dirty = bloodshot.Material3D {
+        albedo: v(0.76, 0.66, 0.56), roughness: 0.28, clearcoat: 0.25
+        emission: v(0.28 * pwr, 0.14 * pwr, 0.04 * pwr)
+    }
+    let torn_mat = bloodshot.Material3D {
+        albedo: v(0.46, 0.26, 0.24), roughness: 0.42, clearcoat: 0.12
+        emission: v(0.32 * pwr, 0.06 * pwr, 0.04 * pwr)
+    }
+    let dark_steel = bloodshot.Material3D {
+        albedo: v(0.11, 0.12, 0.15), metallic: 0.88, roughness: 0.24
+    }
+
+    // Translucent smoked-glass PAGE CACHE shelf!
+    let glass_mat = bloodshot.Material3D {
+        albedo: v(0.75, 0.90, 0.98)
+        roughness: 0.04
+        ior: 1.50
+        transmission: 0.92
+        thin_thickness: 0.04
+        sigma_a: v(0.42, 0.14, 0.06)
+    }
+
+    // Cool cyan edge-lit frame around PAGE CACHE: snaps completely OFF when power cuts!
+    let ram_powered: f32 = if t >= 12.60 && t < 14.45 { 0.0 } else { pwr }
+    let glass_rim_mat = bloodshot.Material3D {
+        albedo: v(0.28, 0.52, 0.68), metallic: 0.72, roughness: 0.20
+        emission: v(0.11 * ram_powered, 0.54 * ram_powered, 0.88 * ram_powered)
+    }
+
+    // Static stage + two-layer vault architecture!
+    s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0, -0.16, 0.0)), obsidian)
+    s.instance(r.plinth, bloodshot.Transform3D {}, basalt)
+    s.instance(r.disk_vault, bloodshot.Transform3D {}, basalt)
+    s.instance(r.brass_frame, bloodshot.Transform3D {}, brass)
+    s.instance(r.glass_shelf, bloodshot.Transform3D {}, glass_mat)
+    s.instance(r.glass_rim, bloodshot.Transform3D {}, glass_rim_mat)
+
+    // ========================================================================
+    // COMMITTED SEAM GLOW STRIPS INSIDE DISK BAY 1 & BAY 2
+    // ========================================================================
+    let b1_committed = ease_snap((t - 2.95) / 0.30)
+    let b2_committed = ease_snap((t - 22.35) / 0.35)
+    let seam_off = bloodshot.Material3D { albedo: v(0.12, 0.11, 0.10), metallic: 0.6, roughness: 0.35 }
+    let seam_b1 = if b1_committed > 0.02 {
+        let g = b1_committed * (0.45 + 0.55 * pwr)
+        bloodshot.Material3D {
+            albedo: v(0.95, 0.82, 0.44), metallic: 0.8, roughness: 0.16
+            emission: v(2.6 * g, 1.85 * g, 0.62 * g)
+        }
+    } else { seam_off }
+    let seam_b2 = if b2_committed > 0.02 {
+        let g = b2_committed
+        bloodshot.Material3D {
+            albedo: v(0.95, 0.82, 0.44), metallic: 0.8, roughness: 0.16
+            emission: v(2.8 * g, 2.00 * g, 0.68 * g)
+        }
+    } else { seam_off }
+
+    s.instance(r.seam_strip, bloodshot.Transform3D.at(v(-0.82, 0.568, 0.52)), seam_b1)
+    s.instance(r.seam_strip, bloodshot.Transform3D.at(v(0.55, 0.568, 0.52)), seam_b2)
+
+    // ========================================================================
+    // BATCH 1 SLABS (3 blocks: X = -1.14, -0.82, -0.50)
+    // Arrive on PAGE CACHE (0.2..1.3s), drop cleanly into DISK Bay 1 (1.6..2.7s),
+    // and STAY ROCK-SOLID IN DISK FOREVER — even through EIO and power cut!
+    // ========================================================================
+    let y_shelf: f32 = 1.905
+    let y_disk: f32 = 0.715
+    for i_u in 0..3 {
+        let i = i_u.to_i32()
+        let bx = -1.14 + i.to_f32() * 0.32
+        let arrive_u = ease_snap((t - (0.15 + i.to_f32() * 0.26)) / 0.55)
+        let drop_u = ease_drop((t - (1.55 + i.to_f32() * 0.22)) / 0.72)
+
+        if arrive_u > 0.01 {
+            let x_cur = bx - (1.0 - arrive_u) * 0.55
+            let y_cur = y_shelf + (y_disk - y_shelf) * drop_u
+            let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+            let b_mat = if (i % 2) == 0 { ceramic_ivory } else { ceramic_slate }
+            s.instance(r.block_body, xf, b_mat)
+            s.instance(r.block_cap, xf, copper)
+        }
+    }
+
+    // ========================================================================
+    // BATCH 2 DIRTY SLABS IN PAGE CACHE (before power cut at 12.60s!)
+    // Arrive on PAGE CACHE (4.0..5.2s), start dropping at 6.3s, JAM at 8.05s!
+    // At 12.60s (POWER CUT), all dirty blocks on PAGE CACHE VANISH INSTANTLY!
+    // ========================================================================
+    if t >= 3.90 && t < 12.60 {
+        for i_u in 0..3 {
+            let i = i_u.to_i32()
+            let bx = 0.23 + i.to_f32() * 0.32
+            let arrive_u = ease_snap((t - (3.95 + i.to_f32() * 0.28)) / 0.55)
+            if arrive_u <= 0.01 { continue }
+
+            // Block 0 & 1 stay trapped on/just below PAGE CACHE; Block 2 breaks off as the torn shard at 8.05s!
+            if i == 2 && t >= 8.05 { continue }
+
+            let x_cur = bx + (1.0 - arrive_u) * 0.42
+            let start_drop = ease_drop((t - (6.20 + i.to_f32() * 0.25)) / 1.50)
+            // Freeze mid-chute / on shelf the instant EIO hits at 8.05s!
+            let clamped_drop = if t < 8.05 {
+                start_drop * (if i == 0 { 0.18 } else if i == 1 { 0.32 } else { 0.52 })
+            } else {
+                // Held visibly stranded up in volatile PAGE CACHE above the slammed STOPPED deadbolt!
+                if i == 0 { 0.04 } else { 0.16 }
+            }
+            let y_cur = y_shelf - clamped_drop * 0.52
+            let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+            s.instance(r.block_body, xf, if t >= 8.05 { ceramic_dirty } else { ceramic_ivory })
+            s.instance(r.block_cap, xf, copper)
+        }
+    }
+
+    // ========================================================================
+    // ORPHANED TORN FRAGMENT ON RIGHT DISK APRON (8.05s .. 18.55s)
+    // Spawns when fsync -> EIO fails, sits crooked outside Bay 2 through the power cut,
+    // then gets swept cleanly off the deck on restart (17.40 .. 18.55s)!
+    // ========================================================================
+    if t >= 8.05 && t < 18.60 {
+        let fall_u = ease_snap((t - 8.05) / 0.42)
+        let sweep_u = ease_in_out((t - 17.40) / 1.05)
+        let tx = 0.90 + 0.58 * fall_u + 1.55 * sweep_u
+        let ty = 1.24 - 0.58 * fall_u - 0.28 * sweep_u
+        let tz = 0.24 + 0.22 * fall_u + 0.30 * sweep_u
+        let tilt = 0.38 * fall_u + 0.75 * sweep_u
+        let xf = bloodshot.Transform3D.at(v(tx, ty, tz))
+            .rotated_about(v(0.0, 0.0, 1.0), -tilt)
+            .yaw(0.32 + 0.65 * sweep_u)
+        s.instance(r.torn_shard, xf, torn_mat)
+    }
+
+    // ========================================================================
+    // HOROLOGICAL STOPPED DEADBOLT & EIO FAULT SPARK (Bay 2 Chute, Y = 1.28)
+    // Telescopes cleanly out of its right brass collar (X = 1.28) across Bay 2 chute!
+    // Never pokes into the WAL LOG stanchion when retracted!
+    // ========================================================================
+    let bolt_in = ease_snap((t - 8.05) / 0.22)
+    let bolt_out = ease_in_out((t - 16.70) / 0.65)
+    let bolt_engaged = clamp01(bolt_in - bolt_out)
+    if bolt_engaged > 0.02 {
+        let bolt_len = 0.18 + 0.82 * bolt_engaged
+        let bolt_x = 1.20 - 0.63 * bolt_engaged // Anchored at collar X=1.20, reaches smoothly to X=0.57!
+        let stripe_glow: f32 = (0.35 + 0.65 * pwr) * bolt_engaged
+        let bolt_stripe_mat = bloodshot.Material3D {
+            albedo: v(0.95, 0.16, 0.12), metallic: 0.3, roughness: 0.18
+            emission: v(4.8 * stripe_glow, 0.42 * stripe_glow, 0.18 * stripe_glow)
+        }
+        s.instance(r.deadbolt_body, bloodshot.Transform3D.at(v(bolt_x, 1.28, 0.16)).scaled(bolt_len, 1.0, 1.0), dark_steel)
+        s.instance(r.deadbolt_stripe, bloodshot.Transform3D.at(v(bolt_x, 1.28, 0.16)).scaled(bolt_len, 1.0, 1.0), bolt_stripe_mat)
+    }
+
+    // Brief sharp amber/crimson EIO fault spark flash inside the Bay 2 chute (8.05..8.62s)!
+    let spark_u = if t >= 8.05 && t < 8.62 {
+        let local = (t - 8.05) / 0.57
+        (1.0 - local) * (1.0 - local)
+    } else { 0.0 }
+    if spark_u > 0.02 {
+        let sp_mat = bloodshot.Material3D {
+            albedo: v(1.0, 0.7, 0.3), roughness: 0.1
+            emission: v(18.0 * spark_u, 4.5 * spark_u, 1.2 * spark_u)
+        }
+        let rad = 0.08 + 0.18 * spark_u
+        s.instance(r.spark_orb, bloodshot.Transform3D.at(v(0.58, 1.28, 0.24)).scaled(rad, rad, rad), sp_mat)
+    }
+
+    // ========================================================================
+    // MACHINED BRASS MANIFEST POINTER (Mounted on DISK front rail, Y = 0.24, Z = +0.78)
+    // Moves to Bay 1 at 2.80..3.40s -> NEVER MOVES during EIO or Power Cut!
+    // Swings cleanly to Bay 2 ONLY after Replay seats Batch 2 (22.25..23.05s)!
+    // ========================================================================
+    let u_m1 = ease_in_out((t - 2.80) / 0.60)
+    let u_m2 = ease_in_out((t - 22.25) / 0.78)
+    let mx = -1.46 + (0.64 * u_m1) + (1.37 * u_m2) // -1.46 -> -0.82 (Bay 1) -> +0.55 (Bay 2)!
+
+    // Warm pulse on MANIFEST jewel on restart (16.8..17.6s) and final lock (22.4..24.6s)!
+    let m_pulse = if t >= 16.80 && t < 17.60 {
+        1.0 + 0.85 * std.f32.sin(((t - 16.80) / 0.80) * std.f32.PI)
+    } else if t >= 22.40 {
+        1.35
+    } else { 1.0 }
+    let jewel_g = (0.45 + 0.55 * pwr) * m_pulse * (if t >= 2.85 { 1.0 } else { 0.25 })
+    let jewel_mat = bloodshot.Material3D {
+        albedo: v(1.0, 0.90, 0.62), metallic: 0.4, roughness: 0.10
+        emission: v(3.6 * jewel_g, 2.5 * jewel_g, 0.85 * jewel_g)
+    }
+    s.instance(r.manifest_ptr, bloodshot.Transform3D.at(v(mx, 0.24, 0.78)), brass)
+    s.instance(r.manifest_jewel, bloodshot.Transform3D.at(v(mx, 0.57, 0.84)), jewel_mat)
+
+    // ========================================================================
+    // EXTERNAL DURABLE WAL LOG STANCHION & COPPER LOG-BLADES (Right Side, X = +2.36)
+    // ========================================================================
+    s.instance(r.log_stanchion, bloodshot.Transform3D.at(v(2.38, 0.0, 0.05)), basalt)
+    for bi_u in 0..3 {
+        let bi = bi_u.to_i32()
+        let by = 0.52 + bi.to_f32() * 0.36
+        let fire_t = 18.60 + bi.to_f32() * 0.85
+        let is_active = t >= fire_t && t < (fire_t + 1.15)
+        let active_u = if is_active { std.f32.sin(((t - fire_t) / 1.15) * std.f32.PI) } else { 0.0 }
+        let bx_nudge = -0.10 * active_u
+        let b_mat = if active_u > 0.1 { copper_hot } else { copper }
+        s.instance(r.log_blade, bloodshot.Transform3D.at(v(2.22 + bx_nudge, by, 0.14)), b_mat)
+    }
+
+    // ========================================================================
+    // REPLAYED BATCH 2 SLABS FROM WAL LOG -> STRAIGHT THROUGH CHUTE INTO DISK BAY 2!
+    // (18.70s .. 22.25s: 3 crisp slabs emerge from log rail, enter chute, seat beside Batch 1!)
+    // ========================================================================
+    for i_u in 0..3 {
+        let i = i_u.to_i32()
+        let t0 = 18.70 + i.to_f32() * 0.82
+        if t < t0 { continue }
+
+        let target_x = 0.23 + i.to_f32() * 0.32
+        let glide_u = ease_in_out((t - t0) / 0.85)       // Slide horizontally from WAL log onto chute intake
+        let drop_u = ease_drop((t - (t0 + 0.78)) / 0.82) // Drop cleanly through open Bay 2 chute into DISK!
+
+        let x_cur = 2.08 + (target_x - 2.08) * glide_u
+        let y_cur = (y_shelf - 0.02) + (y_disk - (y_shelf - 0.02)) * drop_u
+        let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+        let b_mat = if (i % 2) == 0 { ceramic_ivory } else { ceramic_slate }
+        s.instance(r.block_body, xf, b_mat)
+        s.instance(r.block_cap, xf, copper)
+    }
+
+    // ========================================================================
+    // STUDIO LIGHTING — WARM HOROLOGICAL KEY + COOL GLASS RIM + DYNAMIC POWER CUT!
+    // ========================================================================
+    let up = v(0.0, 1.0, 0.0)
+    // Overhead architectural silk key catching glass bevels, copper crowns, and brass frame.
+    s.area_light(r.card, v(-0.4, 4.4, 1.4), v(0.0, 0.9, 0.0), up, 7.2, 2.2, v(195.0 * pwr, 184.0 * pwr, 166.0 * pwr))
+    // Clean front-left fill keeping honed-basalt DISK vault pockets and MANIFEST brass legible!
+    s.area_light(r.card, v(-3.4, 2.0, 4.8), v(0.0, 0.7, 0.0), up, 4.6, 2.4, v(78.0 * pwr, 74.0 * pwr, 68.0 * pwr))
+    // Cool architectural back-rim giving the smoked-glass PAGE CACHE shelf unmistakable silhouette!
+    s.area_light(r.card, v(0.6, 2.8, -4.2), v(0.0, 1.2, 0.0), up, 5.8, 2.2, v(54.0 * pwr + 6.0, 88.0 * pwr + 10.0, 132.0 * pwr + 16.0))
+    // Subtle warm local accent on the right WAL LOG copper blades during replay!
+    let log_glow = ease_snap((t - 18.40) / 0.50) * (1.0 - 0.4 * ease_snap((t - 23.00) / 1.0))
+    if log_glow > 0.02 {
+        s.area_light(r.card, v(3.6, 1.6, 1.8), v(2.2, 0.9, 0.1), up, 1.6, 1.6, v(110.0 * log_glow, 62.0 * log_glow, 28.0 * log_glow))
+    }
+    // Sharp crimson fault flash light right inside the chute during EIO!
+    if spark_u > 0.02 {
+        s.area_light(r.card, v(0.58, 1.32, 1.2), v(0.58, 1.25, 0.1), up, 0.9, 0.9, v(280.0 * spark_u, 55.0 * spark_u, 22.0 * spark_u))
+    }
+}
+
+// ============================================================================
+// MINIMALIST EDITORIAL ARCHITECTURAL CALLOUTS (RESPONSIVE 2D OVERLAY ON 3D)
+// ============================================================================
+priv fn pill_label(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    s: f32,
+    title: str,
+    sub: str,
+    accent: ui.Color,
+    border: ui.Color,
+    bg: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.02 { return }
+    let st_t = bloodshot.TypeStyle.new(11.5 * s, FACE_MENLO_BOLD, a_col(accent, alpha))
+    let st_s = bloodshot.TypeStyle.new(8.5 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, alpha * 0.92))
+    let tw = st_t.width(title)
+    let sw = if sub == "" { 0.0 } else { st_s.width(sub) }
+    let max_w = if tw > sw { tw } else { sw }
+    let pad_x = 9.0 * s
+    let pad_y = 5.5 * s
+    let box_w = max_w + pad_x * 2.0
+    let box_h = if sub == "" { 22.0 * s } else { 33.5 * s }
+
+    let spec = bloodshot.PanelSpec {
+        radius: 3.5 * s
+        fill: a_col(bg, alpha)
+        border: a_col(border, alpha)
+        border_w: 1.0 * s
+    }
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", ui.Rect.new(x, y, box_w, box_h), spec)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + pad_y, st_t)
+    if sub != "" {
+        stage.type_line(mut v, "${key}_s", sub, x + pad_x, y + pad_y + 13.5 * s, st_s)
+    }
+}
+
+priv fn draw_overlays(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
+    let cw = stage.canvas.w
+    let ch = stage.canvas.h
+    let s = cw / 960.0
+    let pwr = power_level(t)
+
+    // 1. Upper-left architectural callout beside the floating translucent glass shelf: PAGE CACHE
+    let pc_sub = if t >= 12.60 && t < 17.50 { "VOLATILE RAM · WIPED EMPTY" } else { "VOLATILE OS MEMORY" }
+    let pc_col = if t >= 12.60 && t < 14.35 { INK_MUTED } else { INK_CYAN }
+    pill_label(
+        mut v, mut stage, "lbl_pc",
+        24.0 * s, 72.0 * s, s,
+        "PAGE CACHE", pc_sub,
+        pc_col, PILL_CYAN_BORDER, PILL_BG,
+        0.58 + 0.42 * pwr,
+    )
+
+    // 2. Lower-left architectural callout beside the honed-basalt vault: DISK
+    pill_label(
+        mut v, mut stage, "lbl_disk",
+        24.0 * s, 304.0 * s, s,
+        "DISK VAULT", "DURABLE STORAGE",
+        INK_IVORY, PILL_BORDER, PILL_BG,
+        0.96,
+    )
+
+    // 3. Bottom-left MANIFEST live pointer readout (proves MANIFEST never moves until replay!)
+    let man_sub = if t < 2.90 {
+        "WAITING FOR SYNC"
+    } else if t < 22.35 {
+        "LOCKED -> BATCH 1 ON DISK"
+    } else {
+        "LOCKED -> BATCH 1 + 2 ON DISK"
+    }
+    pill_label(
+        mut v, mut stage, "lbl_man",
+        24.0 * s, ch - 56.0 * s, s,
+        "MANIFEST", man_sub,
+        INK_GOLD, PILL_BORDER, PILL_BG,
+        0.96,
+    )
+
+    // 4. Right-side WAL LOG callout parked cleanly in dark negative space ABOVE the copper log stanchion!
+    let log_a: f32 = if t >= 18.00 { 0.96 } else { 0.62 * pwr + 0.15 }
+    pill_label(
+        mut v, mut stage, "lbl_log",
+        cw - 146.0 * s, 108.0 * s, s,
+        "WAL LOG", if t >= 18.50 && t < 22.40 { "REPLAYING..." } else { "APPEND-ONLY" },
+        INK_COPPER, PILL_BORDER, PILL_BG,
+        log_a,
+    )
+
+    // 5. Top-right triggered status badge (ONLY when active — sleek watchmaker telemetry!)
+    let bx = cw - 244.0 * s
+    let by = 24.0 * s
+    if t >= 1.50 && t < 5.40 {
+        let a = ease_snap((t - 1.50) / 0.25) * (1.0 - ease_snap((t - 5.05) / 0.35))
+        let st_txt = if t < 2.95 { "FLUSHING BATCH 1 -> DISK" } else { "FSYNC OK · BATCH 1 DURABLE" }
+        pill_label(mut v, mut stage, "st_ok", bx, by, s, st_txt, "", INK_GOLD, PILL_BORDER, PILL_BG, a)
+    } else if t >= 8.05 && t < 12.15 {
+        let a = ease_snap((t - 8.05) / 0.15) * (1.0 - ease_snap((t - 11.85) / 0.30))
+        pill_label(
+            mut v, mut stage, "st_eio", bx, by, s,
+            "FSYNC -> EIO · STOPPED", "STORE LOCKED · MANIFEST UNMOVED",
+            INK_CRIMSON, PILL_CRIMSON_BORDER, PILL_CRIMSON_BG, a,
+        )
+    } else if t >= 12.60 && t < 16.50 {
+        let a = ease_snap((t - 12.60) / 0.20) * (1.0 - ease_snap((t - 16.15) / 0.35))
+        pill_label(
+            mut v, mut stage, "st_pwr", bx, by, s,
+            "POWER CUT · RAM WIPED", "DISK BATCH 1 INTACT",
+            INK_CYAN, PILL_CYAN_BORDER, PILL_BG, a,
+        )
+    } else if t >= 16.80 && t < 18.55 {
+        let a = ease_snap((t - 16.80) / 0.20) * (1.0 - ease_snap((t - 18.30) / 0.25))
+        pill_label(
+            mut v, mut stage, "st_clr", bx, by, s,
+            "RESTART · SWEEP TORN FILE", "UNREFERENCED BY MANIFEST",
+            INK_IVORY, PILL_BORDER, PILL_BG, a,
+        )
+    } else if t >= 18.60 && t < 22.30 {
+        let a = ease_snap((t - 18.60) / 0.20) * (1.0 - ease_snap((t - 22.05) / 0.25))
+        pill_label(
+            mut v, mut stage, "st_rep", bx, by, s,
+            "REPLAY FROM LOG", "SEATING BATCH 2 ON DISK",
+            INK_COPPER, PILL_BORDER, PILL_BG, a,
+        )
+    } else if t >= 22.35 {
+        let a = ease_snap((t - 22.35) / 0.25)
+        pill_label(
+            mut v, mut stage, "st_done", bx, by, s,
+            "EXACT SAME ROOT", "MANIFEST LOCKED · FULLY RECOVERED",
+            INK_GOLD, PILL_BORDER, PILL_BG, a,
+        )
+    }
+}
+
+impl bloodshot.Painter for CrashVaultRig {
+    fn draw(r: CrashVaultRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("crash_vault_root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = camera_at(t)
+            let close = camera_at(t + stage.shutter_s)
+            expose(r, mut stage.scene3d, t, open, close)
+            draw_overlays(mut v, mut stage, t)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.06
+                pyramid_bloom: true
+                anamorphic_stretch: 1.35
+                bloom_threshold: 0.85
+                bloom_intensity: 0.24
+                bloom_radius_px: 26.0
+                vignette: 0.22
+                grain: 0.010
+                grain_seed: sample.frame.to_u32()
+            })
+        }
+    }
+}
+
+// ============================================================================
+// SOUNDTRACK MIX: DARK SYNTHWAVE / DRILL-&-BASS BED + KOKORO BF_ISABELLA VO + FOLEY
+// ============================================================================
+priv fn build_soundtrack(out_wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(T_TOTAL)
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+
+    // Pre-synthesized 148 BPM Dark Synthwave / Drill-&-Bass bed (ducked cleanly around VO)!
+    let bed = bloodshot.read_wav(BED_WAV)?
+    mix.add_music(bed, 0, 0, dur, -8.2)
+
+    // Refreshed Kokoro bf_isabella 48kHz stereo VO clips (strictly zero overlap!):
+    // s2v2_a (6.325s):  0.45s ..  6.80s
+    // s2v2_b (8.125s):  7.90s .. 16.05s
+    // s2v2_c (6.925s): 16.85s .. 23.80s
+    let clips = [
+        ("s2v2_a.wav", 450u64, 6_350u64),
+        ("s2v2_b.wav", 7_900u64, 8_150u64),
+        ("s2v2_c.wav", 16_850u64, 6_950u64),
+    ]
+    for c in clips {
+        let wav = bloodshot.read_wav("$VO_DIR/${c.0}")?
+        mix.add_voice(wav, bloodshot.ms(c.1), 0, bloodshot.ms(c.2), 1.2)
+    }
+
+    // --- Watchmaker Mechanical Foley ---
+    // Batch 1 drops cleanly into DISK Bay 1 (1.85..2.75s) + MANIFEST lock harmonic (3.05s)!
+    mix.foley.key_tick(bloodshot.ms(1_850), -0.35, 0.42)
+    mix.foley.key_tick(bloodshot.ms(2_150), -0.30, 0.44)
+    mix.foley.stamp_thunk(bloodshot.ms(2_550), -0.25, 0.56)
+    mix.foley.tab_switch(bloodshot.ms(2_920), -0.25, 0.46)
+    mix.foley.add_harmonic_tick(3.08, 880.0, -0.25, -13.0)
+
+    // Batch 2 enters PAGE CACHE (4.1..4.9s)
+    mix.foley.key_tick(bloodshot.ms(4_150), 0.25, 0.34)
+    mix.foley.key_tick(bloodshot.ms(4_550), 0.30, 0.36)
+
+    // fsync -> EIO FAULT IMPACT + heavy STOPPED deadbolt slam (8.05s)!
+    mix.foley.add_cinema_impact(8.05, 0.85, -9.5)
+    mix.foley.stamp_thunk(bloodshot.ms(8_120), 0.22, 0.72)
+    mix.foley.tab_switch(bloodshot.ms(8_240), 0.25, 0.54)
+
+    // Power cut relay click (12.60s) & power-up relay click (14.40s)!
+    mix.foley.tab_switch(bloodshot.ms(12_600), 0.0, 0.62)
+    mix.foley.tab_switch(bloodshot.ms(14_400), 0.0, 0.52)
+
+    // Fresh restart: deadbolt retracts (16.75s), torn fragment swept clean (17.55s)!
+    mix.foley.wipe_zip(bloodshot.ms(16_750), 420.0, 0.25, 0.44)
+    mix.foley.wipe_zip(bloodshot.ms(17_550), 580.0, 0.45, 0.48)
+
+    // WAL LOG Replay: 3 copper blades fire + Batch 2 seats solidly into Bay 2!
+    mix.foley.key_tick(bloodshot.ms(18_700), 0.55, 0.48)
+    mix.foley.stamp_thunk(bloodshot.ms(20_100), 0.15, 0.52)
+    mix.foley.key_tick(bloodshot.ms(19_520), 0.55, 0.50)
+    mix.foley.stamp_thunk(bloodshot.ms(20_950), 0.22, 0.54)
+    mix.foley.key_tick(bloodshot.ms(20_340), 0.55, 0.52)
+    mix.foley.stamp_thunk(bloodshot.ms(21_850), 0.28, 0.58)
+
+    // MANIFEST swings cleanly home (22.35s) + resolved brass harmonic chime!
+    mix.foley.tab_switch(bloodshot.ms(22_350), 0.15, 0.50)
+    mix.foley.stamp_thunk(bloodshot.ms(22_550), 0.15, 0.62)
+    mix.foley.add_harmonic_tick(22.58, 587.3, 0.0, -11.5)
+    mix.foley.add_harmonic_tick(22.62, 1174.7, 0.20, -12.0)
+
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(out_wav, bounced.buffer)?
+}
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<CrashVaultRig>
+    needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error }
+{
+    let _ = bloodshot.register_font_face("/System/Library/Fonts/Supplemental/Didot.ttc", "Didot-Bold", FACE_DIDOT_BOLD)
+    let _ = bloodshot.register_font_face("/System/Library/Fonts/Menlo.ttc", "Menlo-Bold", FACE_MENLO_BOLD)
+
+    build_soundtrack(wav_path)?
+
+    let g = bloodshot.Geometry3D {}
+    let rig = CrashVaultRig {
+        plinth: g.add(make_plinth())
+        disk_vault: g.add(make_disk_vault())
+        brass_frame: g.add(make_brass_frame())
+        glass_shelf: g.add(make_glass_shelf())
+        glass_rim: g.add(make_glass_rim())
+        deadbolt_body: g.add(make_deadbolt_body())
+        deadbolt_stripe: g.add(make_deadbolt_stripe())
+        manifest_ptr: g.add(make_manifest_pointer())
+        manifest_jewel: g.add(bloodshot.Mesh3D.slab_segs(v(0.065, 0.065, 0.045), 0.012, 1u64))
+        seam_strip: g.add(bloodshot.Mesh3D.slab_segs(v(1.06, 0.022, 0.065), 0.004, 1u64))
+        log_stanchion: g.add(make_log_stanchion())
+        log_blade: g.add(bloodshot.Mesh3D.slab_segs(v(0.32, 0.16, 0.06), 0.010, 1u64))
+        block_body: g.add(make_block_body())
+        block_cap: g.add(make_block_cap())
+        torn_shard: g.add(make_torn_shard())
+        spark_orb: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.38, 2u64))
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(40.0, 14.0, -14.0, 4.5, 18.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+
+    // 4 Hero Beats matching the 2x2 verification contact sheet!
+    let seq = bloodshot.Seq.new()
+    seq.seek(bloodshot.ms(4_900))
+    let _ = seq.beat("Batch1Seated")
+    seq.seek(bloodshot.ms(9_600))
+    let _ = seq.beat("EioStoppedJam")
+    seq.seek(bloodshot.ms(15_400))
+    let _ = seq.beat("PowerCutEmptyCache")
+    seq.seek(bloodshot.ms(23_400))
+    let _ = seq.beat("ReplayRecovered")
+    seq.seek(bloodshot.ms(T_TOTAL))
+
+    let fonts: Vec<bloodshot.FontSpec> = [
+        bloodshot.FontSpec { slot: FACE_DIDOT_BOLD, spec: "Didot-Bold", weight: 3u8 },
+        bloodshot.FontSpec { slot: FACE_MENLO_BOLD, spec: "Menlo-Bold", weight: 3u8 },
+    ]
+
+    bloodshot.Scene<CrashVaultRig> {
+        title: "xf Study 2 v2 — Crash Vault"
+        duration_ns: bloodshot.ms(T_TOTAL)
+        rig: move rig
+        geometry: move g
+        fonts
+        spec: bloodshot.CanvasSpec { fps: 15u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn xf_study2_crash_vault_scene() -> bloodshot.Scene<CrashVaultRig>
+    needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error }
+{
+    build_scene("/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/study2_v2_mix.wav")?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(xf_study2_crash_vault_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Crash Vault: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(xf_study2_crash_vault_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("Crash Vault: ${e.detail}"); 1u8 }
+        }
+    }
+}

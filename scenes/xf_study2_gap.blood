@@ -1,0 +1,404 @@
+/// The Gap: a 3D MetalRT motion study of xf crash consistency & Linux fsync amnesia.
+/// Opens locked directly overhead: two copper slabs in a honed basalt bench look identically
+/// saved. Then the camera drops in one move to bench level—revealing a razor-thin line of
+/// blazing amber light underneath the second slab (hovering in volatile page cache, never
+/// seated). A brass deadbolt slams across the press (Rule 2: never retry fsync). After
+/// blackout, the hovering slab is gone; xf re-seats its manifest pointer on what truly landed,
+/// replays the log blades, and drops the replacement slab all the way home—extinguishing
+/// the light completely.
+namespace bloodshot.xf_study2_gap
+
+priv const VO_DIR: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/studies_audio"
+priv const T_TOTAL: u64 = 16_000
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 4.0 * x * x * x } else {
+        let f = -2.0 * x + 2.0
+        1.0 - f * f * f * 0.5
+    }
+}
+
+priv fn ease_snap(u: f32) -> f32 {
+    let x = clamp01(u)
+    let inv = 1.0 - x
+    1.0 - inv * inv * inv * inv
+}
+
+// Honed basalt bench with a recessed central slot and machined side rails.
+priv fn make_bench() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(6.4, 0.24, 3.0), 0.03, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, -0.12, 0.0)))
+    // Subtle front & rear datum rails (recessed flush on front so bench-level view sees the full gap!).
+    let rf = bloodshot.Mesh3D.slab_segs(v(6.4, 0.016, 0.14), 0.004, 1u64)
+    bloodshot.mesh_transform(mut rf, bloodshot.Transform3D.at(v(0.0, 0.004, 1.38)))
+    let rb = bloodshot.Mesh3D.slab_segs(v(6.4, 0.036, 0.14), 0.008, 1u64)
+    bloodshot.mesh_transform(mut rb, bloodshot.Transform3D.at(v(0.0, 0.018, -1.38)))
+    bloodshot.mesh_append(mut m, rf)
+    bloodshot.mesh_append(mut m, rb)
+    m
+}
+
+// Precision beveled copper slab (1.6 x 0.44 x 1.2), pivoted at bottom face Y = 0!
+priv fn make_slab() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(1.62, 0.44, 1.18), 0.032, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.22, 0.0)))
+    m
+}
+
+// Machined brass manifest pointer arm (pivots smoothly around base at origin!).
+priv fn make_pointer() -> bloodshot.Mesh3D {
+    let hub = bloodshot.Mesh3D.cylinder(0.16, 0.14, 32u64, true)
+    bloodshot.mesh_transform(mut hub, bloodshot.Transform3D.at(v(0.0, 0.07, 0.0)))
+    let arm = bloodshot.Mesh3D.slab_segs(v(0.08, 0.06, 0.72), 0.012, 1u64)
+    bloodshot.mesh_transform(mut arm, bloodshot.Transform3D.at(v(0.0, 0.11, -0.36)))
+    let tip = bloodshot.Mesh3D.slab_segs(v(0.14, 0.09, 0.14), 0.015, 1u64)
+    bloodshot.mesh_transform(mut tip, bloodshot.Transform3D.at(v(0.0, 0.11, -0.72)))
+    bloodshot.mesh_append(mut hub, arm)
+    bloodshot.mesh_append(mut hub, tip)
+    hub
+}
+
+// Heavy brass deadbolt (`DiskPermit` lock) with chamfered head!
+priv fn make_bolt() -> bloodshot.Mesh3D {
+    let shaft = bloodshot.Mesh3D.slab_segs(v(2.15, 0.16, 0.24), 0.025, 2u64)
+    let collar = bloodshot.Mesh3D.slab_segs(v(0.28, 0.24, 0.34), 0.028, 2u64)
+    bloodshot.mesh_transform(mut collar, bloodshot.Transform3D.at(v(0.95, 0.0, 0.0)))
+    bloodshot.mesh_append(mut shaft, collar)
+    shaft
+}
+
+priv fn make_blade() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.065, 0.42, 0.22), 0.012, 1u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.21, 0.0)))
+    m
+}
+
+@derive(Copy)
+pub struct GapRig {
+    pub bench: bloodshot.MeshId
+    pub slab: bloodshot.MeshId
+    pub pointer: bloodshot.MeshId
+    pub bolt: bloodshot.MeshId
+    pub marker: bloodshot.MeshId
+    pub blade: bloodshot.MeshId
+    pub backlight: bloodshot.MeshId
+    pub sweep: bloodshot.MeshId
+    pub card: bloodshot.MeshId
+}
+
+priv fn camera_at(t: f32) -> bloodshot.Camera3D {
+    // 0.0..4.3s: Locked directly overhead (nearly graphic top-down!), hiding the gap completely!
+    // 4.3..6.6s: ONE dramatic continuous crane drop straight down to bench eye-level (y = 0.20)!
+    // 6.6..16.0s: Holds low at bench level (subtle micro-push & lateral drift) so the gap & final seal dominate!
+    let drop_u = ease_in_out((t - 4.3) / 2.2)
+    let drift_u = ease_in_out((t - 9.5) / 6.5)
+
+    // Subtle mechanical camera shake right when the brass deadbolt slams at t = 7.05s!
+    let shake = if t >= 7.05 && t < 7.35 {
+        let d = (t - 7.05) / 0.30
+        std.f32.sin(d * 48.0) * (1.0 - d) * 0.035
+    } else { 0.0 }
+
+    let eye = v(
+        0.05 + 0.45 * drop_u - 0.35 * drift_u + shake,
+        5.80 * (1.0 - drop_u) + 0.16 * drop_u + shake * 0.5,
+        0.35 * (1.0 - drop_u) + 4.35 * drop_u - 0.25 * drift_u,
+    )
+    let aim = v(
+        0.05 + 0.35 * drop_u - 0.20 * drift_u,
+        0.05 + 0.16 * drop_u,
+        0.05 - 0.05 * drop_u,
+    )
+    let dist = aim.sub(eye).length()
+    // Shallow cinematic focus at bench level right on Slab B's bottom seam!
+    let fstop = 5.6 * (1.0 - drop_u) + 3.2 * drop_u
+    bloodshot.Camera3D.photograph(eye, aim, dist, 0.24, 0.46 + 0.06 * drop_u, fstop)
+}
+
+priv fn expose(r: GapRig, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    // Power blackout from 8.35..9.25s!
+    let power_off = t >= 8.35 && t < 9.25
+    let env_scale: f32 = if power_off { 0.0 } else { 1.0 }
+
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 20u32, bounces: 5u32, sample_key: .Some(8192u64)
+        denoise_passes: 4u32, coverage_filter: 0.62
+        environment: v(0.012 * env_scale, 0.014 * env_scale, 0.018 * env_scale)
+        exposure: 1.20
+    })
+
+    let obsidian = bloodshot.Material3D {
+        albedo: v(0.018, 0.020, 0.026), roughness: 0.52, base_ior: 1.48
+    }
+    let basalt = bloodshot.Material3D {
+        albedo: v(0.042, 0.046, 0.054), roughness: 0.32, clearcoat: 0.22, coat_roughness: 0.20
+    }
+    let copper_solid = bloodshot.Material3D {
+        albedo: v(0.94, 0.52, 0.24), metallic: 1.0, roughness: 0.14, clearcoat: 0.35, coat_roughness: 0.08
+    }
+    let ceramic_a = bloodshot.Material3D {
+        albedo: v(0.84, 0.80, 0.72), roughness: 0.20, clearcoat: 0.45, coat_roughness: 0.12
+    }
+    let brass = bloodshot.Material3D {
+        albedo: v(0.90, 0.72, 0.32), metallic: 1.0, roughness: 0.16
+    }
+    let marker_cyan = bloodshot.Material3D {
+        albedo: v(0.35, 0.86, 0.98), metallic: 0.85, roughness: 0.16
+        emission: v(0.25 * env_scale, 1.05 * env_scale, 1.45 * env_scale)
+    }
+    // Blazing low amber slit behind the bench that ONLY reveals the hover gap when camera drops!
+    let slit_on = t >= 4.45 && !power_off
+    let slit_glow = bloodshot.Material3D {
+        albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+        emission: if slit_on { v(8.5, 4.2, 1.1) } else { v(0.0, 0.0, 0.0) }
+    }
+
+    s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0, -0.24, 0.0)), obsidian)
+    s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+
+    // Backlight slit bar sitting right at bench seam height (y = 0.06, z = -1.65) behind Slab B!
+    s.instance(r.backlight, bloodshot.Transform3D.at(v(0.0, 0.060, -1.65)), slit_glow)
+
+    // ========================================================================
+    // SLAB A (Left, x = -1.15): ALWAYS TRULY DURABLE — SEATS FLUSH AT Y = 0.0!
+    // ========================================================================
+    let a_drop = ease_snap((t - 0.40) / 0.65)
+    let a_y = (1.0 - a_drop) * 0.90
+    s.instance(r.slab, bloodshot.Transform3D.at(v(-1.15, a_y, 0.0)), ceramic_a)
+
+    // ========================================================================
+    // SLAB B (Right, x = +1.15):
+    // 2.2..8.35s: Descends to y = 0.095 (HOVERING! Invisible from overhead; BLAZING GAP at eye level!)
+    // 8.35..13.0s: GONE after blackout (page-cache amnesia!)
+    // 13.0..16.0s: Rebuilt from replayed log blades and drops ALL THE WAY TO Y = 0.000 (ZERO GAP!)
+    // ========================================================================
+    if t >= 2.25 && t < 8.35 {
+        let b_drop = ease_snap((t - 2.25) / 0.70)
+        // Stops 0.115 units ABOVE the basalt bench -> unmistakable razor line of blazing amber light underneath!
+        let b_y = 0.115 + (1.0 - b_drop) * 0.90
+        s.instance(r.slab, bloodshot.Transform3D.at(v(1.15, b_y, 0.0)), copper_solid)
+    } else if t >= 12.85 {
+        let b2_drop = ease_snap((t - 12.85) / 0.72)
+        // Seats flush to Y = 0.000 -> extinguishes the amber backlight gap completely!
+        let b2_y = (1.0 - b2_drop) * 0.95
+        s.instance(r.slab, bloodshot.Transform3D.at(v(1.15, b2_y, 0.0)), copper_solid)
+    }
+
+    // ========================================================================
+    // REPLAY LOG BLADES (11.1..12.95s): Stream cleanly from left marker to right pocket!
+    // ========================================================================
+    if t >= 11.1 && t < 13.05 {
+        let n_rep: i32 = 14
+        for i in 0..n_rep {
+            let start_i = 11.1 + i.to_f32() * 0.085
+            if t < start_i { continue }
+            let u = ease_in_out((t - start_i) / 0.55)
+            let bx = -1.15 + (1.15 - (-1.15)) * u + ((i % 7).to_f32() - 3.0) * 0.16 * u
+            let by = 0.02 + std.f32.sin(u * std.f32.PI) * 0.42
+            let bz = 0.85 * (1.0 - u)
+            s.instance(r.blade, bloodshot.Transform3D.at(v(bx, by, bz)), copper_solid)
+        }
+    }
+
+    // ========================================================================
+    // BRASS MANIFEST POINTER (front-center at z = 1.15):
+    // Swings to Slab A at 1.4s -> NEVER moves for hovering Slab B! ->
+    // Lifts & re-stamps firmly on Slab A at 10.1s (Rule 3!) -> Swings cleanly to Slab B at 14.2s!
+    // ========================================================================
+    let p_ang_a: f32 = 0.62
+    let p_ang_b: f32 = -0.62
+    let ptr_yaw = if t < 1.35 {
+        0.0
+    } else if t < 14.15 {
+        p_ang_a * ease_in_out((t - 1.35) / 0.45)
+    } else {
+        p_ang_a + (p_ang_b - p_ang_a) * ease_in_out((t - 14.15) / 0.55)
+    }
+    // Rule 3 firm re-stamp on reopen (9.75..10.40s)!
+    let restamp_y = if t >= 9.75 && t < 10.45 {
+        std.f32.sin(clamp01((t - 9.75) / 0.70) * std.f32.PI) * 0.22
+    } else { 0.0 }
+    s.instance(r.pointer, bloodshot.Transform3D.at(v(0.0, restamp_y, 1.18)).yaw(ptr_yaw), brass)
+
+    // Sliding durable-LSN marker on the front datum rail (advances ONLY after manifest + dir sync!).
+    let m_x = if t < 1.85 { -2.2 }
+        else if t < 14.65 { -2.2 + 1.05 * ease_snap((t - 1.85) / 0.35) }
+        else { -1.15 + 2.30 * ease_snap((t - 14.65) / 0.40) }
+    s.instance(r.marker, bloodshot.Transform3D.at(v(m_x, 0.08, 1.38)), marker_cyan)
+
+    // ========================================================================
+    // BRASS DEADBOLT (`DiskPermit` LOCK — SLAMS SHUT AT 7.05s, NEVER RETRIES!)
+    // ========================================================================
+    if t >= 6.40 && t < 9.25 {
+        let bolt_u = ease_snap((t - 6.85) / 0.22)
+        let bx = 3.85 - (3.85 - 1.25) * bolt_u
+        s.instance(r.bolt, bloodshot.Transform3D.at(v(bx, 0.66, 0.0)), brass)
+    }
+
+    // ========================================================================
+    // STUDIO LIGHTING (OFF DURING 8.35..9.25s POWER BLACKOUT!)
+    // ========================================================================
+    if !power_off {
+        let up = v(0.0, 1.0, 0.0)
+        // Soft overhead silk key (makes overhead view look graphic & hides depth!).
+        s.area_light(r.card, v(0.0, 4.8, 0.4), v(0.0, 0.0, 0.0), up, 6.2, 3.8, v(210.0, 204.0, 194.0))
+        // Subtle front fill so bench-level brass & copper faces gleam cleanly.
+        s.area_light(r.card, v(-3.2, 1.4, 4.8), v(0.0, 0.2, 0.0), up, 4.0, 2.0, v(65.0, 62.0, 58.0))
+        // Cool right rim to outline the brass deadbolt and basalt bevels.
+        s.area_light(r.card, v(4.8, 1.8, -1.2), v(0.8, 0.2, 0.0), up, 2.4, 2.4, v(52.0, 74.0, 108.0))
+    }
+}
+
+impl bloodshot.Painter for GapRig {
+    fn draw(r: GapRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("the_gap", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = camera_at(t)
+            let close = camera_at(t + stage.shutter_s)
+            expose(r, mut stage.scene3d, t, open, close)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.05
+                pyramid_bloom: true
+                anamorphic_stretch: 1.6
+                bloom_threshold: 0.90
+                bloom_intensity: 0.26
+                bloom_radius_px: 30.0
+                vignette: 0.22
+                grain: 0.011
+                grain_seed: sample.frame.to_u32()
+            })
+        }
+    }
+}
+
+priv fn build_music() -> audio.Buffer {
+    let dur = bloodshot.ms(T_TOTAL)
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), dur)
+    let pluck = audio.Rack.glass_fm_pluck()
+
+    // Sparse, tense acoustic atmosphere — drops SILENT at blackout, resolves on final seat!
+    sc.glass_chord_ns(pluck, bloodshot.ms(1_150), audio.Chord.open_studio(audio.Key.d_minor(), 1, 3), 0.55, 160.0, 1.8, 8.0, 40.0)
+    sc.glass_chord_ns(pluck, bloodshot.ms(13_600), audio.Chord.from_intervals(50u8, 4, 7, 14, 4u8), 0.85, 240.0, 2.8, 12.0, 55.0)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+priv fn build_soundtrack(out_wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(T_TOTAL)
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+    mix.add_music(build_music(), 0, 0, dur, -12.5)
+
+    let clips = [
+        ("s2_a.wav", 600u64, 1_900u64),
+        ("s2_b.wav", 4_750u64, 5_700u64),
+        ("s2_c.wav", 10_350u64, 5_650u64),
+    ]
+    for c in clips {
+        let wav = bloodshot.read_wav("$VO_DIR/${c.0}")?
+        mix.add_voice(wav, bloodshot.ms(c.1), 0, bloodshot.ms(c.2), 0.5)
+    }
+
+    // Slab A seats solid (1.05s: full thunk), pointer clicks (1.60s), marker ticks (1.95s).
+    mix.foley.stamp_thunk(bloodshot.ms(1_050), -0.35, 0.72)
+    mix.foley.tab_switch(bloodshot.ms(1_600), -0.1, 0.45)
+    mix.foley.add_harmonic_tick(1.95, 587.3, -0.25, -13.0)
+
+    // Slab B stops short (2.95s: thin hollow click with no low end!).
+    mix.foley.key_tick(bloodshot.ms(2_950), 0.35, 0.52)
+
+    // Brass deadbolt slams violently shut at 7.05s!
+    mix.foley.add_cinema_impact(7.05, 0.90, -8.0)
+    mix.foley.stamp_thunk(bloodshot.ms(7_060), 0.35, 0.85)
+
+    // Power blackout relay click back on (9.25s) + Rule 3 firm pointer re-stamp (10.15s)!
+    mix.foley.tab_switch(bloodshot.ms(9_250), 0.0, 0.55)
+    mix.foley.stamp_thunk(bloodshot.ms(10_150), -0.2, 0.55)
+
+    // Replay copper blade ticks (11.1..12.6s)!
+    for i in 0u64..10u64 {
+        let ts = 11_150u64 + (i * 140u64)
+        mix.foley.key_tick(bloodshot.ms(ts), -0.3 + i.to_f32() * 0.07, 0.40)
+    }
+
+    // Slab B seats ALL THE WAY HOME at 13.55s (extinguishing the light gap!) + pointer + marker!
+    mix.foley.stamp_thunk(bloodshot.ms(13_550), 0.30, 0.88)
+    mix.foley.add_harmonic_tick(13.58, 880.0, 0.30, -10.0)
+    mix.foley.tab_switch(bloodshot.ms(14_450), 0.15, 0.48)
+    mix.foley.add_harmonic_tick(14.85, 1174.7, 0.30, -10.0)
+
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(out_wav, bounced.buffer)?
+}
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<GapRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_soundtrack(wav_path)?
+    let g = bloodshot.Geometry3D {}
+    let rig = GapRig {
+        bench: g.add(make_bench())
+        slab: g.add(make_slab())
+        pointer: g.add(make_pointer())
+        bolt: g.add(make_bolt())
+        marker: g.add(bloodshot.Mesh3D.slab_segs(v(0.22, 0.12, 0.22), 0.02, 1u64))
+        blade: g.add(make_blade())
+        backlight: g.add(bloodshot.Mesh3D.slab_segs(v(5.8, 0.065, 0.04), 0.008, 1u64))
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(36.0, 14.0, -14.0, 4.5, 16.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Overhead")
+    seq.seek(bloodshot.ms(3_400))
+    let _ = seq.beat("LooksSaved")
+    seq.seek(bloodshot.ms(6_500))
+    let _ = seq.beat("TheGapRevealed")
+    seq.seek(bloodshot.ms(7_400))
+    let _ = seq.beat("BoltLocked")
+    seq.seek(bloodshot.ms(9_600))
+    let _ = seq.beat("Amnesia")
+    seq.seek(bloodshot.ms(13_800))
+    let _ = seq.beat("SeatedFlush")
+    seq.seek(bloodshot.ms(T_TOTAL))
+
+    bloodshot.Scene<GapRig> {
+        title: "xf Study 2 — The Gap"
+        duration_ns: bloodshot.ms(T_TOTAL)
+        rig: move rig
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: 30u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn xf_study2_gap_scene() -> bloodshot.Scene<GapRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_scene("/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/study2_mix.wav")?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(xf_study2_gap_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("The Gap: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(xf_study2_gap_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("The Gap: ${e.detail}"); 1u8 }
+        }
+    }
+}

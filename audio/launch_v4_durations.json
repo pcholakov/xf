@@ -1,0 +1,19 @@
+{
+  "clips": {
+    "a1_hook": 4.175,
+    "a1_why": 14.425,
+    "a1_forest": 12.525,
+    "a2_wal": 9.375,
+    "a2_clock_knobs": 12.9,
+    "a3_sched": 10.7,
+    "a3_freeze": 3.15,
+    "a3_pace": 6.125,
+    "a4_crash": 15.625,
+    "a4_shutters": 13.775,
+    "a5_gauntlet": 14.525,
+    "a5_speed": 15.075,
+    "a6_blood": 8.25,
+    "a6_close": 6.475
+  },
+  "total_vo_s": 147.1
+}

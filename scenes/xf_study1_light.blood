@@ -1,0 +1,464 @@
+/// Straight Light: a 3D MetalRT motion study of xf writes and cycle-scheduled compaction.
+/// Each record is a machined copper blade whose height is its key: unsorted arrival order
+/// shatters the overhead light into jagged glints; sorting snaps them into one unbroken line
+/// of light. Alternating compaction carriages hover above their basalt terraces and seat into
+/// their own shadows only at fixed logical boundaries. When incoming writes pause, the entire
+/// machine freezes—no wall clock drives it, only the log.
+namespace bloodshot.xf_study1_light
+
+priv const VO_DIR: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/studies_audio"
+priv const T_TOTAL: u64 = 15_000
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 4.0 * x * x * x } else {
+        let f = -2.0 * x + 2.0
+        1.0 - f * f * f * 0.5
+    }
+}
+
+priv fn ease_snap(u: f32) -> f32 {
+    let x = clamp01(u)
+    let inv = 1.0 - x
+    1.0 - inv * inv * inv * inv
+}
+
+priv fn arrival_key(slot: i32) -> i32 {
+    let a = (slot * 19 + 7) % 48
+    if (slot % 2) == 0 { a } else { 47 - a }
+}
+
+priv fn blade_height(key_rank: i32) -> f32 {
+    0.16 + (key_rank.to_f32() / 47.0) * 0.44
+}
+
+priv fn make_ratchet() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.36, 0.14, 48u64, true)
+    let hub = bloodshot.Mesh3D.cylinder(0.14, 0.26, 32u64, true)
+    bloodshot.mesh_append(mut m, hub)
+    let teeth: i32 = 16
+    for i in 0..teeth {
+        let ang = (i.to_f32() / teeth.to_f32()) * std.f32.TAU
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let tooth = bloodshot.Mesh3D.slab_segs(v(0.09, 0.12, 0.045), 0.01, 1u64)
+        let xf = bloodshot.Transform3D.at(v(ca * 0.37, 0.0, sa * 0.37)).yaw(-ang)
+        bloodshot.mesh_transform(mut tooth, xf)
+        bloodshot.mesh_append(mut m, tooth)
+    }
+    m
+}
+
+priv fn make_blade() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.064, 1.0, 0.28), 0.014, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.5, 0.0)))
+    m
+}
+
+priv fn make_tray(width: f32, depth: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(width, 0.14, depth), 0.025, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, -0.07, 0.0)))
+    let lip_f = bloodshot.Mesh3D.slab_segs(v(width, 0.055, 0.045), 0.01, 1u64)
+    bloodshot.mesh_transform(mut lip_f, bloodshot.Transform3D.at(v(0.0, 0.02, depth * 0.5 - 0.025)))
+    let lip_b = bloodshot.Mesh3D.slab_segs(v(width, 0.055, 0.045), 0.01, 1u64)
+    bloodshot.mesh_transform(mut lip_b, bloodshot.Transform3D.at(v(0.0, 0.02, -depth * 0.5 + 0.025)))
+    bloodshot.mesh_append(mut m, lip_f)
+    bloodshot.mesh_append(mut m, lip_b)
+    m
+}
+
+@derive(Copy)
+pub struct StraightLightRig {
+    pub blade: bloodshot.MeshId
+    pub tray0: bloodshot.MeshId
+    pub tray1: bloodshot.MeshId
+    pub tray2: bloodshot.MeshId
+    pub tray3: bloodshot.MeshId
+    pub slab: bloodshot.MeshId
+    pub bridge: bloodshot.MeshId
+    pub rail: bloodshot.MeshId
+    pub bar: bloodshot.MeshId
+    pub ratchet: bloodshot.MeshId
+    pub sweep: bloodshot.MeshId
+    pub card: bloodshot.MeshId
+}
+
+priv fn camera_at(t: f32) -> bloodshot.Camera3D {
+    let u_crane = ease_in_out((t - 4.7) / 4.0)
+    let u_orbit = ease_in_out((t - 9.5) / 5.5)
+
+    let eye = v(
+        -1.25 - 0.65 * u_crane + 1.50 * u_orbit,
+        1.12 + 1.62 * u_crane - 0.18 * u_orbit,
+        3.40 + 2.65 * u_crane - 0.30 * u_orbit,
+    )
+    let aim = v(
+        0.10 - 0.05 * u_orbit,
+        0.34 - 0.04 * u_crane,
+        0.18 - 1.40 * u_crane,
+    )
+    let dist = aim.sub(eye).length()
+    let fstop = 3.8 + 2.4 * u_crane
+    bloodshot.Camera3D.photograph(eye, aim, dist, 0.24, 0.42 - 0.08 * u_crane, fstop)
+}
+
+// Logical progress FREEZES completely during 6.4..7.6s when incoming writes stop!
+priv fn logical_t(t: f32) -> f32 {
+    if t < 6.4 { t }
+    else if t < 7.6 { 6.4 }
+    else { t - 1.2 }
+}
+
+priv fn expose(r: StraightLightRig, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 20u32, bounces: 5u32, sample_key: .Some(4096u64)
+        denoise_passes: 4u32, coverage_filter: 0.62
+        environment: v(0.015, 0.017, 0.022), exposure: 1.22
+    })
+
+    let obsidian = bloodshot.Material3D {
+        albedo: v(0.022, 0.025, 0.032), roughness: 0.52, base_ior: 1.48
+    }
+    let basalt = bloodshot.Material3D {
+        albedo: v(0.048, 0.052, 0.062), roughness: 0.36, clearcoat: 0.16, coat_roughness: 0.26
+    }
+    // High-polish machined copper so the overhead strip reflects as a blazing ribbon of light!
+    let copper = bloodshot.Material3D {
+        albedo: v(0.95, 0.54, 0.26), metallic: 1.0, roughness: 0.11, clearcoat: 0.45, coat_roughness: 0.06
+    }
+    let brass = bloodshot.Material3D {
+        albedo: v(0.88, 0.70, 0.32), metallic: 1.0, roughness: 0.18
+    }
+    let ceramic_l1 = bloodshot.Material3D {
+        albedo: v(0.86, 0.82, 0.74), roughness: 0.20, clearcoat: 0.48, coat_roughness: 0.10
+    }
+    let ceramic_l2 = bloodshot.Material3D {
+        albedo: v(0.56, 0.60, 0.66), roughness: 0.22, clearcoat: 0.38, coat_roughness: 0.14
+    }
+    let graphite_l3 = bloodshot.Material3D {
+        albedo: v(0.28, 0.32, 0.38), metallic: 0.78, roughness: 0.20
+    }
+    let bridge_idle = bloodshot.Material3D {
+        albedo: v(0.10, 0.11, 0.14), metallic: 0.85, roughness: 0.35
+    }
+    let bridge_amber = bloodshot.Material3D {
+        albedo: v(0.95, 0.62, 0.22), metallic: 0.9, roughness: 0.18
+        emission: v(2.2, 1.05, 0.22)
+    }
+    let bridge_cyan = bloodshot.Material3D {
+        albedo: v(0.25, 0.82, 0.96), metallic: 0.9, roughness: 0.18
+        emission: v(0.40, 1.55, 2.15)
+    }
+
+    s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0, -0.14, 0.0)), obsidian)
+
+    // Four stepped basalt terraces receding into Z:
+    s.instance(r.tray0, bloodshot.Transform3D.at(v(0.0, 0.00,  0.40)), basalt)
+    s.instance(r.tray1, bloodshot.Transform3D.at(v(0.0, -0.04, -0.85)), basalt)
+    s.instance(r.tray2, bloodshot.Transform3D.at(v(0.0, -0.08, -2.15)), basalt)
+    s.instance(r.tray3, bloodshot.Transform3D.at(v(0.0, -0.12, -3.50)), basalt)
+
+    // Horizontal brass camshaft laid flat along Z + 16-tooth ratchet wheel on right edge!
+    let lt = logical_t(t)
+    let ratchet_angle = if t < 3.8 {
+        let step = (t / 3.8) * 16.0
+        let whole = std.f32.floor(step)
+        let frac = ease_snap((step - whole) * 2.5)
+        (whole + frac) * (std.f32.TAU / 16.0)
+    } else {
+        let extra = clamp01((lt - 3.8) / 10.0) * 12.0
+        let whole = std.f32.floor(extra)
+        let frac = ease_snap((extra - whole) * 2.5)
+        (16.0 + whole + frac) * (std.f32.TAU / 16.0)
+    }
+    // Cylinder lies flat along Z when pitched 90 deg around X!
+    s.instance(r.rail, bloodshot.Transform3D.at(v(2.65, 0.34, -1.55)).pitch(std.f32.PI * 0.5), brass)
+    let r_xf = bloodshot.Transform3D.at(v(2.65, 0.34, 0.40)).pitch(std.f32.PI * 0.5).yaw(ratchet_angle)
+    s.instance(r.ratchet, r_xf, brass)
+
+    // Retaining brass bar clicks down briefly at 3.70..4.05s to freeze L0, then lifts cleanly away!
+    if t >= 3.55 && t < 4.55 {
+        let in_p = ease_snap((t - 3.55) / 0.22)
+        let out_p = ease_in_out((t - 4.10) / 0.35)
+        let bar_y = 0.72 + (1.0 - in_p) * 0.35 + out_p * 1.40
+        s.instance(r.bar, bloodshot.Transform3D.at(v(0.0, bar_y, 0.40)), brass)
+    }
+
+    // ========================================================================
+    // L0 -> L1: 48 COPPER BLADES ARRIVE UNSORTED, SNAP INTO STRAIGHT LIGHT,
+    // THEN HOVER AND COALESCE CLEANLY INTO 6 BEVELED CERAMIC L1 SLABS (ZERO CLIPPING!)
+    // ========================================================================
+    let sort_u = ease_in_out((t - 3.90) / 0.60)
+    let half1_u = ease_in_out((lt - 4.85) / 2.75) // 4.85..7.60s logical (FREEZES at lt=6.4s!)
+    let seat1_u = ease_snap((lt - 7.65) / 0.25)   // Seats into L1 shadow at t = 8.85..9.10s!
+    let merged_to_slabs = lt >= 7.55
+
+    // While copper blades are still distinct (< lt 7.55): draw all 48 copper blades!
+    if !merged_to_slabs {
+        let n_blades: i32 = 48
+        for i in 0..n_blades {
+            let rank = arrival_key(i)
+            let arrive_t = (i.to_f32() / n_blades.to_f32()) * 3.35
+            if t < arrive_t { continue }
+
+            let drop_u = ease_snap((t - arrive_t) / 0.22)
+            let x_unsorted = -1.88 + (i.to_f32() / 47.0) * 3.76
+            let x_sorted = -1.88 + (rank.to_f32() / 47.0) * 3.76
+            let x_l1 = -2.12 + (rank.to_f32() / 47.0) * 4.24
+
+            let x = x_unsorted + (x_sorted - x_unsorted) * sort_u + (x_l1 - x_sorted) * half1_u
+            let hover_y = if half1_u > 0.001 {
+                0.38 * std.f32.sin(clamp01(half1_u) * std.f32.PI * 0.5) + 0.12 * std.f32.sin(clamp01(half1_u) * std.f32.PI)
+            } else {
+                (1.0 - drop_u) * 0.85
+            }
+            let z = 0.40 + (-0.85 - 0.40) * half1_u
+            let h = blade_height(rank)
+            let xf = bloodshot.Transform3D.at(v(x, hover_y, z)).scaled(1.0, h, 1.0)
+            s.instance(r.blade, xf, copper)
+        }
+    }
+
+    // Next cycle's incoming copper blades arrive into L0 after t = 5.2s (freezing solid during 6.4..7.6s!).
+    if lt >= 5.2 {
+        let n_next: i32 = 16
+        for i in 0..n_next {
+            let at = 5.2 + i.to_f32() * 0.46
+            if lt < at { continue }
+            let du = ease_snap((lt - at) / 0.22)
+            let rank = arrival_key((i * 3 + 5) % 48)
+            let x = -1.88 + (i.to_f32() / 47.0) * 3.76
+            let y = (1.0 - du) * 0.85
+            let h = blade_height(rank)
+            let xf = bloodshot.Transform3D.at(v(x, y, 0.40)).scaled(1.0, h, 1.0)
+            s.instance(r.blade, xf, copper)
+        }
+    }
+
+    // ========================================================================
+    // ALTERNATING HALF-CYCLE BRIDGES & LEVEL SLABS (ODD vs EVEN MUTUAL EXCLUSION!)
+    // ========================================================================
+    let half1_on = lt >= 4.75 && lt < 7.95
+    let half2_on = lt >= 7.95 && lt < 12.10
+    let half2_u = ease_in_out((lt - 8.15) / 3.10)
+    let seat2_u = ease_snap((lt - 11.65) / 0.25)
+
+    // Interlocking bridges on the left flank: amber for Half 1 (0->1, 2->3), cyan for Half 2 (1->2)!
+    let b01_y = if half1_on { 0.05 } else { -0.10 }
+    let b12_y = if half2_on { 0.02 } else { -0.14 }
+    let b23_y = if half1_on { -0.02 } else { -0.18 }
+    s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, b01_y, -0.22)), if half1_on { bridge_amber } else { bridge_idle })
+    s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, b12_y, -1.50)), if half2_on { bridge_cyan } else { bridge_idle })
+    s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, b23_y, -2.82)), if half1_on { bridge_amber } else { bridge_idle })
+
+    // L1: 6 beveled ceramic slabs. Before Half 1 completes, they sit cleanly on L1;
+    // at lt >= 7.55, the newly merged L1 slabs drop cleanly into their shadows (ZERO overlap with blades!),
+    // then slabs 2 & 3 lift and fold into L2 during Half 2!
+    for i in 0..6 {
+        let x_base = -2.0 + i.to_f32() * 0.80
+        let h = 0.22 + i.to_f32() * 0.062
+        let moves_h2 = i == 2 || i == 3
+        let z = if moves_h2 { -0.85 + (-2.15 - (-0.85)) * half2_u } else { -0.85 }
+        let y = if moves_h2 && half2_u > 0.001 {
+            if lt >= 11.65 { 0.24 * (1.0 - seat2_u) - 0.08 * seat2_u } else { 0.24 * clamp01(half2_u * 3.0) - 0.04 }
+        } else if merged_to_slabs && lt < 8.15 {
+            // Freshly coalesced L1 slabs drop cleanly from hovering height down to touch their shadows!
+            0.22 * (1.0 - seat1_u) - 0.04
+        } else { -0.04 }
+        let mat = if moves_h2 && lt >= 11.65 && seat2_u > 0.6 { ceramic_l2 } else { ceramic_l1 }
+        s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, y + h * 0.5, z)).scaled(0.68, h, 0.42), mat)
+    }
+
+    // L2 ceramic/slate slabs (slabs 4 & 5 hover & fold into L3 during Half 1!).
+    for i in 0..8 {
+        let x_base = -2.45 + i.to_f32() * 0.70
+        let h = 0.20 + i.to_f32() * 0.052
+        let moves_h1 = i == 4 || i == 5
+        let z = if moves_h1 { -2.15 + (-3.50 - (-2.15)) * half1_u } else { -2.15 }
+        let y = if moves_h1 && half1_u > 0.001 {
+            if lt >= 7.65 { 0.24 * (1.0 - seat1_u) - 0.12 * seat1_u } else { 0.24 * clamp01(half1_u * 3.0) - 0.08 }
+        } else { -0.08 }
+        let mat = if moves_h1 && lt >= 7.65 && seat1_u > 0.6 { graphite_l3 } else { ceramic_l2 }
+        s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, y + h * 0.5, z)).scaled(0.58, h, 0.46), mat)
+    }
+
+    // L3 deep graphite slabs receding into dark obsidian!
+    for i in 0..10 {
+        let x_base = -2.95 + i.to_f32() * 0.65
+        let h = 0.18 + i.to_f32() * 0.045
+        s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, -0.12 + h * 0.5, -3.50)).scaled(0.54, h, 0.50), graphite_l3)
+    }
+
+    // ========================================================================
+    // STUDIO LIGHTING — RAZOR STRIP OVERHEAD + SILKY FRONT FILL + WARM RIM
+    // ========================================================================
+    let up = v(0.0, 1.0, 0.0)
+    // Razor-narrow overhead specular strip tuned to mirror directly off the copper blade crowns!
+    s.area_light(r.card, v(0.0, 3.25, -2.35), v(0.0, 0.35, 0.25), up, 9.2, 0.28, v(340.0, 310.0, 260.0))
+    // Soft broad front-left fill so copper blade faces stay silky-smooth with zero noise!
+    s.area_light(r.card, v(-3.8, 1.85, 4.4), v(0.0, 0.25, 0.0), up, 4.5, 2.2, v(75.0, 66.0, 56.0))
+    // Warm copper grazing rim from camera-right highlighting the brass ratchet teeth.
+    s.area_light(r.card, v(5.0, 1.60, 2.1), v(1.0, 0.28, -0.3), up, 2.2, 2.6, v(130.0, 84.0, 42.0))
+    // Cool architectural back-left rim separating deep basalt terraces from obsidian void.
+    s.area_light(r.card, v(-5.4, 2.4, -4.6), v(0.0, 0.0, -1.8), up, 4.2, 2.4, v(54.0, 84.0, 128.0))
+}
+
+impl bloodshot.Painter for StraightLightRig {
+    fn draw(r: StraightLightRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("straight_light", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = camera_at(t)
+            let close = camera_at(t + stage.shutter_s)
+            expose(r, mut stage.scene3d, t, open, close)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.04
+                pyramid_bloom: true
+                anamorphic_stretch: 1.5
+                bloom_threshold: 0.92
+                bloom_intensity: 0.22
+                bloom_radius_px: 28.0
+                vignette: 0.20
+                grain: 0.010
+                grain_seed: sample.frame.to_u32()
+            })
+        }
+    }
+}
+
+priv fn build_music() -> audio.Buffer {
+    let dur = bloodshot.ms(T_TOTAL)
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), dur)
+    let drums = audio.Rack.braun_kit()
+    let bass = audio.Rack.warm_analog_sub()
+    let pluck = audio.Rack.glass_fm_pluck()
+
+    // Minimalist pulse drops DEAD SILENT during the 6.4..7.6s log freeze (bar 4!), then resumes!
+    sc.drums(drums, .ClosedHat, 1u32, 3u32, "..x...x...x...x.", "..4...5...4...5.")
+    sc.bass(bass, 1u32, 3u32, "1...1..35...4...", "5...4..55...4...", 2, 18.0)
+
+    sc.drums(drums, .Kick, 5u32, 7u32, "x.......x...x...", "6.......5...4...")
+    sc.drums(drums, .ClosedHat, 5u32, 7u32, "..x...x...x...x.", "..4...5...4...5.")
+    sc.bass(bass, 5u32, 7u32, "1..1.5..6..5.4..", "6..5.6..6..5.4..", 2, 16.0)
+    sc.pluck(pluck, 5u32, 7u32, "1...3...5...8...", "4...4...5...5...", 4)
+
+    // Resolving warm D-maj-9 glass chord at cycle end (13.0s)!
+    sc.glass_chord_ns(pluck, bloodshot.ms(13_000), audio.Chord.from_intervals(50u8, 4, 7, 14, 4u8), 0.78, 220.0, 2.4, 10.0, 50.0)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+priv fn build_soundtrack(out_wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(T_TOTAL)
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+    mix.add_music(build_music(), 0, 0, dur, -13.0)
+
+    // Timed 3-phrase poetic VO leaving dramatic breathing room around every mechanical click!
+    let clips = [
+        ("s1_a.wav", 1_100u64, 3_750u64),
+        ("s1_b.wav", 6_150u64, 2_850u64),
+        ("s1_c.wav", 9_150u64, 6_150u64),
+    ]
+    for c in clips {
+        let wav = bloodshot.read_wav("$VO_DIR/${c.0}")?
+        mix.add_voice(wav, bloodshot.ms(c.1), 0, bloodshot.ms(c.2), 0.5)
+    }
+
+    // Crisp copper blade arrival ticks (accelerating across 0.1..3.35s).
+    for i in 0u64..16u64 {
+        let ts = 150u64 + (i * 200u64)
+        mix.foley.key_tick(bloodshot.ms(ts), -0.45 + i.to_f32() * 0.06, 0.36)
+    }
+    // Brass retaining latch closes (3.75s).
+    mix.foley.stamp_thunk(bloodshot.ms(3_750), 0.0, 0.55)
+    // Rising sort zip into Straight Light (3.90..4.50s) + crystalline harmonic lock at 4.50s!
+    mix.foley.wipe_zip(bloodshot.ms(3_900), 580.0, 0.0, 0.45)
+    mix.foley.add_harmonic_tick(4.50, 880.0, 0.0, -10.0)
+    // Half 1 bridges engage (4.75s).
+    mix.foley.tab_switch(bloodshot.ms(4_750), -0.4, 0.50)
+    // Resume tick right after the 6.4..7.6s log freeze (7.60s)!
+    mix.foley.key_tick(bloodshot.ms(7_600), 0.35, 0.58)
+    // Half 1 ceramic slabs seat into their own shadows (8.90s) -> deep double thunk!
+    mix.foley.stamp_thunk(bloodshot.ms(8_900), -0.2, 0.72)
+    mix.foley.add_harmonic_tick(8.92, 587.3, 0.2, -11.0)
+    // Half 2 alternating cyan bridge engages (9.15s).
+    mix.foley.tab_switch(bloodshot.ms(9_150), -0.4, 0.52)
+    // Cycle-end biggest seat thunk (12.90s)!
+    mix.foley.stamp_thunk(bloodshot.ms(12_900), 0.0, 0.80)
+    mix.foley.add_harmonic_tick(12.92, 1174.7, 0.0, -10.0)
+
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(out_wav, bounced.buffer)?
+}
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<StraightLightRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_soundtrack(wav_path)?
+    let g = bloodshot.Geometry3D {}
+    let rig = StraightLightRig {
+        blade: g.add(make_blade())
+        tray0: g.add(make_tray(4.2, 0.54))
+        tray1: g.add(make_tray(5.2, 0.62))
+        tray2: g.add(make_tray(6.2, 0.68))
+        tray3: g.add(make_tray(7.2, 0.74))
+        slab: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.04, 2u64))
+        bridge: g.add(bloodshot.Mesh3D.slab_segs(v(0.32, 0.08, 0.88), 0.018, 1u64))
+        rail: g.add(bloodshot.Mesh3D.cylinder(0.055, 4.6, 24u64, true))
+        bar: g.add(bloodshot.Mesh3D.slab_segs(v(4.1, 0.055, 0.055), 0.012, 1u64))
+        ratchet: g.add(make_ratchet())
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(36.0, 14.0, -14.0, 4.5, 16.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Unsorted")
+    seq.seek(bloodshot.ms(4_550))
+    let _ = seq.beat("StraightLight")
+    seq.seek(bloodshot.ms(6_800))
+    let _ = seq.beat("LogPaused")
+    seq.seek(bloodshot.ms(9_000))
+    let _ = seq.beat("HalfOneSeated")
+    seq.seek(bloodshot.ms(13_000))
+    let _ = seq.beat("CycleEnd")
+    seq.seek(bloodshot.ms(T_TOTAL))
+
+    bloodshot.Scene<StraightLightRig> {
+        title: "xf Study 1 — Straight Light"
+        duration_ns: bloodshot.ms(T_TOTAL)
+        rig: move rig
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: 30u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn xf_study1_light_scene() -> bloodshot.Scene<StraightLightRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_scene("/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/study1_mix.wav")?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(xf_study1_light_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("Straight Light: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(xf_study1_light_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("Straight Light: ${e.detail}"); 1u8 }
+        }
+    }
+}

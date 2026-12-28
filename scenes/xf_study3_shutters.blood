@@ -1,0 +1,897 @@
+/// 256 Shutters: a 3D MetalRT motion study of xf's byte-identical replicas and 32-byte BLAKE3 root.
+/// Three identical horological cradles ride a shared brushed-brass optical rail, each processing the
+/// same log at a different speed: one fast, one slow, and one that crashes, blacks out, and replays.
+/// All three seat identical ceramic slabs and lock their 8x8 perforated brushed-brass shutter plates
+/// into the exact same cryptographic bitmask. As the camera swings ~90 degrees down the optical rail,
+/// a blazing beam shoots straight through all three aligned plates to project a crisp constellation
+/// of light onto a honed ivory ceramic wall. Then one single copper log-blade nudges one notch on
+/// the middle replica: its shutter plate snaps to an avalanche pattern, blocking half the shafts and
+/// plunging half the constellation into darkness—until the blade snaps back and the light returns whole.
+namespace bloodshot.xf_study3_shutters
+
+priv const VO_DIR: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/studies_audio"
+priv const T_TOTAL: u64 = 18_400
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 4.0 * x * x * x } else {
+        let f = -2.0 * x + 2.0
+        1.0 - f * f * f * 0.5
+    }
+}
+
+priv fn ease_snap(u: f32) -> f32 {
+    let x = clamp01(u)
+    let inv = 1.0 - x
+    1.0 - inv * inv * inv * inv
+}
+
+// ============================================================================
+// CRYPTOGRAPHIC 8x8 SHUTTER MASKS (ROOT vs 1-BYTE AVALANCHE)
+// ROOT_MASK has 34 open cells; (ROOT_MASK & AVALANCHE_MASK) has 17 open cells (exact 50% drop!).
+// ============================================================================
+priv fn root_row(r: i32) -> i32 {
+    if r == 0 { 0xB4 }
+    else if r == 1 { 0x6B }
+    else if r == 2 { 0xCD }
+    else if r == 3 { 0x36 }
+    else if r == 4 { 0xAB }
+    else if r == 5 { 0x5C }
+    else if r == 6 { 0xD2 }
+    else { 0x65 }
+}
+
+priv fn avalanche_row(r: i32) -> i32 {
+    if r == 0 { 0xD2 }
+    else if r == 1 { 0x31 }
+    else if r == 2 { 0x69 }
+    else if r == 3 { 0xAC }
+    else if r == 4 { 0x92 }
+    else if r == 5 { 0xC7 }
+    else if r == 6 { 0x5D }
+    else { 0xA9 }
+}
+
+priv fn row_bit(mask: i32, c: i32) -> bool {
+    let shift = 7 - c
+    ((mask >> shift) & 1) != 0
+}
+
+priv fn root_bit(r: i32, c: i32) -> bool {
+    row_bit(root_row(r), c)
+}
+
+priv fn avalanche_bit(r: i32, c: i32) -> bool {
+    row_bit(avalanche_row(r), c)
+}
+
+// Deterministic in-progress shutter state while a replica is still digesting log records.
+priv fn work_bit(rep: i32, step: i32, r: i32, c: i32) -> bool {
+    let h = ((r * 31 + c * 17 + rep * 13 + step * 23) * 19 + 7) % 16
+    h < 7
+}
+
+// Continuous shutter openness in [0.0, 1.0] for replica `rep` (0=fast, 1=slow, 2=crash/replay) at cell (r, c).
+priv fn shutter_open(rep: i32, r: i32, c: i32, t: f32) -> f32 {
+    let cell_delay = ((r + c).to_f32() / 14.0) * 0.24
+    let target_root: f32 = if root_bit(r, c) { 1.0 } else { 0.0 }
+
+    if rep == 0 {
+        // Fast replica: ripples during 0.4..2.8s, locks solidly into ROOT_MASK at 2.85..3.25s!
+        let lock_t = 2.85 + cell_delay
+        if t >= lock_t {
+            let u = ease_snap((t - lock_t) / 0.16)
+            let prev: f32 = if work_bit(0, 7, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        } else {
+            let step = std.f32.floor(t * 2.8).to_i32()
+            let frac = ease_snap((t * 2.8 - step.to_f32()) * 3.0)
+            let a: f32 = if work_bit(0, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(0, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        }
+    } else if rep == 1 {
+        // Middle replica (slow): locks into ROOT_MASK at 6.65..7.05s,
+        // then at 14.00s (1-byte nudge!) reshuffles violently to AVALANCHE_MASK,
+        // and snaps back cleanly to ROOT_MASK at 16.75s!
+        let lock_t = 6.65 + cell_delay
+        if t < lock_t {
+            let step = std.f32.floor(t * 1.15).to_i32()
+            let frac = ease_snap((t * 1.15 - step.to_f32()) * 2.5)
+            let a: f32 = if work_bit(1, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(1, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else if t < 13.98 {
+            let u = ease_snap((t - lock_t) / 0.18)
+            let prev: f32 = if work_bit(1, 7, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        } else if t < 16.72 {
+            let av_delay = (((7 - r) + c).to_f32() / 14.0) * 0.22
+            let u = ease_snap((t - (14.00 + av_delay)) / 0.14)
+            let target_av: f32 = if avalanche_bit(r, c) { 1.0 } else { 0.0 }
+            target_root + (target_av - target_root) * u
+        } else {
+            let rest_delay = ((r + c).to_f32() / 14.0) * 0.16
+            let u = ease_snap((t - (16.74 + rest_delay)) / 0.14)
+            let target_av: f32 = if avalanche_bit(r, c) { 1.0 } else { 0.0 }
+            target_av + (target_root - target_av) * u
+        }
+    } else {
+        // Replica 3 (crash -> blackout 2.45..3.70s -> replay -> locks at 7.30..7.70s)!
+        let lock_t = 7.30 + cell_delay
+        if t >= 2.45 && t < 3.70 {
+            // Dead during blackout: all shutters sag closed (0.0)!
+            let sag = ease_snap((t - 2.45) / 0.18)
+            let prev: f32 = if work_bit(2, 4, r, c) { 1.0 } else { 0.0 }
+            prev * (1.0 - sag)
+        } else if t < 2.45 {
+            let step = std.f32.floor(t * 2.0).to_i32()
+            let frac = ease_snap((t * 2.0 - step.to_f32()) * 3.0)
+            let a: f32 = if work_bit(2, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(2, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else if t < lock_t {
+            let rt = t - 3.70
+            let step = std.f32.floor(rt * 2.6).to_i32()
+            let frac = ease_snap((rt * 2.6 - step.to_f32()) * 3.0)
+            let a: f32 = if step == 0 { 0.0 } else if work_bit(2, step + 5, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(2, step + 6, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else {
+            let u = ease_snap((t - lock_t) / 0.16)
+            let prev: f32 = if work_bit(2, 14, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        }
+    }
+}
+
+// ============================================================================
+// PROCEDURAL HOROLOGICAL HARDWARE MESHES
+// ============================================================================
+
+// Shared honed-basalt optical bench spine with front & rear machined datum lips.
+priv fn make_bench() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(8.1, 0.18, 2.86), 0.028, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.05, -0.09, 0.36)))
+    let lip_f = bloodshot.Mesh3D.slab_segs(v(8.1, 0.032, 0.09), 0.008, 1u64)
+    bloodshot.mesh_transform(mut lip_f, bloodshot.Transform3D.at(v(0.05, 0.016, 1.72)))
+    let lip_b = bloodshot.Mesh3D.slab_segs(v(8.1, 0.032, 0.09), 0.008, 1u64)
+    bloodshot.mesh_transform(mut lip_b, bloodshot.Transform3D.at(v(0.05, 0.016, -1.00)))
+    bloodshot.mesh_append(mut m, lip_f)
+    bloodshot.mesh_append(mut m, lip_b)
+    m
+}
+
+// Twin parallel brushed-brass optical rails along X with end stanchions.
+priv fn make_optical_rails() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let r_front = bloodshot.Mesh3D.cylinder(0.034, 6.80, 28u64, true)
+    bloodshot.mesh_transform(mut r_front, bloodshot.Transform3D.at(v(-0.05, 0.065, 0.58)).compose(rot_x))
+    let r_back = bloodshot.Mesh3D.cylinder(0.034, 6.80, 28u64, true)
+    bloodshot.mesh_transform(mut r_back, bloodshot.Transform3D.at(v(-0.05, 0.065, -0.58)).compose(rot_x))
+    bloodshot.mesh_append(mut r_front, r_back)
+
+    // Machined brass end-blocks anchoring the rails at x = -3.45 and x = +3.35.
+    let end_l = bloodshot.Mesh3D.slab_segs(v(0.14, 0.14, 1.38), 0.018, 1u64)
+    bloodshot.mesh_transform(mut end_l, bloodshot.Transform3D.at(v(-3.45, 0.07, 0.0)))
+    let end_r = bloodshot.Mesh3D.slab_segs(v(0.14, 0.14, 1.38), 0.018, 1u64)
+    bloodshot.mesh_transform(mut end_r, bloodshot.Transform3D.at(v(3.35, 0.07, 0.0)))
+    bloodshot.mesh_append(mut r_front, end_l)
+    bloodshot.mesh_append(mut r_front, end_r)
+    r_front
+}
+
+// Compact horological cradle plinth (0.84 x 0.14 x 1.98) riding the optical rails with clean apron separation.
+priv fn make_cradle_base() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.84, 0.14, 1.98), 0.022, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.07, 0.30)))
+    // Raised front machining deck for ceramic table slabs (z = 0.80) and copper log-blades (z = 1.05).
+    let deck = bloodshot.Mesh3D.slab_segs(v(0.76, 0.035, 0.54), 0.008, 1u64)
+    bloodshot.mesh_transform(mut deck, bloodshot.Transform3D.at(v(0.0, 0.145, 0.94)))
+    bloodshot.mesh_append(mut m, deck)
+    m
+}
+
+// 8x8 Perforated Brushed-Brass Shutter Frame (standing vertically in Y-Z plane, centered at y = 0.94, z = 0.0).
+// Active 8x8 aperture spans 1.12 x 1.12 (pitch 0.14, y = 0.38..1.50, z = -0.56..+0.56), 64 real physical holes!
+priv fn make_shutter_frame() -> bloodshot.Mesh3D {
+    let y_mid: f32 = 0.94
+    let thick: f32 = 0.062
+    let inner_half: f32 = 0.56
+    let bezel: f32 = 0.085
+    let outer_span: f32 = (inner_half + bezel) * 2.0
+
+    // Outer heavy machined brass bezel (4 bars).
+    let top = bloodshot.Mesh3D.slab_segs(v(thick, bezel, outer_span), 0.014, 1u64)
+    bloodshot.mesh_transform(mut top, bloodshot.Transform3D.at(v(0.0, y_mid + inner_half + bezel * 0.5, 0.0)))
+    let bot = bloodshot.Mesh3D.slab_segs(v(thick, bezel, outer_span), 0.014, 1u64)
+    bloodshot.mesh_transform(mut bot, bloodshot.Transform3D.at(v(0.0, y_mid - inner_half - bezel * 0.5, 0.0)))
+    let left = bloodshot.Mesh3D.slab_segs(v(thick, inner_half * 2.0, bezel), 0.014, 1u64)
+    bloodshot.mesh_transform(mut left, bloodshot.Transform3D.at(v(0.0, y_mid, -inner_half - bezel * 0.5)))
+    let right = bloodshot.Mesh3D.slab_segs(v(thick, inner_half * 2.0, bezel), 0.014, 1u64)
+    bloodshot.mesh_transform(mut right, bloodshot.Transform3D.at(v(0.0, y_mid, inner_half + bezel * 0.5)))
+    bloodshot.mesh_append(mut top, bot)
+    bloodshot.mesh_append(mut top, left)
+    bloodshot.mesh_append(mut top, right)
+
+    // Twin vertical brass stanchion legs bolting the bezel cleanly down to the cradle carriage.
+    let leg_l = bloodshot.Mesh3D.slab_segs(v(0.09, 0.24, 0.11), 0.014, 1u64)
+    bloodshot.mesh_transform(mut leg_l, bloodshot.Transform3D.at(v(0.0, 0.22, -0.58)))
+    let leg_r = bloodshot.Mesh3D.slab_segs(v(0.09, 0.24, 0.11), 0.014, 1u64)
+    bloodshot.mesh_transform(mut leg_r, bloodshot.Transform3D.at(v(0.0, 0.22, 0.58)))
+    bloodshot.mesh_append(mut top, leg_l)
+    bloodshot.mesh_append(mut top, leg_r)
+
+    // Internal 7x7 slim milled brass crossbars forming 64 crisp physical square apertures!
+    let pitch: f32 = 0.14
+    let bar_w: f32 = 0.022
+    for i in 1..8 {
+        let off = -inner_half + i.to_f32() * pitch
+        let hbar = bloodshot.Mesh3D.slab_segs(v(0.044, bar_w, inner_half * 2.0), 0.004, 1u64)
+        bloodshot.mesh_transform(mut hbar, bloodshot.Transform3D.at(v(0.0, y_mid + off, 0.0)))
+        bloodshot.mesh_append(mut top, hbar)
+
+        let vbar = bloodshot.Mesh3D.slab_segs(v(0.044, inner_half * 2.0, bar_w), 0.004, 1u64)
+        bloodshot.mesh_transform(mut vbar, bloodshot.Transform3D.at(v(0.0, y_mid, off)))
+        bloodshot.mesh_append(mut top, vbar)
+    }
+    top
+}
+
+// Single pivoting micro-shutter vane (closes a 0.118 x 0.118 aperture when yaw = 0; turns edge-on at yaw = PI/2!).
+priv fn make_vane() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.slab_segs(v(0.016, 0.112, 0.112), 0.003, 1u64)
+}
+
+// Miniature 12-tooth horological escapement wheel on each cradle's front apron.
+priv fn make_escapement() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.14, 0.055, 32u64, true)
+    let hub = bloodshot.Mesh3D.cylinder(0.055, 0.10, 20u64, true)
+    bloodshot.mesh_append(mut m, hub)
+    let teeth: i32 = 12
+    for i in 0..teeth {
+        let ang = (i.to_f32() / teeth.to_f32()) * std.f32.TAU
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let tooth = bloodshot.Mesh3D.slab_segs(v(0.042, 0.048, 0.022), 0.004, 1u64)
+        let xf = bloodshot.Transform3D.at(v(ca * 0.148, 0.0, sa * 0.148)).yaw(-ang)
+        bloodshot.mesh_transform(mut tooth, xf)
+        bloodshot.mesh_append(mut m, tooth)
+    }
+    m
+}
+
+// Machined copper log-blade (pivoted at bottom Y = 0, matching Study 1's iconic silhouette!).
+priv fn make_blade() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.048, 1.0, 0.15), 0.010, 1u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.5, 0.0)))
+    m
+}
+
+// Precision optical projector lamp housing (sits on the left end of the optical rail at x = -2.55).
+priv fn make_lamp_body() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let ped = bloodshot.Mesh3D.slab_segs(v(0.56, 0.56, 0.72), 0.024, 2u64)
+    bloodshot.mesh_transform(mut ped, bloodshot.Transform3D.at(v(0.0, 0.28, 0.0)))
+    let barrel = bloodshot.Mesh3D.cylinder(0.46, 0.64, 40u64, true)
+    bloodshot.mesh_transform(mut barrel, bloodshot.Transform3D.at(v(0.02, 0.94, 0.0)).compose(rot_x))
+    bloodshot.mesh_append(mut ped, barrel)
+    ped
+}
+
+priv fn make_lamp_rings() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let r1 = bloodshot.Mesh3D.cylinder(0.50, 0.07, 40u64, true)
+    bloodshot.mesh_transform(mut r1, bloodshot.Transform3D.at(v(0.28, 0.94, 0.0)).compose(rot_x))
+    let r2 = bloodshot.Mesh3D.cylinder(0.49, 0.06, 40u64, true)
+    bloodshot.mesh_transform(mut r2, bloodshot.Transform3D.at(v(-0.18, 0.94, 0.0)).compose(rot_x))
+    bloodshot.mesh_append(mut r1, r2)
+    r1
+}
+
+priv fn make_lamp_lens() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let lens = bloodshot.Mesh3D.cylinder(0.39, 0.03, 40u64, true)
+    bloodshot.mesh_transform(mut lens, bloodshot.Transform3D.at(v(0.35, 0.94, 0.0)).compose(rot_x))
+    lens
+}
+
+// Monumental honed ivory ceramic projection wall (standing at x = +3.05, facing -X).
+priv fn make_wall_ceramic() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.22, 1.98, 2.02), 0.028, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.99, 0.0)))
+    m
+}
+
+// Subtle brushed-brass perimeter bezel framing the ivory ceramic projection monolith.
+priv fn make_wall_trim() -> bloodshot.Mesh3D {
+    let w: f32 = 0.042
+    let top = bloodshot.Mesh3D.slab_segs(v(0.25, w, 2.08), 0.008, 1u64)
+    bloodshot.mesh_transform(mut top, bloodshot.Transform3D.at(v(0.0, 1.99, 0.0)))
+    let bot = bloodshot.Mesh3D.slab_segs(v(0.28, 0.14, 2.12), 0.018, 1u64)
+    bloodshot.mesh_transform(mut bot, bloodshot.Transform3D.at(v(0.0, 0.05, 0.0)))
+    let side_l = bloodshot.Mesh3D.slab_segs(v(0.25, 2.00, w), 0.008, 1u64)
+    bloodshot.mesh_transform(mut side_l, bloodshot.Transform3D.at(v(0.0, 1.00, -1.02)))
+    let side_r = bloodshot.Mesh3D.slab_segs(v(0.25, 2.00, w), 0.008, 1u64)
+    bloodshot.mesh_transform(mut side_r, bloodshot.Transform3D.at(v(0.0, 1.00, 1.02)))
+    bloodshot.mesh_append(mut top, bot)
+    bloodshot.mesh_append(mut top, side_l)
+    bloodshot.mesh_append(mut top, side_r)
+    top
+}
+
+// Unit-length X-aligned razor-fine luminous beam shaft (centered at origin, length 1.0 along X).
+priv fn make_beam_unit() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m = bloodshot.Mesh3D.cylinder(0.0062, 1.0, 10u64, false)
+    bloodshot.mesh_transform(mut m, rot_x)
+    m
+}
+
+// Crisp projected constellation light disk flush on the -X face of the ivory ceramic wall.
+priv fn make_light_dot() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m = bloodshot.Mesh3D.cylinder(0.045, 0.008, 18u64, true)
+    bloodshot.mesh_transform(mut m, rot_x)
+    m
+}
+
+@derive(Copy)
+pub struct ShuttersRig {
+    pub bench: bloodshot.MeshId
+    pub rails: bloodshot.MeshId
+    pub cradle: bloodshot.MeshId
+    pub frame: bloodshot.MeshId
+    pub vane: bloodshot.MeshId
+    pub escapement: bloodshot.MeshId
+    pub blade: bloodshot.MeshId
+    pub slab: bloodshot.MeshId
+    pub status_bar: bloodshot.MeshId
+    pub lamp_body: bloodshot.MeshId
+    pub lamp_rings: bloodshot.MeshId
+    pub lamp_lens: bloodshot.MeshId
+    pub wall_ceramic: bloodshot.MeshId
+    pub wall_trim: bloodshot.MeshId
+    pub beam_unit: bloodshot.MeshId
+    pub light_dot: bloodshot.MeshId
+    pub sweep: bloodshot.MeshId
+    pub card: bloodshot.MeshId
+}
+
+// ============================================================================
+// CAMERA CHOREOGRAPHY:
+// 0.0..7.7s: Elevated 3/4 broadside across all three cradles on the optical rail.
+// 7.7..10.4s: ONE silky ~85-degree horological swing onto the optical rail axis!
+// 10.4..18.4s: Heroic low-angle rail-axis framing showing all 3 aligned brass shutter
+//              plates, the middle cradle's copper blades in foreground, golden shafts,
+//              and the monumental ivory ceramic wall constellation filling the right half!
+// ============================================================================
+priv fn camera_at(t: f32) -> bloodshot.Camera3D {
+    let u_track = ease_in_out(t / 7.3)
+    let u_swing = ease_in_out((t - 7.50) / 2.55)
+    let u_drift = ease_in_out((t - 10.40) / 8.00)
+
+    // Smooth circular-arc orbit from front-right 3/4 broadside (~68 deg) to down-the-rail axis (~124 deg)!
+    // Keeps all 3 aligned shutter plates on left-center AND the full ivory ceramic wall constellation 100% unobstructed on right!
+    let ang0: f32 = 1.18 - 0.12 * u_track
+    let ang1: f32 = 2.15 + 0.05 * u_drift
+    let ang = ang0 + (ang1 - ang0) * u_swing
+
+    let rad = (5.75 - 0.20 * u_track) * (1.0 - u_swing) + (5.26 - 0.16 * u_drift) * u_swing
+    let cx = (-0.10) * (1.0 - u_swing) + 0.55 * u_swing
+    let cz = 0.22 * (1.0 - u_swing) + 0.08 * u_swing
+
+    let eye_x = cx + rad * std.f32.cos(ang)
+    let eye_z = cz + rad * std.f32.sin(ang)
+    let eye_y = (2.15 - 0.06 * u_track) * (1.0 - u_swing) + (1.32 - 0.04 * u_drift) * u_swing
+
+    let aim_x = (-0.12 + 0.10 * u_track) * (1.0 - u_swing) + (0.76 + 0.06 * u_drift) * u_swing
+    let aim_y = 0.68 * (1.0 - u_swing) + 0.84 * u_swing
+    let aim_z = 0.20 * (1.0 - u_swing) + 0.08 * u_swing
+
+    let eye = v(eye_x, eye_y, eye_z)
+    let aim = v(aim_x, aim_y, aim_z)
+    let dist = aim.sub(eye).length()
+    let focal = 0.39 + 0.01 * u_swing
+    let fstop = 5.6 * (1.0 - u_swing) + 7.2 * u_swing
+    bloodshot.Camera3D.photograph(eye, aim, dist, 0.24, focal, fstop)
+}
+
+// Replica progress curve in [0.0, 1.0]:
+// 0 = Fast (0.15..2.85s), 1 = Slow (0.30..6.65s), 2 = Crash/Blackout (2.45..3.70s) then Replay (3.70..7.30s)!
+priv fn replica_progress(rep: i32, t: f32) -> f32 {
+    if rep == 0 {
+        clamp01((t - 0.15) / 2.65)
+    } else if rep == 1 {
+        clamp01((t - 0.30) / 6.30)
+    } else {
+        if t < 2.45 {
+            clamp01((t - 0.25) / 3.80) // Reaches ~0.58 before crash!
+        } else if t < 3.70 {
+            0.47 // Frozen & dark at last durable slab (slabs 1-2 & blades 0-3 seated cleanly; hovering slab 3 dropped!)
+        } else {
+            0.47 + 0.53 * clamp01((t - 3.75) / 3.50)
+        }
+    }
+}
+
+priv fn cradle_x(rep: i32, t: f32) -> f32 {
+    let glide_u = ease_in_out((t - 7.60) / 2.05)
+    let x0 = if rep == 0 { -1.90 } else if rep == 1 { -0.15 } else { 1.60 }
+    let x1 = if rep == 0 { -1.48 } else if rep == 1 { -0.48 } else { 0.52 }
+    x0 + (x1 - x0) * glide_u
+}
+
+priv fn expose(r: ShuttersRig, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 20u32, bounces: 5u32, sample_key: .Some(12288u64)
+        denoise_passes: 4u32, coverage_filter: 0.62
+        environment: v(0.013, 0.015, 0.020), exposure: 1.18
+    })
+
+    // Exact material family from Study 1 & Study 2:
+    let obsidian = bloodshot.Material3D {
+        albedo: v(0.018, 0.020, 0.026), roughness: 0.52, base_ior: 1.48
+    }
+    let basalt = bloodshot.Material3D {
+        albedo: v(0.044, 0.048, 0.058), roughness: 0.34, clearcoat: 0.20, coat_roughness: 0.22
+    }
+    let basalt_dead = bloodshot.Material3D {
+        albedo: v(0.022, 0.024, 0.030), roughness: 0.50, clearcoat: 0.06, coat_roughness: 0.36
+    }
+    let copper = bloodshot.Material3D {
+        albedo: v(0.95, 0.53, 0.25), metallic: 1.0, roughness: 0.12, clearcoat: 0.42, coat_roughness: 0.07
+    }
+    let copper_nudge = bloodshot.Material3D {
+        albedo: v(0.98, 0.60, 0.28), metallic: 1.0, roughness: 0.10, clearcoat: 0.45, coat_roughness: 0.06
+        emission: v(1.35, 0.58, 0.14)
+    }
+    let brass = bloodshot.Material3D {
+        albedo: v(0.90, 0.72, 0.33), metallic: 1.0, roughness: 0.21
+    }
+    let brass_dim = bloodshot.Material3D {
+        albedo: v(0.46, 0.38, 0.20), metallic: 1.0, roughness: 0.32
+    }
+    let vane_steel = bloodshot.Material3D {
+        albedo: v(0.11, 0.12, 0.16), metallic: 0.88, roughness: 0.24
+    }
+    let ceramic_ivory = bloodshot.Material3D {
+        albedo: v(0.84, 0.80, 0.72), roughness: 0.22, clearcoat: 0.40, coat_roughness: 0.14
+    }
+    let ceramic_wall = bloodshot.Material3D {
+        albedo: v(0.66, 0.62, 0.54), roughness: 0.38, clearcoat: 0.10, coat_roughness: 0.30
+    }
+    let ceramic_slate = bloodshot.Material3D {
+        albedo: v(0.54, 0.58, 0.64), roughness: 0.24, clearcoat: 0.34, coat_roughness: 0.16
+    }
+    let status_off = bloodshot.Material3D {
+        albedo: v(0.06, 0.06, 0.07), metallic: 0.5, roughness: 0.40
+    }
+    let status_amber = bloodshot.Material3D {
+        albedo: v(0.96, 0.64, 0.24), metallic: 0.85, roughness: 0.18
+        emission: v(2.2, 1.05, 0.22)
+    }
+    let status_lock = bloodshot.Material3D {
+        albedo: v(0.96, 0.90, 0.72), metallic: 0.85, roughness: 0.16
+        emission: v(2.4, 2.0, 1.25)
+    }
+
+    // Studio floor sweep, shared basalt bench, and twin brushed-brass optical rails.
+    s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0, -0.18, 0.0)), obsidian)
+    s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+    s.instance(r.rails, bloodshot.Transform3D {}, brass)
+
+    // Optical Projector Lamp at x = -2.95!
+    let beam_i = ease_snap((t - 10.45) / 0.20)
+    let lamp_x: f32 = -2.95
+    let lens_mat = bloodshot.Material3D {
+        albedo: v(0.98, 0.94, 0.82), roughness: 0.10
+        emission: v(0.30 + 16.5 * beam_i, 0.22 + 13.0 * beam_i, 0.10 + 7.8 * beam_i)
+    }
+    s.instance(r.lamp_body, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), basalt)
+    s.instance(r.lamp_rings, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), brass)
+    s.instance(r.lamp_lens, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), lens_mat)
+
+    // Monumental Ivory Ceramic Projection Wall at x = +3.28 (front face at x = 3.165)!
+    let wall_x: f32 = 3.28
+    let wall_face_x: f32 = wall_x - 0.115
+    s.instance(r.wall_ceramic, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), ceramic_wall)
+    s.instance(r.wall_trim, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), brass)
+
+    // Single-byte copper blade nudge on Middle Replica (rep == 1): 13.55s..16.70s!
+    let nudge_in = ease_snap((t - 13.55) / 0.22)
+    let nudge_out = ease_snap((t - 16.52) / 0.20)
+    let nudge_u = clamp01(nudge_in - nudge_out)
+
+    // ========================================================================
+    // THREE IDENTICAL HOROLOGICAL REPLICA CRADLES (0=FAST, 1=SLOW, 2=CRASH/REPLAY)
+    // ========================================================================
+    let cx0 = cradle_x(0, t)
+    let cx1 = cradle_x(1, t)
+    let cx2 = cradle_x(2, t)
+
+    for rep_u in 0..3 {
+        let rep = rep_u.to_i32()
+        let cx = if rep == 0 { cx0 } else if rep == 1 { cx1 } else { cx2 }
+        let prog = replica_progress(rep, t)
+        let is_dead = rep == 2 && t >= 2.45 && t < 3.70
+        let is_locked = (rep == 0 && t >= 3.10) || (rep == 1 && t >= 6.95 && nudge_u < 0.05) || (rep == 2 && t >= 7.55)
+        let is_perturbed = rep == 1 && nudge_u >= 0.05
+
+        // Cradle basalt plinth (dims slightly when Replica 3 crashes!).
+        s.instance(r.cradle, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), if is_dead { basalt_dead } else { basalt })
+
+        // Front status jewel bar (amber running, OFF during blackout, warm white-gold locked!).
+        let s_mat = if is_dead { status_off }
+            else if is_perturbed { status_amber }
+            else if is_locked { status_lock }
+            else { status_amber }
+        s.instance(r.status_bar, bloodshot.Transform3D.at(v(cx, 0.155, 1.21)), s_mat)
+
+        // Miniature rotating brass escapement wheel on front face (z = +1.30, facing +Z!).
+        let esc_steps = prog * 18.0
+        let esc_whole = std.f32.floor(esc_steps)
+        let esc_frac = ease_snap((esc_steps - esc_whole) * 2.8)
+        let esc_ang = (esc_whole + esc_frac) * (std.f32.TAU / 12.0)
+        let esc_xf = bloodshot.Transform3D.at(v(cx, 0.15, 1.30)).pitch(std.f32.PI * 0.5).yaw(esc_ang)
+        s.instance(r.escapement, esc_xf, if is_dead { brass_dim } else { brass })
+
+        // 4 Identical Beveled Ceramic Table Slabs on the cradle deck (z = +0.80, zero clipping with shutter frame!).
+        for si in 0..4 {
+            let sx = cx - 0.255 + si.to_f32() * 0.17
+            let sh = 0.16 + si.to_f32() * 0.045
+            let slab_thresh = 0.16 + si.to_f32() * 0.22
+            if prog >= slab_thresh {
+                let du = ease_snap((prog - slab_thresh) / 0.16)
+                // On Replica 3 just before crash (2.10..2.45s), slab 2 hovers and then vanishes on blackout!
+                let hover_extra = if rep == 2 && si == 2 && t < 2.45 { 0.14 } else { 0.0 }
+                let sy = 0.162 + (1.0 - du) * 0.55 + hover_extra
+                let mat = if (si % 2) == 0 { ceramic_ivory } else { ceramic_slate }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(sx, sy + sh * 0.5, 0.80)).scaled(0.135, sh, 0.19), mat)
+            }
+        }
+
+        // 8 Machined Copper Log-Blades in the front apron comb (z = +1.05, clear of ceramic slabs!).
+        for bi in 0..8 {
+            let b_thresh = 0.04 + bi.to_f32() * 0.11
+            if prog < b_thresh { continue }
+            let du = ease_snap((prog - b_thresh) / 0.12)
+            let bx = cx - 0.245 + bi.to_f32() * 0.070
+            let bh = 0.17 + ((bi * 5 + 3) % 8).to_f32() * 0.028
+
+            // Single-byte perturbation: on Middle Replica (rep == 1), blade #6 nudges UP & FORWARD by 1 notch!
+            let is_nudged_blade = rep == 1 && bi == 6 && nudge_u > 0.01
+            let by = 0.162 + (1.0 - du) * 0.42 + (if is_nudged_blade { 0.22 * nudge_u } else { 0.0 })
+            let bz = 1.05 + (if is_nudged_blade { 0.095 * nudge_u } else { 0.0 })
+            let b_mat = if is_nudged_blade { copper_nudge } else { copper }
+            s.instance(r.blade, bloodshot.Transform3D.at(v(bx, by, bz)).scaled(1.0, bh, 1.0), b_mat)
+        }
+
+        // Upright 8x8 Perforated Brushed-Brass Shutter Plate!
+        s.instance(r.frame, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), if is_dead { brass_dim } else { brass })
+
+        // 64 Individual Pivoting Micro-Shutter Vanes inside the 8x8 Brass Lattice!
+        let y_top: f32 = 0.94 + 0.56 - 0.07
+        let z_left: f32 = -0.56 + 0.07
+        let pitch: f32 = 0.14
+        for row_u in 0..8 {
+            let row = row_u.to_i32()
+            let cy = y_top - row.to_f32() * pitch
+            for col_u in 0..8 {
+                let col = col_u.to_i32()
+                let cz = z_left + col.to_f32() * pitch
+                let op = shutter_open(rep, row, col, t)
+                let vane_yaw = op * (std.f32.PI * 0.5)
+                let v_xf = bloodshot.Transform3D.at(v(cx, cy, cz)).yaw(vane_yaw)
+                s.instance(r.vane, v_xf, vane_steel)
+            }
+        }
+    }
+
+    // ========================================================================
+    // COLLIMATED OPTICAL SHAFTS & LOGICAL-AND CONSTELLATION ON IVORY CERAMIC WALL
+    // ========================================================================
+    if beam_i > 0.01 {
+        let y_top: f32 = 0.94 + 0.56 - 0.07
+        let z_left: f32 = -0.56 + 0.07
+        let pitch: f32 = 0.14
+
+        let x_lamp_out: f32 = lamp_x + 0.37
+        let seg0_mid = (x_lamp_out + (cx0 - 0.032)) * 0.5
+        let seg0_len = (cx0 - 0.032) - x_lamp_out
+        let seg1_mid = ((cx0 + 0.032) + (cx1 - 0.032)) * 0.5
+        let seg1_len = (cx1 - 0.032) - (cx0 + 0.032)
+        let seg2_mid = ((cx1 + 0.032) + (cx2 - 0.032)) * 0.5
+        let seg2_len = (cx2 - 0.032) - (cx1 + 0.032)
+        let seg3_mid = ((cx2 + 0.032) + (wall_face_x - 0.010)) * 0.5
+        let seg3_len = (wall_face_x - 0.010) - (cx2 + 0.032)
+
+        let shaft_mat = bloodshot.Material3D {
+            albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+            emission: v(3.4 * beam_i, 2.35 * beam_i, 0.95 * beam_i)
+        }
+        let shaft_in_mat = bloodshot.Material3D {
+            albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+            emission: v(2.0 * beam_i, 1.40 * beam_i, 0.58 * beam_i)
+        }
+
+        for row_u in 0..8 {
+            let row = row_u.to_i32()
+            let cy = y_top - row.to_f32() * pitch
+            for col_u in 0..8 {
+                let col = col_u.to_i32()
+                let cz = z_left + col.to_f32() * pitch
+                let o0 = shutter_open(0, row, col, t)
+                let o1 = shutter_open(1, row, col, t)
+                let o2 = shutter_open(2, row, col, t)
+
+                // Lamp -> Plate 1: crisp entering filaments for open apertures of Plate 1.
+                if o0 > 0.35 {
+                    s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg0_mid, cy, cz)).scaled(seg0_len, 0.72, 0.72), shaft_in_mat)
+                }
+
+                // Plate 1 -> Plate 2: shines wherever Plate 1 is open (all 34 rays enter Plate 2!).
+                if o0 > 0.35 {
+                    let s_rad = 0.85 * o0
+                    s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg1_mid, cy, cz)).scaled(seg1_len, s_rad, s_rad), shaft_mat)
+                }
+
+                // Plate 2 -> Plate 3: shines ONLY where Plate 1 AND Plate 2 agree!
+                // When Replica 2 reshuffles at 14.0s, 17 rays visibly terminate dead at Plate 2!
+                let t12 = o0 * o1
+                if t12 > 0.35 {
+                    let s_rad = 0.90 * t12
+                    s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg2_mid, cy, cz)).scaled(seg2_len, s_rad, s_rad), shaft_mat)
+                }
+
+                // Plate 3 -> Ivory Ceramic Wall: logical AND of ALL THREE plates!
+                let t2w = o0 * o1 * o2
+                if t2w > 0.12 {
+                    let s_rad = 0.92 * clamp01(t2w)
+                    s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg3_mid, cy, cz)).scaled(seg3_len, s_rad, s_rad), shaft_mat)
+
+                    let dot_i = beam_i * t2w
+                    let dot_mat = bloodshot.Material3D {
+                        albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+                        emission: v(15.5 * dot_i, 12.6 * dot_i, 7.4 * dot_i)
+                    }
+                    s.instance(r.light_dot, bloodshot.Transform3D.at(v(wall_face_x, cy, cz)), dot_mat)
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // STUDIO LIGHTING — HOROLOGICAL KEY + COOL ARCHITECTURAL RIM + OPTICAL BEAM LAMP
+    // ========================================================================
+    let up = v(0.0, 1.0, 0.0)
+    // Dim ambient studio key slightly when the optical beam ignites so the constellation blazes with cinema contrast!
+    let k_dim: f32 = 1.0 - 0.32 * beam_i
+
+    // Overhead warm-neutral architectural silk key catching brass bezel crowns & copper blades.
+    s.area_light(r.card, v(-0.4, 4.4, 1.2), v(0.1, 0.6, 0.0), up, 7.6, 1.8, v(195.0 * k_dim, 182.0 * k_dim, 162.0 * k_dim))
+    // Soft front-left fill so basalt cradles & copper blades stay clean and noise-free.
+    s.area_light(r.card, v(-3.6, 2.0, 5.0), v(0.0, 0.5, 0.0), up, 4.6, 2.2, v(72.0 * k_dim, 68.0 * k_dim, 62.0 * k_dim))
+    // Cool back rim separating obsidian void from honed ivory wall and brass shutter frames.
+    s.area_light(r.card, v(1.5, 2.6, -4.4), v(0.6, 0.8, 0.0), up, 5.2, 2.4, v(52.0 * k_dim, 78.0 * k_dim, 118.0 * k_dim))
+    // Gentle grazing raking light across the ivory ceramic wall so its stone texture reads cleanly even in dark regions!
+    s.area_light(r.card, v(1.8, 2.2, 3.4), v(3.15, 0.95, 0.0), up, 1.8, 2.0, v(20.0 * k_dim, 19.0 * k_dim, 18.0 * k_dim))
+
+    // Real path-traced golden optical beam source firing down +X when the projector ignites!
+    if beam_i > 0.01 {
+        s.area_light(r.card, v(lamp_x + 0.42, 0.94, 0.0), v(wall_x, 0.94, 0.0), up, 0.72, 0.72, v(180.0 * beam_i, 140.0 * beam_i, 78.0 * beam_i))
+    }
+}
+
+impl bloodshot.Painter for ShuttersRig {
+    fn draw(r: ShuttersRig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("shutters_256", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = camera_at(t)
+            let close = camera_at(t + stage.shutter_s)
+            expose(r, mut stage.scene3d, t, open, close)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.05
+                pyramid_bloom: true
+                anamorphic_stretch: 1.55
+                bloom_threshold: 0.90
+                bloom_intensity: 0.25
+                bloom_radius_px: 28.0
+                vignette: 0.21
+                grain: 0.010
+                grain_seed: sample.frame.to_u32()
+            })
+        }
+    }
+}
+
+// ============================================================================
+// HOROLOGICAL SCORE & BAKED VOICEOVER / FOLEY MIX (ZERO VO OVERLAP, PEAK < -1 dBFS)
+// ============================================================================
+priv fn build_music() -> audio.Buffer {
+    let dur = bloodshot.ms(T_TOTAL)
+    let sc = audio.Score.new(audio.Groove.straight(120.0), audio.Key.d_minor(), dur)
+    let drums = audio.Rack.braun_kit()
+    let bass = audio.Rack.warm_analog_sub()
+    let pluck = audio.Rack.glass_fm_pluck()
+
+    // Subtle ticking horological pulse across Act I & II (bars 1..5).
+    sc.drums(drums, .ClosedHat, 1u32, 5u32, "..x...x...x...x.", "..4...5...4...5.")
+    sc.bass(bass, 1u32, 4u32, "1...1..35...4...", "4...4..54...3...", 2, 18.0)
+
+    // Warm resonant optical-alignment chord when the beam fires at 10.45s!
+    sc.glass_chord_ns(pluck, bloodshot.ms(10_450), audio.Chord.from_intervals(50u8, 7, 14, 19, 4u8), 0.72, 180.0, 2.8, 10.0, 50.0)
+    // Tense collapsing diminished/minor glass chord as half the constellation goes dark at 14.12s!
+    sc.glass_chord_ns(pluck, bloodshot.ms(14_120), audio.Chord.from_intervals(49u8, 3, 6, 12, 4u8), 0.62, 90.0, 1.9, 8.0, 42.0)
+    // Warm resolved D-major-9 glass chord when the single byte returns and full light restores at 16.82s!
+    sc.glass_chord_ns(pluck, bloodshot.ms(16_820), audio.Chord.from_intervals(50u8, 4, 7, 14, 4u8), 0.78, 160.0, 2.2, 12.0, 55.0)
+    sc.bounce_raw(audio.KitBank.empty())
+}
+
+priv fn build_soundtrack(out_wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(T_TOTAL)
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+    mix.add_music(build_music(), 0, 0, dur, -14.0)
+
+    // Strictly non-overlapping pre-synthesized 48kHz stereo voiceover clips:
+    // s3_a (5.265s): 0.25s..5.55s | s3_b (7.025s): 6.05s..13.10s | s3_c (3.021s): 13.70s..16.75s
+    let clips = [
+        ("s3_a.wav", 250u64, 5_300u64),
+        ("s3_b.wav", 6_050u64, 7_050u64),
+        ("s3_c.wav", 13_700u64, 3_050u64),
+    ]
+    for c in clips {
+        let wav = bloodshot.read_wav("$VO_DIR/${c.0}")?
+        mix.add_voice(wav, bloodshot.ms(c.1), 0, bloodshot.ms(c.2), -0.5)
+    }
+
+    // Replica 1 (Fast, left pan -0.55): rapid ticks -> shutter clatter -> lock harmonic at 3.12s.
+    for i in 0u64..8u64 {
+        let ts = 280u64 + i * 310u64
+        mix.foley.key_tick(bloodshot.ms(ts), -0.55, 0.34)
+    }
+    mix.foley.tab_switch(bloodshot.ms(2_920), -0.55, 0.42)
+    mix.foley.stamp_thunk(bloodshot.ms(3_120), -0.55, 0.50)
+    mix.foley.add_harmonic_tick(3.14, 880.0, -0.55, -13.5)
+
+    // Replica 2 (Slow, center pan 0.0): steady slow ticks -> lock harmonic at 6.95s.
+    for i in 0u64..8u64 {
+        let ts = 550u64 + i * 760u64
+        mix.foley.key_tick(bloodshot.ms(ts), 0.0, 0.32)
+    }
+    mix.foley.tab_switch(bloodshot.ms(6_780), 0.0, 0.44)
+    mix.foley.stamp_thunk(bloodshot.ms(6_950), 0.0, 0.52)
+    mix.foley.add_harmonic_tick(6.97, 880.0, 0.0, -13.5)
+
+    // Replica 3 (Crash-Blackout-Replay, right pan +0.55):
+    for i in 0u64..4u64 {
+        let ts = 420u64 + i * 480u64
+        mix.foley.key_tick(bloodshot.ms(ts), 0.55, 0.34)
+    }
+    // Crash power-down thud at 2.45s!
+    mix.foley.add_cinema_impact(2.45, 0.72, -11.5)
+    mix.foley.stamp_thunk(bloodshot.ms(2_460), 0.55, 0.62)
+    // Power-up relay click at 3.70s + rapid replay ticks!
+    mix.foley.tab_switch(bloodshot.ms(3_700), 0.55, 0.48)
+    for i in 0u64..8u64 {
+        let ts = 3_900u64 + i * 420u64
+        mix.foley.key_tick(bloodshot.ms(ts), 0.55, 0.36)
+    }
+    mix.foley.tab_switch(bloodshot.ms(7_420), 0.55, 0.46)
+    mix.foley.stamp_thunk(bloodshot.ms(7_580), 0.55, 0.56)
+    mix.foley.add_harmonic_tick(7.60, 880.0, 0.55, -13.0)
+
+    // Rail glide + three precision carriage stops (7.85..9.90s).
+    mix.foley.wipe_zip(bloodshot.ms(7_850), 900.0, 0.0, 0.36)
+    mix.foley.tab_switch(bloodshot.ms(9_720), -0.35, 0.42)
+    mix.foley.tab_switch(bloodshot.ms(9_820), 0.0, 0.46)
+    mix.foley.tab_switch(bloodshot.ms(9_920), 0.35, 0.48)
+
+    // Optical beam ignition at 10.45s!
+    mix.foley.wipe_zip(bloodshot.ms(10_420), 320.0, -0.25, 0.40)
+    mix.foley.add_harmonic_tick(10.46, 587.3, 0.0, -11.5)
+    mix.foley.add_harmonic_tick(10.49, 1174.7, 0.25, -12.0)
+
+    // Single copper blade nudges 1 notch at 13.58s -> crisp mechanical tick!
+    mix.foley.key_tick(bloodshot.ms(13_580), -0.05, 0.66)
+    mix.foley.add_harmonic_tick(13.59, 1760.0, -0.05, -14.5)
+
+    // Avalanche brass shutter clatter (14.00..14.32s) -> half the light drops out!
+    for i in 0u64..5u64 {
+        let ts = 14_000u64 + i * 68u64
+        mix.foley.tab_switch(bloodshot.ms(ts), -0.10 + i.to_f32() * 0.06, 0.46)
+    }
+    mix.foley.stamp_thunk(bloodshot.ms(14_240), 0.0, 0.64)
+
+    // Restoration: blade snaps back (16.55s) + shutters lock back to full constellation (16.80s)!
+    mix.foley.key_tick(bloodshot.ms(16_550), -0.05, 0.60)
+    mix.foley.tab_switch(bloodshot.ms(16_760), 0.0, 0.48)
+    mix.foley.stamp_thunk(bloodshot.ms(16_820), 0.0, 0.66)
+    mix.foley.add_harmonic_tick(16.84, 1174.7, 0.15, -11.0)
+
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(out_wav, bounced.buffer)?
+}
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<ShuttersRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_soundtrack(wav_path)?
+    let g = bloodshot.Geometry3D {}
+    let rig = ShuttersRig {
+        bench: g.add(make_bench())
+        rails: g.add(make_optical_rails())
+        cradle: g.add(make_cradle_base())
+        frame: g.add(make_shutter_frame())
+        vane: g.add(make_vane())
+        escapement: g.add(make_escapement())
+        blade: g.add(make_blade())
+        slab: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.032, 2u64))
+        status_bar: g.add(bloodshot.Mesh3D.slab_segs(v(0.56, 0.032, 0.044), 0.008, 1u64))
+        lamp_body: g.add(make_lamp_body())
+        lamp_rings: g.add(make_lamp_rings())
+        lamp_lens: g.add(make_lamp_lens())
+        wall_ceramic: g.add(make_wall_ceramic())
+        wall_trim: g.add(make_wall_trim())
+        beam_unit: g.add(make_beam_unit())
+        light_dot: g.add(make_light_dot())
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(40.0, 14.0, -14.0, 4.5, 18.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("ThreeTempos")
+    seq.seek(bloodshot.ms(3_250))
+    let _ = seq.beat("CrashDark")
+    seq.seek(bloodshot.ms(9_650))
+    let _ = seq.beat("AxisSwing")
+    seq.seek(bloodshot.ms(11_800))
+    let _ = seq.beat("FullConstellation")
+    seq.seek(bloodshot.ms(15_300))
+    let _ = seq.beat("HalfDarkAvalanche")
+    seq.seek(bloodshot.ms(17_600))
+    let _ = seq.beat("RestoredWhole")
+    seq.seek(bloodshot.ms(T_TOTAL))
+
+    bloodshot.Scene<ShuttersRig> {
+        title: "xf Study 3 — 256 Shutters"
+        duration_ns: bloodshot.ms(T_TOTAL)
+        rig: move rig
+        geometry: move g
+        spec: bloodshot.CanvasSpec { fps: 30u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn xf_study3_shutters_scene() -> bloodshot.Scene<ShuttersRig> needs { std.sys.Fs } fails { bloodshot.Error } {
+    build_scene("/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/study3_mix.wav")?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(xf_study3_shutters_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("256 Shutters: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(xf_study3_shutters_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("256 Shutters: ${e.detail}"); 1u8 }
+        }
+    }
+}

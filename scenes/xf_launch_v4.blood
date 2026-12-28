@@ -1,0 +1,2357 @@
+/// xf v0.0.1 Flagship Launch Film (v4 — Complete 6-Act Horological MetalRT Concept Preview).
+/// Runtime: 162.0s (2:42) synced to 14 Kokoro bf_isabella VO clips + 148-150 BPM dark synthwave / drill-&-bass score.
+///
+/// Acts & Varied Camera Grammar:
+///   Act 1 (  0.0 -  33.5s): Conventional Chaos (low slow dolly-in) -> Smash cut to R1/R2/R3 + incremental copy (elevated 3/4 glide)
+///   Act 2 ( 33.5 -  57.5s): What We Left Out — No WAL (low diagonal sweep), No Clock (steep overhead orbit), No Knobs (side pull-back)
+///   Act 3 ( 57.5 -  80.5s): The Escapement — upgraded Study 1 (zero slab overlap, MEM/L1..L4 labels, 69.0-73.4s freeze, crane-up orbit)
+///   Act 4 ( 80.5 - 113.5s): Bad Disks (R3 Crash Vault w/ EXTERNAL LOG + curved pan) & 256 Shutters (lateral track -> 90-deg rail swing)
+///   Act 5 (113.5 - 145.5s): 150 BPM Drop — Verification Gauntlet (Lean proof + 4 proof hits) & Angled 3D Perspective Benchmark Board
+///   Act 6 (145.5 - 162.0s): Slow calm crane pull-back -> Maker's Mark -> `xf` + dripping dark-red `written in BLOOD` -> v0.0.1 close
+namespace bloodshot.xf_launch_v4
+
+priv const VO_DIR: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/launch_v4_audio"
+priv const BED_WAV: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/launch_v4_bed.wav"
+priv const MIX_WAV: str = "/Users/pavel/.gemini/antigravity/brain/77972f10-b161-4e15-a35a-55932ae28128/scratch/xf-video/launch_v4_mix.wav"
+priv const T_TOTAL: u64 = 162_000
+
+priv const FACE_DIDOT_BOLD: u8 = 16u8
+priv const FACE_MENLO_BOLD: u8 = 18u8
+
+// Editorial Palette
+priv const INK_IVORY: ui.Color = ui.Color.srgb(236u8, 228u8, 212u8, 1.0)
+priv const INK_MUTED: ui.Color = ui.Color.srgb(156u8, 156u8, 152u8, 1.0)
+priv const INK_DIM: ui.Color = ui.Color.srgb(104u8, 108u8, 118u8, 1.0)
+priv const INK_CYAN: ui.Color = ui.Color.srgb(130u8, 218u8, 244u8, 1.0)
+priv const INK_TEAL: ui.Color = ui.Color.srgb(68u8, 232u8, 206u8, 1.0)
+priv const INK_GOLD: ui.Color = ui.Color.srgb(245u8, 198u8, 102u8, 1.0)
+priv const INK_COPPER: ui.Color = ui.Color.srgb(246u8, 148u8, 84u8, 1.0)
+priv const INK_CRIMSON: ui.Color = ui.Color.srgb(248u8, 78u8, 68u8, 1.0)
+priv const INK_BLOOD: ui.Color = ui.Color.srgb(212u8, 28u8, 34u8, 1.0)
+priv const INK_BLOOD_DARK: ui.Color = ui.Color.srgb(152u8, 16u8, 22u8, 1.0)
+priv const INK_SLATE: ui.Color = ui.Color.srgb(142u8, 166u8, 196u8, 1.0)
+
+priv const PILL_BG: ui.Color = ui.Color.srgb(10u8, 12u8, 17u8, 0.78)
+priv const PILL_BORDER: ui.Color = ui.Color.srgb(198u8, 168u8, 108u8, 0.44)
+priv const PILL_CYAN_BORDER: ui.Color = ui.Color.srgb(112u8, 194u8, 224u8, 0.48)
+priv const PILL_TEAL_BORDER: ui.Color = ui.Color.srgb(68u8, 232u8, 206u8, 0.55)
+priv const PILL_CRIMSON_BG: ui.Color = ui.Color.srgb(48u8, 10u8, 12u8, 0.86)
+priv const PILL_CRIMSON_BORDER: ui.Color = ui.Color.srgb(252u8, 82u8, 66u8, 0.80)
+priv const PILL_AMBER_BG: ui.Color = ui.Color.srgb(40u8, 26u8, 10u8, 0.82)
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+priv fn clamp01(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+priv fn ease_in_out(u: f32) -> f32 {
+    let x = clamp01(u)
+    if x < 0.5 { 4.0 * x * x * x } else {
+        let f = -2.0 * x + 2.0
+        1.0 - f * f * f * 0.5
+    }
+}
+
+priv fn ease_snap(u: f32) -> f32 {
+    let x = clamp01(u)
+    let inv = 1.0 - x
+    1.0 - inv * inv * inv * inv
+}
+
+priv fn ease_drop(u: f32) -> f32 {
+    let x = clamp01(u)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn a_col(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a * clamp01(a) }
+}
+
+// ============================================================================
+// CRYPTOGRAPHIC 8x8 SHUTTER MASKS & HELPERS (ACT 1 + ACT 4 + ACT 6)
+// ============================================================================
+priv fn root_row(r: i32) -> i32 {
+    if r == 0 { 0xB4 } else if r == 1 { 0x6B } else if r == 2 { 0xCD }
+    else if r == 3 { 0x36 } else if r == 4 { 0xAB } else if r == 5 { 0x5C }
+    else if r == 6 { 0xD2 } else { 0x65 }
+}
+
+priv fn avalanche_row(r: i32) -> i32 {
+    if r == 0 { 0xD2 } else if r == 1 { 0x31 } else if r == 2 { 0x69 }
+    else if r == 3 { 0xAC } else if r == 4 { 0x92 } else if r == 5 { 0xC7 }
+    else if r == 6 { 0x5D } else { 0xA9 }
+}
+
+priv fn row_bit(mask: i32, c: i32) -> bool {
+    let shift = 7 - c
+    ((mask >> shift) & 1) != 0
+}
+
+priv fn root_bit(r: i32, c: i32) -> bool { row_bit(root_row(r), c) }
+priv fn avalanche_bit(r: i32, c: i32) -> bool { row_bit(avalanche_row(r), c) }
+
+priv fn work_bit(rep: i32, step: i32, r: i32, c: i32) -> bool {
+    let h = ((r * 31 + c * 17 + rep * 13 + step * 23) * 19 + 7) % 16
+    h < 7
+}
+
+priv fn arrival_key(slot: i32) -> i32 {
+    let a = (slot * 17 + 5) % 40
+    if (slot % 2) == 0 { a } else { 39 - a }
+}
+
+priv fn blade_height_a3(key_rank: i32) -> f32 {
+    0.16 + (key_rank.to_f32() / 39.0) * 0.44
+}
+
+// ============================================================================
+// PROCEDURAL HOROLOGICAL MESH BUILDERS
+// ============================================================================
+priv fn make_ratchet() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.36, 0.14, 40u64, true)
+    let hub = bloodshot.Mesh3D.cylinder(0.14, 0.26, 28u64, true)
+    bloodshot.mesh_append(mut m, hub)
+    let teeth: i32 = 16
+    for i in 0..teeth {
+        let ang = (i.to_f32() / teeth.to_f32()) * std.f32.TAU
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let tooth = bloodshot.Mesh3D.slab_segs(v(0.09, 0.12, 0.045), 0.01, 1u64)
+        let xf = bloodshot.Transform3D.at(v(ca * 0.37, 0.0, sa * 0.37)).yaw(-ang)
+        bloodshot.mesh_transform(mut tooth, xf)
+        bloodshot.mesh_append(mut m, tooth)
+    }
+    m
+}
+
+priv fn make_blade() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.064, 1.0, 0.28), 0.014, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.5, 0.0)))
+    m
+}
+
+priv fn make_tray(width: f32, depth: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(width, 0.14, depth), 0.025, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, -0.07, 0.0)))
+    let lip_f = bloodshot.Mesh3D.slab_segs(v(width, 0.055, 0.045), 0.01, 1u64)
+    bloodshot.mesh_transform(mut lip_f, bloodshot.Transform3D.at(v(0.0, 0.02, depth * 0.5 - 0.025)))
+    let lip_b = bloodshot.Mesh3D.slab_segs(v(width, 0.055, 0.045), 0.01, 1u64)
+    bloodshot.mesh_transform(mut lip_b, bloodshot.Transform3D.at(v(0.0, 0.02, -depth * 0.5 + 0.025)))
+    bloodshot.mesh_append(mut m, lip_f)
+    bloodshot.mesh_append(mut m, lip_b)
+    m
+}
+
+// Knurled brass rate-limiter dial for Act 2 ("No Knobs")
+priv fn make_knob_dial() -> bloodshot.Mesh3D {
+    let stem = bloodshot.Mesh3D.cylinder(0.06, 0.36, 20u64, true)
+    bloodshot.mesh_transform(mut stem, bloodshot.Transform3D.at(v(0.0, 0.18, 0.0)))
+    let cap = bloodshot.Mesh3D.cylinder(0.22, 0.14, 28u64, true)
+    bloodshot.mesh_transform(mut cap, bloodshot.Transform3D.at(v(0.0, 0.38, 0.0)))
+    let ptr = bloodshot.Mesh3D.slab_segs(v(0.036, 0.04, 0.18), 0.006, 1u64)
+    bloodshot.mesh_transform(mut ptr, bloodshot.Transform3D.at(v(0.0, 0.46, 0.09)))
+    bloodshot.mesh_append(mut stem, cap)
+    bloodshot.mesh_append(mut stem, ptr)
+    stem
+}
+
+// Machined basalt engine/ housing with solid closed keyway for Act 2 ("No Clock")
+priv fn make_engine_housing() -> bloodshot.Mesh3D {
+    let body = bloodshot.Mesh3D.slab_segs(v(1.75, 0.68, 1.55), 0.032, 2u64)
+    bloodshot.mesh_transform(mut body, bloodshot.Transform3D.at(v(-0.88, 0.34, 0.0)))
+    // Solid right vertical barrier wall with recessed closed keyway lips
+    let wall = bloodshot.Mesh3D.slab_segs(v(0.14, 0.78, 1.62), 0.022, 1u64)
+    bloodshot.mesh_transform(mut wall, bloodshot.Transform3D.at(v(0.02, 0.39, 0.0)))
+    bloodshot.mesh_append(mut body, wall)
+    body
+}
+
+// --- Study 2 v2 (Crash Vault) Meshes ---
+priv fn make_plinth() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(7.4, 0.16, 3.2), 0.025, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.15, -0.08, 0.0)))
+    m
+}
+
+priv fn make_disk_vault() -> bloodshot.Mesh3D {
+    let base = bloodshot.Mesh3D.slab_segs(v(3.76, 0.56, 1.40), 0.028, 2u64)
+    bloodshot.mesh_transform(mut base, bloodshot.Transform3D.at(v(0.0, 0.28, 0.0)))
+    let back = bloodshot.Mesh3D.slab_segs(v(3.76, 0.34, 0.48), 0.020, 2u64)
+    bloodshot.mesh_transform(mut back, bloodshot.Transform3D.at(v(0.0, 0.72, -0.46)))
+    bloodshot.mesh_append(mut base, back)
+    let left_w = bloodshot.Mesh3D.slab_segs(v(0.40, 0.32, 0.92), 0.018, 1u64)
+    bloodshot.mesh_transform(mut left_w, bloodshot.Transform3D.at(v(-1.68, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, left_w)
+    let mid_w = bloodshot.Mesh3D.slab_segs(v(0.24, 0.32, 0.92), 0.016, 1u64)
+    bloodshot.mesh_transform(mut mid_w, bloodshot.Transform3D.at(v(-0.10, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, mid_w)
+    let right_w = bloodshot.Mesh3D.slab_segs(v(0.16, 0.32, 0.92), 0.014, 1u64)
+    bloodshot.mesh_transform(mut right_w, bloodshot.Transform3D.at(v(1.18, 0.71, 0.22)))
+    bloodshot.mesh_append(mut base, right_w)
+    let lip = bloodshot.Mesh3D.slab_segs(v(2.74, 0.11, 0.12), 0.010, 1u64)
+    bloodshot.mesh_transform(mut lip, bloodshot.Transform3D.at(v(-0.22, 0.61, 0.64)))
+    bloodshot.mesh_append(mut base, lip)
+    base
+}
+
+priv fn make_brass_frame() -> bloodshot.Mesh3D {
+    let col_fl = bloodshot.Mesh3D.cylinder(0.036, 1.72, 18u64, true)
+    bloodshot.mesh_transform(mut col_fl, bloodshot.Transform3D.at(v(-1.76, 0.86, 0.56)))
+    let col_bl = bloodshot.Mesh3D.cylinder(0.036, 1.72, 18u64, true)
+    bloodshot.mesh_transform(mut col_bl, bloodshot.Transform3D.at(v(-1.76, 0.86, -0.56)))
+    let col_fr = bloodshot.Mesh3D.cylinder(0.036, 1.72, 18u64, true)
+    bloodshot.mesh_transform(mut col_fr, bloodshot.Transform3D.at(v(1.76, 0.86, 0.56)))
+    let col_br = bloodshot.Mesh3D.cylinder(0.036, 1.72, 18u64, true)
+    bloodshot.mesh_transform(mut col_br, bloodshot.Transform3D.at(v(1.76, 0.86, -0.56)))
+    bloodshot.mesh_append(mut col_fl, col_bl)
+    bloodshot.mesh_append(mut col_fl, col_fr)
+    bloodshot.mesh_append(mut col_fl, col_br)
+
+    let b1_l = bloodshot.Mesh3D.cylinder(0.018, 0.86, 12u64, true)
+    bloodshot.mesh_transform(mut b1_l, bloodshot.Transform3D.at(v(-1.36, 1.29, 0.16)))
+    let b1_r = bloodshot.Mesh3D.cylinder(0.018, 0.86, 12u64, true)
+    bloodshot.mesh_transform(mut b1_r, bloodshot.Transform3D.at(v(-0.26, 1.29, 0.16)))
+    let b2_l = bloodshot.Mesh3D.cylinder(0.020, 0.86, 12u64, true)
+    bloodshot.mesh_transform(mut b2_l, bloodshot.Transform3D.at(v(0.06, 1.29, 0.16)))
+    let b2_r = bloodshot.Mesh3D.cylinder(0.020, 0.86, 12u64, true)
+    bloodshot.mesh_transform(mut b2_r, bloodshot.Transform3D.at(v(1.04, 1.29, 0.16)))
+    bloodshot.mesh_append(mut col_fl, b1_l)
+    bloodshot.mesh_append(mut col_fl, b1_r)
+    bloodshot.mesh_append(mut col_fl, b2_l)
+    bloodshot.mesh_append(mut col_fl, b2_r)
+
+    let housing = bloodshot.Mesh3D.slab_segs(v(0.32, 0.18, 0.42), 0.018, 1u64)
+    bloodshot.mesh_transform(mut housing, bloodshot.Transform3D.at(v(1.30, 1.28, 0.16)))
+    bloodshot.mesh_append(mut col_fl, housing)
+
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m_rail = bloodshot.Mesh3D.cylinder(0.026, 2.84, 18u64, true)
+    bloodshot.mesh_transform(mut m_rail, bloodshot.Transform3D.at(v(-0.22, 0.24, 0.74)).compose(rot_x))
+    bloodshot.mesh_append(mut col_fl, m_rail)
+
+    let cap_l = bloodshot.Mesh3D.slab_segs(v(0.09, 0.13, 0.11), 0.012, 1u64)
+    bloodshot.mesh_transform(mut cap_l, bloodshot.Transform3D.at(v(-1.66, 0.24, 0.73)))
+    let cap_r = bloodshot.Mesh3D.slab_segs(v(0.09, 0.13, 0.11), 0.012, 1u64)
+    bloodshot.mesh_transform(mut cap_r, bloodshot.Transform3D.at(v(1.22, 0.24, 0.73)))
+    bloodshot.mesh_append(mut col_fl, cap_l)
+    bloodshot.mesh_append(mut col_fl, cap_r)
+    col_fl
+}
+
+priv fn make_glass_shelf() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(3.64, 0.055, 1.24), 0.012, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 1.72, 0.0)))
+    m
+}
+
+priv fn make_glass_rim() -> bloodshot.Mesh3D {
+    let f = bloodshot.Mesh3D.slab_segs(v(3.68, 0.022, 0.024), 0.004, 1u64)
+    bloodshot.mesh_transform(mut f, bloodshot.Transform3D.at(v(0.0, 1.72, 0.625)))
+    let b = bloodshot.Mesh3D.slab_segs(v(3.68, 0.022, 0.024), 0.004, 1u64)
+    bloodshot.mesh_transform(mut b, bloodshot.Transform3D.at(v(0.0, 1.72, -0.625)))
+    let l = bloodshot.Mesh3D.slab_segs(v(0.024, 0.022, 1.26), 0.004, 1u64)
+    bloodshot.mesh_transform(mut l, bloodshot.Transform3D.at(v(-1.84, 1.72, 0.0)))
+    let r = bloodshot.Mesh3D.slab_segs(v(0.024, 0.022, 1.26), 0.004, 1u64)
+    bloodshot.mesh_transform(mut r, bloodshot.Transform3D.at(v(1.84, 1.72, 0.0)))
+    bloodshot.mesh_append(mut f, b)
+    bloodshot.mesh_append(mut f, l)
+    bloodshot.mesh_append(mut f, r)
+    f
+}
+
+priv fn make_deadbolt_body() -> bloodshot.Mesh3D {
+    let bar = bloodshot.Mesh3D.slab_segs(v(1.16, 0.11, 0.30), 0.016, 1u64)
+    let head = bloodshot.Mesh3D.slab_segs(v(0.14, 0.16, 0.36), 0.016, 1u64)
+    bloodshot.mesh_transform(mut head, bloodshot.Transform3D.at(v(-0.56, 0.0, 0.0)))
+    bloodshot.mesh_append(mut bar, head)
+    bar
+}
+
+priv fn make_manifest_pointer() -> bloodshot.Mesh3D {
+    let carriage = bloodshot.Mesh3D.slab_segs(v(0.34, 0.14, 0.14), 0.018, 2u64)
+    let stem = bloodshot.Mesh3D.slab_segs(v(0.075, 0.26, 0.075), 0.010, 1u64)
+    bloodshot.mesh_transform(mut stem, bloodshot.Transform3D.at(v(0.0, 0.18, 0.02)))
+    let tip = bloodshot.Mesh3D.slab_segs(v(0.13, 0.13, 0.068), 0.012, 1u64)
+    bloodshot.mesh_transform(
+        mut tip,
+        bloodshot.Transform3D.at(v(0.0, 0.33, 0.03)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.25),
+    )
+    bloodshot.mesh_append(mut carriage, stem)
+    bloodshot.mesh_append(mut carriage, tip)
+    carriage
+}
+
+priv fn make_log_stanchion() -> bloodshot.Mesh3D {
+    let base = bloodshot.Mesh3D.slab_segs(v(0.56, 0.22, 0.96), 0.020, 2u64)
+    bloodshot.mesh_transform(mut base, bloodshot.Transform3D.at(v(0.0, 0.11, 0.0)))
+    let spine = bloodshot.Mesh3D.slab_segs(v(0.16, 1.56, 0.42), 0.018, 1u64)
+    bloodshot.mesh_transform(mut spine, bloodshot.Transform3D.at(v(0.16, 0.88, -0.10)))
+    bloodshot.mesh_append(mut base, spine)
+    base
+}
+
+priv fn make_block_body() -> bloodshot.Mesh3D {
+    bloodshot.Mesh3D.slab_segs(v(0.27, 0.29, 0.42), 0.022, 2u64)
+}
+
+priv fn make_block_cap() -> bloodshot.Mesh3D {
+    let cap = bloodshot.Mesh3D.slab_segs(v(0.28, 0.055, 0.43), 0.010, 1u64)
+    bloodshot.mesh_transform(mut cap, bloodshot.Transform3D.at(v(0.0, 0.155, 0.0)))
+    cap
+}
+
+priv fn make_torn_shard() -> bloodshot.Mesh3D {
+    let a = bloodshot.Mesh3D.slab_segs(v(0.22, 0.16, 0.34), 0.014, 1u64)
+    let b = bloodshot.Mesh3D.slab_segs(v(0.12, 0.10, 0.22), 0.010, 1u64)
+    bloodshot.mesh_transform(mut b, bloodshot.Transform3D.at(v(0.09, 0.08, 0.05)).rotated_about(v(0.0, 0.0, 1.0), -0.35))
+    bloodshot.mesh_append(mut a, b)
+    a
+}
+
+// --- Study 3 (256 Shutters & Horological Cradles) Meshes ---
+priv fn make_bench() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(8.4, 0.18, 2.86), 0.028, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.10, -0.09, 0.36)))
+    let lip_f = bloodshot.Mesh3D.slab_segs(v(8.4, 0.032, 0.09), 0.008, 1u64)
+    bloodshot.mesh_transform(mut lip_f, bloodshot.Transform3D.at(v(0.10, 0.016, 1.72)))
+    let lip_b = bloodshot.Mesh3D.slab_segs(v(8.4, 0.032, 0.09), 0.008, 1u64)
+    bloodshot.mesh_transform(mut lip_b, bloodshot.Transform3D.at(v(0.10, 0.016, -1.00)))
+    bloodshot.mesh_append(mut m, lip_f)
+    bloodshot.mesh_append(mut m, lip_b)
+    m
+}
+
+priv fn make_optical_rails() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let r_front = bloodshot.Mesh3D.cylinder(0.034, 6.80, 22u64, true)
+    bloodshot.mesh_transform(mut r_front, bloodshot.Transform3D.at(v(-0.05, 0.065, 0.58)).compose(rot_x))
+    let r_back = bloodshot.Mesh3D.cylinder(0.034, 6.80, 22u64, true)
+    bloodshot.mesh_transform(mut r_back, bloodshot.Transform3D.at(v(-0.05, 0.065, -0.58)).compose(rot_x))
+    bloodshot.mesh_append(mut r_front, r_back)
+    let end_l = bloodshot.Mesh3D.slab_segs(v(0.14, 0.14, 1.38), 0.018, 1u64)
+    bloodshot.mesh_transform(mut end_l, bloodshot.Transform3D.at(v(-3.45, 0.07, 0.0)))
+    let end_r = bloodshot.Mesh3D.slab_segs(v(0.14, 0.14, 1.38), 0.018, 1u64)
+    bloodshot.mesh_transform(mut end_r, bloodshot.Transform3D.at(v(3.35, 0.07, 0.0)))
+    bloodshot.mesh_append(mut r_front, end_l)
+    bloodshot.mesh_append(mut r_front, end_r)
+    r_front
+}
+
+priv fn make_cradle_base() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.84, 0.14, 1.98), 0.022, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.07, 0.30)))
+    let deck = bloodshot.Mesh3D.slab_segs(v(0.76, 0.035, 0.54), 0.008, 1u64)
+    bloodshot.mesh_transform(mut deck, bloodshot.Transform3D.at(v(0.0, 0.145, 0.94)))
+    bloodshot.mesh_append(mut m, deck)
+    m
+}
+
+priv fn make_shutter_frame() -> bloodshot.Mesh3D {
+    let y_mid: f32 = 0.94
+    let thick: f32 = 0.062
+    let inner_half: f32 = 0.56
+    let bezel: f32 = 0.085
+    let outer_span: f32 = (inner_half + bezel) * 2.0
+
+    let top = bloodshot.Mesh3D.slab_segs(v(thick, bezel, outer_span), 0.014, 1u64)
+    bloodshot.mesh_transform(mut top, bloodshot.Transform3D.at(v(0.0, y_mid + inner_half + bezel * 0.5, 0.0)))
+    let bot = bloodshot.Mesh3D.slab_segs(v(thick, bezel, outer_span), 0.014, 1u64)
+    bloodshot.mesh_transform(mut bot, bloodshot.Transform3D.at(v(0.0, y_mid - inner_half - bezel * 0.5, 0.0)))
+    let left = bloodshot.Mesh3D.slab_segs(v(thick, inner_half * 2.0, bezel), 0.014, 1u64)
+    bloodshot.mesh_transform(mut left, bloodshot.Transform3D.at(v(0.0, y_mid, -inner_half - bezel * 0.5)))
+    let right = bloodshot.Mesh3D.slab_segs(v(thick, inner_half * 2.0, bezel), 0.014, 1u64)
+    bloodshot.mesh_transform(mut right, bloodshot.Transform3D.at(v(0.0, y_mid, inner_half + bezel * 0.5)))
+    bloodshot.mesh_append(mut top, bot)
+    bloodshot.mesh_append(mut top, left)
+    bloodshot.mesh_append(mut top, right)
+
+    let leg_l = bloodshot.Mesh3D.slab_segs(v(0.09, 0.24, 0.11), 0.014, 1u64)
+    bloodshot.mesh_transform(mut leg_l, bloodshot.Transform3D.at(v(0.0, 0.22, -0.58)))
+    let leg_r = bloodshot.Mesh3D.slab_segs(v(0.09, 0.24, 0.11), 0.014, 1u64)
+    bloodshot.mesh_transform(mut leg_r, bloodshot.Transform3D.at(v(0.0, 0.22, 0.58)))
+    bloodshot.mesh_append(mut top, leg_l)
+    bloodshot.mesh_append(mut top, leg_r)
+
+    let pitch: f32 = 0.14
+    let bar_w: f32 = 0.022
+    for i in 1..8 {
+        let off = -inner_half + i.to_f32() * pitch
+        let hbar = bloodshot.Mesh3D.slab_segs(v(0.044, bar_w, inner_half * 2.0), 0.004, 1u64)
+        bloodshot.mesh_transform(mut hbar, bloodshot.Transform3D.at(v(0.0, y_mid + off, 0.0)))
+        bloodshot.mesh_append(mut top, hbar)
+        let vbar = bloodshot.Mesh3D.slab_segs(v(0.044, inner_half * 2.0, bar_w), 0.004, 1u64)
+        bloodshot.mesh_transform(mut vbar, bloodshot.Transform3D.at(v(0.0, y_mid, off)))
+        bloodshot.mesh_append(mut top, vbar)
+    }
+    top
+}
+
+priv fn make_escapement() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.14, 0.055, 24u64, true)
+    let hub = bloodshot.Mesh3D.cylinder(0.055, 0.10, 16u64, true)
+    bloodshot.mesh_append(mut m, hub)
+    let teeth: i32 = 12
+    for i in 0..teeth {
+        let ang = (i.to_f32() / teeth.to_f32()) * std.f32.TAU
+        let ca = std.f32.cos(ang)
+        let sa = std.f32.sin(ang)
+        let tooth = bloodshot.Mesh3D.slab_segs(v(0.042, 0.048, 0.022), 0.004, 1u64)
+        let xf = bloodshot.Transform3D.at(v(ca * 0.148, 0.0, sa * 0.148)).yaw(-ang)
+        bloodshot.mesh_transform(mut tooth, xf)
+        bloodshot.mesh_append(mut m, tooth)
+    }
+    m
+}
+
+priv fn make_lamp_body() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let ped = bloodshot.Mesh3D.slab_segs(v(0.56, 0.56, 0.72), 0.024, 2u64)
+    bloodshot.mesh_transform(mut ped, bloodshot.Transform3D.at(v(0.0, 0.28, 0.0)))
+    let barrel = bloodshot.Mesh3D.cylinder(0.46, 0.64, 32u64, true)
+    bloodshot.mesh_transform(mut barrel, bloodshot.Transform3D.at(v(0.02, 0.94, 0.0)).compose(rot_x))
+    bloodshot.mesh_append(mut ped, barrel)
+    ped
+}
+
+priv fn make_lamp_rings() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let r1 = bloodshot.Mesh3D.cylinder(0.50, 0.07, 32u64, true)
+    bloodshot.mesh_transform(mut r1, bloodshot.Transform3D.at(v(0.28, 0.94, 0.0)).compose(rot_x))
+    let r2 = bloodshot.Mesh3D.cylinder(0.49, 0.06, 32u64, true)
+    bloodshot.mesh_transform(mut r2, bloodshot.Transform3D.at(v(-0.18, 0.94, 0.0)).compose(rot_x))
+    bloodshot.mesh_append(mut r1, r2)
+    r1
+}
+
+priv fn make_lamp_lens() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let lens = bloodshot.Mesh3D.cylinder(0.39, 0.03, 32u64, true)
+    bloodshot.mesh_transform(mut lens, bloodshot.Transform3D.at(v(0.35, 0.94, 0.0)).compose(rot_x))
+    lens
+}
+
+priv fn make_wall_ceramic() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.slab_segs(v(0.22, 1.98, 2.02), 0.028, 2u64)
+    bloodshot.mesh_transform(mut m, bloodshot.Transform3D.at(v(0.0, 0.99, 0.0)))
+    m
+}
+
+priv fn make_wall_trim() -> bloodshot.Mesh3D {
+    let w: f32 = 0.042
+    let top = bloodshot.Mesh3D.slab_segs(v(0.25, w, 2.08), 0.008, 1u64)
+    bloodshot.mesh_transform(mut top, bloodshot.Transform3D.at(v(0.0, 1.99, 0.0)))
+    let bot = bloodshot.Mesh3D.slab_segs(v(0.28, 0.14, 2.12), 0.018, 1u64)
+    bloodshot.mesh_transform(mut bot, bloodshot.Transform3D.at(v(0.0, 0.05, 0.0)))
+    let side_l = bloodshot.Mesh3D.slab_segs(v(0.25, 2.00, w), 0.008, 1u64)
+    bloodshot.mesh_transform(mut side_l, bloodshot.Transform3D.at(v(0.0, 1.00, -1.02)))
+    let side_r = bloodshot.Mesh3D.slab_segs(v(0.25, 2.00, w), 0.008, 1u64)
+    bloodshot.mesh_transform(mut side_r, bloodshot.Transform3D.at(v(0.0, 1.00, 1.02)))
+    bloodshot.mesh_append(mut top, bot)
+    bloodshot.mesh_append(mut top, side_l)
+    bloodshot.mesh_append(mut top, side_r)
+    top
+}
+
+priv fn make_beam_unit() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m = bloodshot.Mesh3D.cylinder(0.0062, 1.0, 8u64, false)
+    bloodshot.mesh_transform(mut m, rot_x)
+    m
+}
+
+priv fn make_light_dot() -> bloodshot.Mesh3D {
+    let rot_x = bloodshot.Transform3D.at(v(0.0, 0.0, 0.0)).rotated_about(v(0.0, 0.0, 1.0), std.f32.PI * 0.5)
+    let m = bloodshot.Mesh3D.cylinder(0.045, 0.008, 16u64, true)
+    bloodshot.mesh_transform(mut m, rot_x)
+    m
+}
+
+@derive(Copy)
+pub struct LaunchV4Rig {
+    // Shared primitives
+    pub sweep: bloodshot.MeshId
+    pub card: bloodshot.MeshId
+    pub slab: bloodshot.MeshId
+    pub blade: bloodshot.MeshId
+    pub ratchet: bloodshot.MeshId
+    // Act 2 props
+    pub engine_housing: bloodshot.MeshId
+    pub knob_dial: bloodshot.MeshId
+    // Act 3 Escapement trays & carriages
+    pub tray0: bloodshot.MeshId
+    pub tray1: bloodshot.MeshId
+    pub tray2: bloodshot.MeshId
+    pub tray3: bloodshot.MeshId
+    pub tray4: bloodshot.MeshId
+    pub bridge: bloodshot.MeshId
+    pub rail: bloodshot.MeshId
+    pub bar: bloodshot.MeshId
+    // Act 4A Crash Vault
+    pub plinth: bloodshot.MeshId
+    pub disk_vault: bloodshot.MeshId
+    pub brass_frame: bloodshot.MeshId
+    pub glass_shelf: bloodshot.MeshId
+    pub glass_rim: bloodshot.MeshId
+    pub deadbolt_body: bloodshot.MeshId
+    pub deadbolt_stripe: bloodshot.MeshId
+    pub manifest_ptr: bloodshot.MeshId
+    pub manifest_jewel: bloodshot.MeshId
+    pub seam_strip: bloodshot.MeshId
+    pub log_stanchion: bloodshot.MeshId
+    pub log_blade: bloodshot.MeshId
+    pub block_body: bloodshot.MeshId
+    pub block_cap: bloodshot.MeshId
+    pub torn_shard: bloodshot.MeshId
+    pub spark_orb: bloodshot.MeshId
+    // Act 1B / 4B / 6 Cradles & 256 Shutters
+    pub bench: bloodshot.MeshId
+    pub rails: bloodshot.MeshId
+    pub cradle: bloodshot.MeshId
+    pub frame: bloodshot.MeshId
+    pub vane: bloodshot.MeshId
+    pub escapement: bloodshot.MeshId
+    pub status_bar: bloodshot.MeshId
+    pub lamp_body: bloodshot.MeshId
+    pub lamp_rings: bloodshot.MeshId
+    pub lamp_lens: bloodshot.MeshId
+    pub wall_ceramic: bloodshot.MeshId
+    pub wall_trim: bloodshot.MeshId
+    pub beam_unit: bloodshot.MeshId
+    pub light_dot: bloodshot.MeshId
+}
+
+// ============================================================================
+// VARIED CAMERA CHOREOGRAPHY PER ACT (NEVER STATIC, NEVER JARRING)
+// ============================================================================
+priv fn camera_at(t: f32) -> bloodshot.Camera3D {
+    if t < 19.80 {
+        // ACT 1A (0..19.8s): Low-angle slow front dolly-in on two conventional nodes
+        let u = ease_in_out(t / 19.80)
+        let eye = v(-0.22 + 0.44 * u, 0.92 + 0.14 * u, 5.55 - 1.15 * u)
+        let aim = v(0.0, 0.62, 0.0)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.38, 5.6)
+    } else if t < 33.50 {
+        // ACT 1B (19.8..33.5s): Smash cut to elevated wide 3/4 lateral tracking glide across R1, R2, R3 -> R4!
+        let u = ease_in_out((t - 19.80) / 13.70)
+        let eye = v(-2.10 + 3.85 * u, 2.38 - 0.32 * u, 5.15 - 0.15 * u)
+        let aim = v(-0.25 + 1.05 * u, 0.68, 0.10)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.38, 6.4)
+    } else if t < 43.80 {
+        // ACT 2A (33.5..43.8s): Low diagonal tracking sweep along gleaming copper external log ribbon
+        let u = ease_in_out((t - 33.50) / 10.30)
+        let eye = v(-2.65 + 1.85 * u, 0.72 + 0.22 * u, 2.65 - 0.55 * u)
+        let aim = v(0.55 + 0.35 * u, 0.42, -0.25)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.42, 4.8)
+    } else if t < 51.00 {
+        // ACT 2B (43.8..51.0s): Steep overhead-angled slow orbit over engine/ closed keyway & clockwork gear
+        let u = ease_in_out((t - 43.80) / 7.20)
+        let ang = 0.65 + 0.95 * u
+        let rad: f32 = 2.55
+        let eye = v(rad * std.f32.cos(ang), 2.95 - 0.18 * u, rad * std.f32.sin(ang))
+        let aim = v(0.05, 0.45, 0.0)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.44, 5.6)
+    } else if t < 57.50 {
+        // ACT 2C (51.0..57.5s): Crisp side-angle pull-back as brass rate-limiter dials lift off
+        let u = ease_in_out((t - 51.00) / 6.50)
+        let eye = v(2.25 + 1.35 * u, 1.12 + 0.42 * u, 2.15 + 1.10 * u)
+        let aim = v(0.0, 0.58 + 0.12 * u, 0.0)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.40, 5.6)
+    } else if t < 80.50 {
+        // ACT 3 (57.5..80.5s): The Escapement — opens low at copper blade height, cranes up & orbits across 5 terraces
+        let ta = t - 57.50
+        let u_crane = ease_in_out((ta - 4.50) / 5.50)
+        let u_orbit = ease_in_out((ta - 10.50) / 12.50)
+        let eye = v(
+            -1.20 - 0.55 * u_crane + 2.25 * u_orbit,
+            1.02 + 1.85 * u_crane - 0.12 * u_orbit,
+            3.35 + 2.85 * u_crane - 0.25 * u_orbit,
+        )
+        let aim = v(
+            0.05 - 0.08 * u_orbit,
+            0.30 - 0.06 * u_crane,
+            0.25 - 1.95 * u_crane,
+        )
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.40 - 0.06 * u_crane, 5.2 + 1.8 * u_crane)
+    } else if t < 97.50 {
+        // ACT 4A (80.5..97.5s): R3 Crash Vault — smooth continuous curved perspective pan (-0.85 -> +0.85)!
+        let u = ease_in_out((t - 80.50) / 17.00)
+        let eye_x = -0.85 + 1.70 * u
+        let eye_y = 1.98 - 0.14 * std.f32.sin(u * std.f32.PI)
+        let eye_z = 5.42 + 0.22 * std.f32.cos(u * std.f32.PI)
+        let eye = v(eye_x, eye_y, eye_z)
+        let aim = v(0.08 + 0.10 * u, 0.96, 0.04)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.36, 7.1)
+    } else if t < 113.50 {
+        // ACT 4B (97.5..113.5s): 256 Shutters — brisk lateral track -> signature 90-deg swing down brass optical rail!
+        let ts = t - 97.50
+        let u_track = ease_in_out(ts / 4.50)
+        let u_swing = ease_in_out((ts - 4.55) / 2.20)
+        let u_drift = ease_in_out((ts - 6.80) / 9.20)
+
+        let ang0: f32 = 1.18 - 0.14 * u_track
+        let ang1: f32 = 2.15 + 0.06 * u_drift
+        let ang = ang0 + (ang1 - ang0) * u_swing
+        let rad = (5.75 - 0.20 * u_track) * (1.0 - u_swing) + (5.26 - 0.16 * u_drift) * u_swing
+        let cx = (-0.10) * (1.0 - u_swing) + 0.55 * u_swing
+        let cz = 0.22 * (1.0 - u_swing) + 0.08 * u_swing
+
+        let eye = v(
+            cx + rad * std.f32.cos(ang),
+            (2.15 - 0.06 * u_track) * (1.0 - u_swing) + (1.32 - 0.04 * u_drift) * u_swing,
+            cz + rad * std.f32.sin(ang),
+        )
+        let aim = v(
+            (-0.12 + 0.10 * u_track) * (1.0 - u_swing) + (0.76 + 0.06 * u_drift) * u_swing,
+            0.68 * (1.0 - u_swing) + 0.84 * u_swing,
+            0.20 * (1.0 - u_swing) + 0.08 * u_swing,
+        )
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.39 + 0.01 * u_swing, 6.4)
+    } else if t < 129.00 {
+        // ACT 5A (113.5..129.0s): Verification Gauntlet — moody slow forward glide through obsidian datum colonnade
+        let u = ease_in_out((t - 113.50) / 15.50)
+        let eye = v(-0.65 + 1.30 * u, 1.45 - 0.15 * u, 5.20 - 1.35 * u)
+        let aim = v(0.0, 0.85, -1.20)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.36, 5.6)
+    } else if t < 145.50 {
+        // ACT 5B (129.0..145.5s): Angled 3D Perspective Benchmark Board — slow stately oblique pan & subtle push-in!
+        let u = ease_in_out((t - 129.00) / 16.50)
+        let eye = v(-2.45 + 1.60 * u, 2.15 - 0.18 * u, 5.45 - 0.65 * u)
+        let aim = v(0.08 + 0.12 * u, 1.06, -0.05)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.39, 6.4)
+    } else {
+        // ACT 6 (145.5..162.0s): Slow, calm crane pull-back over the gleaming horological bench
+        let u = ease_in_out((t - 145.50) / 16.50)
+        let eye = v(-1.35 - 0.70 * u, 1.45 + 1.05 * u, 4.30 + 2.15 * u)
+        let aim = v(0.20, 0.82, 0.0)
+        bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.24, 0.38, 6.4)
+    }
+}
+
+// ============================================================================
+// ACT 4A POWER LEVEL (POWER CUT BLACKOUT 90.20 .. 91.80s)
+// ============================================================================
+priv fn vault_power(t: f32) -> f32 {
+    let tv = t - 80.50
+    if tv < 9.20 { 1.0 }
+    else if tv < 9.70 {
+        let u = (tv - 9.20) / 0.50
+        let flk = 0.5 + 0.5 * std.f32.sin(u * 38.0)
+        (1.0 - 0.55 * u) * (0.45 + 0.55 * flk)
+    } else if tv < 11.30 {
+        0.10
+    } else if tv < 12.10 {
+        0.10 + 0.90 * ease_snap((tv - 11.30) / 0.80)
+    } else { 1.0 }
+}
+
+// ============================================================================
+// ACT 4B SHUTTER OPENNESS (ts = t - 97.50)
+// ============================================================================
+priv fn a4_shutter_open(rep: i32, r: i32, c: i32, ts: f32) -> f32 {
+    let cell_delay = ((r + c).to_f32() / 14.0) * 0.20
+    let target_root: f32 = if root_bit(r, c) { 1.0 } else { 0.0 }
+    if rep == 0 {
+        let lock_t = 1.65 + cell_delay
+        if ts >= lock_t {
+            let u = ease_snap((ts - lock_t) / 0.14)
+            let prev: f32 = if work_bit(0, 5, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        } else {
+            let step = std.f32.floor(ts * 3.0).to_i32()
+            let frac = ease_snap((ts * 3.0 - step.to_f32()) * 3.0)
+            let a: f32 = if work_bit(0, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(0, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        }
+    } else if rep == 1 {
+        let lock_t = 3.95 + cell_delay
+        if ts < lock_t {
+            let step = std.f32.floor(ts * 1.4).to_i32()
+            let frac = ease_snap((ts * 1.4 - step.to_f32()) * 2.5)
+            let a: f32 = if work_bit(1, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(1, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else if ts < 9.90 {
+            let u = ease_snap((ts - lock_t) / 0.16)
+            let prev: f32 = if work_bit(1, 5, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        } else if ts < 13.70 {
+            let av_delay = (((7 - r) + c).to_f32() / 14.0) * 0.18
+            let u = ease_snap((ts - (9.90 + av_delay)) / 0.14)
+            let target_av: f32 = if avalanche_bit(r, c) { 1.0 } else { 0.0 }
+            target_root + (target_av - target_root) * u
+        } else {
+            let rest_delay = ((r + c).to_f32() / 14.0) * 0.14
+            let u = ease_snap((ts - (13.70 + rest_delay)) / 0.14)
+            let target_av: f32 = if avalanche_bit(r, c) { 1.0 } else { 0.0 }
+            target_av + (target_root - target_av) * u
+        }
+    } else {
+        let lock_t = 4.45 + cell_delay
+        if ts >= 1.25 && ts < 2.05 {
+            let sag = ease_snap((ts - 1.25) / 0.14)
+            let prev: f32 = if work_bit(2, 3, r, c) { 1.0 } else { 0.0 }
+            prev * (1.0 - sag)
+        } else if ts < 1.25 {
+            let step = std.f32.floor(ts * 2.4).to_i32()
+            let frac = ease_snap((ts * 2.4 - step.to_f32()) * 3.0)
+            let a: f32 = if work_bit(2, step, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(2, step + 1, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else if ts < lock_t {
+            let rt = ts - 2.05
+            let step = std.f32.floor(rt * 3.0).to_i32()
+            let frac = ease_snap((rt * 3.0 - step.to_f32()) * 3.0)
+            let a: f32 = if step == 0 { 0.0 } else if work_bit(2, step + 4, r, c) { 1.0 } else { 0.0 }
+            let b: f32 = if work_bit(2, step + 5, r, c) { 1.0 } else { 0.0 }
+            a + (b - a) * frac
+        } else {
+            let u = ease_snap((ts - lock_t) / 0.14)
+            let prev: f32 = if work_bit(2, 11, r, c) { 1.0 } else { 0.0 }
+            prev + (target_root - prev) * u
+        }
+    }
+}
+
+priv fn a4_progress(rep: i32, ts: f32) -> f32 {
+    if rep == 0 { clamp01((ts - 0.10) / 1.55) }
+    else if rep == 1 { clamp01((ts - 0.15) / 3.80) }
+    else {
+        if ts < 1.25 { clamp01(ts / 2.20) }
+        else if ts < 2.05 { 0.45 }
+        else { 0.45 + 0.55 * clamp01((ts - 2.05) / 2.35) }
+    }
+}
+
+priv fn a4_cradle_x(rep: i32, ts: f32) -> f32 {
+    let glide_u = ease_in_out((ts - 4.55) / 1.75)
+    let x0 = if rep == 0 { -1.90 } else if rep == 1 { -0.15 } else { 1.60 }
+    let x1 = if rep == 0 { -1.48 } else if rep == 1 { -0.48 } else { 0.52 }
+    x0 + (x1 - x0) * glide_u
+}
+
+// ============================================================================
+// 3D SCENE RENDERERS PER ACT
+// ============================================================================
+priv fn expose(r: LaunchV4Rig, mut s: bloodshot.Scene3D, t: f32, open: bloodshot.Camera3D, close: bloodshot.Camera3D) {
+    let is_vault = t >= 80.50 && t < 97.50
+    let pwr: f32 = if is_vault { vault_power(t) }
+        else if t >= 161.40 { clamp01((162.00 - t) / 0.60) }
+        else { 1.0 }
+
+    s.begin_shutter(open, close, bloodshot.Trace3D {
+        spp: 8u32, bounces: 5u32, sample_key: .Some(8192u64)
+        denoise_passes: 2u32, split_glass: is_vault, coverage_filter: 0.62
+        environment: v(0.014 * pwr + 0.002, 0.017 * pwr + 0.003, 0.023 * pwr + 0.004)
+        exposure: 1.20 * (0.05 + 0.95 * pwr)
+    })
+
+    // Shared Horological Material Family
+    let obsidian = bloodshot.Material3D { albedo: v(0.018, 0.020, 0.026), roughness: 0.50, base_ior: 1.48 }
+    let basalt = bloodshot.Material3D { albedo: v(0.046, 0.050, 0.062), roughness: 0.34, clearcoat: 0.20, coat_roughness: 0.22 }
+    let basalt_dead = bloodshot.Material3D { albedo: v(0.022, 0.024, 0.030), roughness: 0.50, clearcoat: 0.06 }
+    let copper = bloodshot.Material3D { albedo: v(0.95, 0.53, 0.25), metallic: 1.0, roughness: 0.12, clearcoat: 0.44, coat_roughness: 0.06 }
+    let copper_hot = bloodshot.Material3D {
+        albedo: v(0.98, 0.60, 0.28), metallic: 1.0, roughness: 0.10
+        emission: v(2.2, 0.96, 0.24)
+    }
+    let copper_dim = bloodshot.Material3D { albedo: v(0.58, 0.34, 0.18), metallic: 0.92, roughness: 0.24 }
+    let brass = bloodshot.Material3D { albedo: v(0.90, 0.72, 0.33), metallic: 1.0, roughness: 0.20 }
+    let brass_dim = bloodshot.Material3D { albedo: v(0.45, 0.37, 0.19), metallic: 1.0, roughness: 0.32 }
+    let ceramic_ivory = bloodshot.Material3D { albedo: v(0.86, 0.82, 0.74), roughness: 0.21, clearcoat: 0.42, coat_roughness: 0.12 }
+    let ceramic_slate = bloodshot.Material3D { albedo: v(0.54, 0.60, 0.68), roughness: 0.23, clearcoat: 0.35, coat_roughness: 0.15 }
+    let graphite_l3 = bloodshot.Material3D { albedo: v(0.28, 0.32, 0.38), metallic: 0.78, roughness: 0.21 }
+    let graphite_l4 = bloodshot.Material3D { albedo: v(0.16, 0.18, 0.23), metallic: 0.82, roughness: 0.26 }
+    let dark_steel = bloodshot.Material3D { albedo: v(0.11, 0.12, 0.15), metallic: 0.88, roughness: 0.24 }
+    let amber_glow = bloodshot.Material3D { albedo: v(0.98, 0.62, 0.20), metallic: 0.8, roughness: 0.18, emission: v(2.6, 1.15, 0.20) }
+    let cyan_glow = bloodshot.Material3D { albedo: v(0.26, 0.84, 0.98), metallic: 0.8, roughness: 0.18, emission: v(0.45, 1.85, 2.55) }
+    let teal_glow = bloodshot.Material3D { albedo: v(0.24, 0.90, 0.82), metallic: 0.75, roughness: 0.18, emission: v(0.32, 2.2, 1.85) }
+    let crimson_glow = bloodshot.Material3D { albedo: v(0.94, 0.18, 0.16), metallic: 0.4, roughness: 0.18, emission: v(3.6, 0.32, 0.20) }
+    let up = v(0.0, 1.0, 0.0)
+
+    s.instance(r.sweep, bloodshot.Transform3D.at(v(0.0, -0.18, 0.0)), obsidian)
+
+    // ========================================================================
+    // ACT 1A (0.0 .. 19.8s): TWO CONVENTIONAL NODES — OUT-OF-SYNC TIMERS & MISMATCHED FILES
+    // ========================================================================
+    if t < 19.80 {
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+
+        // Shared copper log ribbon arriving from rear-center and splitting into both nodes
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.0, 0.06, -1.05)).scaled(0.24, 0.04, 1.40), copper)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.80, 0.06, -0.42)).scaled(1.65, 0.04, 0.18), copper)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.80, 0.06, -0.42)).scaled(1.65, 0.04, 0.18), copper)
+        // Gliding copper log packets along the shared trunk
+        for k_u in 0..5 {
+            let k = k_u.to_i32()
+            let phase = (t * 0.55 + k.to_f32() * 0.20) % 1.0
+            let kz = -1.65 + phase * 1.25
+            s.instance(r.blade, bloodshot.Transform3D.at(v(0.0, 0.08, kz)).scaled(1.2, 0.24, 0.55), copper_hot)
+        }
+
+        // Two basalt node chassis (NODE A left at -1.55, NODE B right at +1.55)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-1.55, 0.16, 0.25)).scaled(2.10, 0.24, 1.45), basalt)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(1.55, 0.16, 0.25)).scaled(2.10, 0.24, 1.45), basalt)
+
+        // Out-of-sync blinking amber timer towers on rear corner of each node!
+        let blink_a: f32 = if std.f32.sin(t * 10.6) > 0.15 { 1.0 } else { 0.0 }
+        let blink_b: f32 = if std.f32.sin(t * 6.9 + 1.4) > 0.10 { 1.0 } else { 0.0 }
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-2.25, 0.62, -0.25)).scaled(0.26, 0.72, 0.26), dark_steel)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-2.25, 1.02, -0.25)).scaled(0.28, 0.14, 0.28), if blink_a > 0.5 { amber_glow } else { brass_dim })
+        s.instance(r.slab, bloodshot.Transform3D.at(v(2.25, 0.62, -0.25)).scaled(0.26, 0.72, 0.26), dark_steel)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(2.25, 1.02, -0.25)).scaled(0.28, 0.14, 0.28), if blink_b > 0.5 { amber_glow } else { brass_dim })
+
+        // NODE A: 3 tall narrow mismatched coral/slate slabs + crooked L0 amber pile
+        let coral_mat = bloodshot.Material3D { albedo: v(0.76, 0.34, 0.28), roughness: 0.28, clearcoat: 0.25 }
+        let grow = clamp01((t - 0.6) / 6.5)
+        for i_u in 0..3 {
+            let i = i_u.to_i32()
+            let h = (0.58 + (i % 2).to_f32() * 0.34) * clamp01(grow * 1.4 - i.to_f32() * 0.2)
+            if h > 0.03 {
+                let x = -1.92 + i.to_f32() * 0.44
+                let mat = if i == 1 { coral_mat } else { ceramic_slate }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(x, 0.28 + h * 0.5, 0.12)).scaled(0.32, h, 0.46), mat)
+            }
+        }
+        // Crooked L0 amber backlog blocks piling on NODE A front apron
+        for j_u in 0..5 {
+            let j = j_u.to_i32()
+            let show = clamp01((t - (2.2 + j.to_f32() * 1.4)) / 0.5)
+            if show > 0.02 {
+                let bx = -1.90 + j.to_f32() * 0.26
+                let by = 0.36 + (j % 2).to_f32() * 0.14
+                let tilt = if j % 2 == 0 { 0.16 } else { -0.21 }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(bx, by, 0.68)).rotated_about(v(0.0, 0.0, 1.0), tilt).scaled(0.22, 0.16, 0.26), amber_glow)
+            }
+        }
+
+        // NODE B: 5 completely different squat uneven slabs (rust/olive/ivory) + shifted L0 pile
+        let rust_mat = bloodshot.Material3D { albedo: v(0.62, 0.44, 0.26), roughness: 0.32 }
+        let olive_mat = bloodshot.Material3D { albedo: v(0.36, 0.44, 0.34), roughness: 0.32 }
+        for i_u in 0..5 {
+            let i = i_u.to_i32()
+            let h = (0.24 + ((i * 3 + 1) % 4).to_f32() * 0.14) * clamp01(grow * 1.5 - i.to_f32() * 0.15)
+            if h > 0.03 {
+                let x = 0.88 + i.to_f32() * 0.30
+                let w = if i % 2 == 0 { 0.26 } else { 0.18 }
+                let mat = if i % 3 == 0 { rust_mat } else if i % 3 == 1 { olive_mat } else { ceramic_ivory }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(x, 0.28 + h * 0.5, 0.22)).scaled(w, h, 0.38), mat)
+            }
+        }
+        for j_u in 0..6 {
+            let j = j_u.to_i32()
+            let show = clamp01((t - (1.6 + j.to_f32() * 1.2)) / 0.5)
+            if show > 0.02 {
+                let bx = 0.92 + j.to_f32() * 0.22
+                let by = 0.35 + (j % 3).to_f32() * 0.11
+                let tilt = if j % 2 == 0 { -0.24 } else { 0.19 }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(bx, by, 0.72)).rotated_about(v(0.0, 0.0, 1.0), tilt).scaled(0.18, 0.14, 0.22), amber_glow)
+            }
+        }
+
+        s.area_light(r.card, v(0.0, 4.2, 1.8), v(0.0, 0.5, 0.0), up, 7.2, 2.0, v(175.0, 162.0, 146.0))
+        s.area_light(r.card, v(-3.6, 1.8, 4.4), v(-1.2, 0.5, 0.2), up, 3.8, 2.0, v(82.0, 62.0, 48.0))
+        s.area_light(r.card, v(3.6, 2.0, -3.6), v(1.0, 0.5, 0.0), up, 4.2, 2.0, v(54.0, 76.0, 114.0))
+
+    // ========================================================================
+    // ACT 1B (19.8 .. 33.5s): SMASH CUT TO R1, R2, R3 IDENTICAL FORESTS + R4 COPY!
+    // ========================================================================
+    } else if t < 33.50 {
+        let tb = t - 19.80
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+        s.instance(r.rails, bloodshot.Transform3D {}, brass)
+
+        // Shared copper log ribbon running neatly behind all cradles
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.2, 0.06, -0.82)).scaled(7.2, 0.04, 0.16), copper)
+
+        // Three gleaming horological cradles (R1, R2, R3) growing IDENTICAL ivory table forests!
+        let grow = clamp01(tb / 4.2)
+        for rep_u in 0..3 {
+            let rep = rep_u.to_i32()
+            let cx = -1.95 + rep.to_f32() * 1.65
+            s.instance(r.cradle, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), basalt)
+            s.instance(r.status_bar, bloodshot.Transform3D.at(v(cx, 0.155, 1.21)), amber_glow)
+            let esc_ang = tb * 1.8
+            s.instance(r.escapement, bloodshot.Transform3D.at(v(cx, 0.15, 1.30)).pitch(std.f32.PI * 0.5).yaw(esc_ang), brass)
+            // Identical 8x8 brass shutter frame
+            s.instance(r.frame, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), brass)
+            // Identical 256-bit glowing hash plate cells (fast sparse representation: show locked ROOT dots!)
+            let hash_on = ease_snap((tb - 3.6) / 0.6)
+            if hash_on > 0.05 {
+                let h_mat = bloodshot.Material3D {
+                    albedo: v(0.95, 0.88, 0.68), roughness: 0.15
+                    emission: v(2.6 * hash_on, 2.0 * hash_on, 0.95 * hash_on)
+                }
+                let y_top: f32 = 0.94 + 0.56 - 0.07
+                let z_left: f32 = -0.56 + 0.07
+                for row_u in 0..8 {
+                    let row = row_u.to_i32()
+                    let cy = y_top - row.to_f32() * 0.14
+                    for col_u in 0..8 {
+                        let col = col_u.to_i32()
+                        if root_bit(row, col) {
+                            let cz = z_left + col.to_f32() * 0.14
+                            s.instance(r.light_dot, bloodshot.Transform3D.at(v(cx + 0.036, cy, cz)).scaled(1.0, 0.85, 0.85), h_mat)
+                        }
+                    }
+                }
+            }
+            // Identical 4 ivory/slate ceramic table slabs on every cradle!
+            for si_u in 0..4 {
+                let si = si_u.to_i32()
+                let thresh = si.to_f32() * 0.22
+                if grow >= thresh {
+                    let du = ease_snap((grow - thresh) / 0.22)
+                    let sx = cx - 0.255 + si.to_f32() * 0.17
+                    let sh = 0.18 + si.to_f32() * 0.055
+                    let sy = 0.162 + (1.0 - du) * 0.65
+                    let mat = if (si % 2) == 0 { ceramic_ivory } else { ceramic_slate }
+                    s.instance(r.slab, bloodshot.Transform3D.at(v(sx, sy + sh * 0.5, 0.80)).scaled(0.138, sh, 0.20), mat)
+                }
+            }
+        }
+
+        // Fresh 4th replica (R4) slides in on the right at tb >= 5.5s (t >= 25.3s), already holding slabs 0..2,
+        // and ONE immutable ivory table glides smoothly from R1 to R4's missing slot #3 (tb = 6.8..11.2s)!
+        if tb >= 5.2 {
+            let r4_in = ease_in_out((tb - 5.2) / 1.4)
+            let cx4 = 3.65 - 0.72 * r4_in // settles at x = +2.93
+            s.instance(r.cradle, bloodshot.Transform3D.at(v(cx4, 0.0, 0.0)), basalt)
+            s.instance(r.frame, bloodshot.Transform3D.at(v(cx4, 0.0, 0.0)), brass)
+            // Slabs 0, 1, 2 already present on R4
+            for si_u in 0..3 {
+                let si = si_u.to_i32()
+                let sx = cx4 - 0.255 + si.to_f32() * 0.17
+                let sh = 0.18 + si.to_f32() * 0.055
+                let mat = if (si % 2) == 0 { ceramic_ivory } else { ceramic_slate }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(sx, 0.162 + sh * 0.5, 0.80)).scaled(0.138, sh, 0.20), mat)
+            }
+            // The ONE missing immutable slab (si == 3) gliding cleanly from R1 to R4!
+            if tb >= 6.8 {
+                let fly_u = ease_in_out((tb - 6.8) / 3.8)
+                let x_from = -1.95 - 0.255 + 3.0 * 0.17
+                let x_to = cx4 - 0.255 + 3.0 * 0.17
+                let fx = x_from + (x_to - x_from) * fly_u
+                let sh: f32 = 0.18 + 3.0 * 0.055
+                let fy = 0.162 + 1.05 * std.f32.sin(fly_u * std.f32.PI)
+                let fz = 0.80 + 0.35 * std.f32.sin(fly_u * std.f32.PI)
+                let fly_mat = if fly_u > 0.05 && fly_u < 0.95 { copper_hot } else { ceramic_slate }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(fx, fy + sh * 0.5, fz)).scaled(0.138, sh, 0.20), fly_mat)
+            }
+        }
+
+        s.area_light(r.card, v(0.0, 4.4, 1.4), v(0.2, 0.7, 0.0), up, 8.2, 2.0, v(195.0, 182.0, 162.0))
+        s.area_light(r.card, v(-3.6, 2.0, 4.8), v(0.0, 0.5, 0.0), up, 4.6, 2.2, v(75.0, 70.0, 62.0))
+        s.area_light(r.card, v(1.5, 2.6, -4.4), v(0.5, 0.8, 0.0), up, 5.4, 2.4, v(55.0, 82.0, 122.0))
+
+    // ========================================================================
+    // ACT 2A (33.5 .. 43.8s): NO WRITE-AHEAD LOG — SINGLE COPPER EXTERNAL LOG RIBBON
+    // ========================================================================
+    } else if t < 43.80 {
+        let t2a = t - 33.50
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+
+        // Single gleaming copper external log ribbon feeding straight into the basalt store housing
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.85, 0.10, 0.0)).scaled(5.40, 0.08, 0.38), copper)
+        // Brushed-brass flanking guide rails along the ribbon
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.85, 0.15, 0.24)).scaled(5.40, 0.06, 0.04), brass)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.85, 0.15, -0.24)).scaled(5.40, 0.06, 0.04), brass)
+        // Basalt store monolith receiving the ribbon cleanly on the right
+        s.instance(r.slab, bloodshot.Transform3D.at(v(2.35, 0.62, 0.0)).scaled(1.45, 1.24, 1.80), basalt)
+        // Warm amber glowing intake mouth on store face
+        s.instance(r.slab, bloodshot.Transform3D.at(v(1.62, 0.32, 0.0)).scaled(0.06, 0.42, 0.46), amber_glow)
+        // Sealed, unused second-WAL channel on the front lane (closed brass plate — zero second WAL!)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.85, 0.08, 0.88)).scaled(4.20, 0.05, 0.32), dark_steel)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(1.25, 0.16, 0.88)).scaled(0.14, 0.24, 0.42), brass_dim)
+
+        // Flowing machined copper log-blades riding smoothly straight into the store intake!
+        for k_u in 0..10 {
+            let k = k_u.to_i32()
+            let phase = (t2a * 0.36 + k.to_f32() * 0.10) % 1.0
+            let bx = -3.30 + phase * 4.90
+            let bh = 0.22 + ((k * 7 + 3) % 6).to_f32() * 0.055
+            s.instance(r.blade, bloodshot.Transform3D.at(v(bx, 0.14, 0.0)).yaw(std.f32.PI * 0.5).scaled(1.0, bh, 1.0), copper)
+        }
+
+        // Warm amber grazing rim light!
+        s.area_light(r.card, v(0.0, 3.6, 1.8), v(0.2, 0.4, 0.0), up, 6.8, 1.6, v(195.0, 152.0, 96.0))
+        s.area_light(r.card, v(-4.0, 1.2, 2.2), v(0.5, 0.3, 0.0), up, 2.6, 1.6, v(140.0, 82.0, 32.0))
+        s.area_light(r.card, v(2.5, 2.2, -3.4), v(0.5, 0.4, 0.0), up, 4.0, 2.0, v(48.0, 70.0, 108.0))
+
+    // ========================================================================
+    // ACT 2B (43.8 .. 51.0s): NO SYSTEM CLOCK — BRASS GEAR REJECTED BY CLOSED KEYWAY!
+    // ========================================================================
+    } else if t < 51.00 {
+        let t2b = t - 43.80
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+        // Solid honed-basalt engine/ housing on left (X <= 0.08)
+        s.instance(r.engine_housing, bloodshot.Transform3D {}, basalt)
+
+        // Brass clockwork gear approaches from right (0.3..2.5s), strikes closed keyway at t2b = 2.55s,
+        // bounces back sharply with an ice-blue rejection flash, and halts cleanly outside!
+        let app_u = ease_in_out((t2b - 0.25) / 2.25)
+        let recoil_u = ease_snap((t2b - 2.55) / 0.55)
+        let gx = 1.62 - 1.12 * app_u + 0.52 * recoil_u // approaches X=0.50, strikes keyway, recoils to X=1.02!
+        let g_rot = if t2b < 2.55 { t2b * 2.4 } else { 2.55 * 2.4 - recoil_u * 0.45 }
+        s.instance(r.ratchet, bloodshot.Transform3D.at(v(gx, 0.42, 0.0)).yaw(g_rot).scaled(1.18, 1.35, 1.18), brass)
+
+        // Ice-blue compile-time rejection flash bar embedded in the closed keyway seam (X = +0.10)
+        let flash: f32 = if t2b >= 2.52 {
+            let decay = clamp01(1.0 - (t2b - 2.52) / 2.80)
+            0.30 + 0.70 * decay * decay
+        } else { 0.08 }
+        let key_mat = bloodshot.Material3D {
+            albedo: v(0.28, 0.80, 1.0), metallic: 0.7, roughness: 0.14
+            emission: v(0.26 * flash * 2.4, 1.10 * flash * 2.4, 1.85 * flash * 2.4)
+        }
+        // Recessed closed keyway slit framed by machined dark-steel top & bottom jaw plates
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.11, 0.40, 0.0)).scaled(0.04, 0.26, 0.92), key_mat)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.11, 0.64, 0.0)).scaled(0.06, 0.18, 1.38), dark_steel)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.11, 0.16, 0.0)).scaled(0.06, 0.18, 1.38), dark_steel)
+
+        // Crisp ice-blue rejection spark flare at impact (2.52..3.30s)
+        if t2b >= 2.52 && t2b < 3.30 {
+            let su = 1.0 - (t2b - 2.52) / 0.78
+            let rad = 0.08 + 0.22 * su
+            let sp = bloodshot.Material3D { albedo: v(0.6, 0.92, 1.0), roughness: 0.1, emission: v(3.0 * su, 12.0 * su, 18.0 * su) }
+            s.instance(r.spark_orb, bloodshot.Transform3D.at(v(0.14, 0.42, 0.0)).scaled(rad, rad, rad), sp)
+            s.area_light(r.card, v(0.45, 0.95, 0.6), v(0.10, 0.42, 0.0), up, 1.2, 1.2, v(45.0 * su, 180.0 * su, 280.0 * su))
+        }
+
+        s.area_light(r.card, v(0.2, 4.2, 1.4), v(0.0, 0.4, 0.0), up, 6.2, 2.0, v(180.0, 182.0, 195.0))
+        s.area_light(r.card, v(-3.2, 2.2, 3.6), v(0.0, 0.4, 0.0), up, 3.8, 2.2, v(65.0, 74.0, 92.0))
+        s.area_light(r.card, v(3.0, 1.8, -2.8), v(0.5, 0.4, 0.0), up, 3.4, 2.0, v(52.0, 118.0, 175.0))
+
+    // ========================================================================
+    // ACT 2C (51.0 .. 57.5s): NO TUNING KNOBS — BRASS DIALS LIFT OFF & VANISH!
+    // ========================================================================
+    } else if t < 57.50 {
+        let t2c = t - 51.00
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+        // Sleek dark basalt control chassis
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.0, 0.24, 0.0)).scaled(4.40, 0.44, 1.35), basalt)
+
+        // 5 Machined Brass Rate-Limiter Dials unlocking, lifting off & vanishing cleanly!
+        for k_u in 0..5 {
+            let k = k_u.to_i32()
+            let kx = -1.60 + k.to_f32() * 0.80
+            let release_t = 0.95 + k.to_f32() * 0.36
+            let lift_u = ease_in_out((t2c - release_t) / 1.45)
+
+            // Recessed crimson unlock collar on chassis
+            let ring_on: f32 = if t2c >= release_t - 0.15 && t2c < release_t + 0.95 { 1.0 } else { 0.0 }
+            s.instance(r.slab, bloodshot.Transform3D.at(v(kx, 0.47, 0.0)).scaled(0.32, 0.025, 0.32), if ring_on > 0.5 { crimson_glow } else { dark_steel })
+
+            if lift_u < 0.99 {
+                let ky = 0.46 + 2.85 * lift_u * lift_u
+                let krot = -0.85 * lift_u + k.to_f32() * 0.45
+                s.instance(r.knob_dial, bloodshot.Transform3D.at(v(kx, ky, 0.0)).yaw(krot), brass)
+            }
+        }
+
+        s.area_light(r.card, v(0.0, 4.0, 1.6), v(0.0, 0.5, 0.0), up, 6.8, 2.0, v(190.0, 178.0, 165.0))
+        s.area_light(r.card, v(3.6, 1.8, 3.2), v(0.0, 0.5, 0.0), up, 3.6, 2.2, v(92.0, 74.0, 64.0))
+        s.area_light(r.card, v(-3.6, 2.0, -3.2), v(0.0, 0.4, 0.0), up, 4.2, 2.2, v(145.0, 42.0, 42.0))
+
+    // ========================================================================
+    // ACT 3 (57.5 .. 80.5s): THE ESCAPEMENT (UPGRADED STUDY 1 — ZERO CLIPPING + 5 TRAYS!)
+    // ========================================================================
+    } else if t < 80.50 {
+        let ta = t - 57.50
+        // Freeze beat: ta = 11.50 .. 15.90s (69.00 .. 73.40s) -> logical clock holds 100% frozen!
+        let lt = if ta < 11.50 { ta } else if ta < 15.90 { 11.50 } else { ta - 4.40 }
+
+        // 5 Stepped Basalt Terraces (MEM, L1, L2, L3, L4)
+        s.instance(r.tray0, bloodshot.Transform3D.at(v(0.0, 0.00,  0.55)), basalt)
+        s.instance(r.tray1, bloodshot.Transform3D.at(v(0.0, -0.04, -0.60)), basalt)
+        s.instance(r.tray2, bloodshot.Transform3D.at(v(0.0, -0.08, -1.80)), basalt)
+        s.instance(r.tray3, bloodshot.Transform3D.at(v(0.0, -0.12, -3.00)), basalt)
+        s.instance(r.tray4, bloodshot.Transform3D.at(v(0.0, -0.16, -4.20)), basalt)
+
+        // Brass camshaft & 16-tooth ratchet wheel on right edge (freezes completely during 69.0..73.4s!)
+        let ratchet_steps = lt * 1.85
+        let r_whole = std.f32.floor(ratchet_steps)
+        let r_frac = ease_snap((ratchet_steps - r_whole) * 2.6)
+        let ratchet_angle = (r_whole + r_frac) * (std.f32.TAU / 16.0)
+        s.instance(r.rail, bloodshot.Transform3D.at(v(2.65, 0.34, -1.65)).pitch(std.f32.PI * 0.5), brass)
+        s.instance(r.ratchet, bloodshot.Transform3D.at(v(2.65, 0.34, 0.55)).pitch(std.f32.PI * 0.5).yaw(ratchet_angle), brass)
+
+        // Brass helper compaction side-carriage gliding along right rail after freeze resumes (ta >= 16.0s)!
+        let car_u = ease_in_out((ta - 16.00) / 5.50)
+        let car_z = 0.20 - 3.20 * car_u
+        let car_mat = if ta >= 16.00 { copper_hot } else { brass }
+        s.instance(r.slab, bloodshot.Transform3D.at(v(2.65, 0.38, car_z)).scaled(0.28, 0.22, 0.54), car_mat)
+
+        // Retaining bar clicks down briefly at lt = 3.55..4.55s to freeze MEM during sort!
+        if lt >= 3.55 && lt < 4.55 {
+            let in_p = ease_snap((lt - 3.55) / 0.22)
+            let out_p = ease_in_out((lt - 4.10) / 0.35)
+            let bar_y = 0.72 + (1.0 - in_p) * 0.35 + out_p * 1.40
+            s.instance(r.bar, bloodshot.Transform3D.at(v(0.0, bar_y, 0.55)), brass)
+        }
+
+        // MEM -> L1: 40 Copper blades arrive unsorted, snap into Straight Light, glide to L1, coalesce into 6 L1 slabs!
+        let sort_u = ease_in_out((lt - 3.85) / 0.65)
+        let half1_u = ease_in_out((lt - 4.80) / 2.75) // 4.80..7.55s
+        let seat1_u = ease_snap((lt - 7.60) / 0.35)   // 7.60..7.95s
+        let merged_to_slabs = lt >= 7.55
+
+        if !merged_to_slabs {
+            for i_u in 0..40 {
+                let i = i_u.to_i32()
+                let rank = arrival_key(i)
+                let arrive_t = (i.to_f32() / 40.0) * 3.35
+                if lt < arrive_t { continue }
+                let drop_u = ease_snap((lt - arrive_t) / 0.22)
+                let x_unsorted = -1.86 + (i.to_f32() / 39.0) * 3.72
+                let x_sorted = -1.86 + (rank.to_f32() / 39.0) * 3.72
+                let x_l1 = -2.08 + (rank.to_f32() / 39.0) * 4.16
+                let x = x_unsorted + (x_sorted - x_unsorted) * sort_u + (x_l1 - x_sorted) * half1_u
+                let hover_y = if half1_u > 0.001 {
+                    0.36 * std.f32.sin(clamp01(half1_u) * std.f32.PI * 0.5) + 0.12 * std.f32.sin(clamp01(half1_u) * std.f32.PI)
+                } else { (1.0 - drop_u) * 0.85 }
+                let z = 0.55 + (-0.60 - 0.55) * half1_u
+                let h = blade_height_a3(rank)
+                s.instance(r.blade, bloodshot.Transform3D.at(v(x, hover_y, z)).scaled(1.0, h, 1.0), copper)
+            }
+        }
+
+        // Next batch of incoming blades on MEM (arrives 5.4..11.5s, FREEZES dead during 69.0..73.4s,
+        // then resumes smoothly spaced out at ta >= 16.0s showing gentle early backpressure!).
+        if lt >= 5.40 {
+            for i_u in 0..16 {
+                let i = i_u.to_i32()
+                // After lt=11.5 (post-freeze), blades space out wider (early gentle backpressure!)
+                let at = if i < 9 { 5.40 + i.to_f32() * 0.65 } else { 11.52 + (i - 9).to_f32() * 0.92 }
+                if lt < at { continue }
+                let du = ease_snap((lt - at) / 0.24)
+                let rank = arrival_key((i * 3 + 5) % 40)
+                let x = -1.86 + (i.to_f32() / 39.0) * 3.72
+                let y = (1.0 - du) * 0.85
+                let h = blade_height_a3(rank)
+                s.instance(r.blade, bloodshot.Transform3D.at(v(x, y, 0.55)).scaled(1.0, h, 1.0), copper)
+            }
+        }
+
+        // Alternating half-cycle interlocking bridges on left flank
+        let half1_on = lt >= 4.75 && lt < 8.15
+        let half2_on = lt >= 8.35 && lt < 14.50
+        let half2_u = ease_in_out((lt - 8.55) / 3.90) // Mid-flight when lt freezes at 11.50!
+        let seat2_u = ease_snap((lt - 12.60) / 0.45)
+
+        s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, if half1_on { 0.05 } else { -0.10 }, -0.02)), if half1_on { amber_glow } else { dark_steel })
+        s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, if half2_on { 0.02 } else { -0.14 }, -1.20)), if half2_on { cyan_glow } else { dark_steel })
+        s.instance(r.bridge, bloodshot.Transform3D.at(v(-2.65, if half1_on { -0.02 } else { -0.18 }, -2.40)), if half1_on { amber_glow } else { dark_steel })
+
+        // --- ZERO-OVERLAP BUG FIX FOR L1, L2, L3, L4! ---
+        // OLD L1 slabs (before lt=7.55) cleanly sink down & vanish during lt = 5.3..6.5s BEFORE blades arrive!
+        if !merged_to_slabs {
+            let old_l1_sink = ease_in_out((lt - 5.30) / 1.15)
+            if old_l1_sink < 0.99 {
+                for i_u in 0..6 {
+                    let i = i_u.to_i32()
+                    let x_base = -2.0 + i.to_f32() * 0.80
+                    let h = (0.22 + i.to_f32() * 0.058) * (1.0 - old_l1_sink)
+                    if h > 0.02 {
+                        s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, -0.04 + h * 0.5 - 0.14 * old_l1_sink, -0.60)).scaled(0.68, h, 0.42), ceramic_ivory)
+                    }
+                }
+            }
+        } else {
+            // Fresh coalesced L1 slabs drop cleanly into their shadows (lt >= 7.55), then slabs 2 & 3 glide cleanly to L2!
+            for i_u in 0..6 {
+                let i = i_u.to_i32()
+                let x_l1 = -2.0 + i.to_f32() * 0.80
+                let x_l2_target = if i == 2 { -0.35 } else if i == 3 { 0.35 } else { x_l1 }
+                let h = 0.22 + i.to_f32() * 0.058
+                let moves_h2 = i == 2 || i == 3
+                let x = if moves_h2 { x_l1 + (x_l2_target - x_l1) * half2_u } else { x_l1 }
+                let z = if moves_h2 { -0.60 + (-1.80 - (-0.60)) * half2_u } else { -0.60 }
+                let y = if moves_h2 && half2_u > 0.001 {
+                    if lt >= 12.60 { 0.24 * (1.0 - seat2_u) - 0.08 * seat2_u } else { 0.24 * clamp01(half2_u * 3.0) - 0.04 }
+                } else if lt < 8.15 {
+                    0.22 * (1.0 - seat1_u) - 0.04
+                } else { -0.04 }
+                let mat = if moves_h2 && lt >= 12.60 && seat2_u > 0.55 { ceramic_slate } else { ceramic_ivory }
+                s.instance(r.slab, bloodshot.Transform3D.at(v(x, y + h * 0.5, z)).scaled(0.60, h, 0.44), mat)
+            }
+        }
+
+        // L2 slabs (i=0..7 at x = -2.45 + i * 0.70):
+        // - i=4,5 move cleanly to L3 (Half 1, targeting x = +0.30, +0.95 on L3).
+        // - i=3 (at x = -0.35) is REPLACED by incoming L1 slab i=2 -> cleanly sinks & vanishes during lt = 9.0..10.2s!
+        let old_l2_i3_sink = ease_in_out((lt - 9.00) / 1.15)
+        for i_u in 0..8 {
+            let i = i_u.to_i32()
+            if i == 3 && old_l2_i3_sink >= 0.99 { continue } // Completely gone before L1 slab arrives!
+            let x_l2 = -2.45 + i.to_f32() * 0.70
+            let x_l3_target = if i == 4 { 0.30 } else if i == 5 { 0.95 } else { x_l2 }
+            let h_base = 0.20 + i.to_f32() * 0.050
+            let moves_h1 = i == 4 || i == 5
+            let sink_scale = if i == 3 { 1.0 - old_l2_i3_sink } else { 1.0 }
+            let h = h_base * sink_scale
+            if h <= 0.02 { continue }
+            let x = if moves_h1 { x_l2 + (x_l3_target - x_l2) * half1_u } else { x_l2 }
+            let z = if moves_h1 { -1.80 + (-3.00 - (-1.80)) * half1_u } else { -1.80 }
+            let y = if moves_h1 && half1_u > 0.001 {
+                if lt >= 7.60 { 0.24 * (1.0 - seat1_u) - 0.12 * seat1_u } else { 0.24 * clamp01(half1_u * 3.0) - 0.08 }
+            } else if i == 3 {
+                -0.08 - 0.14 * old_l2_i3_sink
+            } else { -0.08 }
+            let mat = if moves_h1 && lt >= 7.60 && seat1_u > 0.55 { graphite_l3 } else { ceramic_slate }
+            s.instance(r.slab, bloodshot.Transform3D.at(v(x, y + h * 0.5, z)).scaled(0.56, h, 0.46), mat)
+        }
+
+        // L3 slabs (i=0..9 at x = -2.95 + i * 0.65):
+        // - i=5 (+0.30) and i=6 (+0.95) are REPLACED by incoming L2 slabs i=4,5 -> cleanly sink & vanish during lt = 5.4..6.6s!
+        let old_l3_sink = ease_in_out((lt - 5.40) / 1.15)
+        for i_u in 0..10 {
+            let i = i_u.to_i32()
+            let replaced = i == 5 || i == 6
+            if replaced && old_l3_sink >= 0.99 { continue } // Completely gone before L2 slabs seat!
+            let x_base = -2.95 + i.to_f32() * 0.65
+            let sink_s = if replaced { 1.0 - old_l3_sink } else { 1.0 }
+            let h = (0.18 + i.to_f32() * 0.042) * sink_s
+            if h <= 0.02 { continue }
+            let y = -0.12 - (if replaced { 0.14 * old_l3_sink } else { 0.0 })
+            s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, y + h * 0.5, -3.00)).scaled(0.54, h, 0.48), graphite_l3)
+        }
+
+        // L4 deep graphite/obsidian slabs on rear terrace (z = -4.20)
+        for i_u in 0..12 {
+            let i = i_u.to_i32()
+            let x_base = -3.40 + i.to_f32() * 0.62
+            let h = 0.16 + i.to_f32() * 0.036
+            s.instance(r.slab, bloodshot.Transform3D.at(v(x_base, -0.16 + h * 0.5, -4.20)).scaled(0.52, h, 0.50), graphite_l4)
+        }
+
+        // Razor overhead specular strip + silky fill + warm/cool rims
+        s.area_light(r.card, v(0.0, 3.35, -2.20), v(0.0, 0.35, 0.25), up, 9.2, 0.30, v(340.0, 310.0, 260.0))
+        s.area_light(r.card, v(-3.8, 1.85, 4.4), v(0.0, 0.25, 0.0), up, 4.5, 2.2, v(76.0, 68.0, 58.0))
+        s.area_light(r.card, v(5.0, 1.60, 2.1), v(1.0, 0.28, -0.3), up, 2.2, 2.6, v(130.0, 84.0, 42.0))
+        s.area_light(r.card, v(-5.4, 2.4, -4.8), v(0.0, 0.0, -2.0), up, 4.4, 2.4, v(56.0, 86.0, 130.0))
+
+    // ========================================================================
+    // ACT 4A (80.5 .. 97.5s): POLISHED STUDY 2 v2 — CRASH VAULT ON R3 (EXTERNAL LOG!)
+    // ========================================================================
+    } else if t < 97.50 {
+        let tv = t - 80.50
+        let ceramic_dirty = bloodshot.Material3D {
+            albedo: v(0.76, 0.66, 0.56), roughness: 0.28, clearcoat: 0.25
+            emission: v(0.28 * pwr, 0.14 * pwr, 0.04 * pwr)
+        }
+        let torn_mat = bloodshot.Material3D {
+            albedo: v(0.46, 0.26, 0.24), roughness: 0.42, clearcoat: 0.12
+            emission: v(0.32 * pwr, 0.06 * pwr, 0.04 * pwr)
+        }
+        let glass_mat = bloodshot.Material3D {
+            albedo: v(0.75, 0.90, 0.98), roughness: 0.04, ior: 1.50
+            transmission: 0.92, thin_thickness: 0.04, sigma_a: v(0.42, 0.14, 0.06)
+        }
+        let ram_powered: f32 = if tv >= 9.70 && tv < 11.40 { 0.0 } else { pwr }
+        let glass_rim_mat = bloodshot.Material3D {
+            albedo: v(0.28, 0.52, 0.68), metallic: 0.72, roughness: 0.20
+            emission: v(0.11 * ram_powered, 0.54 * ram_powered, 0.88 * ram_powered)
+        }
+
+        s.instance(r.plinth, bloodshot.Transform3D {}, basalt)
+        s.instance(r.disk_vault, bloodshot.Transform3D {}, basalt)
+        s.instance(r.brass_frame, bloodshot.Transform3D {}, brass)
+        s.instance(r.glass_shelf, bloodshot.Transform3D {}, glass_mat)
+        s.instance(r.glass_rim, bloodshot.Transform3D {}, glass_rim_mat)
+
+        let b1_comm = ease_snap((tv - 2.40) / 0.30)
+        let b2_comm = ease_snap((tv - 16.05) / 0.35)
+        let seam_off = bloodshot.Material3D { albedo: v(0.12, 0.11, 0.10), metallic: 0.6, roughness: 0.35 }
+        let seam_b1 = if b1_comm > 0.02 {
+            let g = b1_comm * (0.45 + 0.55 * pwr)
+            bloodshot.Material3D { albedo: v(0.95, 0.82, 0.44), metallic: 0.8, roughness: 0.16, emission: v(2.6 * g, 1.85 * g, 0.62 * g) }
+        } else { seam_off }
+        let seam_b2 = if b2_comm > 0.02 {
+            bloodshot.Material3D { albedo: v(0.95, 0.82, 0.44), metallic: 0.8, roughness: 0.16, emission: v(2.8 * b2_comm, 2.0 * b2_comm, 0.68 * b2_comm) }
+        } else { seam_off }
+        s.instance(r.seam_strip, bloodshot.Transform3D.at(v(-0.82, 0.568, 0.52)), seam_b1)
+        s.instance(r.seam_strip, bloodshot.Transform3D.at(v(0.55, 0.568, 0.52)), seam_b2)
+
+        // Batch 1 drops cleanly into DISK Bay 1 (tv = 0.1..2.3s) and stays rock-solid forever!
+        let y_shelf: f32 = 1.905
+        let y_disk: f32 = 0.715
+        for i_u in 0..3 {
+            let i = i_u.to_i32()
+            let bx = -1.14 + i.to_f32() * 0.32
+            let arrive_u = ease_snap((tv - (0.10 + i.to_f32() * 0.22)) / 0.45)
+            let drop_u = ease_drop((tv - (1.10 + i.to_f32() * 0.20)) / 0.65)
+            if arrive_u > 0.01 {
+                let x_cur = bx - (1.0 - arrive_u) * 0.50
+                let y_cur = y_shelf + (y_disk - y_shelf) * drop_u
+                let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+                s.instance(r.block_body, xf, if (i % 2) == 0 { ceramic_ivory } else { ceramic_slate })
+                s.instance(r.block_cap, xf, copper)
+            }
+        }
+
+        // Batch 2 dirty blocks in PAGE CACHE (tv = 3.0..9.7s): jam on EIO at tv=6.0s, VANISH on POWER CUT at tv=9.7s!
+        if tv >= 3.00 && tv < 9.70 {
+            for i_u in 0..3 {
+                let i = i_u.to_i32()
+                let bx = 0.23 + i.to_f32() * 0.32
+                let arrive_u = ease_snap((tv - (3.05 + i.to_f32() * 0.24)) / 0.48)
+                if arrive_u <= 0.01 { continue }
+                if i == 2 && tv >= 6.00 { continue }
+                let x_cur = bx + (1.0 - arrive_u) * 0.40
+                let start_drop = ease_drop((tv - (4.60 + i.to_f32() * 0.22)) / 1.25)
+                let clamped_drop = if tv < 6.00 {
+                    start_drop * (if i == 0 { 0.18 } else if i == 1 { 0.30 } else { 0.50 })
+                } else {
+                    if i == 0 { 0.04 } else { 0.16 }
+                }
+                let y_cur = y_shelf - clamped_drop * 0.52
+                let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+                s.instance(r.block_body, xf, if tv >= 6.00 { ceramic_dirty } else { ceramic_ivory })
+                s.instance(r.block_cap, xf, copper)
+            }
+        }
+
+        // Orphaned torn shard (tv = 6.00..13.50s), swept cleanly off on restart (12.4..13.4s)!
+        if tv >= 6.00 && tv < 13.55 {
+            let fall_u = ease_snap((tv - 6.00) / 0.38)
+            let sweep_u = ease_in_out((tv - 12.40) / 1.00)
+            let tx = 0.90 + 0.58 * fall_u + 1.55 * sweep_u
+            let ty = 1.24 - 0.58 * fall_u - 0.28 * sweep_u
+            let tz = 0.24 + 0.22 * fall_u + 0.30 * sweep_u
+            let tilt = 0.38 * fall_u + 0.75 * sweep_u
+            let xf = bloodshot.Transform3D.at(v(tx, ty, tz)).rotated_about(v(0.0, 0.0, 1.0), -tilt).yaw(0.32 + 0.65 * sweep_u)
+            s.instance(r.torn_shard, xf, torn_mat)
+        }
+
+        // Crimson STOPPED deadbolt slams across Bay 2 chute at tv = 6.00s, retracts on restart at tv = 12.0s!
+        let bolt_in = ease_snap((tv - 6.00) / 0.20)
+        let bolt_out = ease_in_out((tv - 12.00) / 0.55)
+        let bolt_eng = clamp01(bolt_in - bolt_out)
+        if bolt_eng > 0.02 {
+            let bolt_len = 0.18 + 0.82 * bolt_eng
+            let bolt_x = 1.20 - 0.63 * bolt_eng
+            let sg = (0.35 + 0.65 * pwr) * bolt_eng
+            let b_stripe = bloodshot.Material3D { albedo: v(0.95, 0.16, 0.12), metallic: 0.3, roughness: 0.18, emission: v(4.8 * sg, 0.42 * sg, 0.18 * sg) }
+            s.instance(r.deadbolt_body, bloodshot.Transform3D.at(v(bolt_x, 1.28, 0.16)).scaled(bolt_len, 1.0, 1.0), dark_steel)
+            s.instance(r.deadbolt_stripe, bloodshot.Transform3D.at(v(bolt_x, 1.28, 0.16)).scaled(bolt_len, 1.0, 1.0), b_stripe)
+        }
+
+        let spark_u = if tv >= 6.00 && tv < 6.58 { let l = (tv - 6.00) / 0.58; (1.0 - l) * (1.0 - l) } else { 0.0 }
+        if spark_u > 0.02 {
+            let sp_mat = bloodshot.Material3D { albedo: v(1.0, 0.7, 0.3), roughness: 0.1, emission: v(18.0 * spark_u, 4.5 * spark_u, 1.2 * spark_u) }
+            let rad = 0.08 + 0.18 * spark_u
+            s.instance(r.spark_orb, bloodshot.Transform3D.at(v(0.58, 1.28, 0.24)).scaled(rad, rad, rad), sp_mat)
+        }
+
+        // Brass MANIFEST pointer: locks Bay 1 at tv = 2.3..2.9s, NEVER moves on EIO/Power Cut, swings to Bay 2 at tv = 15.9..16.6s!
+        let u_m1 = ease_in_out((tv - 2.30) / 0.55)
+        let u_m2 = ease_in_out((tv - 15.90) / 0.70)
+        let mx = -1.46 + 0.64 * u_m1 + 1.37 * u_m2
+        let jg = (0.45 + 0.55 * pwr) * (if tv >= 2.35 { 1.15 } else { 0.25 })
+        let j_mat = bloodshot.Material3D { albedo: v(1.0, 0.90, 0.62), metallic: 0.4, roughness: 0.10, emission: v(3.6 * jg, 2.5 * jg, 0.85 * jg) }
+        s.instance(r.manifest_ptr, bloodshot.Transform3D.at(v(mx, 0.24, 0.78)), brass)
+        s.instance(r.manifest_jewel, bloodshot.Transform3D.at(v(mx, 0.57, 0.84)), j_mat)
+
+        // EXTERNAL LOG stanchion & copper log-blades on right (X = +2.38)
+        s.instance(r.log_stanchion, bloodshot.Transform3D.at(v(2.38, 0.0, 0.05)), basalt)
+        for bi_u in 0..3 {
+            let bi = bi_u.to_i32()
+            let by = 0.52 + bi.to_f32() * 0.36
+            let fire_t = 13.00 + bi.to_f32() * 0.72
+            let active_u = if tv >= fire_t && tv < fire_t + 0.95 { std.f32.sin(((tv - fire_t) / 0.95) * std.f32.PI) } else { 0.0 }
+            s.instance(r.log_blade, bloodshot.Transform3D.at(v(2.22 - 0.10 * active_u, by, 0.14)), if active_u > 0.1 { copper_hot } else { copper })
+        }
+
+        // Replayed Batch 2 slabs from EXTERNAL LOG -> Bay 2 (tv = 13.05..15.90s)!
+        for i_u in 0..3 {
+            let i = i_u.to_i32()
+            let t0 = 13.05 + i.to_f32() * 0.70
+            if tv < t0 { continue }
+            let target_x = 0.23 + i.to_f32() * 0.32
+            let glide_u = ease_in_out((tv - t0) / 0.72)
+            let drop_u = ease_drop((tv - (t0 + 0.68)) / 0.72)
+            let x_cur = 2.08 + (target_x - 2.08) * glide_u
+            let y_cur = (y_shelf - 0.02) + (y_disk - (y_shelf - 0.02)) * drop_u
+            let xf = bloodshot.Transform3D.at(v(x_cur, y_cur, 0.16))
+            s.instance(r.block_body, xf, if (i % 2) == 0 { ceramic_ivory } else { ceramic_slate })
+            s.instance(r.block_cap, xf, copper)
+        }
+
+        s.area_light(r.card, v(-0.4, 4.4, 1.4), v(0.0, 0.9, 0.0), up, 7.2, 2.2, v(195.0 * pwr, 184.0 * pwr, 166.0 * pwr))
+        s.area_light(r.card, v(-3.4, 2.0, 4.8), v(0.0, 0.7, 0.0), up, 4.6, 2.4, v(78.0 * pwr, 74.0 * pwr, 68.0 * pwr))
+        s.area_light(r.card, v(0.6, 2.8, -4.2), v(0.0, 1.2, 0.0), up, 5.8, 2.2, v(54.0 * pwr + 6.0, 88.0 * pwr + 10.0, 132.0 * pwr + 16.0))
+        if spark_u > 0.02 {
+            s.area_light(r.card, v(0.58, 1.32, 1.2), v(0.58, 1.25, 0.1), up, 0.9, 0.9, v(280.0 * spark_u, 55.0 * spark_u, 22.0 * spark_u))
+        }
+
+    // ========================================================================
+    // ACT 4B (97.5 .. 113.5s): STUDY 3 — 256 SHUTTERS & 34-DOT CONSTELLATION
+    // ========================================================================
+    } else if t < 113.50 {
+        let ts = t - 97.50
+        let ceramic_wall = bloodshot.Material3D { albedo: v(0.66, 0.62, 0.54), roughness: 0.38, clearcoat: 0.10, coat_roughness: 0.30 }
+        let status_off = bloodshot.Material3D { albedo: v(0.06, 0.06, 0.07), metallic: 0.5, roughness: 0.40 }
+        let status_lock = bloodshot.Material3D { albedo: v(0.96, 0.90, 0.72), metallic: 0.85, roughness: 0.16, emission: v(2.4, 2.0, 1.25) }
+
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+        s.instance(r.rails, bloodshot.Transform3D {}, brass)
+
+        let beam_i = ease_snap((ts - 6.70) / 0.22)
+        let lamp_x: f32 = -2.95
+        let lens_mat = bloodshot.Material3D {
+            albedo: v(0.98, 0.94, 0.82), roughness: 0.10
+            emission: v(0.30 + 16.5 * beam_i, 0.22 + 13.0 * beam_i, 0.10 + 7.8 * beam_i)
+        }
+        s.instance(r.lamp_body, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), basalt)
+        s.instance(r.lamp_rings, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), brass)
+        s.instance(r.lamp_lens, bloodshot.Transform3D.at(v(lamp_x, 0.0, 0.0)), lens_mat)
+
+        let wall_x: f32 = 3.28
+        let wall_face_x: f32 = wall_x - 0.115
+        s.instance(r.wall_ceramic, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), ceramic_wall)
+        s.instance(r.wall_trim, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), brass)
+
+        let nudge_in = ease_snap((ts - 9.65) / 0.22)
+        let nudge_out = ease_snap((ts - 13.55) / 0.20)
+        let nudge_u = clamp01(nudge_in - nudge_out)
+
+        let cx0 = a4_cradle_x(0, ts)
+        let cx1 = a4_cradle_x(1, ts)
+        let cx2 = a4_cradle_x(2, ts)
+
+        for rep_u in 0..3 {
+            let rep = rep_u.to_i32()
+            let cx = if rep == 0 { cx0 } else if rep == 1 { cx1 } else { cx2 }
+            let prog = a4_progress(rep, ts)
+            let is_dead = rep == 2 && ts >= 1.25 && ts < 2.05
+            let is_locked = (rep == 0 && ts >= 1.90) || (rep == 1 && ts >= 4.20 && nudge_u < 0.05) || (rep == 2 && ts >= 4.70)
+            let is_perturbed = rep == 1 && nudge_u >= 0.05
+
+            s.instance(r.cradle, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), if is_dead { basalt_dead } else { basalt })
+            let s_mat = if is_dead { status_off } else if is_perturbed { crimson_glow } else if is_locked { status_lock } else { amber_glow }
+            s.instance(r.status_bar, bloodshot.Transform3D.at(v(cx, 0.155, 1.21)), s_mat)
+
+            let esc_ang = prog * 16.0 * (std.f32.TAU / 12.0)
+            s.instance(r.escapement, bloodshot.Transform3D.at(v(cx, 0.15, 1.30)).pitch(std.f32.PI * 0.5).yaw(esc_ang), if is_dead { brass_dim } else { brass })
+
+            for si_u in 0..4 {
+                let si = si_u.to_i32()
+                let slab_thresh = 0.16 + si.to_f32() * 0.22
+                if prog >= slab_thresh {
+                    let du = ease_snap((prog - slab_thresh) / 0.16)
+                    let sx = cx - 0.255 + si.to_f32() * 0.17
+                    let sh = 0.16 + si.to_f32() * 0.045
+                    let sy = 0.162 + (1.0 - du) * 0.55
+                    s.instance(r.slab, bloodshot.Transform3D.at(v(sx, sy + sh * 0.5, 0.80)).scaled(0.135, sh, 0.19), if (si % 2) == 0 { ceramic_ivory } else { ceramic_slate })
+                }
+            }
+            for bi_u in 0..8 {
+                let bi = bi_u.to_i32()
+                let b_thresh = 0.04 + bi.to_f32() * 0.11
+                if prog < b_thresh { continue }
+                let du = ease_snap((prog - b_thresh) / 0.12)
+                let bx = cx - 0.245 + bi.to_f32() * 0.070
+                let bh = 0.17 + ((bi * 5 + 3) % 8).to_f32() * 0.028
+                let is_nudge = rep == 1 && bi == 6 && nudge_u > 0.01
+                let by = 0.162 + (1.0 - du) * 0.42 + (if is_nudge { 0.22 * nudge_u } else { 0.0 })
+                let bz = 1.05 + (if is_nudge { 0.095 * nudge_u } else { 0.0 })
+                s.instance(r.blade, bloodshot.Transform3D.at(v(bx, by, bz)).scaled(0.75, bh, 0.54), if is_nudge { copper_hot } else { copper })
+            }
+
+            s.instance(r.frame, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), if is_dead { brass_dim } else { brass })
+            let y_top: f32 = 0.94 + 0.56 - 0.07
+            let z_left: f32 = -0.56 + 0.07
+            for row_u in 0..8 {
+                let row = row_u.to_i32()
+                let cy = y_top - row.to_f32() * 0.14
+                for col_u in 0..8 {
+                    let col = col_u.to_i32()
+                    let cz = z_left + col.to_f32() * 0.14
+                    let op = a4_shutter_open(rep, row, col, ts)
+                    s.instance(r.vane, bloodshot.Transform3D.at(v(cx, cy, cz)).yaw(op * std.f32.PI * 0.5), dark_steel)
+                }
+            }
+        }
+
+        if beam_i > 0.01 {
+            let y_top: f32 = 0.94 + 0.56 - 0.07
+            let z_left: f32 = -0.56 + 0.07
+            let x_lamp_out: f32 = lamp_x + 0.37
+            let seg0_mid = (x_lamp_out + (cx0 - 0.032)) * 0.5
+            let seg0_len = (cx0 - 0.032) - x_lamp_out
+            let seg1_mid = ((cx0 + 0.032) + (cx1 - 0.032)) * 0.5
+            let seg1_len = (cx1 - 0.032) - (cx0 + 0.032)
+            let seg2_mid = ((cx1 + 0.032) + (cx2 - 0.032)) * 0.5
+            let seg2_len = (cx2 - 0.032) - (cx1 + 0.032)
+            let seg3_mid = ((cx2 + 0.032) + (wall_face_x - 0.010)) * 0.5
+            let seg3_len = (wall_face_x - 0.010) - (cx2 + 0.032)
+
+            let shaft_mat = bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(3.4 * beam_i, 2.35 * beam_i, 0.95 * beam_i) }
+            let shaft_in = bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(2.0 * beam_i, 1.40 * beam_i, 0.58 * beam_i) }
+
+            for row_u in 0..8 {
+                let row = row_u.to_i32()
+                let cy = y_top - row.to_f32() * 0.14
+                for col_u in 0..8 {
+                    let col = col_u.to_i32()
+                    let cz = z_left + col.to_f32() * 0.14
+                    let o0 = a4_shutter_open(0, row, col, ts)
+                    let o1 = a4_shutter_open(1, row, col, ts)
+                    let o2 = a4_shutter_open(2, row, col, ts)
+                    if o0 > 0.35 {
+                        s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg0_mid, cy, cz)).scaled(seg0_len, 0.72, 0.72), shaft_in)
+                        s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg1_mid, cy, cz)).scaled(seg1_len, 0.85 * o0, 0.85 * o0), shaft_mat)
+                    }
+                    let t12 = o0 * o1
+                    if t12 > 0.35 {
+                        s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg2_mid, cy, cz)).scaled(seg2_len, 0.90 * t12, 0.90 * t12), shaft_mat)
+                    }
+                    let t2w = o0 * o1 * o2
+                    if t2w > 0.12 {
+                        s.instance(r.beam_unit, bloodshot.Transform3D.at(v(seg3_mid, cy, cz)).scaled(seg3_len, 0.92 * clamp01(t2w), 0.92 * clamp01(t2w)), shaft_mat)
+                        let di = beam_i * t2w
+                        let d_mat = bloodshot.Material3D { albedo: v(0.0, 0.0, 0.0), base_ior: 1.0, emission: v(15.5 * di, 12.6 * di, 7.4 * di) }
+                        s.instance(r.light_dot, bloodshot.Transform3D.at(v(wall_face_x, cy, cz)), d_mat)
+                    }
+                }
+            }
+        }
+
+        let k_dim: f32 = 1.0 - 0.32 * beam_i
+        s.area_light(r.card, v(-0.4, 4.4, 1.2), v(0.1, 0.6, 0.0), up, 7.6, 1.8, v(195.0 * k_dim, 182.0 * k_dim, 162.0 * k_dim))
+        s.area_light(r.card, v(-3.6, 2.0, 5.0), v(0.0, 0.5, 0.0), up, 4.6, 2.2, v(72.0 * k_dim, 68.0 * k_dim, 62.0 * k_dim))
+        s.area_light(r.card, v(1.5, 2.6, -4.4), v(0.6, 0.8, 0.0), up, 5.2, 2.4, v(52.0 * k_dim, 78.0 * k_dim, 118.0 * k_dim))
+        if beam_i > 0.01 {
+            s.area_light(r.card, v(lamp_x + 0.42, 0.94, 0.0), v(wall_x, 0.94, 0.0), up, 0.72, 0.72, v(180.0 * beam_i, 140.0 * beam_i, 78.0 * beam_i))
+        }
+
+    // ========================================================================
+    // ACT 5A (113.5 .. 129.0s): VERIFICATION GAUNTLET — DARK 3D OBSIDIAN COLONNADE BACKDROP
+    // ========================================================================
+    } else if t < 129.00 {
+        let tg = t - 113.50
+        // Architectural obsidian monolith ribs with electric-teal datum strips receding in Z
+        for i_u in 0..7 {
+            let i = i_u.to_i32()
+            let pz = 1.60 - i.to_f32() * 1.15
+            let pulse = clamp01(0.55 + 0.45 * std.f32.sin(tg * 4.2 + i.to_f32() * 0.9))
+            let strip_mat = bloodshot.Material3D {
+                albedo: v(0.18, 0.85, 0.78), metallic: 0.8, roughness: 0.2
+                emission: v(0.16 * pulse, 1.45 * pulse, 1.25 * pulse)
+            }
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-2.85, 1.15, pz)).scaled(0.32, 2.60, 0.26), basalt)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-2.66, 1.15, pz)).scaled(0.03, 2.40, 0.06), strip_mat)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(2.85, 1.15, pz)).scaled(0.32, 2.60, 0.26), basalt)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(2.66, 1.15, pz)).scaled(0.03, 2.40, 0.06), strip_mat)
+        }
+        // Subtle floor reflection rail
+        s.instance(r.bench, bloodshot.Transform3D.at(v(0.0, -0.05, -1.5)), basalt)
+
+        s.area_light(r.card, v(0.0, 4.0, -0.3), v(0.0, 0.6, -1.5), up, 6.0, 2.0, v(48.0, 115.0, 110.0))
+        s.area_light(r.card, v(0.0, 2.2, 4.5), v(0.0, 0.6, -1.0), up, 4.0, 2.0, v(34.0, 38.0, 46.0))
+
+    // ========================================================================
+    // ACT 5B (129.0 .. 145.5s): ONE BLOOD-STYLE ANGLED 3D PERSPECTIVE ANIMATED BENCHMARK BOARD!
+    // ========================================================================
+    } else if t < 145.50 {
+        let tb = t - 129.00
+
+        // Heavy machined basalt studio chart plinth + dark architectural glass backplane
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.05, 0.06, 0.0)).scaled(5.20, 0.22, 1.75), basalt)
+        // Thin brass baseline trim along front edge of chart plinth
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.05, 0.18, 0.84)).scaled(5.15, 0.025, 0.04), brass)
+        // Dark obsidian backdrop wall behind the 3D bars with 4 fine brushed-brass horizontal grid rails!
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.05, 1.38, -0.68)).scaled(5.16, 2.46, 0.12), basalt)
+        for g_u in 0..4 {
+            let g = g_u.to_i32()
+            let gy = 0.66 + g.to_f32() * 0.50
+            s.instance(r.slab, bloodshot.Transform3D.at(v(0.05, gy, -0.60)).scaled(4.88, 0.016, 0.024), brass_dim)
+        }
+        // Subtle vertical brass divider pillars between the 3 benchmark scenarios
+        s.instance(r.slab, bloodshot.Transform3D.at(v(-0.74, 1.36, -0.58)).scaled(0.022, 2.34, 0.04), brass_dim)
+        s.instance(r.slab, bloodshot.Transform3D.at(v(0.84, 1.36, -0.58)).scaled(0.022, 2.34, 0.04), brass_dim)
+
+        // Rich metallic machined copper material for xf bars (crisp specular highlights!)
+        let xf_bar_mat = bloodshot.Material3D {
+            albedo: v(0.95, 0.50, 0.22), metallic: 1.0, roughness: 0.14, clearcoat: 0.45, coat_roughness: 0.06
+            emission: v(0.24, 0.09, 0.02)
+        }
+        let rocks_bar_mat = bloodshot.Material3D {
+            albedo: v(0.42, 0.52, 0.64), metallic: 0.65, roughness: 0.22, clearcoat: 0.30, coat_roughness: 0.12
+        }
+
+        // PAIR 1 (Left, X = -1.52): 1-STORE NVMe — xf (20,000 rec/s · -31% CPU) vs RocksDB (18,200 rec/s)
+        let u1 = ease_snap((tb - 0.50) / 1.45)
+        let h1_xf = 1.44 * u1
+        let h1_rb = 1.31 * u1
+        if h1_xf > 0.02 {
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-1.78, 0.18 + h1_xf * 0.5, 0.05)).scaled(0.38, h1_xf, 0.44), xf_bar_mat)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-1.78, 0.18 + h1_xf + 0.02, 0.05)).scaled(0.40, 0.036, 0.46), copper_hot)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-1.26, 0.18 + h1_rb * 0.5, 0.05)).scaled(0.38, h1_rb, 0.44), rocks_bar_mat)
+        }
+
+        // PAIR 2 (Center, X = +0.05): 24-STORE NVMe — xf (206k) vs RocksDB (196k raw / 164k full)
+        let u2 = ease_snap((tb - 2.60) / 1.55)
+        let h2_xf = 1.94 * u2
+        let h2_rb = 1.84 * u2
+        if h2_xf > 0.02 {
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-0.21, 0.18 + h2_xf * 0.5, 0.05)).scaled(0.38, h2_xf, 0.44), xf_bar_mat)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(-0.21, 0.18 + h2_xf + 0.02, 0.05)).scaled(0.40, 0.036, 0.46), copper_hot)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(0.31, 0.18 + h2_rb * 0.5, 0.05)).scaled(0.38, h2_rb, 0.44), rocks_bar_mat)
+        }
+
+        // PAIR 3 (Right, X = +1.62): 24-STORE EBS (honest comparison) — xf (91k, dimmed copper) vs RocksDB (164k)
+        let u3 = ease_snap((tb - 6.80) / 1.50)
+        let h3_xf = 0.88 * u3
+        let h3_rb = 1.58 * u3
+        if h3_xf > 0.02 {
+            s.instance(r.slab, bloodshot.Transform3D.at(v(1.36, 0.18 + h3_xf * 0.5, 0.05)).scaled(0.38, h3_xf, 0.44), copper_dim)
+            s.instance(r.slab, bloodshot.Transform3D.at(v(1.88, 0.18 + h3_rb * 0.5, 0.05)).scaled(0.38, h3_rb, 0.44), rocks_bar_mat)
+        }
+
+        // Dramatic Blood-style architectural lighting sculpting the 3D oblique bars!
+        s.area_light(r.card, v(-1.2, 4.6, 2.2), v(0.0, 1.0, 0.0), up, 7.6, 1.8, v(215.0, 198.0, 178.0))
+        s.area_light(r.card, v(-4.5, 2.1, 3.8), v(-0.4, 0.9, 0.0), up, 3.8, 2.4, v(148.0, 96.0, 52.0))
+        s.area_light(r.card, v(4.2, 2.6, -2.6), v(0.5, 1.0, 0.0), up, 4.6, 2.4, v(64.0, 108.0, 165.0))
+
+    // ========================================================================
+    // ACT 6 (145.5 .. 162.0s): CALM HOROLOGICAL BENCH OUTRO + CRIMSON-COPPER PULSE
+    // ========================================================================
+    } else {
+        let tc = t - 145.50
+        let dim: f32 = if t >= 161.35 { clamp01((162.00 - t) / 0.65) } else { 1.0 }
+        // Subtle crimson-copper pulse running through the bench during the BLOOD gag (150.5..155.3s)!
+        let blood_pulse: f32 = if tc >= 5.00 && tc < 10.00 {
+            std.f32.sin(((tc - 5.00) / 5.00) * std.f32.PI)
+        } else { 0.0 }
+
+        s.instance(r.bench, bloodshot.Transform3D {}, basalt)
+        s.instance(r.rails, bloodshot.Transform3D {}, brass)
+
+        // Four subtle straight lines of light laid gently along the horological bench
+        let line_mat = bloodshot.Material3D {
+            albedo: v(0.95, 0.65, 0.35), roughness: 0.15
+            emission: v((1.6 + 1.8 * blood_pulse) * dim, (0.95 - 0.65 * blood_pulse) * dim, (0.38 - 0.25 * blood_pulse) * dim)
+        }
+        for li_u in 0..4 {
+            let li = li_u.to_i32()
+            let lz = -0.70 + li.to_f32() * 0.48
+            s.instance(r.slab, bloodshot.Transform3D.at(v(0.0, 0.02, lz)).scaled(6.80, 0.018, 0.022), line_mat)
+        }
+
+        // Three calm, gently ticking horological cradles in the soft background
+        for rep_u in 0..3 {
+            let rep = rep_u.to_i32()
+            let cx = -1.65 + rep.to_f32() * 1.65
+            s.instance(r.cradle, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), basalt)
+            s.instance(r.frame, bloodshot.Transform3D.at(v(cx, 0.0, 0.0)), brass)
+            // Soft escapement tick
+            let esc_ang = std.f32.floor(tc * 2.0) * (std.f32.TAU / 24.0)
+            s.instance(r.escapement, bloodshot.Transform3D.at(v(cx, 0.15, 1.30)).pitch(std.f32.PI * 0.5).yaw(esc_ang), brass)
+            for si_u in 0..4 {
+                let si = si_u.to_i32()
+                let sx = cx - 0.255 + si.to_f32() * 0.17
+                let sh = 0.16 + si.to_f32() * 0.045
+                s.instance(r.slab, bloodshot.Transform3D.at(v(sx, 0.162 + sh * 0.5, 0.80)).scaled(0.135, sh, 0.19), if (si % 2) == 0 { ceramic_ivory } else { ceramic_slate })
+            }
+        }
+
+        // Distant softly glowing constellation on ivory wall
+        let wall_x: f32 = 3.28
+        let ceramic_wall = bloodshot.Material3D { albedo: v(0.54, 0.50, 0.44), roughness: 0.42 }
+        s.instance(r.wall_ceramic, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), ceramic_wall)
+        s.instance(r.wall_trim, bloodshot.Transform3D.at(v(wall_x, 0.0, 0.0)), brass_dim)
+        let dot_mat = bloodshot.Material3D {
+            albedo: v(0.0, 0.0, 0.0), base_ior: 1.0
+            emission: v((4.2 + 3.0 * blood_pulse) * dim, (3.2 - 2.0 * blood_pulse) * dim, (1.6 - 1.0 * blood_pulse) * dim)
+        }
+        let y_top: f32 = 0.94 + 0.56 - 0.07
+        let z_left: f32 = -0.56 + 0.07
+        for row_u in 0..8 {
+            let row = row_u.to_i32()
+            let cy = y_top - row.to_f32() * 0.14
+            for col_u in 0..8 {
+                let col = col_u.to_i32()
+                if root_bit(row, col) {
+                    let cz = z_left + col.to_f32() * 0.14
+                    s.instance(r.light_dot, bloodshot.Transform3D.at(v(wall_x - 0.115, cy, cz)), dot_mat)
+                }
+            }
+        }
+
+        // Moody understated studio light (dimmed slightly so Act 6 closing typography gleams!)
+        s.area_light(r.card, v(-0.4, 4.4, 1.4), v(0.0, 0.6, 0.0), up, 7.0, 2.0, v((76.0 + 36.0 * blood_pulse) * dim, (68.0 - 18.0 * blood_pulse) * dim, (60.0 - 16.0 * blood_pulse) * dim))
+        s.area_light(r.card, v(1.5, 2.4, -4.4), v(0.5, 0.8, 0.0), up, 5.2, 2.2, v(28.0 * dim, 42.0 * dim, 64.0 * dim))
+    }
+}
+
+// ============================================================================
+// EDITORIAL 2D OVERLAY HELPERS (SCALED RESPONSIVELY FROM 960x540 -> 640x360 OR 1080p)
+// ============================================================================
+priv fn pill_label(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    x: f32,
+    y: f32,
+    s: f32,
+    title: str,
+    sub: str,
+    accent: ui.Color,
+    border: ui.Color,
+    bg: ui.Color,
+    alpha: f32,
+) {
+    if alpha <= 0.02 { return }
+    let st_t = bloodshot.TypeStyle.new(11.5 * s, FACE_MENLO_BOLD, a_col(accent, alpha))
+    let st_s = bloodshot.TypeStyle.new(8.5 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, alpha * 0.94))
+    let tw = st_t.width(title)
+    let sw = if sub == "" { 0.0 } else { st_s.width(sub) }
+    let max_w = if tw > sw { tw } else { sw }
+    let pad_x = 9.0 * s
+    let pad_y = 5.5 * s
+    let box_w = max_w + pad_x * 2.0
+    let box_h = if sub == "" { 22.0 * s } else { 33.5 * s }
+
+    let spec = bloodshot.PanelSpec {
+        radius: 3.5 * s
+        fill: a_col(bg, alpha)
+        border: a_col(border, alpha)
+        border_w: 1.0 * s
+    }
+    let _ = bloodshot.draw_panel_spec(mut v, "${key}_bg", ui.Rect.new(x, y, box_w, box_h), spec)
+    stage.type_line(mut v, "${key}_t", title, x + pad_x, y + pad_y, st_t)
+    if sub != "" {
+        stage.type_line(mut v, "${key}_s", sub, x + pad_x, y + pad_y + 13.5 * s, st_s)
+    }
+}
+
+priv fn draw_centered(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    mut stage: bloodshot.Stage,
+    key: str,
+    text: str,
+    cx: f32,
+    y: f32,
+    size: f32,
+    face: u8,
+    col: ui.Color,
+    tracking: f32,
+) {
+    if col.a <= 0.02 { return }
+    let st = bloodshot.TypeStyle.new(size, face, col).tracking(tracking)
+    let x = cx - st.width(text) * 0.5
+    stage.type_line(mut v, key, text, x, y, st)
+}
+
+// Crisp animated blood droplet (elongating vertical crimson stem + swollen round teardrop bead)
+priv fn draw_blood_drip(
+    mut v: ui.View<bloodshot.PreviewMsg>,
+    key: str,
+    x: f32,
+    y_top: f32,
+    len: f32,
+    w: f32,
+    alpha: f32,
+) {
+    if len <= 1.0 || alpha <= 0.02 { return }
+    // Tapered clinging stem
+    let stem_w = w * 0.52
+    let _ = bloodshot.draw_panel_spec(
+        mut v, "${key}_stem",
+        ui.Rect.new(x - stem_w * 0.5, y_top, stem_w, len),
+        bloodshot.PanelSpec { radius: stem_w * 0.5, fill: a_col(INK_BLOOD_DARK, alpha * 0.96) },
+    )
+    // Glossy teardrop bead at the tip
+    let bead_h = w * 1.48
+    let _ = bloodshot.draw_panel_spec(
+        mut v, "${key}_bead",
+        ui.Rect.new(x - w * 0.5, y_top + len - bead_h * 0.45, w, bead_h),
+        bloodshot.PanelSpec { radius: w * 0.5, fill: a_col(INK_BLOOD, alpha) },
+    )
+    // Tiny specular crimson-white pinpoint glint inside the bead!
+    let glint = w * 0.24
+    let _ = bloodshot.draw_panel_spec(
+        mut v, "${key}_glint",
+        ui.Rect.new(x - w * 0.22, y_top + len - bead_h * 0.15, glint, glint * 1.4),
+        bloodshot.PanelSpec { radius: glint * 0.5, fill: a_col(INK_CRIMSON, alpha * 0.72) },
+    )
+}
+
+priv fn draw_overlays(mut v: ui.View<bloodshot.PreviewMsg>, mut stage: bloodshot.Stage, t: f32) {
+    let cw = stage.canvas.w
+    let ch = stage.canvas.h
+    let s = cw / 960.0
+
+    // ========================================================================
+    // ACT 1 OVERLAYS (0.0 .. 33.5s)
+    // ========================================================================
+    if t < 19.80 {
+        let a = ease_snap((t - 0.35) / 0.45) * (1.0 - ease_snap((t - 19.35) / 0.40))
+        pill_label(mut v, mut stage, "a1_top", 24.0 * s, 24.0 * s, s, "CONVENTIONAL ENGINES", "SAME LOG · PRIVATE TIMERS", INK_COPPER, PILL_BORDER, PILL_BG, a)
+        pill_label(mut v, mut stage, "a1_na", 84.0 * s, ch - 62.0 * s, s, "NODE A", "L0 BACKLOG · SCHEDULE A", INK_IVORY, PILL_BORDER, PILL_BG, a)
+        pill_label(mut v, mut stage, "a1_nb", cw - 292.0 * s, ch - 62.0 * s, s, "NODE B · DIFFERENT FILES", "DIFFERENT BYTES · SAME LOG", INK_CRIMSON, PILL_CRIMSON_BORDER, PILL_CRIMSON_BG, a)
+    } else if t < 33.50 {
+        let tb = t - 19.80
+        let a = ease_snap(tb / 0.35) * (1.0 - ease_snap((tb - 13.15) / 0.45))
+        // Clean engraved `xf` mark in top-left (NO acronym definition!)
+        let st_xf = bloodshot.TypeStyle.new(30.0 * s, FACE_DIDOT_BOLD, a_col(INK_IVORY, a))
+        let _ = bloodshot.draw_panel_spec(mut v, "a1_xf_bg", ui.Rect.new(24.0 * s, 20.0 * s, 72.0 * s, 42.0 * s), bloodshot.PanelSpec { radius: 4.0 * s, fill: a_col(PILL_BG, a), border: a_col(PILL_BORDER, a), border_w: 1.0 * s })
+        stage.type_line(mut v, "a1_xf", "xf", 44.0 * s, 24.0 * s, st_xf)
+
+        // Replica cradle tags along bottom
+        pill_label(mut v, mut stage, "a1_r1", 112.0 * s, ch - 50.0 * s, s, "R1", "", INK_GOLD, PILL_BORDER, PILL_BG, a)
+        pill_label(mut v, mut stage, "a1_r2", 386.0 * s, ch - 50.0 * s, s, "R2", "", INK_GOLD, PILL_BORDER, PILL_BG, a)
+        pill_label(mut v, mut stage, "a1_r3", 648.0 * s, ch - 50.0 * s, s, "R3", "", INK_GOLD, PILL_BORDER, PILL_BG, a)
+
+        if tb < 6.70 {
+            let b_a = ease_snap((tb - 0.80) / 0.35) * (1.0 - ease_snap((tb - 6.30) / 0.35))
+            pill_label(mut v, mut stage, "a1_id", cw - 270.0 * s, 24.0 * s, s, "EXACT SAME FOREST", "ONE 256-BIT HASH ACROSS REPLICAS", INK_GOLD, PILL_BORDER, PILL_BG, b_a)
+        } else {
+            let c_a = ease_snap((tb - 6.80) / 0.30) * (1.0 - ease_snap((tb - 13.10) / 0.45))
+            pill_label(mut v, mut stage, "a1_cp", cw - 266.0 * s, 24.0 * s, s, "ONLY MISSING TABLES COPIED", "IMMUTABLE CONTENT-ADDRESSED SLABS", INK_COPPER, PILL_BORDER, PILL_BG, c_a)
+            pill_label(mut v, mut stage, "a1_r4", cw - 156.0 * s, ch - 50.0 * s, s, "R4 · NEW", "", INK_COPPER, PILL_BORDER, PILL_BG, c_a)
+        }
+
+    // ========================================================================
+    // ACT 2 OVERLAYS (33.5 .. 57.5s) — THREE THINGS LEFT OUT
+    // ========================================================================
+    } else if t < 43.80 {
+        let t2a = t - 33.50
+        let a = ease_snap(t2a / 0.35) * (1.0 - ease_snap((t2a - 9.85) / 0.40))
+        pill_label(mut v, mut stage, "a2_wal", 24.0 * s, 24.0 * s, s, "NO WRITE-AHEAD LOG", "THE TRUTH IS IN THE LOG", INK_COPPER, PILL_BORDER, PILL_AMBER_BG, a)
+        pill_label(mut v, mut stage, "a2_wal2", cw - 216.0 * s, ch - 54.0 * s, s, "EXTERNAL LOG -> STORE", "ZERO DUPLICATE WAL", INK_GOLD, PILL_BORDER, PILL_BG, a)
+    } else if t < 51.00 {
+        let t2b = t - 43.80
+        let a = ease_snap(t2b / 0.30) * (1.0 - ease_snap((t2b - 6.75) / 0.40))
+        pill_label(mut v, mut stage, "a2_clk", 24.0 * s, 24.0 * s, s, "BLOOD COMPILER: caps: []", "NO SYSTEM CLOCK IN engine/", INK_CYAN, PILL_CYAN_BORDER, PILL_BG, a)
+        if t2b >= 2.52 {
+            let fa = ease_snap((t2b - 2.52) / 0.16) * (1.0 - ease_snap((t2b - 6.75) / 0.40))
+            pill_label(mut v, mut stage, "a2_err", cw - 260.0 * s, 24.0 * s, s, "CAPABILITY DENIED", "ZERO CLOCK-SKEW DRIFT", INK_CYAN, PILL_CYAN_BORDER, PILL_BG, fa)
+        }
+    } else if t < 57.50 {
+        let t2c = t - 51.00
+        let a = ease_snap(t2c / 0.30) * (1.0 - ease_snap((t2c - 6.05) / 0.40))
+        pill_label(mut v, mut stage, "a2_kn", 24.0 * s, 24.0 * s, s, "NO TUNING KNOBS", "NO COMPACTION DEBT", INK_CRIMSON, PILL_CRIMSON_BORDER, PILL_CRIMSON_BG, a)
+        let ghost_a = a * (1.0 - ease_snap((t2c - 2.20) / 1.80))
+        if ghost_a > 0.02 {
+            pill_label(mut v, mut stage, "a2_trig", cw - 284.0 * s, ch - 56.0 * s, s, "level0_slowdown_writes_trigger", "REMOVED FROM ENGINE", INK_MUTED, PILL_BORDER, PILL_BG, ghost_a)
+        }
+
+    // ========================================================================
+    // ACT 3 OVERLAYS (57.5 .. 80.5s) — THE ESCAPEMENT (MEM / L1..L4 LABELS!)
+    // ========================================================================
+    } else if t < 80.50 {
+        let ta = t - 57.50
+        let a = ease_snap(ta / 0.35) * (1.0 - ease_snap((ta - 22.55) / 0.40))
+
+        // Crisp understated left-edge level ladder matching the 5 receding basalt terraces!
+        // Subtle vertical step-up as camera cranes up (ta = 4.5..10.0s)
+        let u_cr = ease_in_out((ta - 4.50) / 5.50)
+        let y_base = (355.0 + 38.0 * u_cr) * s
+        let step_y = (32.0 + 18.0 * u_cr) * s
+        let x_m = 22.0 * s
+        pill_label(mut v, mut stage, "a3_mem", x_m, y_base, s, "MEM", "", INK_COPPER, PILL_BORDER, PILL_BG, a * 0.92)
+        pill_label(mut v, mut stage, "a3_l1",  x_m, y_base - step_y, s, "L1", "", INK_IVORY, PILL_BORDER, PILL_BG, a * 0.90)
+        pill_label(mut v, mut stage, "a3_l2",  x_m, y_base - step_y * 2.0, s, "L2", "", INK_SLATE, PILL_BORDER, PILL_BG, a * 0.88)
+        pill_label(mut v, mut stage, "a3_l3",  x_m, y_base - step_y * 3.0, s, "L3", "", INK_MUTED, PILL_BORDER, PILL_BG, a * 0.85)
+        pill_label(mut v, mut stage, "a3_l4",  x_m, y_base - step_y * 4.0, s, "L4", "", INK_DIM, PILL_BORDER, PILL_BG, a * 0.82)
+
+        // State badge in top-right
+        if ta >= 11.50 && ta < 15.90 {
+            let fa = ease_snap((ta - 11.50) / 0.18) * (1.0 - ease_snap((ta - 15.65) / 0.25))
+            pill_label(mut v, mut stage, "a3_frz", cw - 278.0 * s, 24.0 * s, s, "NO NEW RECORDS", "ZERO COMPACTION WORK · FROZEN", INK_CYAN, PILL_CYAN_BORDER, PILL_BG, fa)
+        } else if ta >= 16.00 {
+            let pa = ease_snap((ta - 16.00) / 0.25) * (1.0 - ease_snap((ta - 22.55) / 0.40))
+            pill_label(mut v, mut stage, "a3_pac", cw - 272.0 * s, 24.0 * s, s, "EARLY GENTLE BACKPRESSURE", "SMOOTH PACING · NO WRITE STALLS", INK_GOLD, PILL_BORDER, PILL_BG, pa)
+        } else {
+            let sa = ease_snap((ta - 0.50) / 0.35) * (1.0 - ease_snap((ta - 11.15) / 0.30))
+            pill_label(mut v, mut stage, "a3_sch", cw - 262.0 * s, 24.0 * s, s, "DETERMINISTIC SCHEDULE", "FIXED LOGICAL COUNTS ONLY", INK_COPPER, PILL_BORDER, PILL_BG, sa)
+        }
+
+    // ========================================================================
+    // ACT 4A OVERLAYS (80.5 .. 97.5s) — R3 CRASH VAULT (RENAMED: EXTERNAL LOG!)
+    // ========================================================================
+    } else if t < 97.50 {
+        let tv = t - 80.50
+        let pwr = vault_power(t)
+        let a = ease_snap(tv / 0.30) * (1.0 - ease_snap((tv - 16.55) / 0.40))
+
+        pill_label(mut v, mut stage, "a4_r3", 24.0 * s, 22.0 * s, s, "REPLICA R3", "BAD DISK · CRASH VAULT", INK_GOLD, PILL_BORDER, PILL_BG, a)
+
+        let pc_sub = if tv >= 9.70 && tv < 12.80 { "VOLATILE RAM · WIPED EMPTY" } else { "VOLATILE OS MEMORY" }
+        let pc_col = if tv >= 9.70 && tv < 11.30 { INK_MUTED } else { INK_CYAN }
+        pill_label(mut v, mut stage, "a4_pc", 24.0 * s, 82.0 * s, s, "PAGE CACHE", pc_sub, pc_col, PILL_CYAN_BORDER, PILL_BG, a * (0.58 + 0.42 * pwr))
+
+        pill_label(mut v, mut stage, "a4_dk", 24.0 * s, 304.0 * s, s, "DISK VAULT", "DURABLE STORAGE", INK_IVORY, PILL_BORDER, PILL_BG, a * 0.96)
+
+        let man_sub = if tv < 2.40 { "WAITING FOR SYNC" } else if tv < 16.00 { "LOCKED -> BATCH 1 ON DISK" } else { "LOCKED -> BATCH 1 + 2 ON DISK" }
+        pill_label(mut v, mut stage, "a4_mn", 24.0 * s, ch - 56.0 * s, s, "MANIFEST", man_sub, INK_GOLD, PILL_BORDER, PILL_BG, a * 0.96)
+
+        // FIXED LABEL: EXTERNAL LOG (NEVER WAL LOG!)
+        let log_a = a * (if tv >= 12.60 { 0.98 } else { 0.65 * pwr + 0.15 })
+        pill_label(mut v, mut stage, "a4_el", cw - 170.0 * s, 108.0 * s, s, "EXTERNAL LOG", if tv >= 13.00 && tv < 16.00 { "REPLAYING..." } else { "SOURCE OF TRUTH" }, INK_COPPER, PILL_BORDER, PILL_BG, log_a)
+
+        // Top-right live fault/recovery badge
+        let bx = cw - 252.0 * s
+        let by = 22.0 * s
+        if tv >= 1.00 && tv < 4.80 {
+            let ba = ease_snap((tv - 1.00) / 0.25) * (1.0 - ease_snap((tv - 4.45) / 0.35))
+            pill_label(mut v, mut stage, "v_ok", bx, by, s, if tv < 2.45 { "FLUSHING BATCH 1 -> DISK" } else { "FSYNC OK · BATCH 1 DURABLE" }, "", INK_GOLD, PILL_BORDER, PILL_BG, ba)
+        } else if tv >= 6.00 && tv < 9.65 {
+            let ba = ease_snap((tv - 6.00) / 0.15) * (1.0 - ease_snap((tv - 9.35) / 0.30))
+            pill_label(mut v, mut stage, "v_eio", bx, by, s, "FSYNC -> EIO · STOPPED", "STORE LOCKED · MANIFEST UNMOVED", INK_CRIMSON, PILL_CRIMSON_BORDER, PILL_CRIMSON_BG, ba)
+        } else if tv >= 9.70 && tv < 12.10 {
+            let ba = ease_snap((tv - 9.70) / 0.18) * (1.0 - ease_snap((tv - 11.80) / 0.30))
+            pill_label(mut v, mut stage, "v_pwr", bx, by, s, "POWER CUT · RAM WIPED", "DISK BATCH 1 INTACT", INK_CYAN, PILL_CYAN_BORDER, PILL_BG, ba)
+        } else if tv >= 12.15 && tv < 16.00 {
+            let ba = ease_snap((tv - 12.15) / 0.18) * (1.0 - ease_snap((tv - 15.75) / 0.25))
+            pill_label(mut v, mut stage, "v_rep", bx, by, s, "REPLAY FROM EXTERNAL LOG", "TORN SHARD CLEARED · SEATING BATCH 2", INK_COPPER, PILL_BORDER, PILL_BG, ba)
+        } else if tv >= 16.00 {
+            let ba = ease_snap((tv - 16.00) / 0.20) * (1.0 - ease_snap((tv - 16.65) / 0.35))
+            pill_label(mut v, mut stage, "v_done", bx, by, s, "R3 RECOVERED", "MANIFEST LOCKED · READY TO ALIGN", INK_GOLD, PILL_BORDER, PILL_BG, ba)
+        }
+
+    // ========================================================================
+    // ACT 4B OVERLAYS (97.5 .. 113.5s) — 256 SHUTTERS
+    // ========================================================================
+    } else if t < 113.50 {
+        let ts = t - 97.50
+        let a = ease_snap(ts / 0.30) * (1.0 - ease_snap((ts - 15.55) / 0.40))
+        if ts < 6.40 {
+            let la = a * (1.0 - ease_snap((ts - 5.90) / 0.50))
+            pill_label(mut v, mut stage, "s3_t", 24.0 * s, 24.0 * s, s, "R1 FAST · R2 SLOW · R3 REPLAYED", "CONVERGING ON ONE 256-BIT ROOT", INK_GOLD, PILL_BORDER, PILL_BG, la)
+        } else if ts >= 6.70 && ts < 9.75 {
+            let ba = ease_snap((ts - 6.70) / 0.22) * (1.0 - ease_snap((ts - 9.45) / 0.28))
+            pill_label(mut v, mut stage, "s3_ok", 24.0 * s, 24.0 * s, s, "34 / 34 BITS ALIGNED", "ALL 3 REPLICAS · IDENTICAL 256-BIT ROOT", INK_GOLD, PILL_BORDER, PILL_BG, ba)
+        } else if ts >= 9.85 && ts < 13.65 {
+            let ba = ease_snap((ts - 9.85) / 0.16) * (1.0 - ease_snap((ts - 13.40) / 0.25))
+            pill_label(mut v, mut stage, "s3_mm", 24.0 * s, 24.0 * s, s, "1 BYTE CHANGED · HASH MISMATCH", "AVALANCHE FLIPS HALF THE CONSTELLATION", INK_CRIMSON, PILL_CRIMSON_BORDER, PILL_CRIMSON_BG, ba)
+        } else if ts >= 13.70 {
+            let ba = ease_snap((ts - 13.70) / 0.18) * (1.0 - ease_snap((ts - 15.55) / 0.40))
+            pill_label(mut v, mut stage, "s3_re", 24.0 * s, 24.0 * s, s, "BIT-FOR-BIT VERIFIED", "ONE HASH COMPARISON CATCHES DIVERGENCE", INK_GOLD, PILL_BORDER, PILL_BG, ba)
+        }
+
+    // ========================================================================
+    // ACT 5A OVERLAYS (113.5 .. 129.0s) — LEAN 4 PROOF & KINETIC VERIFICATION GAUNTLET
+    // ========================================================================
+    } else if t < 129.00 {
+        let tg = t - 113.50
+        if tg < 6.00 {
+            // 113.5 .. 119.5s: LEAN 4 PROOF VISUAL (Overlap bars snapping cleanly under PROVED BOUND!)
+            let a = ease_snap(tg / 0.25) * (1.0 - ease_snap((tg - 5.65) / 0.35))
+            let card_x = 130.0 * s
+            let card_y = 88.0 * s
+            let card_w = 700.0 * s
+            let card_h = 358.0 * s
+            let _ = bloodshot.draw_panel_spec(
+                mut v, "l4_card",
+                ui.Rect.new(card_x, card_y, card_w, card_h),
+                bloodshot.PanelSpec { radius: 8.0 * s, fill: a_col(ui.Color.srgb(10u8, 13u8, 19u8, 0.88), a), border: a_col(PILL_TEAL_BORDER, a * 0.75), border_w: 1.5 * s },
+            )
+            let snapped = ease_snap((tg - 3.00) / 0.65)
+            let title_col = if snapped > 0.5 { INK_TEAL } else { INK_CRIMSON }
+            let title_txt = if snapped > 0.5 { "LEAN 4 PROOF · COMPACTION WORK BOUNDED" } else { "LEAN 4 PROOF · OVERLAP BUG CAUGHT IN PLANNER" }
+            draw_centered(mut v, mut stage, "l4_hdr", title_txt, cw * 0.5, card_y + 22.0 * s, 14.5 * s, FACE_MENLO_BOLD, a_col(title_col, a), 0.05)
+
+            // Horizontal ceiling line (PROVED BOUND)
+            let ceil_y = card_y + 158.0 * s
+            let base_y = card_y + 306.0 * s
+            let _ = bloodshot.draw_panel_spec(
+                mut v, "l4_ceil",
+                ui.Rect.new(card_x + 42.0 * s, ceil_y, card_w - 84.0 * s, 2.5 * s),
+                bloodshot.PanelSpec { fill: a_col(if snapped > 0.5 { INK_TEAL } else { INK_GOLD }, a) },
+            )
+            let st_c = bloodshot.TypeStyle.new(9.5 * s, FACE_MENLO_BOLD, a_col(if snapped > 0.5 { INK_TEAL } else { INK_GOLD }, a))
+            stage.type_line(mut v, "l4_clbl", if snapped > 0.5 { "PROVED BOUND" } else { "BUDGET CEILING" }, card_x + 48.0 * s, ceil_y - 16.0 * s, st_c)
+
+            // 8 Animated overlap bars: initially spike above ceiling (crimson), then group & snap cleanly below ceiling (teal)!
+            let grow = ease_snap((tg - 0.30) / 0.90)
+            for bi_u in 0..8 {
+                let bi = bi_u.to_i32()
+                let raw_h: f32 = if bi == 2 { 218.0 } else if bi == 5 { 232.0 } else if bi == 6 { 196.0 } else { 112.0 + (bi % 3).to_f32() * 18.0 }
+                let fix_h: f32 = 96.0 + ((bi * 3 + 1) % 4).to_f32() * 11.0
+                let bh = (raw_h + (fix_h - raw_h) * snapped) * grow * s
+                let bx = card_x + (64.0 + bi.to_f32() * 74.0) * s
+                let is_over = bh > (base_y - ceil_y)
+                let col = if snapped > 0.6 { INK_TEAL } else if is_over { INK_CRIMSON } else { INK_SLATE }
+                let _ = bloodshot.draw_panel_spec(
+                    mut v, "l4_bar_${bi}",
+                    ui.Rect.new(bx, base_y - bh, 46.0 * s, bh),
+                    bloodshot.PanelSpec { radius: 3.0 * s, fill: a_col(col, a * 0.92) },
+                )
+            }
+            let foot = if snapped > 0.5 { "GROUPING ADJACENT TABLES ENFORCES STRICT UPPER BOUND" } else { "UNGROUPED OVERLAPS SPIKE ABOVE COMPACTION BUDGET" }
+            draw_centered(mut v, mut stage, "l4_ft", foot, cw * 0.5, card_y + 322.0 * s, 10.0 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, a), 0.04)
+        } else {
+            // 119.5 .. 129.0s: 4 DRUM-SYNCED KINETIC PROOF HITS!
+            let tk = tg - 6.00 // 0.0 .. 9.5s
+            let (num_txt, lbl_txt, sub_txt, local_u) = if tk < 2.30 {
+                ("60,000+", "FAULT SEEDS", "DETERMINISTIC SIMULATION · DISK, CRASH & POWER CUTS", tk / 2.30)
+            } else if tk < 4.70 {
+                ("8,181", "CRASH-REPLAYED LINUX FLUSHES", "REAL KERNEL PAGE-CACHE FAULT INJECTION", (tk - 2.30) / 2.40)
+            } else if tk < 7.00 {
+                ("1,000+", "PLANTED MUTANTS", "MUTATION SUITE CAUGHT BY DETERMINISTIC CHECKS", (tk - 4.70) / 2.30)
+            } else {
+                ("2 × 24h", "78 GiB SOAKS · 15,083 EQUAL ROOTS", "CONTINUOUS MULTI-REPLICA HASH CONVERGENCE", (tk - 7.00) / 2.50)
+            }
+            let punch = ease_snap(local_u / 0.14)
+            let fade = 1.0 - ease_snap((local_u - 0.86) / 0.14)
+            let a = punch * fade
+            let dy = (1.0 - punch) * 14.0 * s
+
+            pill_label(mut v, mut stage, "g_tag", cw * 0.5 - 98.0 * s, 96.0 * s, s, "VERIFICATION GAUNTLET", "", INK_TEAL, PILL_TEAL_BORDER, PILL_BG, a)
+            draw_centered(mut v, mut stage, "g_num", num_txt, cw * 0.5, 162.0 * s + dy, 84.0 * s, FACE_MENLO_BOLD, a_col(INK_IVORY, a), 0.02)
+            let _ = bloodshot.draw_panel_spec(mut v, "g_rule", ui.Rect.new(cw * 0.5 - 190.0 * s * punch, 276.0 * s, 380.0 * s * punch, 2.0 * s), bloodshot.PanelSpec { fill: a_col(INK_TEAL, a * 0.85) })
+            draw_centered(mut v, mut stage, "g_lbl", lbl_txt, cw * 0.5, 294.0 * s, 18.0 * s, FACE_MENLO_BOLD, a_col(INK_TEAL, a), 0.08)
+            draw_centered(mut v, mut stage, "g_sub", sub_txt, cw * 0.5, 326.0 * s, 10.5 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, a), 0.04)
+        }
+
+    // ========================================================================
+    // ACT 5B OVERLAYS (129.0 .. 145.5s) — ANGLED 3D PERSPECTIVE BENCHMARK LEGEND
+    // ========================================================================
+    } else if t < 145.50 {
+        let tb = t - 129.00
+        let a = ease_snap(tb / 0.35) * (1.0 - ease_snap((tb - 16.05) / 0.45))
+
+        // Top-left header + sleek copper vs slate swatch legend
+        pill_label(mut v, mut stage, "b_hdr", 24.0 * s, 20.0 * s, s, "REAL-WORLD WORKLOAD · NVMe & EBS", "COPPER = xf  ·  SLATE = RocksDB", INK_IVORY, PILL_BORDER, PILL_BG, a)
+
+        // Three clean compact bottom readout cards aligned cleanly along the lower margin
+        let cy = ch - 56.0 * s
+        let a1 = a * ease_snap((tb - 0.50) / 0.45)
+        let a2 = a * ease_snap((tb - 2.60) / 0.45)
+        let a3 = a * ease_snap((tb - 6.80) / 0.45)
+        pill_label(mut v, mut stage, "b_c1", 24.0 * s,  cy, s, "1-STORE NVMe · -31% CPU", "xf 20,000 rec/s · RocksDB 18,200", INK_COPPER, PILL_BORDER, PILL_BG, a1)
+        pill_label(mut v, mut stage, "b_c2", 332.0 * s, cy, s, "24-STORE NVMe", "xf 206k · RocksDB 196k raw / 164k full", INK_GOLD, PILL_BORDER, PILL_BG, a2)
+        pill_label(mut v, mut stage, "b_c3", 648.0 * s, cy, s, "24-STORE EBS · HONEST", "xf 91k vs 164k · SHARED BUDGET NEXT", INK_SLATE, PILL_CYAN_BORDER, PILL_BG, a3)
+
+        // Cheeky punchline highlight at 143.0s (tb >= 14.0s)!
+        if tb >= 13.80 {
+            let na = ease_snap((tb - 13.80) / 0.25) * (1.0 - ease_snap((tb - 16.10) / 0.40))
+            pill_label(mut v, mut stage, "b_yet", cw - 232.0 * s, 20.0 * s, s, "NOT EXTRA FAST. YET.", "SHARED NODE BUDGET NEXT", INK_COPPER, PILL_BORDER, PILL_AMBER_BG, na)
+        }
+
+    // ========================================================================
+    // ACT 6 OVERLAYS (145.5 .. 162.0s) — MAKER'S MARK -> DRIPPING `written in BLOOD` -> v0.0.1
+    // ========================================================================
+    } else {
+        let tc = t - 145.50
+        let cx = cw * 0.5
+
+        // 146.0 .. 149.8s (tc = 0.5 .. 4.3s): Understated brass maker's mark
+        if tc >= 0.40 && tc < 4.45 {
+            let a = ease_snap((tc - 0.40) / 0.55) * (1.0 - ease_snap((tc - 3.95) / 0.48))
+            draw_centered(mut v, mut stage, "c6_eye", "INSPIRED BY", cx, 198.0 * s, 11.0 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, a), 0.18)
+            let _ = bloodshot.draw_panel_spec(mut v, "c6_rl", ui.Rect.new(cx - 210.0 * s, 224.0 * s, 420.0 * s, 1.2 * s), bloodshot.PanelSpec { fill: a_col(INK_GOLD, a * 0.55) })
+            draw_centered(mut v, mut stage, "c6_mk", "TigerBeetle · FoundationDB · RocksDB · Aeron · Jepsen", cx, 240.0 * s, 15.5 * s, FACE_DIDOT_BOLD, a_col(INK_GOLD, a), 0.04)
+        }
+
+        // 149.8 .. 155.5s (tc = 4.3 .. 10.0s): `xf` lockup + cheeky dripping dark-red `written in BLOOD` + thin C / Rust badges!
+        if tc >= 4.30 && tc < 10.15 {
+            let a_in = ease_snap((tc - 4.30) / 0.45)
+            let a_out = 1.0 - ease_snap((tc - 9.65) / 0.48)
+            let a = a_in * a_out
+
+            // Crisp dark obsidian scrim behind center lockup so crimson BLOOD & drips pop razor-sharp!
+            let _ = bloodshot.draw_panel_spec(
+                mut v, "c6_scrim",
+                ui.Rect.new(cx - 245.0 * s, 128.0 * s, 490.0 * s, 260.0 * s),
+                bloodshot.PanelSpec { radius: 8.0 * s, fill: a_col(ui.Color.srgb(6u8, 7u8, 10u8, 0.88), a), border: a_col(PILL_BORDER, a * 0.42), border_w: 1.0 * s },
+            )
+            draw_centered(mut v, mut stage, "c6_xf1", "xf", cx, 142.0 * s, 72.0 * s, FACE_DIDOT_BOLD, a_col(INK_IVORY, a), 0.02)
+
+            // Crimson-copper horizontal pulse hairline beneath `xf`
+            let pulse = ease_snap((tc - 5.30) / 0.65)
+            let rule_col = if pulse > 0.1 { INK_BLOOD } else { INK_GOLD }
+            let _ = bloodshot.draw_panel_spec(
+                mut v, "c6_prl",
+                ui.Rect.new(cx - 145.0 * s, 226.0 * s, 290.0 * s, 1.8 * s),
+                bloodshot.PanelSpec { fill: a_col(rule_col, a * (0.45 + 0.55 * pulse)) },
+            )
+
+            // Dark-red `written in BLOOD` subtext (stacked cleanly: zero kerning collision, bold crimson drip!)
+            let ba = ease_snap((tc - 5.60) / 0.45) * a_out
+            if ba > 0.02 {
+                draw_centered(mut v, mut stage, "c6_wr", "WRITTEN IN", cx, 236.0 * s, 11.5 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, ba), 0.22)
+                let st_b = bloodshot.TypeStyle.new(30.0 * s, FACE_DIDOT_BOLD, a_col(INK_BLOOD, ba)).tracking(0.10)
+                let w_b = st_b.width("BLOOD")
+                let bx_blood = cx - w_b * 0.5
+                stage.type_line(mut v, "c6_bl", "BLOOD", bx_blood, 252.0 * s, st_b)
+
+                // 4 Stylized crimson droplets smoothly elongating downward during the 153.8..155.2s quiet beat (tc = 6.6..9.8s)!
+                let y_drip = 282.0 * s
+                let d1 = ease_in_out((tc - 6.65) / 2.75)
+                let d2 = ease_in_out((tc - 7.10) / 2.50)
+                let d3 = ease_in_out((tc - 7.55) / 2.25)
+                let d4 = ease_in_out((tc - 8.05) / 1.85)
+                draw_blood_drip(mut v, "dr1", bx_blood + w_b * 0.10, y_drip, 36.0 * s * d1, 6.0 * s, ba)
+                draw_blood_drip(mut v, "dr2", bx_blood + w_b * 0.37, y_drip, 48.0 * s * d2, 7.0 * s, ba)
+                draw_blood_drip(mut v, "dr3", bx_blood + w_b * 0.66, y_drip, 30.0 * s * d3, 5.6 * s, ba)
+                draw_blood_drip(mut v, "dr4", bx_blood + w_b * 0.90, y_drip, 22.0 * s * d4, 5.0 * s, ba)
+
+                // Thin, crisp `C` and `RUST` binding badges cleanly below the crimson gag
+                let ca = ease_snap((tc - 6.10) / 0.45) * a_out
+                pill_label(mut v, mut stage, "c6_c",    cx - 108.0 * s, 348.0 * s, s, "C", "", INK_IVORY, PILL_BORDER, PILL_BG, ca)
+                pill_label(mut v, mut stage, "c6_rust", cx - 54.0 * s,  348.0 * s, s, "RUST", "", INK_COPPER, PILL_BORDER, PILL_BG, ca)
+                let st_bd = bloodshot.TypeStyle.new(9.5 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, ca))
+                stage.type_line(mut v, "c6_bind", "THIN BINDINGS", cx + 12.0 * s, 354.0 * s, st_bd)
+            }
+        }
+
+        // 155.5 .. 162.0s (tc = 10.0 .. 16.5s): Clean calm close (`xf` · `v0.0.1` · `pcholakov.github.io/xf`) -> fade to black!
+        if tc >= 10.00 {
+            let a_in = ease_snap((tc - 10.00) / 0.55)
+            let a_out = 1.0 - ease_snap((tc - 15.90) / 0.55)
+            let a = a_in * a_out
+            draw_centered(mut v, mut stage, "c6_xf2", "xf", cx, 166.0 * s, 76.0 * s, FACE_DIDOT_BOLD, a_col(INK_IVORY, a), 0.02)
+            let _ = bloodshot.draw_panel_spec(mut v, "c6_rl2", ui.Rect.new(cx - 120.0 * s, 256.0 * s, 240.0 * s, 1.2 * s), bloodshot.PanelSpec { fill: a_col(INK_GOLD, a * 0.65) })
+            draw_centered(mut v, mut stage, "c6_ver", "v0.0.1  ·  pcholakov.github.io/xf", cx, 272.0 * s, 16.0 * s, FACE_MENLO_BOLD, a_col(INK_GOLD, a), 0.04)
+            draw_centered(mut v, mut stage, "c6_sub", "FORMATS WILL CHANGE  ·  READ THE PAPER  ·  TRY TO BREAK IT", cx, 308.0 * s, 10.0 * s, FACE_MENLO_BOLD, a_col(INK_MUTED, a * 0.90), 0.06)
+        }
+    }
+}
+
+impl bloodshot.Painter for LaunchV4Rig {
+    fn draw(r: LaunchV4Rig, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("xf_launch_v4_root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let open = camera_at(t)
+            let close = camera_at(t + stage.shutter_s)
+            expose(r, mut stage.scene3d, t, open, close)
+            draw_overlays(mut v, mut stage, t)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade {
+                log_contrast: 1.05
+                pyramid_bloom: true
+                anamorphic_stretch: 1.40
+                bloom_threshold: 0.88
+                bloom_intensity: 0.24
+                bloom_radius_px: 26.0
+                vignette: 0.21
+                grain: 0.010
+                grain_seed: sample.frame.to_u32()
+            })
+        }
+    }
+}
+
+// ============================================================================
+// MASTER SOUNDTRACK MIX: 162s MUSIC BED + ALL 14 BF_ISABELLA VO CLIPS + WATCHMAKER FOLEY
+// ============================================================================
+priv fn build_soundtrack(out_wav: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let dur = bloodshot.ms(T_TOTAL)
+    let mix = bloodshot.MixGraph.new(dur, 48000u32)
+
+    // Pre-synthesized 162.0s 148-150 BPM Dark Synthwave / Drill-&-Bass bed
+    let bed = bloodshot.read_wav(BED_WAV)?
+    mix.add_music(bed, 0, 0, dur, -8.2)
+
+    // All 14 pre-synthesized bf_isabella 48kHz stereo VO clips at exact cue timestamps
+    let clips = [
+        ("a1_hook.wav",        400u64,  4_175u64),
+        ("a1_why.wav",       5_200u64, 14_425u64),
+        ("a1_forest.wav",   20_300u64, 12_525u64),
+        ("a2_wal.wav",      34_000u64,  9_375u64),
+        ("a2_clock_knobs.wav", 44_000u64, 12_900u64),
+        ("a3_sched.wav",    58_100u64, 10_700u64),
+        ("a3_freeze.wav",   70_100u64,  3_150u64),
+        ("a3_pace.wav",     73_900u64,  6_125u64),
+        ("a4_crash.wav",    81_000u64, 15_625u64),
+        ("a4_shutters.wav", 98_000u64, 13_775u64),
+        ("a5_gauntlet.wav", 114_100u64, 14_525u64),
+        ("a5_speed.wav",   129_500u64, 15_075u64),
+        ("a6_blood.wav",   146_000u64,  8_250u64),
+        ("a6_close.wav",   155_200u64,  6_475u64),
+    ]
+    for c in clips {
+        let wav = bloodshot.read_wav("$VO_DIR/${c.0}")?
+        mix.add_voice(wav, bloodshot.ms(c.1), 0, bloodshot.ms(c.2), 2.2)
+    }
+
+    // --- Watchmaker Mechanical Foley Across All 6 Acts ---
+    // Act 1 smash cut to R1/R2/R3 (19.80s) + incremental copy glide (26.6s) & seat (30.4s)
+    mix.foley.stamp_thunk(bloodshot.ms(19_800), 0.0, 0.58)
+    mix.foley.add_harmonic_tick(19.82, 880.0, 0.0, -13.0)
+    mix.foley.wipe_zip(bloodshot.ms(26_600), 520.0, 0.2, 0.34)
+    mix.foley.stamp_thunk(bloodshot.ms(30_400), 0.45, 0.48)
+
+    // Act 2: No Clock rejection strike (46.35s) & No Knobs unlock clicks (52.0..54.5s)
+    mix.foley.add_cinema_impact(46.35, 0.65, -12.0)
+    mix.foley.stamp_thunk(bloodshot.ms(46_360), 0.0, 0.60)
+    for k in 0u64..5u64 {
+        mix.foley.tab_switch(bloodshot.ms(51_950u64 + k * 360u64), -0.4 + k.to_f32() * 0.2, 0.38)
+    }
+
+    // Act 3: Blade arrival ticks, sort zip (61.35s), Half 1 seat (65.1s), post-freeze slam click (73.5s)
+    for k in 0u64..10u64 {
+        mix.foley.key_tick(bloodshot.ms(57_700u64 + k * 310u64), -0.4 + k.to_f32() * 0.09, 0.28)
+    }
+    mix.foley.wipe_zip(bloodshot.ms(61_350), 560.0, 0.0, 0.38)
+    mix.foley.add_harmonic_tick(62.00, 880.0, 0.0, -13.0)
+    mix.foley.stamp_thunk(bloodshot.ms(65_150), -0.1, 0.54)
+    // Post-freeze single copper blade landing at 73.50s!
+    mix.foley.key_tick(bloodshot.ms(73_500), 0.25, 0.62)
+    mix.foley.stamp_thunk(bloodshot.ms(73_540), 0.0, 0.50)
+
+    // Act 4A: Crash Vault (Batch 1 seat 82.9s, EIO impact 86.5s, Power Cut/Restore relays 90.2/91.8s, Replay seats)
+    mix.foley.stamp_thunk(bloodshot.ms(82_850), -0.25, 0.50)
+    mix.foley.add_harmonic_tick(82.92, 880.0, -0.25, -14.0)
+    mix.foley.add_cinema_impact(86.50, 0.80, -10.5)
+    mix.foley.stamp_thunk(bloodshot.ms(86_550), 0.22, 0.64)
+    mix.foley.tab_switch(bloodshot.ms(90_200), 0.0, 0.58)
+    mix.foley.tab_switch(bloodshot.ms(91_850), 0.0, 0.48)
+    mix.foley.wipe_zip(bloodshot.ms(92_900), 480.0, 0.35, 0.40)
+    mix.foley.key_tick(bloodshot.ms(93_550), 0.50, 0.44)
+    mix.foley.key_tick(bloodshot.ms(94_250), 0.50, 0.44)
+    mix.foley.key_tick(bloodshot.ms(94_950), 0.50, 0.46)
+    mix.foley.stamp_thunk(bloodshot.ms(96_500), 0.15, 0.56)
+    mix.foley.add_harmonic_tick(96.55, 1174.7, 0.15, -13.0)
+
+    // Act 4B: 256 Shutters (beam ignition 104.2s, 1-byte nudge 107.4s, snap whole 111.2s)
+    mix.foley.wipe_zip(bloodshot.ms(104_150), 340.0, -0.2, 0.38)
+    mix.foley.add_harmonic_tick(104.22, 587.3, 0.0, -12.5)
+    mix.foley.add_harmonic_tick(104.26, 1174.7, 0.2, -13.0)
+    mix.foley.tab_switch(bloodshot.ms(107_150), 0.0, 0.48)
+    mix.foley.stamp_thunk(bloodshot.ms(107_400), 0.0, 0.52)
+    mix.foley.add_harmonic_tick(111.22, 1174.7, 0.0, -12.5)
+
+    // Act 5: Lean 4 snap chime (116.5s) + Gauntlet punch ticks + Benchmark bar rises
+    mix.foley.add_harmonic_tick(116.52, 880.0, 0.0, -12.5)
+    mix.foley.tab_switch(bloodshot.ms(119_500), 0.0, 0.46)
+    mix.foley.tab_switch(bloodshot.ms(121_800), 0.0, 0.46)
+    mix.foley.tab_switch(bloodshot.ms(124_200), 0.0, 0.46)
+    mix.foley.tab_switch(bloodshot.ms(126_500), 0.0, 0.48)
+
+    // Act 6: Crimson pulse accent (151.1s) + FINAL crisp single watch-escapement tick at 161.60s!
+    mix.foley.add_harmonic_tick(151.10, 440.0, 0.0, -15.5)
+    mix.foley.key_tick(bloodshot.ms(161_600), 0.0, 0.72)
+
+    let bounced = mix.bounce_report()
+    bloodshot.write_wav_i16(out_wav, bounced.buffer)?
+}
+
+priv fn build_scene(wav_path: str) -> bloodshot.Scene<LaunchV4Rig>
+    needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error }
+{
+    let _ = bloodshot.register_font_face("/System/Library/Fonts/Supplemental/Didot.ttc", "Didot-Bold", FACE_DIDOT_BOLD)
+    let _ = bloodshot.register_font_face("/System/Library/Fonts/Menlo.ttc", "Menlo-Bold", FACE_MENLO_BOLD)
+
+    build_soundtrack(wav_path)?
+
+    let g = bloodshot.Geometry3D {}
+    let rig = LaunchV4Rig {
+        sweep: g.add(bloodshot.Mesh3D.cyclorama(42.0, 14.0, -14.0, 4.5, 18.0))
+        card: g.add(bloodshot.Mesh3D.panel())
+        slab: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.04, 2u64))
+        blade: g.add(make_blade())
+        ratchet: g.add(make_ratchet())
+
+        engine_housing: g.add(make_engine_housing())
+        knob_dial: g.add(make_knob_dial())
+
+        tray0: g.add(make_tray(4.2, 0.54))
+        tray1: g.add(make_tray(5.1, 0.60))
+        tray2: g.add(make_tray(6.0, 0.64))
+        tray3: g.add(make_tray(6.9, 0.68))
+        tray4: g.add(make_tray(7.8, 0.72))
+        bridge: g.add(bloodshot.Mesh3D.slab_segs(v(0.32, 0.08, 0.88), 0.018, 1u64))
+        rail: g.add(bloodshot.Mesh3D.cylinder(0.055, 5.2, 22u64, true))
+        bar: g.add(bloodshot.Mesh3D.slab_segs(v(4.1, 0.055, 0.055), 0.012, 1u64))
+
+        plinth: g.add(make_plinth())
+        disk_vault: g.add(make_disk_vault())
+        brass_frame: g.add(make_brass_frame())
+        glass_shelf: g.add(make_glass_shelf())
+        glass_rim: g.add(make_glass_rim())
+        deadbolt_body: g.add(make_deadbolt_body())
+        deadbolt_stripe: g.add(bloodshot.Mesh3D.slab_segs(v(1.06, 0.036, 0.315), 0.006, 1u64))
+        manifest_ptr: g.add(make_manifest_pointer())
+        manifest_jewel: g.add(bloodshot.Mesh3D.slab_segs(v(0.065, 0.065, 0.045), 0.012, 1u64))
+        seam_strip: g.add(bloodshot.Mesh3D.slab_segs(v(1.06, 0.022, 0.065), 0.004, 1u64))
+        log_stanchion: g.add(make_log_stanchion())
+        log_blade: g.add(bloodshot.Mesh3D.slab_segs(v(0.32, 0.16, 0.06), 0.010, 1u64))
+        block_body: g.add(make_block_body())
+        block_cap: g.add(make_block_cap())
+        torn_shard: g.add(make_torn_shard())
+        spark_orb: g.add(bloodshot.Mesh3D.slab_segs(v(1.0, 1.0, 1.0), 0.38, 2u64))
+
+        bench: g.add(make_bench())
+        rails: g.add(make_optical_rails())
+        cradle: g.add(make_cradle_base())
+        frame: g.add(make_shutter_frame())
+        vane: g.add(bloodshot.Mesh3D.slab_segs(v(0.016, 0.112, 0.112), 0.003, 1u64))
+        escapement: g.add(make_escapement())
+        status_bar: g.add(bloodshot.Mesh3D.slab_segs(v(0.56, 0.024, 0.045), 0.004, 1u64))
+        lamp_body: g.add(make_lamp_body())
+        lamp_rings: g.add(make_lamp_rings())
+        lamp_lens: g.add(make_lamp_lens())
+        wall_ceramic: g.add(make_wall_ceramic())
+        wall_trim: g.add(make_wall_trim())
+        beam_unit: g.add(make_beam_unit())
+        light_dot: g.add(make_light_dot())
+    }
+
+    // 6 Hero Beats (1 per Act!) for 3x2 contact sheet verification!
+    let seq = bloodshot.Seq.new()
+    seq.seek(bloodshot.ms(24_000))
+    let _ = seq.beat("Act1_ExactForest")
+    seq.seek(bloodshot.ms(47_500))
+    let _ = seq.beat("Act2_NoClock")
+    seq.seek(bloodshot.ms(66_000))
+    let _ = seq.beat("Act3_Escapement")
+    seq.seek(bloodshot.ms(88_500))
+    let _ = seq.beat("Act4_CrashVault")
+    seq.seek(bloodshot.ms(137_500))
+    let _ = seq.beat("Act5_Bench3D")
+    seq.seek(bloodshot.ms(154_500))
+    let _ = seq.beat("Act6_WrittenInBlood")
+    seq.seek(bloodshot.ms(T_TOTAL))
+
+    let fonts: Vec<bloodshot.FontSpec> = [
+        bloodshot.FontSpec { slot: FACE_DIDOT_BOLD, spec: "Didot-Bold", weight: 3u8 },
+        bloodshot.FontSpec { slot: FACE_MENLO_BOLD, spec: "Menlo-Bold", weight: 3u8 },
+    ]
+
+    bloodshot.Scene<LaunchV4Rig> {
+        title: "xf v0.0.1 — Launch Film v4"
+        duration_ns: bloodshot.ms(T_TOTAL)
+        rig: move rig
+        geometry: move g
+        fonts
+        spec: bloodshot.CanvasSpec { fps: 15u32, ..bloodshot.CanvasSpec.hd1080p60() }
+        tl: seq.compile_timeline()?
+        audio: [bloodshot.AudioClip.single(wav_path)]
+    }
+}
+
+pub fn xf_launch_v4_scene() -> bloodshot.Scene<LaunchV4Rig>
+    needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error }
+{
+    build_scene(MIX_WAV)?
+}
+
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        match params.finish()? {
+            .Some(opts) => bloodshot.run_scene_cli(xf_launch_v4_scene()?, opts)
+            .None => 0u8
+        }
+    } catch {
+        e => { std.sys.Stdio.eprintln("xf Launch v4: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(xf_launch_v4_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("xf Launch v4: ${e.detail}"); 1u8 }
+        }
+    }
+}
