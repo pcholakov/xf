@@ -119,7 +119,6 @@ engine/memtable.blood	Memtable.add_child	for i in INNER_PAIRS + 2 * half + 1..IN
 engine/memtable.blood	Memtable.add_child	assert m.height <= HEIGHT_MAX		An assertion about the caller, or about the engine. No test can see a trap.
 engine/memtable.blood	Memtable.seek_same	if e.key_len <= KEY_TOGETHER_MAX {	if e.key_len < KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
 engine/env.blood	Env.new	slab_zero_used(mut slab)		The system gives zeros. This only makes it back them with memory.
-engine/env.blood	env_take_slabs	assert is_allowed		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	slab_hand_over	assert slab.bytes.len() == SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.keep_together	if left < count { b.end += left }	if left <= count { b.end += left }	Skips room that is just enough. The next slab is as good.
 engine/slabs.blood	SlabBytes.keep_together	assert count <= SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.

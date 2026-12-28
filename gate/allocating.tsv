@@ -1,7 +1,7 @@
 # Functions in engine/ that blood profile --alloc finds with an allocator relocation.
 # No new engine/ function may allocate without being listed here; remove lines as STATIC_MEMORY.md lands.
-# `Env.settle$clos0`, `EnvBook.take` and `env_admit$clos0` run under the lock of `Env`. They only add
-# to lists that have room, so they never allocate: see "an env with free slabs allocates nothing".
+# Nothing called under the lock of `Env` allocates: its lists are fixed capacity and filled once in
+# `Env.new`, so `env_admit`, `Env.settle` and `EnvBook.take` need no entry here.
 xf.Block.between
 xf.Block.check
 xf.Block.enter
@@ -22,9 +22,6 @@ xf.EntryList.entry
 xf.EntryList.extend_body
 xf.EntryList.push
 xf.Env.new
-xf.Env.settle
-xf.Env.settle$clos0
-xf.EnvBook.take
 xf.FlushShares.add
 xf.FlushShares.new
 xf.Job.advance
@@ -44,8 +41,6 @@ xf.ReadState.kept_ids
 xf.ReadState.kept_only
 xf.Ring.new
 xf.Ring.rebuilt
-xf.RoomyList.has_room
-xf.RoomyList.new
 xf.RunReader.starting_at
 xf.Scan.expect_blocks$clos0
 xf.Scan.next$clos0
@@ -69,7 +64,6 @@ xf.bytes_copy
 xf.choose
 xf.decompress
 xf.decompressed
-xf.env_admit$clos0
 xf.env_take_slabs
 xf.filter_add
 xf.groups_of

@@ -23,7 +23,7 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
 priv fn free_slabs(e: Env) -> u64 {
     let count: u64 = 0
     e.shared.with { parts =>
-        std.sync.Shared.with_mutex(parts.book) { mut book => { count = book.free.items.len() } }
+        std.sync.Shared.with_mutex(parts.book) { mut book => { count = book.free_len } }
     }
     count
 }
@@ -310,7 +310,9 @@ test "what one store wrote is gone before another gets the slab" {
         let dirty: u64 = 0
         env.shared.with { parts =>
             std.sync.Shared.with_mutex(parts.book) { mut book =>
-                for slab in book.free.items { if !is_zero(slab) { dirty += 1 } }
+                for i in 0..book.free_len {
+                    if !is_zero(book.free[i]) { dirty += 1 }
+                }
             }
         }
         assert dirty >= 2
@@ -800,44 +802,33 @@ test "an env with free slabs allocates nothing" {
     }
 }
 
-/// For how many stores and free slabs `env` has room in its lists.
+/// The capacities of the fixed lists of stores and free slabs that `env` has.
 priv fn rooms(env: Env) -> (u64, u64) {
     let found: (u64, u64) = (0, 0)
     env.shared.with { parts =>
         std.sync.Shared.with_mutex(parts.book) { mut book =>
-            found = (book.uses.room, book.free.room)
+            found = (book.uses.len(), book.free.len())
         }
     }
     found
 }
 
-/// Makes `env` believe that its lists are full, as after `ENV_STORES_LISTED` stores.
-priv fn fill_lists(env: Env) {
-    env.shared.with { parts =>
-        std.sync.Shared.with_mutex(parts.book) { mut book =>
-            book.uses.room = book.uses.items.len()
-            book.free.room = book.free.items.len()
-        }
-    }
-}
-
-test "the lists of an env grow, and lose nothing" {
+test "the fixed lists of an env keep what they may, and lose nothing" {
     let env = env_of(6, 0, 0)
     defer Env.release(move env)
+    assert rooms(env) == (std.num.min(6 * tiny_slabs(), ENV_STORES_MAX), 6 * tiny_slabs())
     let stores: Vec<StoreId> = []
     let taken: Vec<Vec<OwnedSlab>> = []
     for i in 0..6 {
-        fill_lists(env)
         stores.push(env_admit(env, tiny())?)
         assert env.stats().stores_open == i + 1
-        assert rooms(env).0 > i
+        assert rooms(env).0 >= i + 1
         let slabs: Vec<OwnedSlab> = []
         env_take_slabs(env, stores[i], tiny_slabs(), mut slabs)
         taken.push(slabs)
     }
     assert env.stats().active_memtable_bytes == 6 * tiny_slabs() * SLAB_BYTES
     for i in 0..6 {
-        fill_lists(env)
         env_return_slabs(env, stores[i], std.mem.take(mut taken[i]))
         assert free_slabs(env) == tiny_slabs() * (i + 1) // In the end, as many as there can be.
         assert rooms(env).1 >= free_slabs(env)
@@ -846,6 +837,26 @@ test "the lists of an env grow, and lose nothing" {
     for store in stores { env.reclaim(store) }
     assert env.stats().stores_open == 0
     assert env.stats().reserved_memtable_bytes == 0
+}
+
+test "the lists of an env are capped, and a full store list refuses a store" {
+    let config = EnvConfig {
+        slab_bytes: SLAB_BYTES,
+        memtable_bytes_max: (ENV_FREE_SLABS_MAX + 1) * SLAB_BYTES,
+        snapshot_slab_bytes_max: 0,
+        cache_bytes_max: 0,
+        prefault: false,
+    }
+    assert refusal(EnvConfig { prefault: true, ..config }) is .Some(.TooLarge)
+    let env = Env.new(config)?
+    defer Env.release(move env)
+    let caps = rooms(env)
+    assert caps.0 == ENV_STORES_MAX
+    assert caps.1 == ENV_FREE_SLABS_MAX
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book => { book.uses_len = book.uses.len() } }
+    }
+    assert !is_admitted(env)
 }
 
 priv fn is_admitted(env: Env) -> bool {
@@ -1118,4 +1129,35 @@ test "a tiny store reaches its full slab reservation across a cycle boundary" {
         assert s.state.with { mut state => state.slabs.grown } == 0
         assert peak == env.stats().reserved_memtable_bytes
     }
+}
+
+test "returned slabs still enter the free list when held slabs exceed its cap" {
+    let c = EnvConfig {
+        slab_bytes: SLAB_BYTES,
+        memtable_bytes_max: 2 * tiny_slabs() * SLAB_BYTES,
+        snapshot_slab_bytes_max: ENV_FREE_SLABS_MAX * SLAB_BYTES,
+        cache_bytes_max: 0,
+        prefault: false,
+    }
+    let env = Env.new(c)?
+    defer Env.release(move env)
+    let a = env_admit(env, tiny())?
+    let b = env_admit(env, tiny())?
+    // Simulate `a` holding ENV_FREE_SLABS_MAX snapshot slabs while `b` returns one active slab.
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            for i in 0..book.uses_len {
+                if book.uses[i].store == a {
+                    book.uses[i].held = ENV_FREE_SLABS_MAX
+                    book.uses[i].snapshot = ENV_FREE_SLABS_MAX
+                } else if book.uses[i].store == b {
+                    book.uses[i].held = 1
+                }
+            }
+        }
+    }
+    env_return_slabs(env, b, [slab_new(b.raw)])
+    assert free_slabs(env) == 1
+    env.reclaim(a)
+    env.reclaim(b)
 }

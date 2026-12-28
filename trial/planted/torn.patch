@@ -1,16 +1,16 @@
 Readers see a record of more than 256 KiB before all of its writes are there.
 
 diff --git a/engine/read_state.blood b/engine/read_state.blood
-index 0ddf337..b97b1da 100644
+index 4ce3b02..09686f2 100644
 --- a/engine/read_state.blood
 +++ b/engine/read_state.blood
-@@ -192,7 +192,8 @@ pub fn ReadHandle.write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
- /// Adds some writes, from `first` on. Returns the first one that is left, or `None` if the record
- /// is complete.
+@@ -194,7 +194,8 @@ priv fn read_state_excess(mut s: ReadState) -> Vec<OwnedSlab> {
+ /// Adds some writes, from `first` on: not much more than `WRITE_SLICE_BYTES`. Returns the first one
+ /// that is left, or `None` if the record is complete. Reads see them all at once, after the last.
  pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
 -    assert lsn > s.now.lsn
 +    assert lsn > s.now.lsn || first > 0
 +    s.now.lsn = lsn
-     let next = first
+     let end = slice_end(entries, first)
      let slabs = std.mem.replace(mut s.slabs, SlabPool.new())
      let is_there = s.memtables.modify(s.now.cycle) { mut m =>

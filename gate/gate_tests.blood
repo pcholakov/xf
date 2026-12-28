@@ -74,6 +74,27 @@ test "each rule for source files catches what breaks it" {
     assert broken_in("disk/directory.blood", "f(DiskPermit { dir })") == []
 }
 
+test "no core package has a loop without a visible bound" {
+    let bad = [
+        "loop {", "loop{", "loop  {", "while true {", "while true{",
+        "while  true {", "while (true) {", "    while true {",
+    ]
+    for path in ["engine/a.blood", "disk/a.blood", "embed/a.blood"] {
+        for code in bad { assert broken_in(path, code) == ["unbounded-loop:1"] }
+    }
+    let bounded = [
+        "while x < n {", "while true_flag && i < 4 {", "for i in 0..n {",
+        "loop (i: u64 = 0) {", "my_loop {", "// loop {", "// while true {",
+        "let s = \"loop { while true\"",
+    ]
+    for code in bounded { assert broken_in("engine/a.blood", code) == [] }
+    let multi = "priv fn f() -> str {\n    let s = \"\"\"\nwhile true {\n\"\"\"\n    s\n}\n"
+    assert broken_in("engine/a.blood", multi) == []
+    assert broken_in("gate/a.blood", "loop {") == []
+    assert broken_in("engine/a_tests.blood", "loop {") == []
+    assert broken_in("trial/a.blood", "while true {") == []
+}
+
 test "multibyte text in a multiline string does not break the rules" {
     let source = "priv fn f() -> str {\n    let s = \"\"\"\n\"é\n\"\"\"\n    s\n}\n"
     assert broken_in("a.blood", source) == []

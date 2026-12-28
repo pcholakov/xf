@@ -16,23 +16,65 @@ pub struct Line {
     pub indent: u64,
 }
 
-/// Splits a file into lines. The contents of a string that spans lines count as code.
+/// Splits a file into lines, stripping single-line and multiline `"""` string contents.
 pub fn lines_of(text: str) -> Vec<Line> {
     let out: Vec<Line> = []
-    for line in text.lines() { out.push(line_of(line)) }
+    let in_multiline = false
+    for line in text.lines() { out.push(line_of_in(line, mut in_multiline)) }
     out
 }
 
+priv fn is_triple_quote(bytes: Vec<u8>, at: u64) -> bool {
+    at + 2 < bytes.len() && bytes[at] == '"' && bytes[at + 1] == '"' && bytes[at + 2] == '"'
+}
+
+priv fn multiline_end(bytes: Vec<u8>, start: u64) -> Option<u64> {
+    assert start <= bytes.len()
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] == '\\' {
+            i += 2
+        } else if is_triple_quote(bytes, i) {
+            return .Some(i + 3)
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
 priv fn line_of(text: str) -> Line {
+    let in_multiline = false
+    line_of_in(text, mut in_multiline)
+}
+
+priv fn line_of_in(text: str, mut in_multiline: bool) -> Line {
     let bytes = std.bytes.of_str(text)
     let code = std.bytes.Bytes.new()
     let comment_at = bytes.len()
     let at: u64 = 0
     while at < bytes.len() {
+        if in_multiline {
+            let .Some(end) = multiline_end(bytes, at) else { break }
+            in_multiline = false
+            at = end
+            continue
+        }
         let b = bytes[at]
         if b == '/' && at + 1 < bytes.len() && bytes[at + 1] == '/' {
             comment_at = at
             break
+        }
+        if is_triple_quote(bytes, at) {
+            code.push_byte('"')
+            code.push_byte('"')
+            if multiline_end(bytes, at + 3) is .Some(end) {
+                at = end
+            } else {
+                in_multiline = true
+                break
+            }
+            continue
         }
         let end = literal_end(bytes, at)
         assert end > at

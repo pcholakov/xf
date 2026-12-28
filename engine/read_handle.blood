@@ -243,8 +243,10 @@ priv fn read_handle_is_pressed(h: ReadHandle) -> bool {
 /// `Env`. Then drops everything that nothing needs: see `ReadState.drop_unused`.
 priv fn read_handle_drop_unused(h: ReadHandle, options: LocalOptions, root_sets: Vec<RunSet>) {
     let watermark: u64 = 0
-    // Bounded: each pass after the first expires a snapshot.
-    while true {
+    // Each pass after the first expires at least one pin, or returns. There can be no more than
+    // `pins_before` such passes, and the last pass then finds nothing left.
+    let pins_before = h.with { s => s.pins.len() }
+    for _ in 0..pins_before + 2 {
         let excess: Vec<OwnedSlab> = []
         let pinned = PinnedOnly { slabs: 0, relief: 0 }
         h.with { mut s =>
@@ -261,6 +263,7 @@ priv fn read_handle_drop_unused(h: ReadHandle, options: LocalOptions, root_sets:
         }
         if pinned.slabs == 0 || pinned.relief >= watermark { return }
     }
+    assert false
 }
 
 /// Lets go of everything, for a store that is closed, and gives its memory back to `Env`. Handles

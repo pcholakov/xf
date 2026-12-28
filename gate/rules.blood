@@ -80,6 +80,7 @@ pub fn check_blood(s: Source, mut out: Vec<Finding>) {
         check_narrowing(s, at, mut out)
         check_compound(s, at, mut out)
         check_minting(s, at, mut out)
+        check_unbounded_loop(s, at, mut out)
     }
     for item in s.items {
         assert item.start <= item.open
@@ -115,6 +116,59 @@ priv fn check_narrowing(s: Source, at: u64, mut out: Vec<Finding>) {
         }
         out.push(s.finding("narrowing", at, "$call without `// Fits: ` or an assertion above"))
     }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn skip_space(code: str, start: u64) -> u64 {
+    let i = start
+    while i < code.len() && (code.byte(i) == ' ' || code.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn matches_keyword(code: str, at: u64, word: str) -> bool {
+    assert !word.is_empty()
+    if !std.text.matches_at(code, at, word) { return false }
+    if at > 0 && is_word_byte(code.byte(at - 1)) { return false }
+    let end = at + word.len()
+    end == code.len() || !is_word_byte(code.byte(end))
+}
+
+/// Whether `code` opens a raw `loop {` or `while true {` (with optional spaces or parentheses).
+priv fn has_unbounded_loop(code: str) -> bool {
+    for i in 0..code.len() {
+        if matches_keyword(code, i, "loop") {
+            let j = skip_space(code, i + 4)
+            if j < code.len() && code.byte(j) == '{' { return true }
+        }
+        if matches_keyword(code, i, "while") {
+            let j = skip_space(code, i + 5)
+            let parens: u64 = 0
+            while j < code.len() && code.byte(j) == '(' {
+                parens += 1
+                j = skip_space(code, j + 1)
+            }
+            if !matches_keyword(code, j, "true") { continue }
+            j = skip_space(code, j + 4)
+            while parens > 0 && j < code.len() && code.byte(j) == ')' {
+                parens -= 1
+                j = skip_space(code, j + 1)
+            }
+            if parens == 0 && j < code.len() && code.byte(j) == '{' { return true }
+        }
+    }
+    false
+}
+
+/// A core package's loops must show their bound. `loop {` and `while true` do not.
+priv fn check_unbounded_loop(s: Source, at: u64, mut out: Vec<Finding>) {
+    if s.is_test() { return }
+    let in_core = s.path.starts_with("engine/") || s.path.starts_with("disk/")
+        || s.path.starts_with("embed/")
+    if !in_core || !has_unbounded_loop(s.lines[at].code) { return }
+    out.push(s.finding("unbounded-loop", at, "a loop without a visible bound"))
 }
 
 /// Whether the line starts an assertion.
