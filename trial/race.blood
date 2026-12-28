@@ -46,7 +46,7 @@ priv fn hold(
 ) -> bool
     needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
     fails {
-        std.sys.IoError, std.Malformed, std.Overflow, xf.Corrupt, xf.SnapshotTooOld,
+        std.sys.IoError, std.Malformed, std.Overflow, xf.Corrupt, xf.SnapshotTooOld, xf.TooBusy,
         xf.disk.RecordRefused, xf.disk.Stopped, Failure,
     }
 {
@@ -113,6 +113,7 @@ pub fn race(dir: str, trace_path: str, records: u64, name: str, seed: u64) -> u6
             fail Failure { what: "a damaged table" }
         }
         xf.SnapshotTooOld {} => fail Failure { what: "a snapshot expired" }
+        xf.TooBusy {} => fail Failure { what: "every scan slot was busy" }
         why => fail Failure { what: "the store refused to open: ${std.text.show(why)}" }
     }
 }

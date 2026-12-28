@@ -90,6 +90,9 @@ pub const TARGET_DAMAGED: i32 = -21
 pub const EXPORT_UNDERWAY: i32 = -22
 /// As `StoreRefused.MemoryFull`; exported with the environment calls in `env.blood`.
 priv const MEMORY_FULL_STATUS: i32 = -23
+/// Every shared reader scan slot is in use; retry, the writer's slot is unaffected.
+@export("XF_TOO_BUSY")
+pub const TOO_BUSY: i32 = -24
 
 /// A snapshot, and the value that was read last. That is lent to the host until the next call.
 priv linear struct HostSnapshot { priv snapshot: xf.disk.Snapshot, priv value: Vec<u8> }
@@ -680,16 +683,13 @@ pub fn c_scan(
     mut scan: u64,
 ) -> i32 {
     with_box<HostSnapshot>(snapshot, SNAPSHOT) { held =>
-        let started = try {
-            if is_backward != 0 {
-                held.snapshot.scan_back(xf.bytes_copy(from), xf.bytes_copy(to))?
-            } else {
-                held.snapshot.scan(xf.bytes_copy(from), xf.bytes_copy(to))?
-            }
-        }
-        let inner = match move started {
-            .Ok(s) => move s
-            .Err(_) => return SNAPSHOT_TOO_OLD
+        let (lo, hi) = (xf.bytes_copy(from), xf.bytes_copy(to))
+        let go_back = is_backward != 0
+        let inner = try {
+            if go_back { held.snapshot.scan_back(lo, hi)? } else { held.snapshot.scan(lo, hi)? }
+        } catch {
+            xf.SnapshotTooOld {} => return SNAPSHOT_TOO_OLD
+            xf.TooBusy {} => return TOO_BUSY
         }
         let made = HostScan { scan: move inner, pairs: [] }
         match std.hot.try_box_new_shared_with_key<HostScan>(move made, SCAN) {

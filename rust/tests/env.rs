@@ -90,15 +90,21 @@ fn log_to(lsn: u64) -> LogRange {
     }
 }
 
-fn tight_env(stores: u64, options: LocalOptions) -> Result<Env, Error> {
+fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<Env, Error> {
     let one = EnvConfig::for_store(CONFIG, options)?;
     Env::new(EnvConfig {
         slab_bytes: one.slab_bytes,
         memtable_bytes_max: one.memtable_bytes_max * stores,
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,
+        scans_max,
         prefault: false,
     })
+}
+
+fn tight_env(stores: u64, options: LocalOptions) -> Result<Env, Error> {
+    let one = EnvConfig::for_store(CONFIG, options)?;
+    env_with_scans(stores, options, one.scans_max)
 }
 
 /// Writes one record with the same keys on every run. `with_trigger` adds the trigger key, and
@@ -372,4 +378,154 @@ fn panic_reclaims_stopped_store_for_sibling_and_new_store() {
         let mut snapshot = b.snapshot().unwrap();
         assert_eq!(snapshot.get(b"b-key").unwrap(), Some(b"after".as_slice()));
     }
+}
+
+#[test]
+fn shared_reader_scan_pool_caps_readers_while_writer_scans_succeed() {
+    let dir = Dir::new("env-scans");
+    let env = env_with_scans(1, OPTIONS, 2).unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(1), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let reader = store.reader().unwrap();
+    let mut snap_a = reader.snapshot().unwrap();
+    let mut snap_b = reader.snapshot().unwrap();
+    let mut snap_c = reader.snapshot().unwrap();
+    let a = snap_a.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    let b = snap_b.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 2);
+    assert!(matches!(snap_c.scan(b"", b"\xff"), Err(Error::TooBusy)));
+    let mut writer1 = store.snapshot().unwrap();
+    let w1 = writer1.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 2);
+    let mut writer2 = store.snapshot().unwrap();
+    assert!(matches!(writer2.scan(b"", b"\xff"), Err(Error::TooBusy)));
+    drop(w1);
+    drop(writer1);
+    // A transaction uses the writer's reserved slot too, while the reader pool is full.
+    let tx = store.begin().unwrap();
+    let tx_scan = tx.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 2);
+    drop(tx_scan);
+    drop(tx);
+    drop(a);
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    let c = snap_c.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 2);
+    drop(b);
+    drop(c);
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    drop(reader);
+    drop(store);
+    assert_eq!(env.stats().unwrap().stores_open, 0);
+}
+
+#[test]
+fn closing_a_store_frees_its_scan_slot_and_closed_snapshots_are_too_old() {
+    let dir = Dir::new("env-scan-close");
+    let env = env_with_scans(2, OPTIONS, 1).unwrap();
+    let mut first = Store::create_in(
+        &env,
+        &dir.0.join("a"),
+        log_to(1),
+        CONFIG,
+        OPTIONS,
+        TriggerOps,
+    )
+    .unwrap();
+    let reader_a = first.reader().unwrap();
+    let mut snap_a = reader_a.snapshot().unwrap();
+    let old_scan = snap_a.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    drop(first);
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    assert_eq!(snap_a.scan(b"", b"\xff").err(), Some(Error::SnapshotTooOld));
+    let mut second = Store::create_in(
+        &env,
+        &dir.0.join("b"),
+        log_to(1),
+        CONFIG,
+        OPTIONS,
+        TriggerOps,
+    )
+    .unwrap();
+    let reader_b = second.reader().unwrap();
+    let mut snap_b = reader_b.snapshot().unwrap();
+    let scan_b = snap_b.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    drop(old_scan);
+    drop(scan_b);
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    drop(reader_a);
+    drop(snap_a);
+    drop(reader_b);
+    drop(snap_b);
+    drop(second);
+    assert_eq!(env.stats().unwrap().stores_open, 0);
+}
+
+#[test]
+fn a_closed_snapshot_scan_is_too_old_even_with_no_shared_slots() {
+    let dir = Dir::new("env-scan-zero-closed");
+    let env = env_with_scans(1, OPTIONS, 0).unwrap();
+    let mut store = Store::create_in(
+        &env,
+        &dir.0.join("a"),
+        log_to(1),
+        CONFIG,
+        OPTIONS,
+        TriggerOps,
+    )
+    .unwrap();
+    let mut writer = store.snapshot().unwrap();
+    let writer_scan = writer.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    drop(writer_scan);
+    drop(writer);
+    let reader = store.reader().unwrap();
+    let mut snapshot = reader.snapshot().unwrap();
+    assert!(matches!(snapshot.scan(b"", b"\xff"), Err(Error::TooBusy)));
+    drop(store);
+    assert_eq!(
+        snapshot.scan(b"", b"\xff").err(),
+        Some(Error::SnapshotTooOld)
+    );
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+}
+
+#[test]
+fn panic_reclaims_a_stopped_stores_scan_slot_for_a_sibling() {
+    let dir = Dir::new("env-scan-panic");
+    let env = env_with_scans(2, OPTIONS, 1).unwrap();
+    let (path_a, path_b) = (dir.0.join("a"), dir.0.join("b"));
+    let log = log_to(500);
+    let mut a = Store::create_in(&env, &path_a, log, CONFIG, OPTIONS, TriggerOps).unwrap();
+    let mut b = Store::create_in(&env, &path_b, log, CONFIG, OPTIONS, TriggerOps).unwrap();
+    let reader_a = a.reader().unwrap();
+    let mut snap_a = reader_a.snapshot().unwrap();
+    let scan_a = snap_a.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    let error = (1..=1000)
+        .find_map(|lsn| apply_record(&mut a, lsn, true).err())
+        .expect("the trigger key reaches the operator");
+    assert!(
+        matches!(error, Error::Stopped(Stop::OperatorPanicked(_))),
+        "{error:?}"
+    );
+    let reader_b = b.reader().unwrap();
+    let mut snap_b = reader_b.snapshot().unwrap();
+    assert!(matches!(snap_b.scan(b"", b"\xff"), Err(Error::TooBusy)));
+    drop(a);
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    let scan_b = snap_b.scan(b"", b"\xff").unwrap();
+    assert_eq!(env.stats().unwrap().scans_open, 1);
+    drop(scan_b);
+    assert_eq!(env.stats().unwrap().scans_open, 0);
+    drop(scan_a);
+    drop(snap_a);
+    drop(reader_a);
+    drop(snap_b);
+    drop(reader_b);
+    drop(b);
+    assert_eq!(env.stats().unwrap().stores_open, 0);
 }

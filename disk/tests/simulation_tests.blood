@@ -797,6 +797,10 @@ priv fn look_once(
                 meet_expiry(reader, store, board)
                 false
             }
+            xf.TooBusy {} => {
+                blame(board, "a scan found every slot busy")
+                false
+            }
             std.sys.IoError { .. } => {
                 meet_io(board, "snapshot")
                 true
@@ -834,7 +838,7 @@ priv fn look_along(
     mut r: xf.Random,
 )
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
-    fails { xf.SnapshotTooOld, xf.Corrupt }
+    fails { xf.SnapshotTooOld, xf.TooBusy, xf.Corrupt }
 {
     let a = random_key(t, mut r)
     let b = random_key(t, mut r)
@@ -969,6 +973,7 @@ priv fn check_exports(
         } catch {
             std.sys.IoError { .. } => blame(board, "an import failed")
             xf.SnapshotTooOld {} => blame(board, "a snapshot of an import expired")
+            xf.TooBusy {} => blame(board, "an import scan was refused")
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
                 meet_damage(board, "import")
             }

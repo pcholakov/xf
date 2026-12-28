@@ -45,7 +45,8 @@ pub fn scanned(
     to: Vec<u8>,
     mut r: Random,
 ) -> Vec<(Vec<u8>, Vec<u8>)>
-    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators }
+    fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     drained(snapshot.scan(from, to)?, mut r)?
 }
@@ -70,7 +71,8 @@ pub fn holds(
     values: std.BTreeMap<Vec<u8>, Vec<u8>>,
     mut r: Random,
 ) -> bool
-    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators }
+    fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     for _ in 0..50 {
         let key = key_of(r.below(KEY_SPACE))
@@ -94,7 +96,7 @@ pub fn holds(
 /// Checks reads of the current state against the reference.
 pub fn assert_same_reads(s: Store, m: Reference)
     needs { TableFiles, std.test.Asserts, Operators }
-    fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     for n in 0..KEY_SPACE {
         let key = key_of(n)
@@ -108,7 +110,7 @@ pub fn assert_same_reads(s: Store, m: Reference)
 
 priv fn check_reads(seed: u64)
     needs { TableFiles, std.test.Asserts, Operators }
-    fails { ConfigError, ApplyError, SnapshotTooOld, std.sys.IoError, Corrupt }
+    fails { ConfigError, ApplyError, SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     for keys in KEYS_ALL {
         let s = Store.create(tiny(), local())?
@@ -341,7 +343,7 @@ priv fn keep_reading(
     let r = Random { state: seed }
     for _ in 0..5 {
         let is_right = holds(snapshot, values, mut r) catch {
-            SnapshotTooOld {} => false
+            SnapshotTooOld {} | TooBusy {} => false
             std.sys.IoError { .. } => false
             Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
         }

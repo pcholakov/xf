@@ -91,6 +91,18 @@ priv fn ReadHandle.with_cache(h: ReadHandle, f: |ShardedBlockCache| -> ()) {
 /// The name of the store within its `Env`, which must have let it in.
 priv fn read_handle_store(h: ReadHandle) -> StoreId { h.tenancy.with { t => t.id() } }
 
+/// Takes a scan slot for `h`, outside its `ReadState` lock.
+priv fn read_handle_take_scan_slot(h: ReadHandle, is_writer: bool) -> SlotTake {
+    let taken: SlotTake = .Full
+    h.tenancy.with { t => { taken = env_take_scan_slot(t.env, t.id(), is_writer) } }
+    taken
+}
+
+/// Returns the scan slot that `read_handle_take_scan_slot` took, outside the `ReadState` lock.
+priv fn read_handle_return_scan_slot(h: ReadHandle, slot: ScanSlot) {
+    h.tenancy.with { t => { env_return_scan_slot(t.env, t.id(), slot) } }
+}
+
 priv fn Tenancy.id(t: Tenancy) -> StoreId { StoreId { raw: t.store.load(.Acquire) } }
 
 /// The place of a block. `None` if the table is not held.

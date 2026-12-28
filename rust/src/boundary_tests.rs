@@ -28,6 +28,12 @@ fn too_many_status_maps_to_its_error() {
     assert_eq!(status_result(TOO_MANY), Err(Error::TooMany));
 }
 
+#[test]
+fn too_busy_status_maps_to_its_error() {
+    assert_eq!(error_of(TOO_BUSY), Error::TooBusy);
+    assert_eq!(status_result(TOO_BUSY), Err(Error::TooBusy));
+}
+
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 
@@ -327,7 +333,7 @@ fn scan_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     if result.is_ok() {
         w.add(made);
     }
-    (result, &[Error::SnapshotTooOld])
+    (result, &[Error::SnapshotTooOld, Error::TooBusy])
 }
 
 fn next_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {

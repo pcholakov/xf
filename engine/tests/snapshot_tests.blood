@@ -408,7 +408,7 @@ priv fn read_across_flushes(
             was_early && is_held && rising == all && falling == all
                 && holds(later, model.values, mut r)?
         } catch {
-            SnapshotTooOld {} | StoreClosed {} | std.sys.IoError { .. } => false
+            SnapshotTooOld {} | TooBusy {} | StoreClosed {} | std.sys.IoError { .. } => false
             Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
         }
         if is_waiting { meeting.with { m => m.has_opened.release(1) } }

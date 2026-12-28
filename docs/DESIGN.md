@@ -626,9 +626,9 @@ pub fn Snapshot.share(s: Snapshot) -> Snapshot
 pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
 pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
-    fails { SnapshotTooOld }
+    fails { SnapshotTooOld, TooBusy }
 pub fn Snapshot.scan_back(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
-    fails { SnapshotTooOld }
+    fails { SnapshotTooOld, TooBusy }
 pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
     fails { SnapshotTooOld }
 pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64

@@ -80,6 +80,7 @@ for record in log_records_after(start) {
 | `Error::Outdated` | `Store` applied records after `Store::begin`. | Re-run transaction from a fresh `store.begin()`. |
 | `Error::WouldBlock` | `get_in_memory` / `next_batch_in_memory` needs disk I/O. | Dispatch the same read on a blocking thread with `get` / `next_batch`. |
 | `Error::SnapshotTooOld` | Snapshot exceeded `LocalOptions` retention caps or store closed. | Drop snapshot/scan and retry from a fresh `reader.snapshot()`. |
+| `Error::TooBusy` | Every shared reader scan slot in the `Env` is in use. | Retry later; for reader scans, retrying cannot help when `EnvConfig::scans_max` is zero. A writer scan keeps its reserved slot and a second writer scan succeeds once that slot is free. |
 | `Error::Io` | Disk read, open, or export I/O failed. Store still healthy. | Retry the operation (scans skip nothing on error). |
 | `Error::Corrupt` | Corrupt or hash-mismatched data read from a table, manifest, or export. | On an export/import, discard the bad export and retry; on a live store, rebuild from a verified `Export` (`Store::import`) or another replica. |
 | `Error::WrongOperators` | Existing store's manifest records a different `Operators::id()`. | Reopen with the matching `Operators` implementation. |
@@ -91,7 +92,7 @@ for record in log_records_after(start) {
 | `Error::LogTrimmed` / `Error::LogBehind` | Store root does not match `LogRange`. | `LogTrimmed`: import a newer root from a peer. `LogBehind`: investigate log truncation or mismatched directory. |
 | `Error::Locked` | Another `Store` or process holds the directory lock. | Wait for the other holder to drop or exit, then retry. |
 
-Blood callers handle the same cases through `xf.disk`'s typed errors (`RecordRefused`, `StoreRefused`, `Stopped`, `ExportRefused`, `ExportUnderway`, `xf.SnapshotTooOld`, `xf.Corrupt`, and `std.sys.IoError`).
+Blood callers handle the same cases through `xf.disk`'s typed errors (`RecordRefused`, `StoreRefused`, `Stopped`, `ExportRefused`, `ExportUnderway`, `xf.SnapshotTooOld`, `xf.TooBusy`, `xf.Corrupt`, and `std.sys.IoError`).
 
 ---
 

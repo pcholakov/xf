@@ -34,6 +34,9 @@ pub enum Error {
     /// store is closed or reclaimed. This can persist indefinitely if even an empty `Env` cannot
     /// fit the store's reservation.
     MemoryFull,
+    /// Every shared reader scan slot in the [`Env`](crate::Env) is in use. Retry later; the
+    /// writer's reserved scan slot is unaffected.
+    TooBusy,
     /// The snapshot kept more than [`LocalOptions`](crate::LocalOptions) allows, or its store is
     /// closed.
     SnapshotTooOld,
@@ -100,6 +103,7 @@ impl fmt::Display for Error {
             Error::OutOfOrder => "the LSN is not above the last one",
             Error::RecordTooLarge => "the record is too large",
             Error::MemoryFull => "the shared environment has no room for the store",
+            Error::TooBusy => "every shared reader scan slot is in use",
             Error::SnapshotTooOld => "the snapshot has expired",
             Error::StoreClosed => "the store is closed",
             Error::Outdated => "the store has applied records since the transaction began",

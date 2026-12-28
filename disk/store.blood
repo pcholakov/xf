@@ -525,7 +525,7 @@ pub fn Snapshot.scan(
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Scan
-    fails { xf.SnapshotTooOld }
+    fails { xf.SnapshotTooOld, xf.TooBusy }
 {
     Scan { inner: s.inner.scan(from, to)?, files: s.files.share() }
 }
@@ -536,7 +536,7 @@ pub fn Snapshot.scan_back(
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Scan
-    fails { xf.SnapshotTooOld }
+    fails { xf.SnapshotTooOld, xf.TooBusy }
 {
     Scan { inner: s.inner.scan_back(from, to)?, files: s.files.share() }
 }

@@ -62,7 +62,7 @@ priv fn cost_fill(mut s: xf.disk.Store)
 
 priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
     needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
-    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    fails { xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError, xf.Corrupt }
 {
     assert from < to
     let scan = s.scan(cost_key(from), cost_key(to))?
@@ -78,7 +78,7 @@ priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
 
 priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
     needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
-    fails { Failure, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    fails { Failure, xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError, xf.Corrupt }
 {
     let sum: u64 = 0
     // Every block is in memory after this.

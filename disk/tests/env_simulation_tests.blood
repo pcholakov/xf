@@ -27,6 +27,7 @@ priv fn env_for(stores: u64) -> xf.Env {
         memtable_bytes_max: stores * one.memtable_bytes_max,
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,
+        scans_max: one.scans_max,
         prefault: false,
     }) catch { _ => assert false }
 }

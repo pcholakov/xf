@@ -111,6 +111,7 @@ unsafe extern "C" {
         memtable_bytes_max: u64,
         snapshot_slab_bytes_max: u64,
         cache_bytes_max: u64,
+        scans_max: u64,
         prefault: u32,
         env: *mut u64,
     ) -> i32;
@@ -332,6 +333,7 @@ fn error_of(status: i32) -> Error {
         OUT_OF_ORDER => Error::OutOfOrder,
         RECORD_TOO_LARGE => Error::RecordTooLarge,
         MEMORY_FULL => Error::MemoryFull,
+        TOO_BUSY => Error::TooBusy,
         SNAPSHOT_TOO_OLD => Error::SnapshotTooOld,
         TOO_MANY => Error::TooMany,
         WOULD_BLOCK => Error::WouldBlock,
@@ -392,6 +394,7 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
             config.memtable_bytes_max,
             config.snapshot_slab_bytes_max,
             config.cache_bytes_max,
+            config.scans_max,
             config.prefault.into(),
             &mut raw,
         )
@@ -419,7 +422,7 @@ pub fn env_resize_cache(env: u64, bytes_max: u64) -> Result<(), Error> {
 }
 
 pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
-    let mut fields = [0u64; 7];
+    let mut fields = [0u64; 8];
     // SAFETY: the pointer covers the array.
     let status = unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) };
     status_result(status)?;
@@ -431,6 +434,7 @@ pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
         snapshot_slab_bytes: fields[4],
         cache_bytes: fields[5],
         cache_bytes_max: fields[6],
+        scans_open: fields[7],
     })
 }
 
@@ -450,7 +454,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         config.level_growth,
         config.levels,
     ];
-    let mut out = [0u64; 4];
+    let mut out = [0u64; 5];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
         xf_env_for_store(
@@ -468,6 +472,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         memtable_bytes_max: out[1],
         snapshot_slab_bytes_max: out[2],
         cache_bytes_max: out[3],
+        scans_max: out[4],
         prefault: false,
     })
 }

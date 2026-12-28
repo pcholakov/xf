@@ -148,7 +148,7 @@ priv fn wake_import(dir: str, from: str, exports: Vec<xf.Root>, log: xf.disk.Log
 /// A hash of every pair that the store holds.
 priv fn contents(s: xf.disk.Store) -> xf.ContentId
     needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
-    fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld }
+    fails { std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.TooBusy }
 {
     let snapshot = s.snapshot()
     defer xf.disk.Snapshot.release(move snapshot)
@@ -202,8 +202,8 @@ priv fn replay(
 )
     needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, std.tasks.Tasks, xf.Operators }
     fails {
-        std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.disk.RecordRefused, xf.disk.Stopped,
-        xf.disk.ExportRefused, xf.disk.ExportUnderway,
+        std.sys.IoError, xf.Corrupt, xf.SnapshotTooOld, xf.TooBusy,
+        xf.disk.RecordRefused, xf.disk.Stopped, xf.disk.ExportRefused, xf.disk.ExportUnderway,
     }
 {
     let lent: std.sync.Channel<xf.disk.Loan> = std.sync.Channel.new(1)
@@ -317,6 +317,7 @@ pub fn live(
             fail Failure { what: "a damaged table" }
         }
         xf.SnapshotTooOld {} => fail Failure { what: "a snapshot expired" }
+        xf.TooBusy {} => fail Failure { what: "every scan slot was busy" }
         xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
             fail Failure { what: "bad configuration" }
         }
@@ -448,6 +449,7 @@ priv fn open_after_loss(
         std.sys.IoError { path, .. } => fail Failure { what: "I/O error at $path" }
         std.Malformed { .. } | std.Overflow { .. } => fail Failure { what: "damaged trace" }
         xf.SnapshotTooOld {} => fail Failure { what: "a snapshot expired" }
+        xf.TooBusy {} => fail Failure { what: "every scan slot was busy" }
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
             fail Failure { what: "a damaged table" }
         }

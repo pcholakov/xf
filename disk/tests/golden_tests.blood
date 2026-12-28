@@ -85,7 +85,7 @@ priv fn log_from(text: str) -> Vec<(xf.Lsn, xf.Batch)>
 /// The root, and everything that a scan of the store returns.
 priv fn reads_text(s: Store) -> str
     needs { ReadAhead, std.sys.Fs, xf.Operators }
-    fails { xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    fails { xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError, xf.Corrupt }
 {
     let root = s.root_defined()
     let out = "root ${root.lsn.raw} ${hex_text(root.id.raw)}\n"
@@ -125,7 +125,7 @@ priv fn write_golden(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> str
     needs { DiskLock, ReadAhead, std.sys.Fs, xf.Operators, std.test.Asserts }
     fails {
         std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.Corrupt,
-        xf.SnapshotTooOld, ExportUnderway, ExportRefused,
+        xf.SnapshotTooOld, xf.TooBusy, ExportUnderway, ExportRefused,
     }
 {
     let zero = xf.Lsn { raw: 0 }

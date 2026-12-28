@@ -16,8 +16,23 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
         memtable_bytes_max: slabs * SLAB_BYTES,
         snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
         cache_bytes_max,
+        scans_max: DEFAULT_SCANS_MAX,
         prefault,
     }) catch { _ => assert false }
+}
+
+/// An env for `stores` stores with `tiny()` and `scans_max` shared reader scan slots.
+priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
+    let env = Env.new(EnvConfig {
+        slab_bytes: SLAB_BYTES,
+        memtable_bytes_max: stores * tiny_slabs() * SLAB_BYTES,
+        snapshot_slab_bytes_max: 0,
+        cache_bytes_max: 0,
+        scans_max,
+        prefault: false,
+    }) catch { _ => assert false }
+    assert env.stats().scans_open == 0
+    env
 }
 
 priv fn free_slabs(e: Env) -> u64 {
@@ -673,6 +688,9 @@ test "an env refuses limits that it cannot keep" {
     assert refusal(EnvConfig { memtable_bytes_max: limit, ..good }) is .None
     assert refusal(EnvConfig { snapshot_slab_bytes_max: limit, ..good }) is .None
     assert refusal(EnvConfig { cache_bytes_max: limit, ..good }) is .None
+    assert refusal(EnvConfig { scans_max: 0, ..good }) is .None
+    assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT, ..good }) is .None
+    assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT + 1, ..good }) is .Some(.TooLarge)
     let is_refused = try {
         Env.release(Env.new(EnvConfig { slab_bytes: 1, ..good })?)
         false
@@ -785,6 +803,10 @@ priv fn use_all_of(env: Env, mut out: Vec<OwnedSlab>) -> u64 {
     let store = env_admit(env, tiny()) catch { MemoryFull {} => return 0 }
     env_take_slabs(env, store, 2, mut out)
     let _ = env_note_snapshots(env, store, 1, 1)
+    assert env_take_scan_slot(env, store, true) is .Writer
+    assert env_take_scan_slot(env, store, false) is .Reader
+    env_return_scan_slot(env, store, .Reader)
+    env_return_scan_slot(env, store, .Writer)
     env_return_slabs(env, store, std.mem.take(mut out))
     let stores_open = env.stats().stores_open
     env.reclaim(store)
@@ -845,6 +867,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
         memtable_bytes_max: (ENV_FREE_SLABS_MAX + 1) * SLAB_BYTES,
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
+        scans_max: DEFAULT_SCANS_MAX,
         prefault: false,
     }
     assert refusal(EnvConfig { prefault: true, ..config }) is .Some(.TooLarge)
@@ -1075,6 +1098,338 @@ test "env_take_slabs reserves the output list once outside the lock" {
     env.reclaim(id)
 }
 
+/// Whether a scan of `snapshot` fails because every shared slot is in use.
+priv fn scan_is_busy(snapshot: Snapshot) -> bool {
+    try {
+        let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+        Scan.close(move scan)
+        false
+    } catch {
+        TooBusy {} => true
+        SnapshotTooOld {} => false
+    }
+}
+
+test "a writer scan uses its reserved slot when the shared pool is empty" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snapshot = reader.snapshot()?
+        defer Snapshot.release(move snapshot)
+        let refused = try {
+            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            Scan.close(move scan)
+            false
+        } catch {
+            TooBusy {} => true
+            SnapshotTooOld {} => false
+        }
+        assert refused
+        let writer = s.snapshot()
+        defer Snapshot.release(move writer)
+        let shared = Snapshot.share(writer)
+        defer Snapshot.release(move shared)
+        // The writer's reserved slot is free, and the shared snapshot still must not take it.
+        assert scan_is_busy(shared)
+        {
+            let scan = writer.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move scan)
+            assert env.stats().scans_open == 0
+            let second = try {
+                let other = writer.scan(key_of(0), key_of(KEY_SPACE))?
+                Scan.close(move other)
+                false
+            } catch {
+                TooBusy {} => true
+                SnapshotTooOld {} => false
+            }
+            assert second
+        }
+        let again = writer.scan(key_of(0), key_of(KEY_SPACE))?
+        Scan.close(move again)
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "the shared reader scan pool caps scans while the writer keeps its slot" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 2)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snap_a = reader.snapshot()?
+        defer Snapshot.release(move snap_a)
+        let snap_b = reader.snapshot()?
+        defer Snapshot.release(move snap_b)
+        let snap_c = reader.snapshot()?
+        defer Snapshot.release(move snap_c)
+        let writer = s.snapshot()
+        defer Snapshot.release(move writer)
+        {
+            let a = snap_a.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move a)
+            assert env.stats().scans_open == 1
+            let b = snap_b.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move b)
+            assert env.stats().scans_open == 2
+            assert scan_is_busy(snap_c)
+            let w1 = writer.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move w1)
+            assert env.stats().scans_open == 2
+            assert scan_is_busy(writer)
+        }
+        assert env.stats().scans_open == 0
+        let after = snap_c.scan(key_of(0), key_of(KEY_SPACE))?
+        defer Scan.close(move after)
+        assert env.stats().scans_open == 1
+    }
+}
+
+test "a writer's second scan takes a shared slot when one is free" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snapshot = reader.snapshot()?
+        defer Snapshot.release(move snapshot)
+        let writer = s.snapshot()
+        defer Snapshot.release(move writer)
+        let reserved = writer.scan(key_of(0), key_of(KEY_SPACE))?
+        defer Scan.close(move reserved)
+        {
+            let shared = writer.scan(key_of(0), key_of(KEY_SPACE))?
+            assert env.stats().scans_open == 1
+            defer Scan.close(move shared)
+            assert scan_is_busy(snapshot)
+        }
+        assert env.stats().scans_open == 0
+        let reader_scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+        assert env.stats().scans_open == 1
+        Scan.close(move reader_scan)
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "closing a store frees its scan slots and its snapshots are just too old" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(2, 1)
+        defer Env.release(move env)
+        let first = Store.create_in(env, tiny(), local())?
+        errdefer Store.close(move first)
+        let reader = first.reader()
+        defer Reader.release(move reader)
+        let snap = reader.snapshot()?
+        defer Snapshot.release(move snap)
+        let scan = snap.scan(key_of(0), key_of(KEY_SPACE))?
+        defer Scan.close(move scan)
+        let second = Store.create_in(env, tiny(), local())?
+        defer Store.close(move second)
+        let other = second.reader()
+        defer Reader.release(move other)
+        let other_snap = other.snapshot()?
+        defer Snapshot.release(move other_snap)
+        assert env.stats().scans_open == 1
+        Store.close(move first)
+        assert env.stats().scans_open == 0
+        let is_old = try {
+            let again = snap.scan(key_of(0), key_of(KEY_SPACE))?
+            Scan.close(move again)
+            false
+        } catch {
+            SnapshotTooOld {} => true
+            TooBusy {} => false
+        }
+        assert is_old
+        assert env.stats().scans_open == 0
+        let other_scan = other_snap.scan(key_of(0), key_of(KEY_SPACE)) catch {
+            SnapshotTooOld {} => assert false
+            TooBusy {} => assert false
+        }
+        defer Scan.close(move other_scan)
+        assert env.stats().scans_open == 1
+    }
+}
+
+test "a closed snapshot scan is too old even with no shared scan slots" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        Store.close(move s)
+        let is_old = try {
+            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            Scan.close(move scan)
+            false
+        } catch {
+            SnapshotTooOld {} => true
+            TooBusy {} => false
+        }
+        assert is_old
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "an expired snapshot scan says too old and leaks no slot" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local_brief())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, Batch {
+            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
+        })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snapshot = reader.snapshot()?
+        defer Snapshot.release(move snapshot)
+        for i in 2..5u64 {
+            apply(mut s, Lsn { raw: i }, Batch {
+                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
+            })?
+        }
+        assert is_too_old(snapshot)?
+        let is_old = try {
+            let scan = snapshot.scan(key_of(0), key_of(9))?
+            Scan.close(move scan)
+            false
+        } catch {
+            SnapshotTooOld {} => true
+            TooBusy {} => false
+        }
+        assert is_old
+        assert env.stats().scans_open == 0
+        let fresh = reader.snapshot()?
+        defer Snapshot.release(move fresh)
+        let live = fresh.scan(key_of(0), key_of(9))?
+        assert env.stats().scans_open == 1
+        Scan.close(move live)
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "an expired snapshot is too old even with no shared scan slots" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local_brief())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, Batch {
+            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
+        })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snapshot = reader.snapshot()?
+        defer Snapshot.release(move snapshot)
+        for i in 2..5u64 {
+            apply(mut s, Lsn { raw: i }, Batch {
+                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
+            })?
+        }
+        assert is_too_old(snapshot)?
+        let is_old = try {
+            let scan = snapshot.scan(key_of(0), key_of(9))?
+            Scan.close(move scan)
+            false
+        } catch {
+            SnapshotTooOld {} => true
+            TooBusy {} => false
+        }
+        assert is_old
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "an expired snapshot is too old when a full pool faces scan_back" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_scans(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local_brief())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, Batch {
+            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
+        })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let old = reader.snapshot()?
+        defer Snapshot.release(move old)
+        for i in 2..5u64 {
+            apply(mut s, Lsn { raw: i }, Batch {
+                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
+            })?
+        }
+        assert is_too_old(old)?
+        let fresh = reader.snapshot()?
+        defer Snapshot.release(move fresh)
+        let busy = fresh.scan(key_of(0), key_of(9))?
+        defer Scan.close(move busy)
+        assert env.stats().scans_open == 1
+        let is_old = try {
+            let scan = old.scan_back(key_of(0), key_of(9))?
+            Scan.close(move scan)
+            false
+        } catch {
+            SnapshotTooOld {} => true
+            TooBusy {} => false
+        }
+        assert is_old
+        assert env.stats().scans_open == 1
+    }
+}
+
+test "an unadmitted store cannot open an uncounted scan" {
+    let env = env_of_scans(1, 0)
+    defer Env.release(move env)
+    let handle = ReadHandle.open(env, true, empty_manifest(), Map.new())
+    let snapshot = Snapshot.new(handle)
+    ReadHandle.release(move handle)
+    defer Snapshot.release(move snapshot)
+    let is_old = try {
+        let scan = snapshot.scan(key_of(0), key_of(9))?
+        Scan.close(move scan)
+        false
+    } catch {
+        SnapshotTooOld {} => true
+        TooBusy {} => false
+    }
+    assert is_old
+    assert env.stats().scans_open == 0
+}
+
+test "reclaiming a store frees its scan slots for others" {
+    let env = env_of_scans(2, 2)
+    defer Env.release(move env)
+    let a = env_admit(env, tiny())?
+    let b = env_admit(env, tiny())?
+    assert env_take_scan_slot(env, a, true) is .Writer
+    assert env_take_scan_slot(env, a, false) is .Reader
+    assert env_take_scan_slot(env, b, false) is .Reader
+    assert env.stats().scans_open == 2
+    assert env_take_scan_slot(env, b, false) is .Full
+    env.reclaim(a)
+    assert env.stats().scans_open == 1
+    assert env_take_scan_slot(env, b, false) is .Reader
+    assert env.stats().scans_open == 2
+    env_return_scan_slot(env, a, .Reader)
+    env_return_scan_slot(env, a, .Writer)
+    assert env.stats().scans_open == 2
+    env_return_scan_slot(env, b, .Reader)
+    env_return_scan_slot(env, b, .Reader)
+    assert env.stats().scans_open == 0
+    env.reclaim(b)
+    assert env_take_scan_slot(env, b, false) is .Closed
+}
+
 /// As many entries as a record can have for its bytes: one empty key, and all keys of one byte.
 priv fn tiny_writes() -> Vec<Write> {
     let writes: Vec<Write> = [.Put { key: [], value: [] }]
@@ -1137,6 +1492,7 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
         memtable_bytes_max: 2 * tiny_slabs() * SLAB_BYTES,
         snapshot_slab_bytes_max: ENV_FREE_SLABS_MAX * SLAB_BYTES,
         cache_bytes_max: 0,
+        scans_max: DEFAULT_SCANS_MAX,
         prefault: false,
     }
     let env = Env.new(c)?

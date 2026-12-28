@@ -124,7 +124,7 @@ priv fn long_fill(mut l: Long, count: u64)
 /// Checks each long key, with every kind of read.
 priv fn check_long_reads(l: Long)
     needs { TableFiles, Operators, std.test.Asserts }
-    fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     let snapshot = l.store.snapshot()
     defer Snapshot.release(move snapshot)
@@ -267,7 +267,7 @@ priv const LONG_READS: [LongRead; 3] = [.Get, .Forward, .Backward]
 
 /// What `snapshot` has for the key `n`.
 priv fn long_read(snapshot: Snapshot, how: LongRead, n: u64) -> Option<Vec<u8>>
-    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators } fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
     let (from, to) = (key_of(n), key_of(n + 1))
     let scan = match how {
@@ -362,7 +362,7 @@ priv fn read_with_stop(
     defer Snapshot.release(move snapshot)
     provide { StoppingAppend(stop) } {
         try { long_read(snapshot, how, KEY_BARE)? == wanted } catch {
-            SnapshotTooOld {} | std.sys.IoError { .. } => false
+            SnapshotTooOld {} | TooBusy {} | std.sys.IoError { .. } => false
             Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
         }
     }

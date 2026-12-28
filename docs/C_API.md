@@ -41,6 +41,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced. |
 | `XF_TAKEN` / `XF_TARGET_DAMAGED` / `XF_EXPORT_UNDERWAY` | `-20` .. `-22` | Export directory has non-export files (`-20`), newest export corrupt (`-21`), or another export already holds the store's root (`-22`). |
 | `XF_MEMORY_FULL` | `-23` | The shared environment has no room for the store's memtables. Retry after another store is closed or reclaimed. |
+| `XF_TOO_BUSY` | `-24` | Every shared reader scan slot in the environment is in use. Retry later; the store's writer keeps its reserved scan slot. |
 
 ---
 
@@ -88,7 +89,7 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 
 ### Environment calls
 
-`xf_env_new` takes the slab size, memtable budget, snapshot slab budget, cache budget, and a nonzero `prefault` flag, and writes an environment handle. `xf_env_share` makes another handle on the same environment; `xf_env_release` gives one back. `xf_env_resize_cache` changes the shared cache budget. `xf_env_stats` writes the seven `EnvStats` fields in order (`stores_open`, `reserved_memtable_bytes`, `active_memtable_bytes`, `quiet_memtable_bytes`, `snapshot_slab_bytes`, `cache_bytes`, `cache_bytes_max`). `xf_env_for_store` computes the tight configuration for one store from an `xf.Config` array and the snapshot and cache budgets, writing `[slab_bytes, memtable_bytes_max, snapshot_slab_bytes_max, cache_bytes_max]`.
+`xf_env_new` takes the slab size, memtable budget, snapshot slab budget, cache budget, reader scan limit (`scans_max`), and a nonzero `prefault` flag, and writes an environment handle. `xf_env_share` makes another handle on the same environment; `xf_env_release` gives one back. `xf_env_resize_cache` changes the shared cache budget. `xf_env_stats` writes the eight `EnvStats` fields in order (`stores_open`, `reserved_memtable_bytes`, `active_memtable_bytes`, `quiet_memtable_bytes`, `snapshot_slab_bytes`, `cache_bytes`, `cache_bytes_max`, `scans_open`); `scans_open` is the number of shared reader scan slots in use (including writer scans that fell back to the shared pool, and excluding each store's reserved writer slot). `xf_env_for_store` computes the tight configuration for one store from an `xf.Config` array and the snapshot and cache budgets, writing `[slab_bytes, memtable_bytes_max, snapshot_slab_bytes_max, cache_bytes_max, scans_max]`. `xf_scan` returns `XF_TOO_BUSY` when every shared reader scan slot is in use; retry later, as a store's writer keeps its reserved scan slot.
 
 The `*_in` create, open, and import calls take `env` first and `store_id` after `lock`, and otherwise take the arguments and outputs of their plain counterparts. They lease the environment box only to take a counted share, and restore it before any disk I/O, so contention on one `env` handle is brief. Callers that share a single `env` handle across threads must still serialize access to it, retry `XF_BUSY`, or call `xf_env_share` to give each thread its own handle.
 

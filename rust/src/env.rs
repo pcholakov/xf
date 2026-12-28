@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::{Config, Error, LocalOptions, ffi};
 
-/// The memory budgets of an [`Env`]. Every value is in bytes.
+/// The budgets and limits of an [`Env`]. Sizes are in bytes; `scans_max` counts scans.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvConfig {
     /// The size of one memtable slab.
@@ -18,6 +18,9 @@ pub struct EnvConfig {
     /// The block cache budget. A store in a shared environment uses this budget instead of
     /// [`LocalOptions::cache_bytes_max`].
     pub cache_bytes_max: u64,
+    /// The most reader scans that may run at once across all stores. Each store also reserves one
+    /// scan slot for its writer, which this does not count. Zero refuses every reader scan.
+    pub scans_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
 }
@@ -49,6 +52,8 @@ pub struct EnvStats {
     pub cache_bytes: u64,
     /// The block cache budget.
     pub cache_bytes_max: u64,
+    /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
+    pub scans_open: u64,
 }
 
 /// Memory shared by several stores. Cloning a handle keeps the same memory alive.

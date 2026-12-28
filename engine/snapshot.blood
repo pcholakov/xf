@@ -9,12 +9,14 @@ pub linear struct Snapshot {
     pub lsn: Lsn,
     priv state: ReadHandle,
     priv pin: u64,
+    /// Whether this snapshot came from a store's writer, so its scan may use the reserved slot.
+    priv is_writer: bool,
 }
 
 /// Pins the state after the last applied record.
 pub fn Snapshot.new(state: ReadHandle) -> Snapshot {
     let .Some((pin, lsn)) = state.pin() else { assert false } // A store has it, so it is open.
-    Snapshot { lsn, state: state.share(), pin }
+    Snapshot { lsn, state: state.share(), pin, is_writer: true }
 }
 
 /// Takes snapshots of a store from any thread, while another one applies records.
@@ -29,7 +31,7 @@ pub struct StoreClosed {}
 /// The store after the last applied record. That may be a newer one by the time this returns.
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
     let .Some((pin, lsn)) = r.state.pin() else { fail StoreClosed {} }
-    Snapshot { lsn, state: r.state.share(), pin }
+    Snapshot { lsn, state: r.state.share(), pin, is_writer: false }
 }
 
 /// Gives the reader back. Its snapshots stay.
@@ -42,7 +44,7 @@ pub fn Reader.release(move r: Reader) {
 pub fn Snapshot.share(s: Snapshot) -> Snapshot {
     let pin = s.pin
     s.state.with { mut state => state.pin_again(pin) }
-    Snapshot { lsn: s.lsn, state: s.state.share(), pin }
+    Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: false }
 }
 
 /// Gives the snapshot back. Its scans keep a share of their own.
@@ -104,6 +106,8 @@ pub linear struct Scan {
     priv snapshot: Snapshot,
     /// Whether it reads the memtable of the cycle before the snapshot's, and so keeps it.
     priv holds_older: bool,
+    /// The scan slot that this scan took, which `Scan.close` gives back.
+    priv slot: ScanSlot,
     priv direction: Direction,
     /// Newest first. They are newer than `runs`.
     priv memtables: Vec<MemtableReader>,
@@ -116,7 +120,16 @@ pub linear struct Scan {
 }
 
 /// The keys in `from..to`, from the first to the last. Close it when done.
-pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan fails { SnapshotTooOld } {
+///
+/// Fails with `TooBusy` when every shared reader scan slot is in use and the writer's reserved
+/// slot is not this scan's to take.
+pub fn Snapshot.scan(
+    s: Snapshot,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Scan
+    fails { SnapshotTooOld, TooBusy }
+{
     s.scan_towards(.Forward, from, to)?
 }
 
@@ -128,23 +141,37 @@ pub fn Snapshot.scan_back(
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Scan
-    fails { SnapshotTooOld }
+    fails { SnapshotTooOld, TooBusy }
 {
     s.scan_towards(.Backward, from, to)?
 }
 
+/// Takes a scan slot without holding the `ReadState` lock, then pins the scan's state under it.
 priv fn Snapshot.scan_towards(
     s: Snapshot,
     direction: Direction,
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Scan
-    fails { SnapshotTooOld }
+    fails { SnapshotTooOld, TooBusy }
 {
+    let slot = match read_handle_take_scan_slot(s.state, s.is_writer) {
+        .Writer => ScanSlot.Writer
+        .Reader => ScanSlot.Reader
+        .Closed => fail SnapshotTooOld {}
+        .Full => {
+            s.check_age()?
+            fail TooBusy {}
+        }
+    }
+    errdefer read_handle_return_scan_slot(s.state, slot)
     let pin = s.pin
     let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = .None
     s.state.with { mut state => { found = read_state_pin_scan(mut state, pin, from, to) } }
     let .Some((point, runs)) = move found else { fail SnapshotTooOld {} }
+    if slot is .Writer {
+        assert s.is_writer
+    }
     let memtables: Vec<MemtableReader> = []
     for age in 0..point.cycle - point.cycle_oldest + 1 {
         memtables.push(MemtableReader {
@@ -156,8 +183,9 @@ priv fn Snapshot.scan_towards(
     let readers: Vec<RunReader> = []
     for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
-        snapshot: Snapshot { lsn: s.lsn, state: s.state.share(), pin },
+        snapshot: Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: s.is_writer },
         holds_older: has_older(point),
+        slot,
         direction,
         memtables,
         runs: readers,
@@ -167,11 +195,13 @@ priv fn Snapshot.scan_towards(
     }
 }
 
+
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
-    let Scan { snapshot, holds_older, .. } = move s
+    let Scan { snapshot, holds_older, slot, .. } = move s
     let Snapshot { state, pin, .. } = move snapshot
     read_handle_unpin_scan(state, pin, holds_older)
+    read_handle_return_scan_slot(state, slot)
     ReadHandle.release(move state)
 }
 

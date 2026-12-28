@@ -1,6 +1,6 @@
 # Bounded Node Memory: A Proposal
 
-**Status: a proposal, partly built. Steps 0 to 4 are done: `Env`, reserved memtables, the shared cache, the wiring through `engine/`, `disk/`, `embed/` and `rust/`, and the early release of memtables that snapshots kept. Two parts of Step 5 are done too: [the buffers that a store writes tables with](#pool-3-per-store-work-buffers-and-bounded-oversize-budget), and [reads of keys with very many operands](#pool-4-reserved-writer-scan-slot-and-shared-reader-scan-pool). [Pool 2](#pool-2-reserved-memtable-slabs-and-elastic-snapshot-pool) says what differs from the proposal.**
+**Status: a proposal, partly built. Steps 0 to 4 are done: `Env`, reserved memtables, the shared cache, the wiring through `engine/`, `disk/`, `embed/` and `rust/`, and the early release of memtables that snapshots kept. Three parts of Step 5 are done too: [the buffers that a store writes tables with](#pool-3-per-store-work-buffers-and-bounded-oversize-budget), [reads of keys with very many operands](#pool-4-reserved-writer-scan-slot-and-shared-reader-scan-pool), and [the writer's scan slot and shared reader scan pool](#pool-4-reserved-writer-scan-slot-and-shared-reader-scan-pool). [Pool 2](#pool-2-reserved-memtable-slabs-and-elastic-snapshot-pool) says what differs from the proposal.**
 
 `xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines a node-scoped memory model so an operator can size a server once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or failover bursts—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` shrinks elastic pools, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
@@ -58,7 +58,7 @@ The corrected design splits node memory cleanly under an explicit **`Env`** valu
 | Table builder blocks, hashes (reused since Step 5, part 1), tail | `block.blood`, `table.blood` | `table_bytes_max` | Per-store work buffers (reused across tables). The tail stays with its table |
 | Merge operator outputs | `entry.blood`, caller `Operators` | `older.len() + operand.len()` | Caller writes into provided buffer |
 | Cached blocks, map, S3-FIFO queues | `cache.blood` | `cache_bytes_max` (+ allocator overhead) | Shared sharded S3-FIFO block cache in `Env` |
-| Scan bounds, chunks, batches | `snapshot.blood` | Unbounded open scans today | 1 reserved slot per store + shared scan pool |
+| Scan bounds, chunks, batches | `snapshot.blood` | 1 reserved writer slot per store + `scans_max` shared reader slots | As built in Step 5, part 3 |
 | `get` result buffers | `snapshot.blood` | One value | Written into caller buffer or lent in place |
 | Table indexes and Bloom filters | `table.blood`, `filter.blood` | Store size (~20–100 MiB / GiB) | **Accounted** against `Env` metadata budget (single-buffer index) |
 | Table lists, plans, manifests | `plan.blood`, `manifest.blood` | Number of tables | Shared immutable `TableSet` (copy-on-write levels) |
@@ -172,7 +172,7 @@ A compaction or flush `Job` keeps its state across slices (two open blocks, a ta
 ### Pool 4: Reserved Writer Scan Slot and Shared Reader Scan Pool
 
 - **1 reserved scan slot per store for the writer thread:** a host may read or scan while applying records; 32 forgotten reader scans on other threads must never block `apply` on every store.
-- **Shared reader scan pool (`max_concurrent_scans`, ~700 KiB per slot):** concurrent reader scans check out a slot and return it on `Scan.close`. If all shared slots are busy, `scan` fails loudly with `TooBusy` (retryable; `apply` is unaffected).
+- **Shared reader scan pool (`scans_max`, default 32, ~700 KiB per slot):** concurrent reader scans check out a slot and return it on `Scan.close`. If all shared slots are busy, `scan` fails loudly with `TooBusy` (retryable; `apply` is unaffected).
 - **`get` and keys with very many operands:** `get` writes into a caller buffer (or lends in place) and copies memtable entries directly under `ReadHandle`. A key with tens of thousands of merge operands must **never** copy megabytes of raw operands into a fixed read buffer at once: reads fold operands incrementally (bounded by one slice of operands + running accumulator, which is bounded by `record_bytes_max` under the operator laws) so hot merge keys stay readable inside a bounded read budget.
 - **As built in Step 5, part 2** ([`engine/lookup.blood`](../engine/lookup.blood), [`engine/memtable_read.blood`](../engine/memtable_read.blood)). `Store.get`, `Snapshot.get` and scans in both directions copy a key with many operands in slices, each under its own lock.
   - **The limit for one key in one memtable** is a slice: 256 KiB of entries (header, key and body of each) or 4,096 versions, whichever comes first. A slice always has one version, however large.
@@ -184,7 +184,13 @@ A compaction or flush `Job` keeps its state across slices (two open blocks, a ta
   - **Nearly every key still takes one lock.** Only a `get` that needs more holds on to the older memtable, as an open scan does, so that a flush that ends in between cannot take it away. Each lock checks again that the snapshot has not expired.
   - **A scan frees the memory of an entry of more than 1 MiB** once it has passed it.
   - **It costs ordinary reads nothing.** *Measured* with `trial cost`, a `get` that merges 64 operands takes 2.4 instead of 3.3 µs, because the steps through the tree are always inlined now. A `get` of one version takes 0.44 instead of 0.46 µs. Scans and allocations stay the same.
-  - **What is left:** no budget counts these slices or the merged entries, and there is no scan pool yet. `get` still allocates its result.
+  - **What is left:** no budget counts these slices or the merged entries, and `get` still allocates its result.
+- **As built in Step 5, part 3** ([`engine/env.blood`](../engine/env.blood), [`engine/snapshot.blood`](../engine/snapshot.blood)). Each store reserves one scan slot for its own writer.
+  - **The writer's slot is separate from the shared pool.** A writer snapshot's scan uses the store's reserved slot if it is free; a second simultaneous writer scan falls back to the shared reader pool. `Reader.snapshot` and `Snapshot.share` never take the writer's slot.
+  - **The shared reader pool** has `scans_max` slots (default 32, at most 65,536; zero refuses every reader scan). `EnvStats.scans_open` counts the shared slots in use, not the reserved writer slots.
+  - **A scan takes a slot before its store's `ReadState` lock, and returns it after releasing its pin, outside that lock.** If the store is closed or the snapshot expired, the slot is returned and `SnapshotTooOld` is reported, never `TooBusy`. Nothing allocates under the lock of `Env`.
+  - **`Store.close` and `Env.reclaim` release the store's scan slots at once.** A trapped store never holds slots from healthy peers. C and Rust expose `XF_TOO_BUSY` and `Error::TooBusy`, plus `scans_max` and `EnvStats.scans_open`.
+  - **What still allocates:** no budget counts read slices or merged entries yet, and `get` still allocates its result.
 
 ### Pool 5: Accounted Table Metadata Budget and Shared Table Sets
 
@@ -246,7 +252,7 @@ Every limit has one explicit outcome. **No local limit may ever change what a re
 
 ### Dynamic runtime reconfiguration
 
-Because `Env` owns the shared pools—and none of them affect stored bytes—an operator can resize `cache_bytes_max`, the snapshot slab pool, `max_concurrent_scans`, `oversize_bytes_max`, or `metadata_bytes_max` at runtime without restarting the node.
+Because `Env` owns the shared pools—and none of them affect stored bytes—an operator can resize `cache_bytes_max`, the snapshot slab pool, `oversize_bytes_max`, or `metadata_bytes_max` at runtime without restarting the node. `scans_max` is set when the `Env` is created.
 
 ---
 
@@ -310,7 +316,7 @@ One unified sequence—each step is useful on its own and changes **no stored by
 | 2 | **Done, for each store on its own:** the arena B+ tree memtable. 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit what they were. Each store has its own `SlabPool` until Step 3 puts one in `Env`. | no | Fixes the one limit that was broken (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
 | 3 | **Done: Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Done: release older frozen memtables from snapshots at `1/16`** ([`engine/table_runs.blood`](../engine/table_runs.blood)), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan or multi-lock `Snapshot.get` still reads it. |
-| 5 | **Part 1 done: reused buffers for writing tables, and flushes that stop within a key** ([as built](#pool-3-per-store-work-buffers-and-bounded-oversize-budget)). **Part 2 done: `get` and scans that stop within a key** ([as built](#pool-4-reserved-writer-scan-slot-and-shared-reader-scan-pool)). **Left: work buffers for reading tables, bounded oversize budget, scan pool (1 reserved per store + shared reader slots), and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
+| 5 | **Parts 1–3 done: reused buffers for writing tables and flushes that stop within a key** ([as built](#pool-3-per-store-work-buffers-and-bounded-oversize-budget)); **`get` and scans that stop within a key, and scan slots (1 reserved per store + shared reader pool)** ([as built](#pool-4-reserved-writer-scan-slot-and-shared-reader-scan-pool)). **Left: work buffers for reading tables, bounded oversize budget, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
 | 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~138 MiB to ~42 MiB and eliminates oversized-block cache misses. |
 | 7 | **Optional (100+ GiB stores):** read cold table indexes through the shared block cache. | maybe | Decouples RAM from total disk size. |
 
