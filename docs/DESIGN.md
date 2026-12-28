@@ -330,10 +330,11 @@ it is closed, so deleting a table also closes its file.
 
 A snapshot is an LSN, that cycle's memtable, the frozen one if it is not in tables yet, and the set
 of tables visible at that LSN, the flush table included. The memtable keeps every version of a key,
-so a snapshot reads the newest version at or below its LSN. Old memtables and tables stay until no
-snapshot needs them. That takes memory and disk space, so `LocalOptions` limits both. Once snapshots
-keep more, the oldest ones fail with `SnapshotTooOld`. [Concurrent readers](#concurrent-readers)
-says how other threads use them.
+so a snapshot reads the newest version at or below its LSN. Once the frozen memtable is in tables,
+the snapshot reads those instead. Old memtables and tables stay until no snapshot needs them. That
+takes memory and disk space, so `LocalOptions` limits both. Once snapshots keep more, the oldest
+ones fail with `SnapshotTooOld`. [Concurrent readers](#concurrent-readers) says how other threads
+use them.
 
 ### Tables and blocks
 
@@ -703,10 +704,12 @@ One thread applies records. Any number of others read, each through its own `Sna
   expires the oldest ones, frees what only they needed, and only then may their files be deleted. So
   a long query lasts as long as there is room, and a reader that forgets its snapshot cannot take
   more than that room. Closing the store expires all of them.
-- **One snapshot costs little.** It keeps at most two memtables, and of the tables only those that
-  compaction has replaced since. So on disk it can never keep more than the store's size when it was
-  taken. The preset allows 32 GiB on disk and 256 MiB in memory, so a store of up to 32 GiB never
-  expires its only snapshot for disk space.
+- **One snapshot costs little.** It keeps the memtable of its cycle, and of the tables only those
+  that compaction has replaced since. If the memtable before that was not in tables yet, the
+  snapshot moves on to those tables once they are visible. Only a scan that was open by then keeps
+  that memtable, until it is closed. So on disk a snapshot can never keep more than the store's size
+  when it was taken, with the writes of the last cycle in tables. The preset allows 32 GiB on disk
+  and 256 MiB in memory, so a store of up to 32 GiB never expires its only snapshot for disk space.
 - **After any failed read, a snapshot checks its age again.** Blocks are read by table name. A
   snapshot does not hold its files open, because it can need thousands of them. So a read can
   find the file gone, or half written if the same table is being built again. If the snapshot has

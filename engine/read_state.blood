@@ -18,13 +18,24 @@ pub struct ReadPoint {
     pub set: u64,
 }
 
+/// Whether reads need the memtable of the cycle before `cycle` too.
+priv fn has_older(p: ReadPoint) -> bool { p.cycle_oldest < p.cycle }
+
 /// A point that readers hold on to.
 @derive(Copy)
 priv struct Pin {
     priv point: ReadPoint,
     priv holders: u64,
+    /// How many holders are scans that read the memtable of the cycle before `point.cycle`. They go
+    /// on doing so once `point` has those writes in tables.
+    priv old_scans: u64,
     /// When it was taken, on the clock of `Env`.
     priv stamp: u64,
+}
+
+/// The first cycle whose memtable the pin keeps. It keeps those from there to `point.cycle`.
+priv fn Pin.oldest_cycle(p: Pin) -> u64 {
+    if p.old_scans > 0 { p.point.cycle - 1 } else { p.point.cycle_oldest }
 }
 
 /// What reads need from the store: memtables, sets of tables and their indexes, and who uses which.
@@ -235,9 +246,9 @@ priv struct Needed {
     priv tables: Set<ContentId>,
 }
 
-/// Counts the memtables that reads at `point` need.
-priv fn Needed.add_cycles(mut n: Needed, point: ReadPoint) {
-    for cycle in point.cycle_oldest..point.cycle + 1 { n.cycles.insert(cycle) }
+/// Counts the memtables of the cycles from `oldest` to `newest`.
+priv fn Needed.add_cycles(mut n: Needed, oldest: u64, newest: u64) {
+    for cycle in oldest..newest + 1 { n.cycles.insert(cycle) }
 }
 
 priv fn Needed.add_run_ids(mut n: Needed, set: RunSet) {
@@ -260,9 +271,10 @@ priv struct KeptOnly {
     priv memory_bytes: u64,
 }
 
-priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> KeptOnly {
+priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly {
     let out = KeptOnly { tables: [], disk_bytes: 0, memory_bytes: 0 }
-    for cycle in point.cycle_oldest..point.cycle + 1 {
+    let point = pin.point
+    for cycle in pin.oldest_cycle()..point.cycle + 1 {
         if needed.cycles.contains(cycle) { continue }
         if s.memtables.get_view(cycle) is .Some(m) { out.memory_bytes += m.memory_bytes() }
     }
@@ -296,7 +308,7 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets:
         cycles: Set.new(), sets: Set.new(), runs: Set.new(), tables: Set.new(),
     }
     needed.runs.insert(0)
-    needed.add_cycles(s.now)
+    needed.add_cycles(s.now.cycle_oldest, s.now.cycle)
     needed.sets.insert(s.now.set)
     if s.root_held is .Some(ids) { for id in ids { needed.tables.insert(id) } }
     if s.sets.get_view(s.now.set) is .Some(set) {
@@ -316,16 +328,16 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets:
     let memory_left = options.snapshot_memory_bytes_max
     let is_full = false
     for id in pins {
-        let .Some(point) = s.pinned(id) else { continue }
+        let .Some(pin) = s.pins.get_cloned(id) else { continue }
         if !is_full {
-            let kept = s.kept_only(needed, point)
+            let kept = s.kept_only(needed, pin)
             if kept.disk_bytes <= disk_left && kept.memory_bytes <= memory_left {
                 disk_left -= kept.disk_bytes
                 memory_left -= kept.memory_bytes
-                needed.add_cycles(point)
-                needed.sets.insert(point.set)
+                needed.add_cycles(pin.oldest_cycle(), pin.point.cycle)
+                needed.sets.insert(pin.point.set)
                 for table in kept.tables { needed.tables.insert(table) }
-                if s.sets.get_view(point.set) is .Some(set) {
+                if s.sets.get_view(pin.point.set) is .Some(set) {
                     let set = set.clone()
                     needed.add_run_ids(set)
                 }
@@ -376,7 +388,7 @@ priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
     }
     if out.slabs == 0 { return out }
     s.pins.for_each { _, pin =>
-        if pin.point.cycle_oldest <= oldest && oldest <= pin.point.cycle {
+        if pin.oldest_cycle() <= oldest && oldest <= pin.point.cycle {
             out.relief = std.num.max(out.relief, pin.stamp)
         }
     }
@@ -386,28 +398,14 @@ priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
 /// Whether `Env` wants the pin gone: it is older than `watermark`, and keeps a memtable that the
 /// store does not need itself.
 priv fn Pin.is_pressed(p: Pin, now: ReadPoint, watermark: u64) -> bool {
-    p.stamp < watermark && p.point.cycle_oldest < now.cycle_oldest
+    p.stamp < watermark && p.oldest_cycle() < now.cycle_oldest
 }
 
-/// Whether there is something to let go of for `Env`: a pin that `read_state_relieve` would find,
-/// or a memtable that nothing needs since its last pin was released.
+/// Whether there is a pin that `read_state_relieve` would find.
 priv fn read_state_is_pressed(s: ReadState, watermark: u64) -> bool {
     let is_pressed = false
     s.pins.for_each { _, pin => { is_pressed = is_pressed || pin.is_pressed(s.now, watermark) } }
-    if is_pressed { return true }
-    s.memtables.for_each { cycle, _ =>
-        if cycle < s.now.cycle_oldest && !read_state_is_pinned(s, cycle) { is_pressed = true }
-    }
     is_pressed
-}
-
-/// Whether a pin keeps the memtable of `cycle`.
-priv fn read_state_is_pinned(s: ReadState, cycle: u64) -> bool {
-    let is_pinned = false
-    s.pins.for_each { _, pin =>
-        if pin.point.cycle_oldest <= cycle && cycle <= pin.point.cycle { is_pinned = true }
-    }
-    is_pinned
 }
 
 /// Expires the pins that `Env` wants gone. What only they needed goes with the next `drop_unused`.
@@ -424,7 +422,7 @@ priv fn read_state_relieve(mut s: ReadState, watermark: u64) {
 priv fn read_state_pin(mut s: ReadState, stamp: u64) -> u64 {
     let id = s.pin_next
     s.pin_next += 1
-    s.pins.insert(id, Pin { point: s.now, holders: 1, stamp })
+    s.pins.insert(id, Pin { point: s.now, holders: 1, old_scans: 0, stamp })
     id
 }
 
@@ -435,20 +433,38 @@ pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
     }
 }
 
-/// Gives up one holder's claim. What only it needed goes with the next `drop_unused`.
-pub fn ReadState.unpin(mut s: ReadState, id: u64) {
-    let _ = read_state_unpin_old(mut s, id)
+/// Counts a scan of `from..to` as one more holder of a pin. Returns the point that it reads, and
+/// the tables: see `runs_between`. `None` if the pin has expired.
+///
+/// All this takes one lock. A flush in between could drop a memtable that the scan is to read.
+priv fn read_state_pin_scan(
+    mut s: ReadState,
+    id: u64,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
+    let .Some(pin) = s.pins.get_cloned(id) else { return .None }
+    let old_scans = if has_older(pin.point) { pin.old_scans + 1 } else { pin.old_scans }
+    s.pins.insert(id, Pin { holders: pin.holders + 1, old_scans, ..pin })
+    .Some((pin.point, s.runs_between(pin.point, from, to)))
 }
 
-/// Gives up one holder's claim and reports whether the pin is now gone while it kept an older
-/// memtable that the store does not need itself.
-priv fn read_state_unpin_old(mut s: ReadState, id: u64) -> bool {
+/// Gives up one holder's claim: that of a scan which reads the older memtable, if `holds_older`.
+/// What only it needed goes with the next `drop_unused`.
+///
+/// Returns whether the pin has let go of a memtable that the store does not need itself. It can do
+/// that while others still hold it, since they read the same writes from tables.
+priv fn read_state_unpin_old(mut s: ReadState, id: u64, holds_older: bool) -> bool {
     let .Some(pin) = s.pins.remove(id) else { return false }
-    if pin.holders > 1 {
-        s.pins.insert(id, Pin { holders: pin.holders - 1, ..pin })
-        return false
+    assert !holds_older || pin.old_scans > 0
+    let old_scans = if holds_older { pin.old_scans - 1 } else { pin.old_scans }
+    let left = Pin { holders: pin.holders - 1, old_scans, ..pin }
+    assert left.holders >= left.old_scans
+    if left.holders > 0 {
+        s.pins.insert(id, left)
+        if left.oldest_cycle() == pin.oldest_cycle() { return false }
     }
-    pin.point.cycle_oldest < s.now.cycle_oldest
+    pin.oldest_cycle() < s.now.cycle_oldest
 }
 
 /// The point that a pin holds on to, or `None` if it has expired.

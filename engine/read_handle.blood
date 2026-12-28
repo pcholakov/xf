@@ -204,29 +204,37 @@ pub fn ReadHandle.write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
     }
 }
 
-/// Gives up one holder of `pin`. Marks cleanup pending if the last holder kept an older memtable.
-priv fn read_handle_unpin(h: ReadHandle, pin: u64) {
+/// Gives up one holder of `pin` that is no scan.
+priv fn read_handle_unpin(h: ReadHandle, pin: u64) { read_handle_unpin_scan(h, pin, false) }
+
+/// Gives up one holder of `pin`: see `read_state_unpin_old`. Marks cleanup pending if that leaves
+/// an old memtable behind.
+priv fn read_handle_unpin_scan(h: ReadHandle, pin: u64, holds_older: bool) {
     h.tenancy.with { t =>
         std.sync.Shared.with_mutex(h.shared) { mut s =>
-            if read_state_unpin_old(mut s, pin) { let _ = t.unpinned_old.fetch_add(1, .Release) }
+            if read_state_unpin_old(mut s, pin, holds_older) {
+                let _ = t.unpinned_old.fetch_add(1, .Release)
+            }
         }
     }
 }
 
-/// Whether snapshots may have to go because those of all stores together keep too much, or a
-/// released snapshot left an old memtable behind. Then `read_handle_drop_unused` must follow.
+/// Whether `read_handle_drop_unused` must follow. Either `Env` wants snapshots gone, since those of
+/// all stores together keep too much. Or a released snapshot or a closed scan has let go of an old
+/// memtable. If others still keep that one, `Env` has to hear which of them is the newest now.
 priv fn read_handle_is_pressed(h: ReadHandle) -> bool {
     h.tenancy.with { t =>
         let watermark = env_watermark(t.env)
         let unpinned = t.unpinned_old.load(.Acquire)
-        let is_same = watermark == t.watermark_seen.load(.Relaxed)
-            && unpinned == t.unpinned_seen.load(.Relaxed)
-        if is_same {
+        let has_let_go = unpinned != t.unpinned_seen.load(.Relaxed)
+        if !has_let_go && watermark == t.watermark_seen.load(.Relaxed) {
             false
         } else {
             t.watermark_seen.store(watermark, .Relaxed)
             t.unpinned_seen.store(unpinned, .Relaxed)
-            std.sync.Shared.with_mutex(h.shared) { mut s => read_state_is_pressed(s, watermark) }
+            has_let_go || std.sync.Shared.with_mutex(h.shared) { mut s =>
+                read_state_is_pressed(s, watermark)
+            }
         }
     }
 }

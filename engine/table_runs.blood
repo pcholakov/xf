@@ -51,10 +51,24 @@ priv fn read_state_show_set(mut s: ReadState, set: RunSet, move added: Vec<Table
 }
 
 /// Makes `set` the visible one, which holds the last cycle's writes in tables. So reads no longer
-/// need that cycle's memtable.
+/// need that cycle's memtable. Nor do snapshots that were taken after it ended, but scans of them
+/// that are open keep it.
 priv fn read_state_show_flush_set(mut s: ReadState, set: RunSet, move added: Vec<Table>) {
+    let before = s.now
+    assert has_older(before)
     read_state_show_set(mut s, set, move added)
     s.now.cycle_oldest = s.now.cycle
+    let now = s.now
+    s.pins.for_each_mut { _, mut pin =>
+        // An older pin stays as it is, since the tables have writes from after its LSN.
+        if pin.point.cycle == now.cycle {
+            // No compaction shows its tables during a flush. So the new set is the old one with
+            // what was flushed, and has all tables that open scans of the pin read.
+            assert pin.point.set == before.set
+            assert pin.point.cycle_oldest == before.cycle_oldest
+            pin.point = ReadPoint { lsn: pin.point.lsn, ..now }
+        }
+    }
 }
 
 /// The tables that a run set names. Copies them out of the state.

@@ -48,9 +48,10 @@ pub struct LocalOptions {
     /// The oldest ones expire when a cycle ends with more, and when a root is published. So either
     /// can go over by about what one cycle replaces.
     ///
-    /// No single snapshot can keep more on disk than the store's size when it was taken. In memory,
-    /// one keeps up to two memtables, and the indexes of its tables. A memtable counts with all the
-    /// memory that it takes, which is 2 MiB at least.
+    /// No single snapshot can keep more on disk than the store's size when it was taken, with the
+    /// writes of the last cycle in tables. In memory, one keeps the memtable of its cycle and the
+    /// indexes of its tables. A scan can keep the memtable before that too. A memtable counts with
+    /// all the memory that it takes, which is 2 MiB at least.
     pub snapshot_disk_bytes_max: u64,
     pub snapshot_memory_bytes_max: u64,
     /// The memory for blocks that reads may need again. Zero keeps none. Counts only for a store

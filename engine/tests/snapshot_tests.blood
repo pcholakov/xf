@@ -1,0 +1,455 @@
+/// Snapshots that are taken while the last cycle's memtable is on its way into tables. They keep it
+/// until it is there, and after that only for the scans that were open by then.
+namespace xf
+
+/// Like `tiny`, but with room for about twenty records before the last cycle's memtable has to be
+/// in tables.
+priv fn roomy() -> Config {
+    let c = tiny()
+    c.memtable_bytes_max = 16_384
+    c.cycle_records_max = 320
+    c.level_1_bytes_max = 32_768
+    c
+}
+
+/// Memory for this many stores with `roomy()`, and for `snapshot_slabs` that only snapshots need.
+priv fn env_roomy_for(stores: u64, snapshot_slabs: u64) -> Env {
+    env_of_slabs(stores * memtable_slabs_reserved(roomy(), SLAB_BYTES), snapshot_slabs, 0, false)
+}
+
+priv fn env_roomy(snapshot_slabs: u64) -> Env { env_roomy_for(1, snapshot_slabs) }
+
+/// A log without checkpoints, so that only the number and the size of its records end a cycle.
+priv fn steady_log(seed: u64) -> Vec<(Lsn, Batch)> {
+    let log = log_of(seed, KEYS_ALL[seed % KEYS_ALL.len()], 3000)
+    for i in 0..log.len() { log[i].1.is_checkpoint = false }
+    log
+}
+
+/// A store, the log that it gets, and what it must hold after the first `at` records.
+priv struct Checked {
+    priv store: Store,
+    priv log: Vec<(Lsn, Batch)>,
+    priv at: u64,
+    priv model: Reference,
+}
+
+priv fn checked_new(env: Env, options: LocalOptions, seed: u64) -> Checked
+    needs { TableFiles, Operators } fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
+{
+    Checked {
+        store: Store.create_in(env, roomy(), options)?,
+        log: steady_log(seed),
+        at: 0,
+        model: Reference { values: std.BTreeMap.new() },
+    }
+}
+
+priv fn checked_close(move c: Checked) {
+    let Checked { store, .. } = move c
+    Store.close(move store)
+}
+
+/// Applies the next record.
+priv fn go_on(mut c: Checked)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    apply(mut c.store, c.log[c.at].0, c.log[c.at].1)?
+    c.model.apply(c.log[c.at].1)
+    c.at += 1
+}
+
+/// Applies the next record with one more write, after which the store never again holds what it did
+/// before. The log has no key of this length, and no other record has this value.
+priv fn go_on_with_change(mut c: Checked)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let key = key_of(0)
+    key.push(0)
+    let value: Vec<u8> = []
+    value.push_u64_be(c.log[c.at].0.raw)
+    c.log[c.at].1.writes.push(.Put { key, value })
+    go_on(mut c)?
+}
+
+/// Whether the last cycle's memtable is not in tables yet.
+priv fn is_flushing(s: Store) -> bool { s.phase is .Flush(_) }
+
+/// Goes on until a new cycle has some records, and the last one's memtable is not in tables yet.
+/// Returns the number of the last cycle.
+priv fn go_to_flush(mut c: Checked) -> u64
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    // Bounded by the log: indexing it traps at its end.
+    while !is_flushing(c.store) || c.store.cycle_records < 6 { go_on(mut c)? }
+    c.store.cycle - 1
+}
+
+/// Goes on until that memtable is in tables.
+priv fn go_past_flush(mut c: Checked)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    while is_flushing(c.store) { go_on(mut c)? }
+}
+
+priv fn has_memtable(s: Store, cycle: u64) -> bool {
+    s.state.with { mut state => state.memtables.contains(cycle) }
+}
+
+/// Adds the next pairs of a scan to `out`. Returns whether there were any.
+priv fn read_some(mut scan: Scan, bytes_max: u64, mut out: Vec<(Vec<u8>, Vec<u8>)>) -> bool
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let batch = scan.next(bytes_max)?
+    let is_more = batch.len() > 0
+    for pair in move batch { out.push(pair) }
+    is_more
+}
+
+priv fn read_rest(mut scan: Scan, mut out: Vec<(Vec<u8>, Vec<u8>)>)
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    while read_some(mut scan, 100, mut out)? {}
+}
+
+test "a snapshot keeps no memtable of an earlier cycle once that is in tables" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        // Neither limit leaves a snapshot anything that the store does not need itself.
+        let env = env_roomy(0)
+        defer Env.release(move env)
+        let c = checked_new(env, local_brief(), seed)?
+        defer checked_close(move c)
+        let r = Random { state: seed }
+        for _ in 0..3 {
+            let last = go_to_flush(mut c)?
+            let snapshot = c.store.snapshot()
+            defer Snapshot.release(move snapshot)
+            let values = c.model.values.clone()
+            assert holds(snapshot, values, mut r)?
+            assert has_memtable(c.store, last)
+            go_on_with_change(mut c)?
+            go_past_flush(mut c)?
+            assert !has_memtable(c.store, last)
+            assert env.stats().snapshot_slab_bytes == 0
+            assert values.entries_cloned() != c.model.values.entries_cloned()
+            assert holds(snapshot, values, mut r)?
+        }
+    }
+}
+
+test "a checkpoint takes the older memtable from a snapshot too" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_roomy(100)
+        defer Env.release(move env)
+        let c = checked_new(env, local(), seed)?
+        defer checked_close(move c)
+        let r = Random { state: seed }
+        let last = go_to_flush(mut c)?
+        let snapshot = c.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        let values = c.model.values.clone()
+        c.log[c.at].1.is_checkpoint = true
+        go_on(mut c)?
+        assert !is_flushing(c.store)
+        assert !has_memtable(c.store, last)
+        // Its own cycle has ended as well. The tables have later writes of that one.
+        assert has_memtable(c.store, last + 1)
+        assert holds(snapshot, values, mut r)?
+    }
+}
+
+test "open scans keep an older memtable until the last of them is closed" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_roomy(100)
+        defer Env.release(move env)
+        let c = checked_new(env, local(), seed)?
+        defer checked_close(move c)
+        let r = Random { state: seed }
+        let last = go_to_flush(mut c)?
+        let snapshot = c.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        let all = c.model.values.entries_cloned()
+        let values = c.model.values.clone()
+        {
+            let down = snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move down)
+            let falling: Vec<(Vec<u8>, Vec<u8>)> = []
+            assert read_some(mut down, 60, mut falling)?
+            {
+                let up = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+                defer Scan.close(move up)
+                let rising: Vec<(Vec<u8>, Vec<u8>)> = []
+                assert read_some(mut up, 60, mut rising)?
+                go_past_flush(mut c)?
+                assert has_memtable(c.store, last)
+                assert env.stats().snapshot_slab_bytes > 0
+                assert rising.len() < all.len()
+                read_rest(mut up, mut rising)?
+                assert rising == all
+                // A scan that is opened now reads those writes from tables, so it keeps nothing.
+                assert holds(snapshot, values, mut r)?
+            }
+            go_on(mut c)?
+            assert has_memtable(c.store, last)
+            assert env.stats().snapshot_slab_bytes > 0
+            assert falling.len() < all.len()
+            read_rest(mut down, mut falling)?
+            falling.reverse()
+            assert falling == all
+        }
+        // One record sweeps it, though no snapshot was released and `Env` asked for nothing.
+        go_on(mut c)?
+        assert env_watermark(env) == 0
+        assert !has_memtable(c.store, last)
+        assert env.stats().snapshot_slab_bytes == 0
+        assert holds(snapshot, values, mut r)?
+    }
+}
+
+test "a scan that outlives its snapshot keeps an older memtable alone" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_roomy(100)
+        defer Env.release(move env)
+        let c = checked_new(env, local(), seed)?
+        defer checked_close(move c)
+        let last = go_to_flush(mut c)?
+        {
+            let scan = {
+                let snapshot = c.store.snapshot()
+                defer Snapshot.release(move snapshot)
+                snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            }
+            defer Scan.close(move scan)
+            let all = c.model.values.entries_cloned()
+            go_past_flush(mut c)?
+            assert has_memtable(c.store, last)
+            let found: Vec<(Vec<u8>, Vec<u8>)> = []
+            read_rest(mut scan, mut found)?
+            assert found == all
+        }
+        go_on(mut c)?
+        assert !has_memtable(c.store, last)
+        assert env.stats().snapshot_slab_bytes == 0
+    }
+}
+
+test "a snapshot from the middle of a cycle never sees the rest of it" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_roomy(100)
+        defer Env.release(move env)
+        let c = checked_new(env, local(), seed)?
+        defer checked_close(move c)
+        let r = Random { state: seed }
+        let _ = go_to_flush(mut c)?
+        go_past_flush(mut c)?
+        let own = c.store.cycle
+        {
+            let snapshot = c.store.snapshot()
+            defer Snapshot.release(move snapshot)
+            let values = c.model.values.clone()
+            go_on_with_change(mut c)?
+            assert go_to_flush(mut c)? == own
+            assert values.entries_cloned() != c.model.values.entries_cloned()
+            go_past_flush(mut c)?
+            assert has_memtable(c.store, own)
+            assert env.stats().snapshot_slab_bytes > 0
+            assert holds(snapshot, values, mut r)?
+        }
+        go_on(mut c)?
+        assert !has_memtable(c.store, own)
+        assert env.stats().snapshot_slab_bytes == 0
+    }
+}
+
+priv fn is_scan_too_old(mut scan: Scan) -> bool
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    try { let _ = scan.next(1)?; false } catch {
+        SnapshotTooOld {} => true
+        e => fail e
+    }
+}
+
+test "a memtable that only an open scan needs counts against both limits" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        // First the limit of `Env` leaves no room for it, then that of the store.
+        for (slabs, options) in [(0u64, local()), (100u64, local_brief())] {
+            let env = env_roomy(slabs)
+            defer Env.release(move env)
+            let c = checked_new(env, options, seed)?
+            defer checked_close(move c)
+            let last = go_to_flush(mut c)?
+            let snapshot = c.store.snapshot()
+            defer Snapshot.release(move snapshot)
+            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move scan)
+            assert !is_scan_too_old(mut scan)?
+            go_past_flush(mut c)?
+            assert is_scan_too_old(mut scan)?
+            assert is_too_old(snapshot)?
+            assert !has_memtable(c.store, last)
+            assert env.stats().snapshot_slab_bytes == 0
+        }
+    }
+}
+
+test "the oldest snapshot goes first after a newer one lets go of the same memtable" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        // Room for the older memtable of one store, but not of both.
+        let env = env_roomy_for(2, 2)
+        defer Env.release(move env)
+        let a = checked_new(env, local(), seed)?
+        defer checked_close(move a)
+        let b = checked_new(env, local(), seed.wrapping_add(1))?
+        defer checked_close(move b)
+        go_on(mut a)?
+        go_on(mut b)?
+        let oldest = a.store.snapshot()
+        defer Snapshot.release(move oldest)
+        let last = go_to_flush(mut a)?
+        let middle = b.store.snapshot()
+        defer Snapshot.release(move middle)
+        let _ = go_to_flush(mut b)?
+        let newest = a.store.snapshot()
+        defer Snapshot.release(move newest)
+        {
+            let scan = newest.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move scan)
+            go_past_flush(mut a)?
+        }
+        // `oldest` still keeps the memtable, but it alone. `Env` has to hear of that.
+        go_on(mut a)?
+        assert has_memtable(a.store, last)
+        assert env_watermark(env) == 0
+        go_past_flush(mut b)?
+        go_on(mut a)?
+        assert is_too_old(oldest)?
+        assert !is_too_old(middle)?
+        assert !is_too_old(newest)?
+        assert !has_memtable(a.store, last)
+    }
+}
+
+/// How often the writer and the readers below meet while a memtable is on its way into tables.
+priv const MEETINGS: u64 = 6
+
+priv const READERS: u64 = 3
+
+/// Where they meet. `may_open` lets a reader take a snapshot, and `has_opened` lets the writer go
+/// on.
+priv struct Meeting {
+    priv may_open: std.sync.Semaphore,
+    priv has_opened: std.sync.Semaphore,
+}
+
+priv fn offer(readers: std.sync.Channel<Reader>, move reader: Reader) -> bool {
+    match readers.try_send(move reader) {
+        .Ok(_) => true
+        .Err(std.sync.SendError.Full { item } | std.sync.SendError.Closed { item }) => {
+            Reader.release(move item)
+            false
+        }
+    }
+}
+
+/// Brings `model` to the state after the record at `lsn`.
+priv fn catch_up(mut model: Reference, log: Vec<(Lsn, Batch)>, mut at: u64, lsn: Lsn)
+    needs { Operators }
+{
+    while at < log.len() && log[at].0 <= lsn {
+        model.apply(log[at].1)
+        at += 1
+    }
+}
+
+/// Opens scans while the writer waits, and reads most of them while it goes on. Returns whether
+/// they and some later snapshots had what they should.
+priv fn read_across_flushes(
+    readers: std.sync.Channel<Reader>,
+    meeting: std.sync.Shared<Meeting>,
+    seed: u64,
+    first: u64,
+) -> bool
+    needs { TableFiles, Operators }
+{
+    let reader = readers.recv() catch { std.sync.ChannelClosed {} => return false }
+    defer Reader.release(move reader)
+    let r = Random { state: first }
+    let log = steady_log(seed)
+    let model = Reference { values: std.BTreeMap.new() }
+    let at: u64 = 0
+    let is_right = true
+    for _ in 0..MEETINGS {
+        meeting.with { m => m.may_open.acquire(1) }
+        let is_waiting = true
+        // The writer waits for every reader, so one that fails has to say that it is there too.
+        let is_same = try {
+            let snapshot = reader.snapshot()?
+            defer Snapshot.release(move snapshot)
+            catch_up(mut model, log, mut at, snapshot.lsn)
+            let up = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move up)
+            let down = snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move down)
+            let (rising, falling): (Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, Vec<u8>)>) = ([], [])
+            let _ = read_some(mut up, 1 + r.below(200), mut rising)?
+            let _ = read_some(mut down, 1 + r.below(200), mut falling)?
+            let was_early = up.holds_older && down.holds_older
+            is_waiting = false
+            meeting.with { m => m.has_opened.release(1) }
+            read_rest(mut up, mut rising)?
+            let is_held = holds(snapshot, model.values, mut r)?
+            read_rest(mut down, mut falling)?
+            falling.reverse()
+            let all = model.values.entries_cloned()
+            let later = reader.snapshot()?
+            defer Snapshot.release(move later)
+            catch_up(mut model, log, mut at, later.lsn)
+            was_early && is_held && rising == all && falling == all
+                && holds(later, model.values, mut r)?
+        } catch {
+            SnapshotTooOld {} | StoreClosed {} | std.sys.IoError { .. } => false
+            Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+        }
+        if is_waiting { meeting.with { m => m.has_opened.release(1) } }
+        is_right = is_right && is_same
+    }
+    is_right
+}
+
+test "scans on other threads read the same while memtables go into tables" (seed: u64) {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let env = env_roomy(100)
+        defer Env.release(move env)
+        let c = checked_new(env, local(), seed)?
+        defer checked_close(move c)
+        let readers: std.sync.Channel<Reader> = std.sync.Channel.new(READERS)
+        defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
+        for _ in 0..READERS { assert offer(readers, c.store.reader()) }
+        let meeting = std.sync.Shared.new(Meeting {
+            may_open: std.sync.Semaphore.new(0),
+            has_opened: std.sync.Semaphore.new(0),
+        })
+        defer std.sync.Shared.release(move meeting)
+        scope {
+            let one = fork { read_across_flushes(readers, meeting, seed, 1) }
+            errdefer std.tasks.Task.cancel(move one)
+            let two = fork { read_across_flushes(readers, meeting, seed, 2) }
+            errdefer std.tasks.Task.cancel(move two)
+            let three = fork { read_across_flushes(readers, meeting, seed, 3) }
+            errdefer std.tasks.Task.cancel(move three)
+            for _ in 0..MEETINGS {
+                let _ = go_to_flush(mut c)?
+                meeting.with { m => m.may_open.release(READERS) }
+                meeting.with { m => m.has_opened.acquire(READERS) }
+                go_past_flush(mut c)?
+            }
+            assert std.tasks.Task.join_ok(move one)
+            assert std.tasks.Task.join_ok(move two)
+            assert std.tasks.Task.join_ok(move three)
+        }
+        // Whatever the last scans left behind goes with one more record.
+        go_on(mut c)?
+        assert env.stats().snapshot_slab_bytes == 0
+    }
+}

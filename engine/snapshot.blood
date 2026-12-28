@@ -128,7 +128,10 @@ priv struct MemtableReader {
 /// Goes through a range of keys in order, or in the opposite one. It holds its own share of the
 /// snapshot, one block for each run of tables, and one batch of each memtable.
 pub linear struct Scan {
+    /// `read_state_pin_scan` counted this share, so only `Scan.close` may give it back.
     priv snapshot: Snapshot,
+    /// Whether it reads the memtable of the cycle before the snapshot's, and so keeps it.
+    priv holds_older: bool,
     priv direction: Direction,
     /// Newest first. They are newer than `runs`.
     priv memtables: Vec<MemtableReader>,
@@ -167,13 +170,8 @@ priv fn Snapshot.scan_towards(
     fails { SnapshotTooOld }
 {
     let pin = s.pin
-    let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = s.state.with { mut state =>
-        if state.pinned(pin) is .Some(point) {
-            .Some((point, state.runs_between(point, from, to)))
-        } else {
-            .None
-        }
-    }
+    let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = .None
+    s.state.with { mut state => { found = read_state_pin_scan(mut state, pin, from, to) } }
     let .Some((point, runs)) = move found else { fail SnapshotTooOld {} }
     let memtables: Vec<MemtableReader> = []
     for age in 0..point.cycle - point.cycle_oldest + 1 {
@@ -186,7 +184,8 @@ priv fn Snapshot.scan_towards(
     let readers: Vec<RunReader> = []
     for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
-        snapshot: s.share(),
+        snapshot: Snapshot { lsn: s.lsn, state: s.state.share(), pin },
+        holds_older: has_older(point),
         direction,
         memtables,
         runs: readers,
@@ -198,8 +197,10 @@ priv fn Snapshot.scan_towards(
 
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
-    let Scan { snapshot, .. } = move s
-    Snapshot.release(move snapshot)
+    let Scan { snapshot, holds_older, .. } = move s
+    let Snapshot { state, pin, .. } = move snapshot
+    read_handle_unpin_scan(state, pin, holds_older)
+    ReadHandle.release(move state)
 }
 
 /// The next keys and values, in the order of the scan: about `bytes_max` bytes, but at least one
