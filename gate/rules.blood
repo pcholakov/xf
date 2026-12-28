@@ -269,18 +269,26 @@ pub fn Density.add(mut d: Density, s: Source) {
 /// for each package, with a tab before the number. A package that is not listed has no minimum.
 pub const DENSITY_PATH: str = "gate/density.tsv"
 
-/// Fails a package that has fewer assertions than the list wants.
+/// Fails a package that has fewer assertions than the list wants, or an empty list.
 pub fn check_density(all: Vec<Density>, list: str, mut out: Vec<Finding>) {
     let row_number: u64 = 0
+    let seen: u64 = 0
     for row in list.lines() {
         row_number += 1
         if row.is_empty() || row.starts_with("#") { continue }
+        seen += 1
         let parts = row.split("\t")
         let problem = density_problem(all, parts[0], if parts.len() == 2 { parts[1] } else { "" })
         if problem.is_empty() { continue }
         out.push(Finding {
             rule: "density", path: DENSITY_PATH, line: row_number, item: parts[0].clone(),
             what: problem,
+        })
+    }
+    if seen == 0 {
+        out.push(Finding {
+            rule: "density", path: DENSITY_PATH, line: 0, item: "",
+            what: "has no package floors",
         })
     }
 }

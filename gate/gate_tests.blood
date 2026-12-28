@@ -145,6 +145,10 @@ test "a package keeps its share of assertions" {
     let found: Vec<Finding> = []
     check_density(all, list, mut found)
     assert [f.line for f in found] == [3, 4, 5]
+    let empty: Vec<Finding> = []
+    check_density(all, "", mut empty)
+    assert empty.len() == 1
+    assert empty[0].rule == "density"
 }
 
 /// The rules that a commit breaks, in order.
