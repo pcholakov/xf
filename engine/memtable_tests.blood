@@ -68,28 +68,98 @@ priv fn some_body(mut r: Random, kind: EntryKind, can_be_long: bool) -> Vec<u8> 
     body
 }
 
+/// Fails if a slice of one key's versions, from entry `first` on, is larger than it may be.
+priv fn check_read_slice(out: EntryList, first: u64) {
+    let count = out.len() - first
+    assert count > 0
+    assert count <= READ_SLICE_VERSIONS
+    if count > 1 { assert out.bytes_between(first, out.len()) <= READ_SLICE_BYTES }
+}
+
+/// Completes the last key of `out`, which was cut at `cut`: puts its older versions before those
+/// that are there.
+priv fn add_older_versions(m: Memtable, cut: Option<Held>, mut out: EntryList) {
+    if cut is .None { return }
+    let first = out.len() - 1
+    while first > 0 && std.bytes.eq(out.key(first - 1), out.key(first)) { first -= 1 }
+    check_read_slice(out, first)
+    let slices: Vec<EntryList> = []
+    let next = cut
+    while next is .Some(from) {
+        let slice = EntryList.new()
+        next = memtable_read_older(m, from, mut slice)
+        check_read_slice(slice, 0)
+        slices.push(slice)
+    }
+    slices.reverse()
+    let whole = EntryList.new()
+    for i in 0..first { whole.push(out.key(i), out.kind(i), out.body(i)) }
+    for l in slices { for i in 0..l.len() { whole.push(l.key(i), l.kind(i), l.body(i)) } }
+    for i in first..out.len() { whole.push(out.key(i), out.kind(i), out.body(i)) }
+    out = whole
+}
+
+/// Adds the versions that decide each key of a range to `out`, all of them. Returns the bytes of
+/// all writes to those keys.
+priv fn read_whole(m: Memtable, lsn: Lsn, from: [u8], to: Option<[u8]>, mut out: EntryList)
+    -> u64
+{
+    let bytes: u64 = 0
+    let next: Option<ChunkPoint> = .Some(.Start)
+    while next is .Some(_) {
+        let part = EntryList.new()
+        let end = memtable_chunk(m, lsn, from, to, mut next, std.u64.MAX, mut part)
+        if end.cut is .None { assert next is .None }
+        add_older_versions(m, end.cut, mut part)
+        for i in 0..part.len() { out.push(part.key(i), part.kind(i), part.body(i)) }
+        bytes += end.bytes
+    }
+    bytes
+}
+
+/// The same from the last key to the first.
+priv fn read_whole_back(m: Memtable, from: Vec<u8>, to: Vec<u8>, mut out: EntryList) {
+    let next: Option<ChunkPoint> = .Some(.Start)
+    while next is .Some(_) {
+        let part = EntryList.new()
+        let end = memtable_chunk_back(m, LSN_LAST, from, to, mut next, std.u64.MAX, mut part)
+        if end.cut is .None { assert next is .None }
+        add_older_versions(m, end.cut, mut part)
+        for i in 0..part.len() { out.push(part.key(i), part.kind(i), part.body(i)) }
+    }
+}
+
+/// The key that a chunk goes on at, or before.
+priv fn next_key(m: Memtable, point: Option<ChunkPoint>) -> Vec<u8> {
+    let .Some(.Before(position)) = point else { assert false }
+    let e = memtable_held(m, position)
+    let out: Vec<u8> = []
+    while out.len() < e.key_len {
+        out.push_bytes(m.entries.piece(e.key_at + out.len(), e.key_len - out.len()))
+    }
+    out
+}
+
 priv fn check_steps(m: Memtable, w: Written, mut r: Random, keys: u64, is_long: bool)
     needs { std.test.Asserts }
 {
     let lsn = Lsn { raw: r.below(w.entries.len() + 1) }
     let key = some_key(mut r, keys, is_long)
-    let found = m.find(key, lsn)
-    let wanted = w.deciding(key, lsn)
-    assert found.len() == wanted.len()
-    for i in 0..found.len() {
-        assert found[i].key == key
-        assert found[i].kind == w.entries[wanted[i]].kind
-        assert found[i].body == w.entries[wanted[i]].body
-    }
+    let versions: Vec<Entry> = []
+    let cut = memtable_find(m, key, lsn, mut versions)
+    let found = EntryList.new()
+    for e in versions { found.push(e.key, e.kind, e.body) }
+    add_older_versions(m, cut, mut found)
+    w.check(found, [key], lsn)
     let from = some_key(mut r, keys, is_long)
     let to = some_key(mut r, keys, is_long)
     let wanted = w.keys(from, to)
     let bytes_max = r.below(2000)
     let done: u64 = 0
-    let next: Option<Vec<u8>> = .Some(from.clone())
-    while next is .Some(at) {
+    let next: Option<ChunkPoint> = .Some(.Start)
+    while next is .Some(_) {
         let out = EntryList.new()
-        let end = m.chunk(lsn, at, .Some(to.clone()), bytes_max, mut out)
+        let end = memtable_chunk(m, lsn, from, .Some(to), mut next, bytes_max, mut out)
         // As few keys as it takes to get to `bytes_max`.
         let (first, bytes) = (done, 0u64)
         while done < wanted.len() && (done == first || bytes < bytes_max) {
@@ -97,25 +167,27 @@ priv fn check_steps(m: Memtable, w: Written, mut r: Random, keys: u64, is_long: 
             done += 1
         }
         assert end.bytes == bytes
+        add_older_versions(m, end.cut, mut out)
         w.check(out, wanted[first..done], lsn)
-        next = end.rest
-        if done < wanted.len() { assert next == .Some(wanted[done].clone()) }
+        if done < wanted.len() { assert next_key(m, next) == wanted[done] }
     }
     assert done == wanted.len()
     let left = wanted.len()
-    let next: Option<Vec<u8>> = .Some(to.clone())
-    while next is .Some(at) {
+    let next: Option<ChunkPoint> = .Some(.Start)
+    while next is .Some(_) {
         let out = EntryList.new()
-        next = m.chunk_back(lsn, from, at, bytes_max, mut out)
+        let end = memtable_chunk_back(m, lsn, from, to, mut next, bytes_max, mut out)
         let (last, bytes) = (left, 0u64)
         while left > 0 && (left == last || bytes < bytes_max) {
             left -= 1
             bytes += w.bytes_of(wanted[left])
         }
+        assert end.bytes == bytes
+        add_older_versions(m, end.cut, mut out)
         let some = wanted[left..last].to_vec()
         some.reverse()
         w.check(out, some, lsn)
-        if left > 0 { assert next == .Some(wanted[left].clone()) }
+        if left > 0 { assert next_key(m, next) == wanted[left] }
     }
     assert left == 0
 }
@@ -131,7 +203,9 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
         let writes = if is_long { 130 } else { 1 + r.below(500) }
         let m = Memtable.new()
         let w = Written { entries: [], lsns: [] }
-        assert m.find([], Lsn { raw: 1 }).len() == 0
+        let none: Vec<Entry> = []
+        assert memtable_find(m, [], Lsn { raw: 1 }, mut none) is .None
+        assert none.len() == 0
         for i in 0..writes {
             let kind: EntryKind = match r.below(4) {
                 0 => .Value
@@ -156,12 +230,19 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
     }
 }
 
-/// Reads all of a memtable both ways, into lists that have room.
+/// Reads `from..to` both ways, each key as a chunk of its own, into lists that have room.
 @budget(max_heap_allocs: 0)
-priv fn read_both_ways(m: Memtable, to: Vec<u8>, mut out: EntryList, mut back: EntryList) -> bool {
-    let end = m.chunk(LSN_LAST, [], .None, std.u64.MAX, mut out)
-    let lowest = m.chunk_back(LSN_LAST, [], to, std.u64.MAX, mut back)
-    end.rest is .None && lowest is .None
+priv fn read_both_ways(m: Memtable, from: [u8], to: [u8], mut out: EntryList, mut back: EntryList) {
+    let point: Option<ChunkPoint> = .Some(.Start)
+    while point is .Some(_) {
+        let cut = memtable_chunk(m, LSN_LAST, from, .Some(to), mut point, 1, mut out).cut
+        while cut is .Some(at) { cut = memtable_read_older(m, at, mut out) }
+    }
+    point = .Some(.Start)
+    while point is .Some(_) {
+        let cut = memtable_chunk_back(m, LSN_LAST, from, to, mut point, 1, mut back).cut
+        while cut is .Some(at) { cut = memtable_read_older(m, at, mut back) }
+    }
 }
 
 test "the versions of a key in several pieces are found without taking memory" {
@@ -200,11 +281,23 @@ test "the versions of a key in several pieces are found without taking memory" {
     let sorted = w.keys([], last)
     let (out, back) = (EntryList.new(), EntryList.new())
     // The first time makes room, and the second must need no more.
-    assert m.chunk(LSN_LAST, [], .None, std.u64.MAX, mut out).rest is .None
-    assert m.chunk_back(LSN_LAST, [], last, std.u64.MAX, mut back) is .None
+    for key in sorted {
+        for _ in w.deciding(key, LSN_LAST) {
+            out.push(key, .Operand, [0u8; 40])
+            back.push(key, .Operand, [0u8; 40])
+        }
+    }
     out.clear()
     back.clear()
-    assert read_both_ways(m, last, mut out, mut back)
+    read_both_ways(m, sorted[0], last, mut out, mut back)
+    let count: u64 = 0
+    for key in sorted { count += w.deciding(key, LSN_LAST).len() }
+    assert out.len() == count
+    assert back.len() == count
+    out.clear()
+    back.clear()
+    let _ = read_whole(m, LSN_LAST, [], .None, mut out)
+    read_whole_back(m, [], last, mut back)
     w.check(out, sorted, LSN_LAST)
     sorted.reverse()
     w.check(back, sorted, LSN_LAST)
@@ -212,9 +305,25 @@ test "the versions of a key in several pieces are found without taking memory" {
     sorted.reverse()
     for raw in [1u64, 57, 120, 199] {
         out.clear()
-        assert m.chunk(Lsn { raw }, [], .None, std.u64.MAX, mut out).rest is .None
+        let _ = read_whole(m, Lsn { raw }, [], .None, mut out)
         w.check(out, sorted, Lsn { raw })
     }
+    Memtable.release(move m, mut pool)
+}
+
+/// A copy of each key and body, and the list of them.
+@budget(max_heap_allocs: 129)
+priv fn find_64_versions(m: Memtable, key: [u8]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    assert memtable_find(m, key, LSN_LAST, mut out) is .None
+    out
+}
+
+test "a key with many operands is found without growing the list of them" {
+    let pool = SlabPool.new()
+    let m = Memtable.new()
+    for i in 0..64u64 { m.write(mut pool, Lsn { raw: i + 1 }, [1], .Operand, [2]) }
+    assert find_64_versions(m, [1]).len() == 64
     Memtable.release(move m, mut pool)
 }
 
@@ -241,7 +350,9 @@ test "a memtable finds many small writes, and takes little more memory than they
             let key: Vec<u8> = []
             key.push_u32_be((20 * n).to_u32()) // Fits: below `count`.
             key.push_bytes([0, 0])
-            assert m.find(key, LSN_LAST).len() == 1
+            let found: Vec<Entry> = []
+            assert memtable_find(m, key, LSN_LAST, mut found) is .None
+            assert found.len() == 1
         }
         // Ranges that go over many leaves, and over the ends of inner nodes.
         assert m.height >= 2
@@ -252,12 +363,14 @@ test "a memtable finds many small writes, and takes little more memory than they
             to.push_u32_be((low + 5000).to_u32()) // Fits: `count` at most.
             for is_back in [false, true] {
                 let out = EntryList.new()
-                if is_back {
-                    assert m.chunk_back(LSN_LAST, from, to, count * each, mut out) is .None
+                let point: Option<ChunkPoint> = .Some(.Start)
+                let most = count * each
+                let _ = if is_back {
+                    memtable_chunk_back(m, LSN_LAST, from, to, mut point, most, mut out)
                 } else {
-                    let end = m.chunk(LSN_LAST, from, .Some(to.clone()), count * each, mut out)
-                    assert end.rest is .None
+                    memtable_chunk(m, LSN_LAST, from, .Some(to), mut point, most, mut out)
                 }
+                assert point is .None
                 assert out.len() == 5000
                 for i in 0..out.len() {
                     let n = std.bytes.load_u32_be(out.key(i), 0).to_u64()

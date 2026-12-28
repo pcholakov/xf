@@ -51,9 +51,8 @@ priv fn Frozen.close(move f: Frozen) {
 priv fn Frozen.whole(f: Frozen) -> EntryList {
     let out = EntryList.new()
     f.state.with { mut s =>
-        let end = s.chunk(1, f.lsn, [], .None, std.u64.MAX, mut out)
-        assert end.rest is .None
-        assert end.bytes == f.bytes
+        let .Some(m) = s.memtables.get_view(1) else { assert false }
+        assert read_whole(m, f.lsn, [], .None, mut out) == f.bytes
     }
     out
 }

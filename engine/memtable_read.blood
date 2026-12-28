@@ -1,8 +1,12 @@
 /// Reads a memtable: one key, or a range of keys in slices.
 ///
 /// Whoever reads one holds the lock of the store's `ReadState`, and `apply` and other readers wait
-/// for that. So nothing here calls an operator, and a range is copied in slices. Those of a scan
-/// have whole keys. Those of a flush can end within one.
+/// for that. So nothing here calls an operator, and everything is copied in slices, which can end
+/// within a key.
+///
+/// A flush reads a memtable that takes no more writes, so it goes on at a place in the tree. Other
+/// readers cannot, since a write may split the leaf in between. They go on from an entry: its bytes
+/// stay where they are, and the versions before it stay the same.
 namespace xf
 
 /// Whether the entry before this one is an older version of the same key.
@@ -15,14 +19,35 @@ priv fn held_bytes_len(e: Held) -> u64 { ENTRY_HEADER_BYTES + e.key_len + e.body
 @derive(Copy)
 priv struct Versions { priv first: Cursor, priv count: u64 }
 
-/// The versions that decide what a key holds: the newest value or delete, and the operands after
-/// it. `newest` is the place of the last one that counts.
-priv fn Memtable.deciding(m: Memtable, newest: Cursor) -> Versions {
-    let found = Versions { first: newest, count: 1 }
-    // No key has more versions than the memtable has bytes.
-    let is_found = m.search_deciding(mut found, m.bytes)
-    assert is_found
-    found
+/// The most that a reader copies of one key at once. A key that has more takes several locks, so
+/// that neither `apply` nor the reader's memory has to bear all its operands.
+priv const READ_SLICE_BYTES: u64 = 262_144
+priv const READ_SLICE_VERSIONS: u64 = 4096
+
+/// Whether no version before this one counts.
+priv fn held_decides(e: Held) -> bool { !(e.kind is .Operand) || !held_has_older(e) }
+
+/// Versions that decide what a key holds: the newest value or delete, and the operands after it. If
+/// those are too many for one slice, these are the newest, and `cut` is the oldest of them.
+priv struct ReadSlice { priv versions: Versions, priv cut: Option<Held> }
+
+/// The slice that ends with the version at `newest`. It has at least that one, however large.
+priv fn Memtable.read_slice(m: Memtable, newest: Cursor) -> ReadSlice {
+    let .Some(last) = memtable_entry_at(m, newest) else { assert false }
+    let versions = Versions { first: newest, count: 1 }
+    let is_complete = held_decides(last)
+    // The versions before the slice have at least so many bytes. None if all of the key fits.
+    let before_min = last.bytes_so_far.saturating_sub(READ_SLICE_BYTES)
+    // Bounded: a slice has `READ_SLICE_VERSIONS` at most.
+    while !is_complete && versions.count < READ_SLICE_VERSIONS {
+        let .Some(before) = memtable_before(m, versions.first) else { assert false }
+        let .Some(older) = memtable_entry_at(m, before) else { assert false }
+        if older.bytes_so_far - held_bytes_len(older) < before_min { break }
+        versions = Versions { first: before, count: versions.count + 1 }
+        is_complete = held_decides(older)
+    }
+    if is_complete { return ReadSlice { versions, cut: .None } }
+    ReadSlice { versions, cut: memtable_entry_at(m, versions.first) }
 }
 
 /// Adds older versions to `found`, up to the first that decides a key together with those that are
@@ -30,22 +55,25 @@ priv fn Memtable.deciding(m: Memtable, newest: Cursor) -> Versions {
 priv fn Memtable.search_deciding(m: Memtable, mut found: Versions, versions_max: u64) -> bool {
     for _ in 0..versions_max {
         let .Some(e) = memtable_entry_at(m, found.first) else { assert false }
-        if !(e.kind is .Operand) || !held_has_older(e) { return true }
+        if held_decides(e) { return true }
         let .Some(before) = memtable_before(m, found.first) else { assert false }
         found = Versions { first: before, count: found.count + 1 }
     }
     false
 }
 
-/// Copies the versions that decide what `key` holds at `lsn`, oldest first. The caller combines
-/// them, without the lock.
-pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Vec<Entry> {
-    if m.root == NONE { return [] }
-    let .Some(newest) = memtable_before(m, memtable_seek(m, key, lsn)) else { return [] }
+/// Adds the versions that decide what `key` holds at `lsn` to `out`, oldest first. The caller
+/// combines them, without the lock.
+///
+/// If they are more than one slice, this adds only the newest, and returns the oldest of those:
+/// `memtable_read_older` has what is before it.
+priv fn memtable_find(m: Memtable, key: [u8], lsn: Lsn, mut out: Vec<Entry>) -> Option<Held> {
+    if m.root == NONE { return .None }
+    let .Some(newest) = memtable_before(m, memtable_seek(m, key, lsn)) else { return .None }
     let .Some(e) = memtable_entry_at(m, newest) else { assert false }
-    if !(memtable_key_order(m, e, key) is .Equal) { return [] }
-    let Versions { first, count } = m.deciding(newest)
-    let out: Vec<Entry> = Vec.with_capacity<Entry>(count)
+    if !(memtable_key_order(m, e, key) is .Equal) { return .None }
+    let ReadSlice { versions: Versions { first, count }, cut } = m.read_slice(newest)
+    out.reserve(count)
     let at = first
     for i in 0..count {
         if i > 0 { at = memtable_after(m, at) }
@@ -53,7 +81,28 @@ pub fn Memtable.find(m: Memtable, key: [u8], lsn: Lsn) -> Vec<Entry> {
         let body = m.bytes_at(e.key_at + e.key_len, e.body_len)
         out.push(Entry { key: bytes_copy(key), kind: e.kind, body })
     }
-    out
+    cut
+}
+
+/// Goes on with a key after a slice that was cut at the version `cut`: adds the next older versions
+/// that count to `out`, oldest first. Returns where this slice was cut, or `None` if it has the
+/// last of them.
+priv fn memtable_read_older(m: Memtable, cut: Held, mut out: EntryList) -> Option<Held> {
+    assert !held_decides(cut)
+    let .Some(newest) = memtable_before(m, memtable_place_of(m, cut)) else { assert false }
+    m.push_slice(newest, mut out)
+}
+
+/// Adds the slice that ends with the version at `newest` to `out`. Returns where it was cut.
+priv fn Memtable.push_slice(m: Memtable, newest: Cursor, mut out: EntryList) -> Option<Held> {
+    let ReadSlice { versions: Versions { first, count }, cut } = m.read_slice(newest)
+    let at = first
+    for i in 0..count {
+        if i > 0 { at = memtable_after(m, at) }
+        let .Some(held) = memtable_entry_at(m, at) else { assert false }
+        m.push_held(held, mut out)
+    }
+    cut
 }
 
 /// A copy of `count` bytes of an entry.
@@ -65,24 +114,22 @@ priv fn Memtable.bytes_at(m: Memtable, at: u64, count: u64) -> Vec<u8> {
     out
 }
 
-/// Adds the versions that decide what a key holds at `lsn` to `out`, oldest first. `last` is the
-/// place of the key's newest version, and `e` that version.
-priv fn Memtable.push_deciding(m: Memtable, last: Cursor, e: Held, lsn: Lsn, mut out: EntryList) {
-    let newest = last
-    if e.lsn > lsn {
-        let newer = memtable_seek_same(m, e, lsn)
-        let .Some(first_newer) = memtable_entry_at(m, newer) else { assert false }
-        if !held_has_older(first_newer) { return }
-        let .Some(older) = memtable_before(m, newer) else { assert false }
-        newest = older
-    }
-    let Versions { first, count } = m.deciding(newest)
-    let at = first
-    for i in 0..count {
-        if i > 0 { at = memtable_after(m, at) }
-        let .Some(held) = memtable_entry_at(m, at) else { assert false }
-        m.push_held(held, mut out)
-    }
+/// Adds the versions that decide what a key holds at `lsn` to `out`, oldest first, or one slice of
+/// them. Returns where it was cut. `last` is the place of the key's newest version, and `e` that
+/// version.
+priv fn Memtable.push_deciding(
+    m: Memtable,
+    last: Cursor,
+    e: Held,
+    lsn: Lsn,
+    mut out: EntryList,
+) -> Option<Held> {
+    if e.lsn <= lsn { return m.push_slice(last, mut out) }
+    let newer = memtable_seek_same(m, e, lsn)
+    let .Some(first_newer) = memtable_entry_at(m, newer) else { assert false }
+    if !held_has_older(first_newer) { return .None }
+    let .Some(newest) = memtable_before(m, newer) else { assert false }
+    m.push_slice(newest, mut out)
 }
 
 /// Adds a copy of one entry to `out`.
@@ -124,33 +171,57 @@ priv fn Memtable.newest(m: Memtable, e: Held) -> Cursor {
     last
 }
 
-/// How far a chunk got.
-pub struct ChunkEnd {
-    /// The first key after it, or `None` at the end.
-    pub rest: Option<Vec<u8>>,
+/// Where a reader of a range is in a memtable. It takes no memory, however long the keys are, and
+/// stays right when a write splits a leaf.
+@derive(Copy)
+priv enum ChunkPoint {
+    /// Before the first key of the range, or if the reader goes backwards, after the last.
+    Start,
+    /// Forwards, before the key of the entry at this position, which was not read yet. Backwards,
+    /// before that key too, but it was read, and what is left comes before it.
+    Before(u32),
+}
+
+/// What a chunk has.
+@derive(Copy)
+priv struct ChunkEnd {
     /// `Entry.bytes_len` of all the writes that it looked at.
-    pub bytes: u64,
+    priv bytes: u64,
+    /// If the chunk has only one slice of its last key, where that was cut: see
+    /// `memtable_read_older`.
+    priv cut: Option<Held>,
 }
 
 /// Adds what decides each key of `from..to` at `lsn` to `out`: the oldest version first, for
-/// `EntryList.combine_versions` to make one entry of. Goes on until it has looked at about
-/// `bytes_max` bytes, and at least at one key. So it takes little time even if there is nothing to
-/// find. Without `to`, it goes on to the end.
-pub fn Memtable.chunk(
+/// `EntryList.combine_versions` to make one entry of. Without `to`, the range has no end.
+///
+/// Starts at `point`, moves it past the keys that it read, and makes it `None` at the end of the
+/// range. Goes on until it has looked at about `bytes_max` bytes, and at least at one key. So it
+/// takes little time even if there is nothing to find. It also ends after a key of which it has
+/// only one slice.
+priv fn memtable_chunk(
     m: Memtable,
     lsn: Lsn,
-    from: Vec<u8>,
-    to: Option<Vec<u8>>,
+    from: [u8],
+    to: Option<[u8]>,
+    mut point: Option<ChunkPoint>,
     bytes_max: u64,
     mut out: EntryList,
 ) -> ChunkEnd {
-    let bytes: u64 = 0
-    if m.root == NONE { return ChunkEnd { rest: .None, bytes } }
-    let at = memtable_seek(m, from, LSN_FIRST)
+    let end = ChunkEnd { bytes: 0, cut: .None }
+    let start = std.mem.take(mut point)
+    if m.root == NONE { return end }
+    let at = match start {
+        .None => return end
+        .Some(.Start) => memtable_seek(m, from, LSN_FIRST)
+        .Some(.Before(position)) => memtable_seek_same(m, memtable_held(m, position), LSN_FIRST)
+    }
+    // Bounded: each pass goes on to the next key.
     while memtable_entry_at(m, at) is .Some(key) {
-        if to is .Some(end) && !(memtable_key_order(m, key, end) is .Less) { break }
-        if bytes >= std.num.max(bytes_max, 1) {
-            return ChunkEnd { rest: .Some(m.bytes_at(key.key_at, key.key_len)), bytes }
+        if to is .Some(limit) && !(memtable_key_order(m, key, limit) is .Less) { break }
+        if end.cut is .Some(_) || end.bytes >= std.num.max(bytes_max, 1) {
+            point = .Some(.Before(held_position(key)))
+            break
         }
         let (newest, e) = (at, key)
         at = memtable_after(m, at)
@@ -160,43 +231,49 @@ pub fn Memtable.chunk(
             e = last
             at = memtable_after(m, newest)
         }
-        bytes += e.bytes_so_far
-        m.push_deciding(newest, e, lsn, mut out)
+        end.bytes += e.bytes_so_far
+        end.cut = m.push_deciding(newest, e, lsn, mut out)
     }
-    ChunkEnd { rest: .None, bytes }
+    end
 }
 
 /// The same from the other end: the keys of `from..to` from the last to the first, at least one of
 /// them. Adds the keys in that order, but the versions of each still from the oldest.
-///
-/// Returns the lowest key it looked at, before which all others are, or `None` at the end.
-pub fn Memtable.chunk_back(
+priv fn memtable_chunk_back(
     m: Memtable,
     lsn: Lsn,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
+    mut point: Option<ChunkPoint>,
     bytes_max: u64,
     mut out: EntryList,
-) -> Option<Vec<u8>> {
-    if m.root == NONE { return .None }
-    let bytes: u64 = 0
-    let lowest: Option<Held> = .None
-    let at = memtable_before(m, memtable_seek(m, to, LSN_FIRST))
+) -> ChunkEnd {
+    let end = ChunkEnd { bytes: 0, cut: .None }
+    let start = std.mem.take(mut point)
+    if m.root == NONE { return end }
+    let after = match start {
+        .None => return end
+        .Some(.Start) => memtable_seek(m, to, LSN_FIRST)
+        .Some(.Before(position)) => memtable_seek_same(m, memtable_held(m, position), LSN_FIRST)
+    }
+    let lowest: Option<ChunkPoint> = .None
+    let at = memtable_before(m, after)
+    // Bounded: each pass goes on to the key before.
     while at is .Some(newest) {
         let .Some(key) = memtable_entry_at(m, newest) else { assert false }
         if memtable_key_order(m, key, from) is .Less { break }
-        if bytes >= std.num.max(bytes_max, 1) {
-            let .Some(last) = lowest else { assert false }
-            return .Some(m.bytes_at(last.key_at, last.key_len))
+        if end.cut is .Some(_) || end.bytes >= std.num.max(bytes_max, 1) {
+            point = lowest
+            break
         }
-        m.push_deciding(newest, key, lsn, mut out)
-        bytes += key.bytes_so_far
+        end.cut = m.push_deciding(newest, key, lsn, mut out)
+        end.bytes += key.bytes_so_far
         let is_alone = !held_has_older(key)
         let oldest = if is_alone { newest } else { memtable_seek_same(m, key, LSN_FIRST) }
         at = memtable_before(m, oldest)
-        lowest = .Some(key)
+        lowest = .Some(.Before(held_position(key)))
     }
-    .None
+    end
 }
 
 /// How far a flush has copied a memtable that takes no more writes, so that every place in it stays

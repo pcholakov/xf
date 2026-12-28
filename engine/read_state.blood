@@ -26,8 +26,9 @@ priv fn has_older(p: ReadPoint) -> bool { p.cycle_oldest < p.cycle }
 priv struct Pin {
     priv point: ReadPoint,
     priv holders: u64,
-    /// How many holders are scans that read the memtable of the cycle before `point.cycle`. They go
-    /// on doing so once `point` has those writes in tables.
+    /// How many holders are reads that take several locks, and read the memtable of the cycle
+    /// before `point.cycle`: scans, and lookups of keys with very many operands. They go on doing
+    /// so once `point` has those writes in tables.
     priv old_scans: u64,
     /// When it was taken, on the clock of `Env`.
     priv stamp: u64,
@@ -433,6 +434,16 @@ pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
     }
 }
 
+/// Counts a read that takes several locks as one more holder of a pin. Returns the point that it
+/// reads, or `None` if the pin has expired. The memtables of that point stay until
+/// `read_state_unpin_old`, unless the pin expires, even if a flush ends in between.
+priv fn read_state_pin_memtables(mut s: ReadState, id: u64) -> Option<ReadPoint> {
+    let .Some(pin) = s.pins.get_cloned(id) else { return .None }
+    let old_scans = if has_older(pin.point) { pin.old_scans + 1 } else { pin.old_scans }
+    s.pins.insert(id, Pin { holders: pin.holders + 1, old_scans, ..pin })
+    .Some(pin.point)
+}
+
 /// Counts a scan of `from..to` as one more holder of a pin. Returns the point that it reads, and
 /// the tables: see `runs_between`. `None` if the pin has expired.
 ///
@@ -443,10 +454,8 @@ priv fn read_state_pin_scan(
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
-    let .Some(pin) = s.pins.get_cloned(id) else { return .None }
-    let old_scans = if has_older(pin.point) { pin.old_scans + 1 } else { pin.old_scans }
-    s.pins.insert(id, Pin { holders: pin.holders + 1, old_scans, ..pin })
-    .Some((pin.point, s.runs_between(pin.point, from, to)))
+    let .Some(point) = read_state_pin_memtables(mut s, id) else { return .None }
+    .Some((point, s.runs_between(point, from, to)))
 }
 
 /// Gives up one holder's claim: that of a scan which reads the older memtable, if `holds_older`.
@@ -488,47 +497,6 @@ pub fn ReadState.release_root(mut s: ReadState) { s.root_held = .None }
 /// Whether a `RootHold` keeps the tables of a root.
 pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
-/// Where to look for one key.
-pub struct Lookup {
-    /// What the memtables have, newest first. The versions in each go from the oldest to the
-    /// newest.
-    pub versions: Vec<Vec<Entry>>,
-    /// For each run whose filter lets the key pass, newest first, the one block that may have it.
-    /// None if `versions` settle it.
-    pub blocks: Vec<BlockPlace>,
-}
-
-/// Looks `key` up as of `point`, without reading a file. `point` must still be held.
-///
-/// Like everything here, it calls no operator: that is the host's code, and could take long.
-pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
-    let l = Lookup { versions: [], blocks: [] }
-    for age in 0..point.cycle - point.cycle_oldest + 1 {
-        let .Some(m) = s.memtables.get_view(point.cycle - age) else { assert false }
-        let versions = m.find(key, point.lsn)
-        if versions.len() == 0 { continue }
-        let is_settled = !(versions[0].kind is .Operand)
-        l.versions.push(versions)
-        if is_settled { return l }
-    }
-    let .Some(set) = s.sets.get_view(point.set) else { assert false }
-    let set = set.clone()
-    let hash = filter_hash(key)
-    for depth in 0..set.count.to_u64() + 1 {
-        let id = run_set_at(set, depth)
-        if id == 0 { continue }
-        let .Some(run) = s.runs.get_view(id) else { assert false }
-        let at = level_run_seek(run, key)
-        if at == level_run_len(run) { continue }
-        let row = level_run_row(run, at)
-        if is_key_before(key, level_run_key_first(run, row)) { continue }
-        let .Some(table) = s.tables.get_view(level_run_id(run, row)) else { assert false }
-        if !filter_may_have(table.filter(), hash) { continue }
-        l.blocks.push(table.place(table.block_for(key)))
-    }
-    l
-}
-
 /// For each run of a point, newest first, the tables that may have keys in `from..to`. Nothing if
 /// that range is empty.
 pub fn ReadState.runs_between(
@@ -555,35 +523,6 @@ pub fn ReadState.runs_between(
         out.push(some)
     }
     out
-}
-
-/// The same as `chunk`, from the other end: see `Memtable.chunk_back`.
-pub fn ReadState.chunk_back(
-    s: ReadState,
-    cycle: u64,
-    lsn: Lsn,
-    from: Vec<u8>,
-    to: Vec<u8>,
-    bytes_max: u64,
-    mut out: EntryList,
-) -> Option<Vec<u8>> {
-    let .Some(m) = s.memtables.get_view(cycle) else { assert false }
-    m.chunk_back(lsn, from, to, bytes_max, mut out)
-}
-
-/// Adds a part of what a cycle's memtable holds to `out`: see `Memtable.chunk`. Something must need
-/// that memtable.
-pub fn ReadState.chunk(
-    s: ReadState,
-    cycle: u64,
-    lsn: Lsn,
-    from: Vec<u8>,
-    to: Option<Vec<u8>>,
-    bytes_max: u64,
-    mut out: EntryList,
-) -> ChunkEnd {
-    let .Some(m) = s.memtables.get_view(cycle) else { assert false }
-    m.chunk(lsn, from, to, bytes_max, mut out)
 }
 
 /// Copies the next part of a finished cycle's memtable for its flush: see `memtable_flush_slice`.

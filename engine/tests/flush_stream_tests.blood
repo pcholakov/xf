@@ -134,7 +134,8 @@ test "the hot keys have the versions that the log promises" {
             let out = EntryList.new()
             let last = s.applied()
             s.state.with { mut state =>
-                let _ = state.chunk(1, last, [], .None, std.u64.MAX, mut out)
+                let .Some(m) = state.memtables.get_view(1) else { assert false }
+                let _ = read_whole(m, last, [], .None, mut out)
             }
             let count_of_key = Map.new<Vec<u8>, u64>()
             let largest: u64 = 0

@@ -1,0 +1,538 @@
+/// Reads of keys with very many operands: they must return what a reader would that copied every
+/// key whole, however records, flushes and expiry come between the locks that one read takes. Most
+/// tests merge with `Append`, so that a value shows every operand and their order.
+namespace xf
+
+/// The records of `long_log`, which end the first cycle.
+priv const LONG_RECORDS: u64 = 200
+
+priv fn long_config() -> Config {
+    Config { cycle_records_max: LONG_RECORDS, ..frozen_config() }
+}
+
+/// Only operands.
+priv const KEY_BARE: u64 = 100
+/// Operands, then a value, then operands.
+priv const KEY_PUT: u64 = 200
+/// Operands, then a delete, then operands.
+priv const KEY_DELETED: u64 = 300
+/// Three operands, each of them larger than a slice.
+priv const KEY_LARGE: u64 = 400
+/// Fewer operands than a slice may have, but too many bytes.
+priv const KEY_WIDE: u64 = 500
+/// One operand, larger than a slice.
+priv const KEY_ONE: u64 = 600
+priv const KEYS_LONG: [u64; 6] = [KEY_BARE, KEY_PUT, KEY_DELETED, KEY_LARGE, KEY_WIDE, KEY_ONE]
+
+/// An operand that no other write has.
+priv fn numbered(mut next: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    next += 1
+    out.push_u32_be(next)
+    out
+}
+
+/// Every record writes the keys with many operands several times, so versions share an LSN. One
+/// record alone has more operands for `KEY_BARE` than a slice. The keys around them have odd
+/// numbers.
+priv fn long_log() -> Vec<(Lsn, Batch)> {
+    let r = Random { state: 9 }
+    let next: u32 = 0
+    let out: Vec<(Lsn, Batch)> = []
+    for i in 0..LONG_RECORDS {
+        let writes: Vec<Write> = []
+        for _ in 0..if i == 90 { 6000u64 } else { 20 } {
+            writes.push(.Merge { key: key_of(KEY_BARE), operand: numbered(mut next) })
+        }
+        for j in 0..60u64 {
+            if i == 60 && j == 30 {
+                writes.push(.Put { key: key_of(KEY_PUT), value: numbered(mut next) })
+                writes.push(.Delete { key: key_of(KEY_DELETED) })
+            }
+            writes.push(.Merge { key: key_of(KEY_PUT), operand: numbered(mut next) })
+            writes.push(.Merge { key: key_of(KEY_DELETED), operand: numbered(mut next) })
+        }
+        for _ in 0..8u64 {
+            writes.push(.Merge { key: key_of(KEY_WIDE), operand: hot_body(mut r, 500) })
+        }
+        if i == 50 || i == 120 || i == 121 {
+            let operand = hot_body(mut r, READ_SLICE_BYTES + 40_000 + i)
+            writes.push(.Merge { key: key_of(KEY_LARGE), operand })
+        }
+        if i == 70 {
+            writes.push(.Merge { key: key_of(KEY_ONE), operand: hot_body(mut r, 700_000) })
+        }
+        push_odd(mut writes, mut r, mut next, 5)
+        out.push((Lsn { raw: 2 * i + 1 }, Batch { writes, is_checkpoint: false }))
+    }
+    out
+}
+
+/// Adds writes to random keys with odd numbers.
+priv fn push_odd(mut writes: Vec<Write>, mut r: Random, mut next: u32, count: u64) {
+    for _ in 0..count {
+        let key = key_of(2 * r.below(KEY_SPACE / 2) + 1) // Exact, since `KEY_SPACE` is even.
+        writes.push(.Merge { key, operand: numbered(mut next) })
+    }
+}
+
+/// A record of the second cycle that has more than a slice for two of the keys.
+priv fn late_batch() -> Batch {
+    let next: u32 = 1 << 30
+    let writes: Vec<Write> = []
+    for _ in 0..5000u64 {
+        writes.push(.Merge { key: key_of(KEY_BARE), operand: numbered(mut next) })
+        writes.push(.Merge { key: key_of(KEY_WIDE), operand: numbered(mut next) })
+    }
+    Batch { writes, is_checkpoint: false }
+}
+
+/// A store and what it must hold.
+priv struct Long { priv store: Store, priv model: Reference, priv lsn: u64 }
+
+priv fn long_new() -> Long
+    needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
+{
+    Long {
+        store: Store.create(long_config(), local())?,
+        model: Reference { values: std.BTreeMap.new() },
+        lsn: 0,
+    }
+}
+
+priv fn long_close(move l: Long) {
+    let Long { store, .. } = move l
+    Store.close(move store)
+}
+
+priv fn long_apply(mut l: Long, batch: Batch)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    l.lsn += 1
+    apply(mut l.store, Lsn { raw: l.lsn }, batch)?
+    l.model.apply(batch)
+}
+
+/// Applies the first `count` records of `long_log`.
+priv fn long_fill(mut l: Long, count: u64)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let log = long_log()
+    for i in 0..count { long_apply(mut l, log[i].1)? }
+}
+
+/// Checks each long key, with every kind of read.
+priv fn check_long_reads(l: Long)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let snapshot = l.store.snapshot()
+    defer Snapshot.release(move snapshot)
+    for n in KEYS_LONG {
+        let wanted = l.model.values.get_cloned(key_of(n))
+        assert wanted is .Some(_)
+        assert l.store.get(key_of(n))? == wanted
+        assert snapshot.get(key_of(n))? == wanted
+    }
+    let r = Random { state: l.lsn }
+    assert holds(snapshot, l.model.values, mut r)?
+    // One batch for the whole range.
+    let all = l.model.values.entries_cloned()
+    let up = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+    defer Scan.close(move up)
+    assert up.next(std.u64.MAX)? == all
+    let down = snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?
+    defer Scan.close(move down)
+    all.reverse()
+    assert down.next(std.u64.MAX)? == all
+    for scan in [up.memtables.view_of(), down.memtables] {
+        for m in scan { assert m.batch.bytes.cap() <= WORK_BUF_KEPT_BYTES }
+    }
+}
+
+/// How many slices it takes to read a key from the memtable of `cycle`. Fails if one is too large.
+priv fn slices_of(s: Store, cycle: u64, key: [u8]) -> u64 {
+    let slices: u64 = 0
+    let last = s.applied()
+    s.state.with { mut state =>
+        let .Some(m) = state.memtables.get_view(cycle) else { assert false }
+        let found: Vec<Entry> = []
+        let cut = memtable_find(m, key, last, mut found)
+        let out = EntryList.new()
+        for e in found { out.push(e.key, e.kind, e.body) }
+        check_read_slice(out, 0)
+        slices += 1
+        while cut is .Some(from) {
+            out.clear()
+            cut = memtable_read_older(m, from, mut out)
+            check_read_slice(out, 0)
+            slices += 1
+        }
+    }
+    slices
+}
+
+test "keys with thousands of operands read the same from every place they can be in" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        // All in the memtable that takes writes.
+        long_fill(mut l, LONG_RECORDS - 1)?
+        assert !is_flushing(l.store)
+        assert slices_of(l.store, 1, key_of(KEY_BARE)) == 3
+        assert slices_of(l.store, 1, key_of(KEY_PUT)) == 3
+        assert slices_of(l.store, 1, key_of(KEY_DELETED)) == 3
+        assert slices_of(l.store, 1, key_of(KEY_LARGE)) == 3
+        assert slices_of(l.store, 1, key_of(KEY_WIDE)) == 4
+        assert slices_of(l.store, 1, key_of(KEY_ONE)) == 1
+        check_long_reads(l)?
+        // All in the one before it.
+        long_apply(mut l, long_log()[LONG_RECORDS - 1].1)?
+        assert is_flushing(l.store)
+        check_long_reads(l)?
+        // In both.
+        long_apply(mut l, late_batch())?
+        assert is_flushing(l.store)
+        assert slices_of(l.store, 2, key_of(KEY_BARE)) == 2
+        check_long_reads(l)?
+        // In tables and the memtable that takes writes.
+        let nothing = Batch { writes: [], is_checkpoint: false }
+        while is_flushing(l.store) { long_apply(mut l, nothing)? }
+        assert !has_memtable(l.store, 1)
+        check_long_reads(l)?
+    }
+}
+
+test "a scan lets go of the memory that one large entry took" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        let operand: Vec<u8> = []
+        operand.resize_u8(1_500_000, 5)
+        for _ in 0..2u64 {
+            let write: Write = .Merge { key: key_of(1), operand: operand.clone() }
+            long_apply(mut l, Batch { writes: [write], is_checkpoint: false })?
+        }
+        let write: Write = .Merge { key: key_of(2), operand: [1] }
+        long_apply(mut l, Batch { writes: [write], is_checkpoint: false })?
+        let snapshot = l.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        let scan = snapshot.scan(key_of(0), key_of(9))?
+        defer Scan.close(move scan)
+        assert scan.next(1)?[0].1.len() == 3_000_000
+        assert scan.memtables[0].batch.bytes.cap() <= WORK_BUF_KEPT_BYTES
+        assert scan.next(1)?[0].1 == [1]
+        assert scan.next(1)?.len() == 0
+    }
+}
+
+test "a scan keeps no copy of a large key that it has returned" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        let large: Vec<u8> = [1]
+        large.resize_u8(1_500_000, 5)
+        let keys: Vec<Vec<u8>> = [[0], large, [2], [3]]
+        let writes: Vec<Write> = [.Put { key: key.clone(), value: [7] } for key in keys]
+        long_apply(mut l, Batch { writes, is_checkpoint: false })?
+        let snapshot = l.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        for is_back in [false, true] {
+            let scan = if is_back {
+                snapshot.scan_back([0], [4])?
+            } else {
+                snapshot.scan([0], [4])?
+            }
+            defer Scan.close(move scan)
+            for i in 0..keys.len() {
+                let pairs = scan.next(1)?
+                assert pairs.len() == 1
+                assert pairs[0].0 == keys[if is_back { keys.len() - 1 - i } else { i }]
+                // All that the reader has: a new field needs a look here.
+                let MemtableReader { cycle: _, batch, rest } = scan.memtables[0]
+                assert batch.bytes.cap() <= WORK_BUF_KEPT_BYTES
+                let place: Option<ChunkPoint> = rest // A position, not a key.
+                assert (place is .Some(.Before(_))) == (i + 1 < keys.len())
+            }
+            assert scan.next(1)?.len() == 0
+        }
+    }
+}
+
+/// How a test reads a long key.
+@derive(Copy)
+priv enum LongRead { Get, Forward, Backward }
+
+priv const LONG_READS: [LongRead; 3] = [.Get, .Forward, .Backward]
+
+/// What `snapshot` has for the key `n`.
+priv fn long_read(snapshot: Snapshot, how: LongRead, n: u64) -> Option<Vec<u8>>
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let (from, to) = (key_of(n), key_of(n + 1))
+    let scan = match how {
+        .Get => { return snapshot.get(from)? }
+        .Forward => snapshot.scan(from, to)?
+        .Backward => snapshot.scan_back(from, to)?
+    }
+    defer Scan.close(move scan)
+    let pairs = scan.next(1)?
+    if pairs.len() == 0 { .None } else { .Some(pairs[0].1.clone()) }
+}
+
+/// `Append`, but every snapshot expires at the first call.
+priv layer ExpiringAppend(state: std.sync.Shared<std.sync.Mutex<ReadState>>): Operators {
+    fn id() -> u64 { 78 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { joined(v, operand) } else { bytes_copy(operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.pins = Map.new()
+            s.drop_unused(local_brief(), [])
+        }
+        joined(older, newer)
+    }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+test "a snapshot that expires between two slices is too old" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        long_fill(mut l, LONG_RECORDS)?
+        assert is_flushing(l.store)
+        for how in LONG_READS {
+            let snapshot = l.store.snapshot()
+            defer Snapshot.release(move snapshot)
+            let is_old = try {
+                provide { ExpiringAppend(l.store.state.shared) } {
+                    let _ = long_read(snapshot, how, KEY_BARE)?
+                }
+                false
+            } catch {
+                SnapshotTooOld {} => true
+                e => fail e
+            }
+            assert is_old
+        }
+        // The store itself reads on.
+        assert l.store.get(key_of(KEY_BARE))? == l.model.values.get_cloned(key_of(KEY_BARE))
+    }
+}
+
+/// Where a reader stops between its first two slices. `has_stopped` lets the writer go on, and
+/// `may_go_on` the reader.
+priv struct Stop {
+    priv calls: std.sync.Atomic<u64>,
+    priv has_stopped: std.sync.Semaphore,
+    priv may_go_on: std.sync.Semaphore,
+}
+
+/// `Append`, but the first call waits. It comes after the first lock of a read.
+priv layer StoppingAppend(stop: std.sync.Shared<Stop>): Operators {
+    fn id() -> u64 { 78 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { joined(v, operand) } else { bytes_copy(operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
+        stop.with { s =>
+            if s.calls.fetch_add(1, .AcqRel) == 0 {
+                s.has_stopped.release(1)
+                s.may_go_on.acquire(1)
+            }
+        }
+        joined(older, newer)
+    }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+/// Reads `KEY_BARE`, and stops on the way. Returns whether it had what it should.
+priv fn read_with_stop(
+    from: std.sync.Channel<Snapshot>,
+    stop: std.sync.Shared<Stop>,
+    how: LongRead,
+    wanted: Option<Vec<u8>>,
+) -> bool
+    needs { TableFiles }
+{
+    // The writer waits for this reader, also if it fails before it gets to an operator.
+    defer stop.with { s => s.has_stopped.release(1) }
+    let snapshot = from.recv() catch { std.sync.ChannelClosed {} => return false }
+    defer Snapshot.release(move snapshot)
+    provide { StoppingAppend(stop) } {
+        try { long_read(snapshot, how, KEY_BARE)? == wanted } catch {
+            SnapshotTooOld {} | std.sys.IoError { .. } => false
+            Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+        }
+    }
+}
+
+/// What the writer does while a reader stops.
+@derive(Copy)
+priv enum Meanwhile { SplitLeaves, EndFlush }
+
+/// Starts a read of `KEY_BARE` on another thread, and does `meanwhile` between its first lock and
+/// its second. Returns whether it read what the store held before.
+priv fn is_read_across(mut l: Long, how: LongRead, meanwhile: Meanwhile) -> bool
+    needs { TableFiles, Operators, std.tasks.Tasks } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let handles: std.sync.Channel<Snapshot> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move handles) { move x => Snapshot.release(move x) }
+    let stop = std.sync.Shared.new(Stop {
+        calls: std.sync.Atomic.new(0),
+        has_stopped: std.sync.Semaphore.new(0),
+        may_go_on: std.sync.Semaphore.new(0),
+    })
+    defer std.sync.Shared.release(move stop)
+    let wanted = l.model.values.get_cloned(key_of(KEY_BARE))
+    {
+        let snapshot = l.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        assert hand_over(handles, snapshot)
+    }
+    let is_right = false
+    scope {
+        let reader = fork { read_with_stop(handles, stop, how, wanted) }
+        errdefer std.tasks.Task.cancel(move reader)
+        errdefer stop.with { s => s.may_go_on.release(1) }
+        stop.with { s => s.has_stopped.acquire(1) }
+        assert stop.with { s => s.calls.load(.Acquire) } == 1
+        match meanwhile {
+            .SplitLeaves => split_leaves(mut l)?
+            .EndFlush => end_flush(mut l)?
+        }
+        stop.with { s => s.may_go_on.release(1) }
+        is_right = std.tasks.Task.join_ok(move reader)
+    }
+    is_right
+}
+
+/// Applies records that split leaves everywhere, around `KEY_BARE` too, and write that key again.
+priv fn split_leaves(mut l: Long)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let cycle = l.store.cycle
+    let nodes = nodes_of(l.store, cycle)
+    let r = Random { state: l.lsn }
+    let next: u32 = 1 << 31
+    for _ in 0..10u64 {
+        let writes: Vec<Write> = []
+        for i in 0..1000u64 {
+            // More bytes than other keys have, so all of them are new.
+            let key = key_of(if i % 2 == 0 { KEY_BARE - 1 } else { r.below(KEY_SPACE) })
+            key.push_u64_be(r.next())
+            writes.push(.Put { key, value: numbered(mut next) })
+            writes.push(.Merge { key: key_of(KEY_BARE), operand: numbered(mut next) })
+        }
+        long_apply(mut l, Batch { writes, is_checkpoint: false })?
+    }
+    assert l.store.cycle == cycle
+    assert nodes_of(l.store, cycle) > nodes + 200
+}
+
+/// Applies records until the first cycle's memtable is in tables, and one more, which drops what
+/// nothing needs.
+priv fn end_flush(mut l: Long)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let nothing = Batch { writes: [], is_checkpoint: false }
+    while is_flushing(l.store) { long_apply(mut l, nothing)? }
+    long_apply(mut l, nothing)?
+    assert has_memtable(l.store, 1)
+}
+
+priv fn nodes_of(s: Store, cycle: u64) -> u64 {
+    s.state.with { mut state =>
+        let .Some(m) = state.memtables.get_view(cycle) else { assert false }
+        m.nodes.end / NODE_BYTES // Exact.
+    }
+}
+
+test "a read goes on in the same place after other writes have split the leaves" {
+    provide { MemoryTables, Append, std.tasks.PoolTasks } {
+        for how in LONG_READS {
+            let l = long_new()?
+            defer long_close(move l)
+            long_fill(mut l, 150)?
+            assert is_read_across(mut l, how, .SplitLeaves)?
+            check_long_reads(l)?
+        }
+    }
+}
+
+test "a read keeps the memtable that it is in while a flush puts it into tables" {
+    provide { MemoryTables, Append, std.tasks.PoolTasks } {
+        // The key is only in the older memtable, or in both.
+        for has_late in [false, true] {
+            for how in LONG_READS {
+                let l = long_new()?
+                defer long_close(move l)
+                long_fill(mut l, LONG_RECORDS)?
+                if has_late { long_apply(mut l, late_batch())? }
+                assert is_flushing(l.store)
+                assert is_read_across(mut l, how, .EndFlush)?
+                // The next record sweeps what only that read has kept.
+                long_apply(mut l, Batch { writes: [], is_checkpoint: false })?
+                assert !has_memtable(l.store, 1)
+                check_long_reads(l)?
+            }
+        }
+    }
+}
+
+test "long keys read the same on other threads while records are applied" {
+    provide { MemoryTables, Append, std.tasks.PoolTasks } {
+        let l = long_new()?
+        defer long_close(move l)
+        long_fill(mut l, 150)?
+        let handles: std.sync.Channel<Snapshot> = std.sync.Channel.new(2)
+        defer std.sync.Channel.close_drain(move handles) { move x => Snapshot.release(move x) }
+        {
+            let snapshot = l.store.snapshot()
+            defer Snapshot.release(move snapshot)
+            for _ in 0..2 { assert hand_over(handles, snapshot) }
+        }
+        let values = l.model.values.clone()
+        scope {
+            let a = fork { keep_reading(handles, values, 1) }
+            errdefer std.tasks.Task.cancel(move a)
+            let b = fork { keep_reading(handles, values, 2) }
+            errdefer std.tasks.Task.cancel(move b)
+            for _ in 0..3u64 { split_leaves(mut l)? }
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+        }
+    }
+}
+
+test "a scan that wants a lot at once still copies little under each lock" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        let value: Vec<u8> = []
+        value.resize_u8(3000, 5)
+        let writes: Vec<Write> = [.Put { key: key_of(i), value: value.clone() } for i in 0..1000u64]
+        long_apply(mut l, Batch { writes, is_checkpoint: false })?
+        let snapshot = l.store.snapshot()
+        defer Snapshot.release(move snapshot)
+        // The header, key and body of one entry.
+        let each = ENTRY_HEADER_BYTES + key_of(0).len() + value.len()
+        for is_back in [false, true] {
+            let (from, to) = (key_of(0), key_of(KEY_SPACE))
+            let scan = if is_back {
+                snapshot.scan_back(from, to)?
+            } else {
+                snapshot.scan(from, to)?
+            }
+            defer Scan.close(move scan)
+            // Ends within a copied batch, whose buffer then still shows how much was copied.
+            let wanted = 3 * READ_SLICE_BYTES - 10 * each
+            assert scan.next(wanted)?.len() >= wanted / each
+            let batch = scan.memtables[0].batch
+            assert batch.len() > 0
+            // One lock ends at the first entry that fills a slice.
+            assert batch.first + batch.len() <= READ_SLICE_BYTES / each + 1
+        }
+    }
+}

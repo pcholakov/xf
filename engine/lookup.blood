@@ -1,0 +1,157 @@
+/// What a store holds for one key: what the memtables have, then blocks from newest to oldest.
+///
+/// One lock is enough for nearly every key. One with very many operands takes more, a slice of them
+/// under each, and combines every slice before it copies the next.
+namespace xf
+
+/// The snapshot kept more than `LocalOptions` allows, or its store was closed.
+@derive(Copy)
+pub struct SnapshotTooOld {}
+
+/// What the memtable of `cycle` has for a key.
+priv struct Found {
+    priv cycle: u64,
+    /// From the oldest to the newest, one at least.
+    priv versions: Vec<Entry>,
+    /// If the memtable has older ones that count: see `memtable_read_older`.
+    priv cut: Option<Held>,
+}
+
+/// Where to look for one key.
+pub struct Lookup {
+    /// What the memtables have, newest first.
+    priv versions: Vec<Found>,
+    /// For each run whose filter lets the key pass, newest first, the one block that may have it.
+    /// None if `versions` settle it.
+    pub blocks: Vec<BlockPlace>,
+}
+
+/// Whether some memtable has more than one slice of versions for the key. Then the memtables must
+/// stay until `Lookup.finish` returns.
+priv fn lookup_is_cut(l: Lookup) -> bool {
+    for found in l.versions { if found.cut is .Some(_) { return true } }
+    false
+}
+
+/// Looks `key` up as of `point`, without reading a file. `point` must still be held.
+///
+/// This runs with the lock held, so it calls no operator: that is the host's code, and could take
+/// long. It copies one slice of each memtable at most.
+pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
+    let l = Lookup { versions: [], blocks: [] }
+    for age in 0..point.cycle - point.cycle_oldest + 1 {
+        let cycle = point.cycle - age
+        let .Some(m) = s.memtables.get_view(cycle) else { assert false }
+        let versions: Vec<Entry> = []
+        let cut = memtable_find(m, key, point.lsn, mut versions)
+        if versions.len() == 0 { continue }
+        let is_settled = !(versions[0].kind is .Operand)
+        l.versions.push(Found { cycle, versions, cut })
+        if is_settled { return l }
+    }
+    let .Some(set) = s.sets.get_view(point.set) else { assert false }
+    let set = set.clone()
+    let hash = filter_hash(key)
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        let at = level_run_seek(run, key)
+        if at == level_run_len(run) { continue }
+        let row = level_run_row(run, at)
+        if is_key_before(key, level_run_key_first(run, row)) { continue }
+        let .Some(table) = s.tables.get_view(level_run_id(run, row)) else { assert false }
+        if !filter_may_have(table.filter(), hash) { continue }
+        l.blocks.push(table.place(table.block_for(key)))
+    }
+    l
+}
+
+/// Combines what the memtables have, then reads blocks from newest to oldest until one settles the
+/// value. `pin` is what holds the point of the lookup. Without one, the caller is the thread that
+/// applies records, so nothing changes meanwhile.
+pub fn Lookup.finish(
+    move l: Lookup,
+    state: ReadHandle,
+    key: [u8],
+    pin: Option<u64>,
+) -> Option<Vec<u8>>
+    needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let Lookup { versions, blocks } = move l
+    let found: Option<Entry> = .None
+    for some in move versions {
+        if entry_settles(found) { break }
+        let Found { cycle, versions: copied, cut } = move some
+        let combined: Option<Entry> = .None
+        for version in move copied {
+            combined = match move combined {
+                .Some(older) => .Some(entry_combine(older, move version))
+                .None => .Some(version)
+            }
+        }
+        let .Some(entry) = move combined else { assert false }
+        if cut is .Some(from) { entry = lookup_add_older(state, pin, cycle, from, move entry)? }
+        found = merge_older(move found, move entry)
+    }
+    for place in blocks {
+        if entry_settles(found) { break }
+        let .Some(older) = state.find_in_block(place, key)? else { continue }
+        found = merge_older(move found, move older)
+    }
+    let .Some(entry) = move found else { return .None }
+    let .Some(resolved) = entry_resolve(move entry) else { return .None }
+    .Some(resolved.body)
+}
+
+/// Whether nothing older than this counts.
+priv fn entry_settles(found: Option<Entry>) -> bool {
+    if found is .Some(entry) { !(entry.kind is .Operand) } else { false }
+}
+
+/// Combines `newer` with the versions of its key that the memtable of `cycle` has before `cut`, a
+/// slice under each lock. The operators run between the locks. It may do so from the newest slice
+/// to the oldest, since `combine` is associative.
+///
+/// Records may be applied meanwhile, also to the same memtable. `pin` must hold on to it: see
+/// `Lookup.finish`.
+priv fn lookup_add_older(
+    h: ReadHandle,
+    pin: Option<u64>,
+    cycle: u64,
+    cut: Held,
+    move newer: Entry,
+) -> Entry
+    needs { Operators } fails { SnapshotTooOld }
+{
+    let entry = newer
+    let (slice, others) = (EntryList.new(), EntryList.new())
+    let next: Option<Held> = .Some(cut)
+    // Bounded: each pass copies a version at least, and there are no new ones before `cut`.
+    while next is .Some(from) {
+        let is_served = false
+        h.with { mut s =>
+            is_served = if pin is .Some(id) { s.pinned(id) is .Some(_) } else { true }
+            if is_served {
+                let .Some(m) = s.memtables.get_view(cycle) else { assert false }
+                next = memtable_read_older(m, from, mut slice)
+            }
+        }
+        if !is_served { fail SnapshotTooOld {} }
+        let .Some(older) = entry_list_combine(slice, 0, true, mut others) else { assert false }
+        assert others.len() == 0 // All versions are of one key.
+        entry = entry_combine(older, move entry)
+        entry_list_reset(mut slice)
+    }
+    entry
+}
+
+/// What `newer` and an older entry for the same key come to.
+priv fn merge_older(move newer: Option<Entry>, move older: Entry) -> Option<Entry>
+    needs { Operators }
+{
+    match move newer {
+        .Some(entry) => .Some(entry_combine(older, move entry))
+        .None => .Some(older)
+    }
+}

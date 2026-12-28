@@ -18,6 +18,9 @@
 /// - A leaf then has the leaf before it, the one after it, and up to 61 positions of entries.
 /// - An inner node has its first child, then up to 31 pairs of a position and a child. The entry at
 ///   that position is the first one below the child.
+///
+/// What a reader does for each version is always inlined. Left to the compiler, that changed with
+/// the number of callers, and a `get` that merges 64 operands took 1.7 times as long.
 namespace xf
 
 /// The writes of one cycle, sorted by key.
@@ -114,6 +117,7 @@ pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
     pool.give_back(move entries, move nodes)
 }
 
+@inline(always)
 priv fn Memtable.word(m: Memtable, node: u32, i: u64) -> u32 {
     let at = node.to_u64() * NODE_BYTES
     std.bytes.load_u32_le(m.nodes.slab(at), at % SLAB_BYTES + i * WORD_BYTES)
@@ -124,6 +128,7 @@ priv fn Memtable.set_word(mut m: Memtable, node: u32, i: u64, value: u32) {
 }
 
 /// How many entries a leaf has, or pairs an inner node.
+@inline(always)
 priv fn Memtable.count(m: Memtable, node: u32) -> u64 { m.word(node, 0).to_u64() }
 
 /// A node that has nothing yet. Its other words hold anything.
@@ -136,6 +141,7 @@ priv fn Memtable.add_node(mut m: Memtable, mut pool: SlabPool) -> u32 {
 }
 
 /// Reads the header of the entry at `position`.
+@inline(always)
 priv fn Memtable.held(m: Memtable, position: u32) -> Held {
     let slab = m.entries.slab(position.to_u64())
     let at = position.to_u64() % SLAB_BYTES
@@ -155,6 +161,12 @@ priv fn Memtable.held(m: Memtable, position: u32) -> Held {
         bytes_so_far: std.bytes.load_u32_le(slab, at + 16).to_u64(),
     }
 }
+
+/// The entry at `position`: see `held_position`.
+priv fn memtable_held(m: Memtable, position: u32) -> Held { m.held(position) }
+
+/// Where the entry starts. It stays there for as long as the memtable has it.
+priv fn held_position(e: Held) -> u32 { (e.key_at - HEADER_BYTES).to_u32() } // Fits: it was one.
 
 /// Before the LSN of every entry, and after it.
 priv const LSN_FIRST: Lsn = Lsn { raw: 0 }
@@ -209,7 +221,6 @@ priv fn Memtable.held_key_order(m: Memtable, a: Held, b: Held) -> std.Ordering {
     a.key_len.cmp(b.key_len)
 }
 
-
 /// How many of the positions in a node are of entries that `is_up_to` accepts: the first so many.
 /// `first` is the word of the first one, and `step` how many words further the next is.
 priv fn Memtable.seek_in(
@@ -260,7 +271,24 @@ priv fn memtable_seek_same(m: Memtable, e: Held, lsn: Lsn) -> Cursor {
     }
 }
 
+/// Where the tree has an entry now. Later writes can move it to another place, but not among the
+/// versions of its key: each has more bytes so far than the one before, even if they share an LSN.
+priv fn memtable_place_of(m: Memtable, e: Held) -> Cursor {
+    let place = m.seek_by { position =>
+        let other = m.held(position)
+        match m.held_key_order(other, e) {
+            .Less => true
+            .Equal => other.bytes_so_far < e.bytes_so_far
+            .Greater => false
+        }
+    }
+    let .Some(found) = memtable_entry_at(m, place) else { assert false }
+    assert found.key_at == e.key_at // The bytes of an entry never move.
+    place
+}
+
 /// The same place, at the start of the next leaf if it is at the end of one.
+@inline(always)
 priv fn Memtable.settled(m: Memtable, c: Cursor) -> Cursor {
     let count = m.count(c.leaf)
     assert c.slot <= count
@@ -270,17 +298,20 @@ priv fn Memtable.settled(m: Memtable, c: Cursor) -> Cursor {
 }
 
 /// The entry at a place, or `None` after the last one.
+@inline(always)
 priv fn memtable_entry_at(m: Memtable, c: Cursor) -> Option<Held> {
     if c.slot == m.count(c.leaf) { return .None }
     .Some(m.held(m.word(c.leaf, LEAF_ENTRIES + c.slot)))
 }
 
 /// The place after an entry's.
+@inline(always)
 priv fn memtable_after(m: Memtable, c: Cursor) -> Cursor {
     m.settled(Cursor { leaf: c.leaf, slot: c.slot + 1 })
 }
 
 /// The place before `c`, or `None` at the first entry.
+@inline(always)
 priv fn memtable_before(m: Memtable, c: Cursor) -> Option<Cursor> {
     if c.slot > 0 { return .Some(Cursor { leaf: c.leaf, slot: c.slot - 1 }) }
     let leaf = m.word(c.leaf, LEAF_BEFORE)

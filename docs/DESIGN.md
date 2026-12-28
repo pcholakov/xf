@@ -706,10 +706,12 @@ One thread applies records. Any number of others read, each through its own `Sna
   more than that room. Closing the store expires all of them.
 - **One snapshot costs little.** It keeps the memtable of its cycle, and of the tables only those
   that compaction has replaced since. If the memtable before that was not in tables yet, the
-  snapshot moves on to those tables once they are visible. Only a scan that was open by then keeps
-  that memtable, until it is closed. So on disk a snapshot can never keep more than the store's size
-  when it was taken, with the writes of the last cycle in tables. The preset allows 32 GiB on disk
-  and 256 MiB in memory, so a store of up to 32 GiB never expires its only snapshot for disk space.
+  snapshot moves on to those tables once they are visible. Only a read that began before then keeps
+  that memtable: a scan until it is closed, and a `get` until it returns, if the key has so many
+  operands that it takes more than one lock. So on disk a snapshot can never keep more than the
+  store's size when it was taken, with the writes of the last cycle in tables. The preset allows
+  32 GiB on disk and 256 MiB in memory, so a store of up to 32 GiB never expires its only snapshot
+  for disk space.
 - **After any failed read, a snapshot checks its age again.** Blocks are read by table name. A
   snapshot does not hold its files open, because it can need thousands of them. So a read can
   find the file gone, or half written if the same table is being built again. If the snapshot has

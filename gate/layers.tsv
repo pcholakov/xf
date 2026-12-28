@@ -24,6 +24,7 @@ engine/table_files.blood	4
 engine/env.blood	5
 engine/read_state.blood	5
 engine/read_handle.blood	6
+engine/lookup.blood	7
 engine/root_hold.blood	7
 engine/run_reader.blood	7
 engine/table_runs.blood	7

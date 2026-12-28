@@ -130,6 +130,18 @@ test "reads match a sorted map, with an order-sensitive operator" (seed: u64) {
     }
 }
 
+test "reads match a sorted map, once the deepest level has tables" {
+    provide { MemoryTables, Tail } {
+        // With the four levels of `tiny()`, that takes many more records.
+        let s = Store.create(Config { levels: 2, ..tiny() }, local())?
+        defer Store.close(move s)
+        let log = log_of(1, .Uniform, 600)
+        for (lsn, batch) in log { apply(mut s, lsn, batch)? }
+        assert level_run_len(s.tables_visible().levels[1]) > 0
+        assert_same_reads(s, reference_of(log))?
+    }
+}
+
 test "reads match a sorted map, with a counter" (seed: u64) {
     provide { MemoryTables, Counter } { check_reads(seed)? }
 }

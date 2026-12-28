@@ -72,6 +72,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 | 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
 | 5 | `engine/read_state.blood` | `ReadState`: what reads need from one store (memtables, tables, snapshot pins) |
 | 6 | `engine/read_handle.blood` | `ReadHandle`: the way to a `ReadState` and to `Env`, which never holds the locks of both |
+| 7 | `engine/lookup.blood` | `Lookup`: what a store holds for one key, a slice of its operands under each lock |
 | 7 | `engine/root_hold.blood` | `RootHold`: linear pin that keeps a published root's tables alive during export |
 | 7 | `engine/run_reader.blood` | `RunReader`: forward and backward streaming iterator across a sorted run of tables |
 | 7 | `engine/table_runs.blood` | How a `ReadState` holds sets of tables, whose levels they share |
@@ -83,7 +84,7 @@ The deterministic state machine that turns log records into roots.
 | Layer | File | Offers |
 |---:|---|---|
 | 8 | `engine/plan.blood` | `plan`, `FlushShares`, `level_bytes_goal`: mirrors `proof/budget.lean` |
-| 8 | `engine/snapshot.blood` | `Reader`, `Snapshot`, `Scan`, `Lookup.finish`: concurrent reads outside the write path |
+| 8 | `engine/snapshot.blood` | `Reader`, `Snapshot`, `Scan`: concurrent reads outside the write path |
 | 9 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
 | 10 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
 | 11 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
@@ -134,7 +135,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 ### Zero-copy read path
 
 1. Any thread takes a `Snapshot` from a `Reader` (`engine/snapshot.blood`), pinning a `ReadPoint` in `ReadState`.
-2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`BlockPlace.read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock.
+2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`BlockPlace.read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
 3. For foreign callers, `embed/store.blood` writes the resolved value (or a packed batch of `(key, value)` pairs for `Scan`) into a buffer owned by the handle and calls `xf_host_lend(ptr, len)`. The Rust binding ties that slice's lifetime to `&mut self` on `Snapshot` or `Scan`, avoiding copies and allocations.
 
 ### Live export and import path
