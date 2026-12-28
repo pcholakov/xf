@@ -1,7 +1,7 @@
 # Runs the gate on `main`, for what a clone without the hooks pushes.
 #
 # Every push through `gate/run.sh push` has already passed all of this, so once a week is enough. It
-# checks every commit since the run before. To run it now: `gh workflow run gate.yml`.
+# checks every commit since the last run that passed. To run it now: `gh workflow run gate.yml`.
 name: gate
 
 on:
@@ -29,10 +29,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          before=$(gh run list --workflow gate.yml --branch main --status completed --limit 1 \
+          successful=$(gh run list --workflow gate.yml --branch main --status success --limit 20 \
               --json headSha --jq '.[].headSha')
-          git merge-base --is-ancestor "${before:-none}" HEAD 2> /dev/null ||
-              before=$(git rev-parse HEAD~1)
+          before=
+          for sha in $successful; do
+              if git merge-base --is-ancestor "$sha" HEAD 2> /dev/null; then
+                  before=$sha
+                  break
+              fi
+          done
+          if [ -z "$before" ]; then
+              echo "::error::no prior successful gate run is an ancestor of HEAD"
+              exit 1
+          fi
           echo "before=$before" >> "$GITHUB_OUTPUT"
           echo "count=$(git rev-list --count "$before..HEAD")" >> "$GITHUB_OUTPUT"
       - name: Install Blood and Rust

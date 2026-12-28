@@ -109,11 +109,10 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 
 An `expect` in Rust is an assertion if its message names what must hold, so it stays allowed.
 
-**Assertions** may not become rarer. The gate counts assertions per function that is not trivial,
-and fails a package below its number in [`gate/density.tsv`](../gate/density.tsv). It counts
-assertion lines, not their quality; review checks that each is an independent invariant rather than
-a restated bound. The `gate` and `trial` packages themselves are covered, so their harnesses carry
-invariant assertions too.
+**Assertions** may not become rarer. Each package needs a floor in
+[`gate/density.tsv`](../gate/density.tsv) for assertions per function that is not trivial. The gate
+counts assertion lines and fails a package below its floor. Review checks that each assertion states
+an independent invariant. The floors cover `gate` and `trial` too.
 
 **Layouts and constants** are pinned in `engine/tests/layout_tests.blood`. `std.mem.size_of<T>()` is
 a compiler-provided constant, so a change in padding or field size breaks that test before it
@@ -142,8 +141,9 @@ is no longer needed fails the gate.
 
 **A commit that touches a check says why.** The gate looks for assertions and tests that are gone or
 changed, for lower numbers in tests, and for new exceptions. It wants a line in the message that
-starts with `Checks: `. It compares lines, so a new name in an assertion counts too, and a test that
-was weakened in some other way does not.
+starts with `Checks: `. Deleting a package floor from `gate/density.tsv` or adding a line to
+`gate/allocating.tsv` requires that line too. The gate compares lines, so a new name in an
+assertion counts as a change.
 
 **Bugs that were found** are listed in [`gate/bugs.tsv`](../gate/bugs.tsv): the commit that fixed
 each one, what found it, its cause, and the test that would catch it again. The gate fails if that

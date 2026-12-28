@@ -1,5 +1,5 @@
 # Functions in engine/ that blood profile --alloc finds with an allocator relocation.
-# No new engine/ function may allocate without being listed here; remove lines as STATIC_MEMORY.md lands.
+# Adding a line requires `Checks: `. Remove entries as engine functions stop allocating.
 # Nothing called under the lock of `Env` allocates: its lists are fixed capacity and filled once in
 # `Env.new`, so `env_admit`, `Env.settle` and `env_book_take` need no entry here.
 xf.Block.between

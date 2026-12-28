@@ -150,8 +150,8 @@ priv fn check_body(c: Commit, mut out: Vec<Finding>) {
     if !has_body { out.push(c.finding("message", subject, "the body says why")) }
 }
 
-/// Fails a commit that removes or changes an assertion, a test or a kept store, lowers a number in
-/// a test, or adds an exception to a rule, unless its message says why after `Checks: `.
+/// Fails a commit that changes a check, lowers a limit, raises a cap, or adds an exception, unless
+/// its message says why after `Checks: `.
 ///
 /// It compares lines, not meaning. So a new name in an assertion counts as a change, and a check
 /// that is weakened in some other way does not.
@@ -163,13 +163,19 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
     let is_used: Vec<bool> = Vec.filled(c.added.len(), false)
     for r in c.removed {
         let is_moved = for i in 0..c.added.len() {
-            if is_used[i] || c.added[i].text != r.text { continue }
+            let a = c.added[i]
+            if is_used[i] || a.text != r.text { continue }
+            if a.path != r.path && (r.path == DENSITY_PATH || is_list_of_exceptions(a.path)) {
+                continue
+            }
             is_used[i] = true
             break true
         } else { false }
         if is_moved { continue }
         if is_check(r) {
             out.push(c.finding("weakened", r.path, "gone or changed: ${r.text}"))
+        } else if r.path == DENSITY_PATH && is_floor_removed(c, r.text) {
+            out.push(c.finding("weakened", r.path, "a package floor is gone: ${r.text}"))
         } else if has_limits(r.path) && is_lowered(c, r) {
             out.push(c.finding("weakened", r.path, "a number is lower: ${r.text}"))
         } else if has_caps(r.path) && is_raised(c, r) {
@@ -187,7 +193,14 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
 
 /// Lists of what the gate or the mutation runner lets through.
 priv fn is_list_of_exceptions(path: str) -> bool {
-    path == EXCEPTIONS_PATH || path == SURVIVORS_PATH
+    path == EXCEPTIONS_PATH || path == SURVIVORS_PATH || path == ALLOCATING_PATH
+}
+
+/// A changed floor must still have a row for the same package.
+priv fn is_floor_removed(c: Commit, row: str) -> bool {
+    if row.is_empty() || row.starts_with("#") { return false }
+    let package = before(row, "\t")
+    !(c.added.any { a => a.path == DENSITY_PATH && before(a.text, "\t") == package })
 }
 
 /// Lists that only ever grow: the bugs that were found, and what each commit measured.

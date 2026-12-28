@@ -266,26 +266,37 @@ pub fn Density.add(mut d: Density, s: Source) {
 }
 
 /// How many assertions a package must have for every hundred functions that are not trivial: a line
-/// for each package, with a tab before the number. A package that is not listed has no minimum.
+/// for each package, with a tab before the number.
 pub const DENSITY_PATH: str = "gate/density.tsv"
 
-/// Fails a package that has fewer assertions than the list wants, or an empty list.
+/// Requires one floor for each package and checks that each package reaches its floor.
 pub fn check_density(all: Vec<Density>, list: str, mut out: Vec<Finding>) {
     let row_number: u64 = 0
-    let seen: u64 = 0
+    let seen: Set<str> = Set.new()
     for row in list.lines() {
         row_number += 1
         if row.is_empty() || row.starts_with("#") { continue }
-        seen += 1
         let parts = row.split("\t")
-        let problem = density_problem(all, parts[0], if parts.len() == 2 { parts[1] } else { "" })
+        let package = parts[0]
+        let problem = if seen.insert(package.clone()) {
+            density_problem(all, package, if parts.len() == 2 { parts[1] } else { "" })
+        } else {
+            "duplicate package floor"
+        }
         if problem.is_empty() { continue }
         out.push(Finding {
-            rule: "density", path: DENSITY_PATH, line: row_number, item: parts[0].clone(),
+            rule: "density", path: DENSITY_PATH, line: row_number, item: package.clone(),
             what: problem,
         })
     }
-    if seen == 0 {
+    for d in all {
+        if seen.contains(d.package) { continue }
+        out.push(Finding {
+            rule: "density", path: DENSITY_PATH, line: 0, item: d.package.clone(),
+            what: "missing package floor",
+        })
+    }
+    if seen.len() == 0 && all.is_empty() {
         out.push(Finding {
             rule: "density", path: DENSITY_PATH, line: 0, item: "",
             what: "has no package floors",

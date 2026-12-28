@@ -1,6 +1,6 @@
 #!/bin/bash
 # Plants small bugs in the modules that hold data, one at a time, and runs the tests on each. Exits
-# with 1 if one goes unnoticed and is not in `survivors.tsv`, or if that list is out of date.
+# with 1 for an unlisted survivor, a stale survivor entry, a failed worker or a missing verdict.
 #
 #   gate/mutate.sh [TEXT]     only bugs whose path, function or line contain TEXT
 #
@@ -16,6 +16,7 @@ cd "$(dirname "$(realpath "$0")")/.."
 root=$PWD
 out=${OUT:-$(mktemp -d)}
 mkdir -p "$out/logs"
+out=$(realpath "$out")
 copies=$(mktemp -d)
 trap 'rm -rf "$copies"' EXIT
 
@@ -45,9 +46,19 @@ tests > "$out/logs/clean" 2>&1 || { cat "$out/logs/clean"; exit 1; }
 # Numbers from an older version of the code mean other bugs.
 cmp --quiet "$copies/mutants" "$out/mutants" || rm -f "$out/verdicts"
 cp "$copies/mutants" "$out/mutants"
-grep -F -- "${1:-}" "$out/mutants" | cut -d ' ' -f 1 > "$out/wanted" || true
+if [ -z "${1:-}" ]; then
+    cut -d ' ' -f 1 "$out/mutants" > "$out/wanted"
+else
+    MUTANT_FILTER=$1 awk 'index($0, ENVIRON["MUTANT_FILTER"]) { print $1 }' \
+        "$out/mutants" > "$out/wanted"
+fi
 touch "$out/verdicts"
-cut -d ' ' -f 1 "$out/verdicts" | grep -vxF -f - "$out/wanted" > "$out/left" || true
+
+without_verdicts() {
+    awk 'FILENAME == ARGV[1] { done[$1] = 1; next } !($1 in done)' "$out/verdicts" "$out/wanted"
+}
+
+without_verdicts > "$out/left"
 
 try() {
     local number=$1 verdict=caught
@@ -68,7 +79,8 @@ work() {
     export TMPDIR="$copies/tmp$1" BLOOD_DB="$copies/store$1"
     mkdir "$TMPDIR"
     local number
-    while number=$(flock "$copies/lock" sh -c "head -n 1 $out/left; sed -i 1d $out/left"); do
+    while :; do
+        number=$(flock "$copies/lock" sh -c 'head -n 1 "$1" && sed -i 1d "$1"' sh "$out/left")
         [ -n "$number" ] || break
         try "$number"
         rm -rf "${TMPDIR:?}"/*
@@ -76,6 +88,7 @@ work() {
 }
 
 gate=$copies/gate
+pids=()
 for job in $(seq "${JOBS:-4}"); do
     git clone --quiet "$root" "$copies/$job"
     # What is not committed counts too.
@@ -84,6 +97,20 @@ for job in $(seq "${JOBS:-4}"); do
         -c core.hooksPath=/dev/null commit --quiet --allow-empty -m "What is being tested")
     cp -r "$copies/store" "$copies/store$job"
     work "$job" &
+    pids+=("$!")
 done
-wait
+failed=0
+for pid in ${pids[@]+"${pids[@]}"}; do
+    wait "$pid" || { echo "mutate: worker $pid failed" >&2; failed=1; }
+done
+[ "$failed" -eq 0 ] || exit 1
+if [ -s "$out/left" ]; then
+    echo "mutate: jobs left in $out/left" >&2
+    exit 1
+fi
+missing=$(without_verdicts)
+if [ -n "$missing" ]; then
+    printf 'mutate: missing verdicts for mutants\n%s\n' "$missing" >&2
+    exit 1
+fi
 "$copies/gate" verdicts "$out/verdicts"

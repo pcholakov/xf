@@ -141,14 +141,41 @@ test "density counts assertions in functions that do something" {
 
 test "a package keeps its share of assertions" {
     let all: Vec<Density> = [Density { package: "a", functions: 3, assertions: 1 }]
-    let list = "# Comment.\na\t33\na\t34\nb\t1\na\n"
+    let list = "# Comment.\na\t34\nb\t1\nc\n"
     let found: Vec<Finding> = []
     check_density(all, list, mut found)
-    assert [f.line for f in found] == [3, 4, 5]
-    let empty: Vec<Finding> = []
-    check_density(all, "", mut empty)
-    assert empty.len() == 1
-    assert empty[0].rule == "density"
+    assert [f.line for f in found] == [2, 3, 4]
+    found.clear()
+    check_density(all, "a\t33\n", mut found)
+    assert found.is_empty()
+}
+
+test "every package needs an assertion floor" {
+    let all: Vec<Density> = [
+        Density { package: "a", functions: 3, assertions: 1 },
+        Density { package: "b", functions: 2, assertions: 1 },
+    ]
+    let found: Vec<Finding> = []
+    check_density(all, "a\t33\n", mut found)
+    assert [ "${f.rule} ${f.item} ${f.what}" for f in found ] == [
+        "density b missing package floor",
+    ]
+}
+
+test "an empty package list still needs assertion floors" {
+    let all: Vec<Density> = []
+    let found: Vec<Finding> = []
+    check_density(all, "", mut found)
+    assert [ "${f.rule} ${f.what}" for f in found ] == ["density has no package floors"]
+}
+
+test "a package can have only one assertion floor" {
+    let all: Vec<Density> = [Density { package: "a", functions: 3, assertions: 1 }]
+    let found: Vec<Finding> = []
+    check_density(all, "a\t32\na\t33\n", mut found)
+    assert [ "${f.rule} ${f.line} ${f.item} ${f.what}" for f in found ] == [
+        "density 2 a duplicate package floor",
+    ]
 }
 
 /// The rules that a commit breaks, in order.
@@ -161,6 +188,24 @@ priv fn broken_by(message: str, diff: str) -> Vec<str> {
     check_message(c, mut found)
     check_weakening(c, mut found)
     [ f.rule.clone() for f in found ]
+}
+
+test "removing a package floor needs Checks" {
+    let message = "Edit package floors\n\nKeep the list current."
+    let header = "diff --git a/gate/density.tsv b/gate/density.tsv\n--- a/gate/density.tsv\n"
+    let change = "${header}+++ b/gate/density.tsv\n@@ -1 +1 @@\n-engine\t51\n"
+    assert broken_by(message, "$change+disk\t51\n") == ["weakened"]
+    assert broken_by(message, "$change+engine\t50\n") == ["weakened"]
+    assert broken_by(message, "$change+engine\t52\n") == []
+    assert broken_by("$message\n\nChecks: the package is gone.", change) == []
+}
+
+test "adding an allocating function needs Checks" {
+    let message = "Allow allocation\n\nThis operation needs a buffer."
+    let header = "diff --git a/gate/allocating.tsv b/gate/allocating.tsv\n"
+    let change = "${header}+++ b/gate/allocating.tsv\n@@ -1 +1 @@\n+xf.make_buffer\n"
+    assert broken_by(message, change) == ["weakened"]
+    assert broken_by("$message\n\nChecks: allocation is at startup.", change) == []
 }
 
 test "messages are checked" {
