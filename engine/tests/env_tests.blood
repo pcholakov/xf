@@ -12,7 +12,6 @@ priv fn env_of(stores: u64, snapshot_slabs: u64, cache_bytes_max: u64) -> Env {
 
 priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault: bool) -> Env {
     Env.new(EnvConfig {
-        slab_bytes: SLAB_BYTES,
         memtable_bytes_max: slabs * SLAB_BYTES,
         snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
         cache_bytes_max,
@@ -39,7 +38,6 @@ priv fn note_snapshots(env: Env, store: StoreId, slabs: u64, relief: u64) -> u64
 /// An env for `stores` stores with `tiny()` and `scans_max` shared reader scan slots.
 priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
     let env = Env.new(EnvConfig {
-        slab_bytes: SLAB_BYTES,
         memtable_bytes_max: stores * tiny_slabs() * SLAB_BYTES,
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
@@ -703,8 +701,6 @@ priv fn refusal(c: EnvConfig) -> Option<ConfigError> {
 test "an env refuses limits that it cannot keep" {
     let good = EnvConfig.for_store(tiny(), local())
     assert refusal(good) is .None
-    assert refusal(EnvConfig { slab_bytes: SLAB_BYTES - 1, ..good }) is .Some(.TooSmall)
-    assert refusal(EnvConfig { slab_bytes: SLAB_BYTES + 1, ..good }) is .Some(.TooLarge)
     assert refusal(EnvConfig { memtable_bytes_max: SLAB_BYTES - 1, ..good }) is .Some(.TooSmall)
     assert refusal(EnvConfig { memtable_bytes_max: SLAB_BYTES, ..good }) is .None
     let limit = ENV_BYTES_LIMIT
@@ -727,7 +723,7 @@ test "an env refuses limits that it cannot keep" {
     assert refusal(EnvConfig { metadata_bytes_max: 1, ..good }) is .None
     assert refusal(EnvConfig { metadata_bytes_max: limit + 1, ..good }) is .Some(.TooLarge)
     let is_refused = try {
-        Env.release(Env.new(EnvConfig { slab_bytes: 1, ..good })?)
+        Env.release(Env.new(EnvConfig { memtable_bytes_max: SLAB_BYTES - 1, ..good })?)
         false
     } catch {
         ConfigError.TooSmall => true
@@ -899,7 +895,6 @@ test "the fixed lists of an env keep what they may, and lose nothing" {
 
 test "the lists of an env are capped, and a full store list refuses a store" {
     let config = EnvConfig {
-        slab_bytes: SLAB_BYTES,
         memtable_bytes_max: (ENV_FREE_SLABS_MAX + 1) * SLAB_BYTES,
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
@@ -1521,7 +1516,6 @@ test "a tiny store reaches its full slab reservation across a cycle boundary" {
 
 test "returned slabs still enter the free list when held slabs exceed its cap" {
     let c = EnvConfig {
-        slab_bytes: SLAB_BYTES,
         memtable_bytes_max: 2 * tiny_slabs() * SLAB_BYTES,
         snapshot_slab_bytes_max: ENV_FREE_SLABS_MAX * SLAB_BYTES,
         cache_bytes_max: 0,

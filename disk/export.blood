@@ -267,6 +267,49 @@ priv fn finish_import(directory: Directory, engine: xf.Store, manifest: xf.Manif
     assert engine.root_published().lsn == manifest.lsn
 }
 
+/// Makes a store in `path` from the export of `root` in `env`, or with an `Env` of its own if
+/// `env` is `.None`.
+priv fn Store.import_at(
+    env: Option<xf.Env>,
+    from: str,
+    root: xf.Root,
+    path: str,
+    log: LogRange,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    let manifest = Store.import_manifest(from, root, log)?
+    if env is .Some(shared) {
+        if !shared.has_room(manifest.config, manifest.tables) { fail StoreRefused.MemoryFull }
+    }
+    let directory = Directory.create_to_fill(path) catch {
+        DirectoryLocked {} => fail StoreRefused.Locked
+        DirectoryTaken {} => fail StoreRefused.Exists
+        e => fail e
+    }
+    errdefer Directory.close(move directory)
+    let engine = try {
+        copy_import_tables(from, directory, manifest)?
+        provide { TablesToRead(path) } {
+            if env is .Some(shared) {
+                xf.Store.open_in(shared, manifest.clone(), options)?
+            } else {
+                xf.Store.open(manifest.clone(), options)?
+            }
+        }
+    } catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        xf.WrongOperators {} => fail StoreRefused.WrongOperators
+        xf.MemoryFull {} => fail StoreRefused.MemoryFull
+        e => fail e
+    }
+    errdefer xf.Store.close(move engine)
+    finish_import(directory, engine, manifest)?
+    assert engine.root_published() == root
+    Store.at_root(move engine, move directory, options)
+}
+
 /// Makes a store in `path` from the export of `root` in the directory `from`. The caller then
 /// replays the records after `lsn_durable`, which is the root's LSN.
 ///
@@ -284,25 +327,9 @@ pub fn Store.import(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
-    let manifest = Store.import_manifest(from, root, log)?
-    let directory = Directory.create_to_fill(path) catch {
-        DirectoryLocked {} => fail StoreRefused.Locked
-        DirectoryTaken {} => fail StoreRefused.Exists
-        e => fail e
-    }
-    errdefer Directory.close(move directory)
-    let engine = try {
-        copy_import_tables(from, directory, manifest)?
-        provide { TablesToRead(path) } { xf.Store.open(manifest.clone(), options)? }
-    } catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        xf.WrongOperators {} => fail StoreRefused.WrongOperators
-        e => fail e
-    }
-    errdefer xf.Store.close(move engine)
-    finish_import(directory, engine, manifest)?
-    assert engine.root_published() == root
-    Store.at_root(move engine, move directory, options)
+    let env: Option<xf.Env> = .None
+    defer release_env_option(move env)
+    Store.import_at(env, from, root, path, log, options)?
 }
 
 /// Makes a store in `path` from the export of `root` in `env`. The other rules are those of
@@ -317,25 +344,7 @@ pub fn Store.import_in(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
-    let manifest = Store.import_manifest(from, root, log)?
-    if !env.has_room(manifest.config, manifest.tables) { fail StoreRefused.MemoryFull }
-    let directory = Directory.create_to_fill(path) catch {
-        DirectoryLocked {} => fail StoreRefused.Locked
-        DirectoryTaken {} => fail StoreRefused.Exists
-        e => fail e
-    }
-    errdefer Directory.close(move directory)
-    let engine = try {
-        copy_import_tables(from, directory, manifest)?
-        provide { TablesToRead(path) } { xf.Store.open_in(env, manifest.clone(), options)? }
-    } catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        xf.WrongOperators {} => fail StoreRefused.WrongOperators
-        xf.MemoryFull {} => fail StoreRefused.MemoryFull
-        e => fail e
-    }
-    errdefer xf.Store.close(move engine)
-    finish_import(directory, engine, manifest)?
-    assert engine.root_published() == root
-    Store.at_root(move engine, move directory, options)
+    let shared: Option<xf.Env> = .Some(xf.Env.share(env))
+    defer release_env_option(move shared)
+    Store.import_at(shared, from, root, path, log, options)?
 }

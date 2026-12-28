@@ -8,8 +8,6 @@ use crate::{Config, Error, LocalOptions, ffi};
 /// `snapshots_max` are numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvConfig {
-    /// The size of one memtable slab.
-    pub slab_bytes: u64,
     /// The most that all stores together may reserve for their own memtables.
     pub memtable_bytes_max: u64,
     /// The most that memtables needed only by snapshots may take. An idle store that holds a
@@ -98,12 +96,18 @@ pub struct Env(Arc<HostEnv>);
 
 struct HostEnv {
     raw: u64,
-    /// Serializes calls that may hold the environment's box lease, never disk I/O.
-    turn: Mutex<()>,
+    /// A second counted handle, used only by `reclaim` and `release_oversize` so they never
+    /// contend with ordinary calls on `raw` and never see `BUSY`.
+    cleanup: Mutex<u64>,
 }
 
 impl Drop for HostEnv {
     fn drop(&mut self) {
+        let cleanup = *self
+            .cleanup
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        ffi::env_release(cleanup);
         ffi::env_release(self.raw);
     }
 }
@@ -129,45 +133,37 @@ impl Tenancy {
     }
 }
 
-/// A temporary handle that keeps an environment alive during one C call.
-pub(crate) struct SharedEnv {
-    raw: u64,
-}
-
-impl SharedEnv {
-    /// The C handle of the shared environment.
-    pub(crate) fn raw(&self) -> u64 {
-        self.raw
-    }
-}
-
-impl Drop for SharedEnv {
-    fn drop(&mut self) {
-        ffi::env_release(self.raw);
-    }
-}
-
 impl Env {
     /// Makes an environment with these budgets.
     pub fn new(config: EnvConfig) -> Result<Env, Error> {
         let raw = ffi::env_new(config)?;
+        let cleanup = match ffi::env_share(raw) {
+            Ok(cleanup) => cleanup,
+            Err(error) => {
+                ffi::env_release(raw);
+                return Err(error);
+            }
+        };
         Ok(Env(Arc::new(HostEnv {
             raw,
-            turn: Mutex::new(()),
+            cleanup: Mutex::new(cleanup),
         })))
+    }
+
+    /// The C handle of the shared environment.
+    pub(crate) fn raw(&self) -> u64 {
+        self.0.raw
     }
 
     /// Changes the block cache budget. A smaller budget is met before this returns. Blocks get less
     /// than this while the indexes and filters of tables need some of it.
     pub fn resize_cache(&self, bytes_max: u64) -> Result<(), Error> {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         ffi::env_resize_cache(self.0.raw, bytes_max)
     }
 
     /// Changes [`EnvConfig::metadata_bytes_max`]. Zero counts as 1. After a store has refused a
     /// record with [`Error::MemoryFull`], a larger budget lets it take the same one.
     pub fn resize_metadata(&self, bytes_max: u64) -> Result<(), Error> {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         ffi::env_resize_metadata(self.0.raw, bytes_max)
     }
 
@@ -176,15 +172,7 @@ impl Env {
     /// Calling this resets the observation window for [`EnvStats::quiet_memtable_bytes`]: a store
     /// counts as quiet on the next call if it has applied no record since this one.
     pub fn stats(&self) -> Result<EnvStats, Error> {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         ffi::env_stats(self.0.raw)
-    }
-
-    /// Takes a counted share of the environment without holding its box during disk calls.
-    pub(crate) fn share_temp(&self) -> Result<SharedEnv, Error> {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        let raw = ffi::env_share(self.0.raw)?;
-        Ok(SharedEnv { raw })
     }
 
     /// What a store needs for [`Env::release_oversize`]. It does not keep the environment alive.
@@ -197,32 +185,86 @@ impl Env {
 
     /// Ends the large step in which a store trapped. It keeps all else until `reclaim`.
     fn release_oversize(&self, store_id: u64) {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
-        // It fails only if `raw` is no environment, and then there is nothing to free.
-        let _ = ffi::env_release_oversize(self.0.raw, store_id);
+        // It fails only if the handle is no environment, and then there is nothing to free.
+        let _ = self.cleanup_release_oversize(store_id);
+    }
+
+    fn cleanup_release_oversize(&self, store_id: u64) -> Result<(), Error> {
+        let cleanup = self
+            .0
+            .cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ffi::env_release_oversize(*cleanup, store_id)
     }
 
     /// Gives back what a stopped store reserved. No thread may be in a call on the store.
     pub(crate) fn reclaim(&self, store_id: u64) {
-        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
         // During drop or unwind, a failed FFI call must never abort the process.
-        let _ = ffi::env_reclaim(self.0.raw, store_id);
+        let _ = self.cleanup_reclaim(store_id);
+    }
+
+    fn cleanup_reclaim(&self, store_id: u64) -> Result<(), Error> {
+        let cleanup = self
+            .0
+            .cleanup
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ffi::env_reclaim(*cleanup, store_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::PoisonError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
 
-    use super::{Env, HostEnv};
+    use super::Env;
+    use crate::{Config, EnvConfig, LocalOptions};
 
     #[test]
-    fn share_temp_reports_an_ffi_error_without_panicking() {
-        // A raw handle the FFI does not know makes `env_share` fail.
-        let env = Env(Arc::new(HostEnv {
-            raw: 0,
-            turn: Mutex::new(()),
-        }));
-        assert!(env.share_temp().is_err());
+    fn cleanup_never_contends_with_ordinary_env_calls() {
+        let options = LocalOptions::default();
+        let one = EnvConfig::for_store(Config::default(), options).unwrap();
+        let env = Env::new(one).unwrap();
+        let cleanup = *env.0.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_ne!(cleanup, env.0.raw);
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for worker in 0..4u32 {
+                let env = &env;
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut round = 0u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        if worker.is_multiple_of(2) {
+                            let budget = if round.is_multiple_of(2) { 0 } else { 1 << 20 };
+                            let _ = env.resize_cache(budget);
+                        } else {
+                            let _ = env.stats();
+                        }
+                        round += 1;
+                    }
+                });
+            }
+            let mut failed = None;
+            for round in 0..2000u64 {
+                let store_id = round % 3;
+                env.release_oversize(store_id);
+                env.reclaim(store_id);
+                if let Err(err) = env.cleanup_release_oversize(store_id) {
+                    failed = Some(err);
+                    break;
+                }
+                if let Err(err) = env.cleanup_reclaim(store_id) {
+                    failed = Some(err);
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(failed, None);
+        });
+        assert_eq!(env.stats().unwrap().stores_open, 0);
     }
 }

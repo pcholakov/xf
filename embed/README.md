@@ -5,6 +5,7 @@ on it.
 
 | part | file |
 |---|---|
-| Every call | `store.blood` |
-| The shared memory environment | `env.blood` |
+| Store, snapshot, scan, loan and export calls | `store.blood` |
+| Status codes | `status.blood` |
+| Environment and store lifecycle calls | `env.blood` |
 | The operators that the host program provides | `operators.blood` |

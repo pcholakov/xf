@@ -7,7 +7,7 @@ use std::slice;
 
 use crate::operators::Output;
 use crate::{
-    Config, EnvConfig, EnvStats, Error, ExportCount, LocalOptions, LogRange, Progress, Root,
+    Config, Env, EnvConfig, EnvStats, Error, ExportCount, LocalOptions, LogRange, Progress, Root,
     Shared, Stop, Write,
 };
 
@@ -27,6 +27,7 @@ const HOST_OK: i32 = 0;
 
 unsafe extern "C" {
     fn xf_create(
+        env: u64,
         path: *const u8,
         path_len: usize,
         trimmed: u64,
@@ -40,38 +41,9 @@ unsafe extern "C" {
         context: u64,
         store: *mut u64,
         lock: *mut i32,
+        out_store_id: *mut u64,
     ) -> i32;
     fn xf_open(
-        path: *const u8,
-        path_len: usize,
-        trimmed: u64,
-        highest: u64,
-        snapshot_disk_bytes_max: u64,
-        snapshot_memory_bytes_max: u64,
-        cache_bytes_max: u64,
-        open_files_max: u64,
-        context: u64,
-        store: *mut u64,
-        lock: *mut i32,
-    ) -> i32;
-    fn xf_create_in(
-        env: u64,
-        path: *const u8,
-        path_len: usize,
-        trimmed: u64,
-        highest: u64,
-        config: *const u64,
-        config_len: usize,
-        snapshot_disk_bytes_max: u64,
-        snapshot_memory_bytes_max: u64,
-        cache_bytes_max: u64,
-        open_files_max: u64,
-        context: u64,
-        store: *mut u64,
-        lock: *mut i32,
-        store_id: *mut u64,
-    ) -> i32;
-    fn xf_open_in(
         env: u64,
         path: *const u8,
         path_len: usize,
@@ -84,30 +56,10 @@ unsafe extern "C" {
         context: u64,
         store: *mut u64,
         lock: *mut i32,
-        store_id: *mut u64,
+        out_store_id: *mut u64,
     ) -> i32;
-    fn xf_import_in(
-        env: u64,
-        from: *const u8,
-        from_len: usize,
-        root_lsn: u64,
-        root_id: *const u8,
-        root_id_len: usize,
-        path: *const u8,
-        path_len: usize,
-        trimmed: u64,
-        highest: u64,
-        snapshot_disk_bytes_max: u64,
-        snapshot_memory_bytes_max: u64,
-        cache_bytes_max: u64,
-        open_files_max: u64,
-        context: u64,
-        store: *mut u64,
-        lock: *mut i32,
-        store_id: *mut u64,
-    ) -> i32;
+    fn xf_env_share(env: u64, copy: *mut u64) -> i32;
     fn xf_env_new(
-        slab_bytes: u64,
         memtable_bytes_max: u64,
         snapshot_slab_bytes_max: u64,
         cache_bytes_max: u64,
@@ -118,7 +70,6 @@ unsafe extern "C" {
         prefault: u32,
         env: *mut u64,
     ) -> i32;
-    fn xf_env_share(env: u64, copy: *mut u64) -> i32;
     fn xf_env_release(env: u64) -> i32;
     fn xf_env_resize_cache(env: u64, bytes_max: u64) -> i32;
     fn xf_env_resize_metadata(env: u64, bytes_max: u64) -> i32;
@@ -194,6 +145,7 @@ unsafe extern "C" {
         options_len: usize,
     ) -> i32;
     fn xf_import(
+        env: u64,
         from: *const u8,
         from_len: usize,
         root_lsn: u64,
@@ -210,6 +162,7 @@ unsafe extern "C" {
         context: u64,
         store: *mut u64,
         lock: *mut i32,
+        out_store_id: *mut u64,
     ) -> i32;
     fn xf_export(store: u64, export: *mut u64) -> i32;
     fn xf_export_root(export: u64, lsn: *mut u64, id: *mut u8, id_len: usize) -> i32;
@@ -301,6 +254,27 @@ fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
         return Ok(status);
     }
     Err(failure(shared, status))
+}
+
+/// How many times an environment call retries the brief `BUSY` of another call on its handle.
+const BUSY_RETRIES: u32 = 1024;
+
+/// Retries the brief `BUSY` that taking an environment share can return while another call holds
+/// the same handle's box lease for a few instructions.
+fn retry_busy(mut f: impl FnMut() -> i32) -> i32 {
+    for _ in 0..BUSY_RETRIES {
+        let status = f();
+        if status != BUSY {
+            return status;
+        }
+        std::thread::yield_now();
+    }
+    f()
+}
+
+/// The same as `call`, for a call that touches a shared environment handle.
+fn call_env(shared: &Shared, f: impl FnMut() -> i32) -> Result<i32, Error> {
+    call(shared, || retry_busy(f))
 }
 
 /// The same as `call`, for calls that may flush or compact, on any thread. If one traps in a step
@@ -405,13 +379,21 @@ fn status_result(status: i32) -> Result<(), Error> {
     }
 }
 
+/// Makes a counted second handle on an environment.
+pub fn env_share(env: u64) -> Result<u64, Error> {
+    let mut copy = 0;
+    // SAFETY: the pointer goes to `copy`.
+    let status = unsafe { xf_env_share(env, &mut copy) };
+    status_result(status)?;
+    Ok(copy)
+}
+
 /// Makes an environment with these budgets.
 pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
     let mut raw = 0;
     // SAFETY: the pointer goes to `raw`.
     let status = unsafe {
         xf_env_new(
-            config.slab_bytes,
             config.memtable_bytes_max,
             config.snapshot_slab_bytes_max,
             config.cache_bytes_max,
@@ -427,14 +409,6 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
     Ok(raw)
 }
 
-pub fn env_share(env: u64) -> Result<u64, Error> {
-    let mut copy = 0;
-    // SAFETY: the pointer goes to `copy`.
-    let status = unsafe { xf_env_share(env, &mut copy) };
-    status_result(status)?;
-    Ok(copy)
-}
-
 pub fn env_release(env: u64) {
     // SAFETY: takes no pointers.
     let _ = unsafe { xf_env_release(env) };
@@ -442,18 +416,22 @@ pub fn env_release(env: u64) {
 
 pub fn env_resize_cache(env: u64, bytes_max: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
-    status_result(unsafe { xf_env_resize_cache(env, bytes_max) })
+    status_result(retry_busy(|| unsafe {
+        xf_env_resize_cache(env, bytes_max)
+    }))
 }
 
 pub fn env_resize_metadata(env: u64, bytes_max: u64) -> Result<(), Error> {
     // SAFETY: takes no pointers.
-    status_result(unsafe { xf_env_resize_metadata(env, bytes_max) })
+    status_result(retry_busy(|| unsafe {
+        xf_env_resize_metadata(env, bytes_max)
+    }))
 }
 
 pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
     let mut fields = [0u64; 12];
     // SAFETY: the pointer covers the array.
-    let status = unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) };
+    let status = retry_busy(|| unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) });
     status_result(status)?;
     Ok(EnvStats {
         stores_open: fields[0],
@@ -492,7 +470,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         config.level_growth,
         config.levels,
     ];
-    let mut out = [0u64; 8];
+    let mut out = [0u64; 7];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
         xf_env_for_store(
@@ -506,60 +484,19 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
     };
     status_result(status)?;
     Ok(EnvConfig {
-        slab_bytes: out[0],
-        memtable_bytes_max: out[1],
-        snapshot_slab_bytes_max: out[2],
-        cache_bytes_max: out[3],
-        scans_max: out[4],
-        snapshots_max: out[5],
-        oversize_bytes_max: out[6],
-        metadata_bytes_max: out[7],
+        memtable_bytes_max: out[0],
+        snapshot_slab_bytes_max: out[1],
+        cache_bytes_max: out[2],
+        scans_max: out[3],
+        snapshots_max: out[4],
+        oversize_bytes_max: out[5],
+        metadata_bytes_max: out[6],
         prefault: false,
     })
 }
 
 pub fn create(
-    shared: &Shared,
-    path: &Path,
-    log: LogRange,
-    c: Config,
-    options: LocalOptions,
-) -> Result<(u64, RawFd), Error> {
-    let path = path_bytes(path)?;
-    let config = [
-        c.memtable_bytes_max,
-        c.cycle_records_max,
-        c.record_bytes_max,
-        c.table_bytes_target,
-        c.block_bytes_target,
-        c.level_1_bytes_max,
-        c.level_growth,
-        c.levels,
-    ];
-    let (mut store, mut lock) = (0, -1);
-    // SAFETY: the pointers cover live slices. `shared` outlives the call, as `context` must.
-    call(shared, || unsafe {
-        xf_create(
-            path.as_ptr(),
-            path.len(),
-            log.trimmed,
-            log.highest,
-            config.as_ptr(),
-            config.len(),
-            options.snapshot_disk_bytes_max,
-            options.snapshot_memory_bytes_max,
-            options.cache_bytes_max,
-            options.open_files_max,
-            context_of(shared),
-            &mut store,
-            &mut lock,
-        )
-    })?;
-    Ok((store, lock))
-}
-
-pub fn create_in(
-    env: u64,
+    env: Option<&Env>,
     shared: &Shared,
     path: &Path,
     log: LogRange,
@@ -577,11 +514,17 @@ pub fn create_in(
         c.level_growth,
         c.levels,
     ];
+    let env_raw = env.map_or(0, Env::raw);
     let (mut store, mut lock, mut store_id) = (0, -1, 0);
-    // SAFETY: as in `create`, and the pointers cover the outputs.
-    call(shared, || unsafe {
-        xf_create_in(
-            env,
+    let out_store_id: *mut u64 = if env.is_some() {
+        &mut store_id
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: the pointers cover live slices, and `shared` outlives the call as `context` must.
+    call_env(shared, || unsafe {
+        xf_create(
+            env_raw,
             path.as_ptr(),
             path.len(),
             log.trimmed,
@@ -595,52 +538,31 @@ pub fn create_in(
             context_of(shared),
             &mut store,
             &mut lock,
-            &mut store_id,
+            out_store_id,
         )
     })?;
     Ok((store, lock, store_id))
 }
 
 pub fn open(
-    shared: &Shared,
-    path: &Path,
-    log: LogRange,
-    options: LocalOptions,
-) -> Result<(u64, RawFd), Error> {
-    let path = path_bytes(path)?;
-    let (mut store, mut lock) = (0, -1);
-    // SAFETY: as in `create`.
-    call(shared, || unsafe {
-        xf_open(
-            path.as_ptr(),
-            path.len(),
-            log.trimmed,
-            log.highest,
-            options.snapshot_disk_bytes_max,
-            options.snapshot_memory_bytes_max,
-            options.cache_bytes_max,
-            options.open_files_max,
-            context_of(shared),
-            &mut store,
-            &mut lock,
-        )
-    })?;
-    Ok((store, lock))
-}
-
-pub fn open_in(
-    env: u64,
+    env: Option<&Env>,
     shared: &Shared,
     path: &Path,
     log: LogRange,
     options: LocalOptions,
 ) -> Result<(u64, RawFd, u64), Error> {
     let path = path_bytes(path)?;
+    let env_raw = env.map_or(0, Env::raw);
     let (mut store, mut lock, mut store_id) = (0, -1, 0);
-    // SAFETY: as in `create`, and the pointers cover the outputs.
-    call(shared, || unsafe {
-        xf_open_in(
-            env,
+    let out_store_id: *mut u64 = if env.is_some() {
+        &mut store_id
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: the pointers cover live slices, and `shared` outlives the call as `context` must.
+    call_env(shared, || unsafe {
+        xf_open(
+            env_raw,
             path.as_ptr(),
             path.len(),
             log.trimmed,
@@ -652,48 +574,14 @@ pub fn open_in(
             context_of(shared),
             &mut store,
             &mut lock,
-            &mut store_id,
+            out_store_id,
         )
     })?;
     Ok((store, lock, store_id))
 }
 
 pub fn import(
-    shared: &Shared,
-    from: &Path,
-    root: Root,
-    path: &Path,
-    log: LogRange,
-    options: LocalOptions,
-) -> Result<(u64, RawFd), Error> {
-    let (from, path) = (path_bytes(from)?, path_bytes(path)?);
-    let (mut store, mut lock) = (0, -1);
-    // SAFETY: as in `create`.
-    call(shared, || unsafe {
-        xf_import(
-            from.as_ptr(),
-            from.len(),
-            root.lsn,
-            root.id.as_ptr(),
-            root.id.len(),
-            path.as_ptr(),
-            path.len(),
-            log.trimmed,
-            log.highest,
-            options.snapshot_disk_bytes_max,
-            options.snapshot_memory_bytes_max,
-            options.cache_bytes_max,
-            options.open_files_max,
-            context_of(shared),
-            &mut store,
-            &mut lock,
-        )
-    })?;
-    Ok((store, lock))
-}
-
-pub fn import_in(
-    env: u64,
+    env: Option<&Env>,
     shared: &Shared,
     from: &Path,
     root: Root,
@@ -702,11 +590,17 @@ pub fn import_in(
     options: LocalOptions,
 ) -> Result<(u64, RawFd, u64), Error> {
     let (from, path) = (path_bytes(from)?, path_bytes(path)?);
+    let env_raw = env.map_or(0, Env::raw);
     let (mut store, mut lock, mut store_id) = (0, -1, 0);
-    // SAFETY: as in `create`, and the pointers cover the outputs.
-    call(shared, || unsafe {
-        xf_import_in(
-            env,
+    let out_store_id: *mut u64 = if env.is_some() {
+        &mut store_id
+    } else {
+        std::ptr::null_mut()
+    };
+    // SAFETY: the pointers cover live slices, and `shared` outlives the call as `context` must.
+    call_env(shared, || unsafe {
+        xf_import(
+            env_raw,
             from.as_ptr(),
             from.len(),
             root.lsn,
@@ -723,7 +617,7 @@ pub fn import_in(
             context_of(shared),
             &mut store,
             &mut lock,
-            &mut store_id,
+            out_store_id,
         )
     })?;
     Ok((store, lock, store_id))

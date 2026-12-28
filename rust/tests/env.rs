@@ -95,7 +95,6 @@ fn log_to(lsn: u64) -> LogRange {
 fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<Env, Error> {
     let one = EnvConfig::for_store(CONFIG, options)?;
     Env::new(EnvConfig {
-        slab_bytes: one.slab_bytes,
         memtable_bytes_max: one.memtable_bytes_max * stores,
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,

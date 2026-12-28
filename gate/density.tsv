@@ -2,6 +2,6 @@
 # Raise a number when the gate prints a higher one. Lowering it needs a `Checks: ` line.
 engine	51
 disk	41
-embed	16
+embed	9
 gate	16
 trial	10

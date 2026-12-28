@@ -481,5 +481,12 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
     if !r.is_done() { fail Corrupt.BadFormat }
     let tables = TableSet { flush, levels }
     if !table_set_is_valid_root(tables, config) { fail Corrupt.BadFormat }
+    for level in tables.levels {
+        if level_run_len(level) < 2 { continue }
+        let seen: Set<ContentId> = Set.new()
+        for row in level.rows {
+            if !seen.insert(row.id) { fail Corrupt.BadFormat }
+        }
+    }
     Manifest { config, operators_id, lsn, cycle, tables }
 }

@@ -57,7 +57,7 @@ disk/store.blood	Store.publish	assert s.engine.unpublished() is .None		An assert
 disk/store.blood	Store.notice_published	assert root.lsn >= s.lsn_durable()		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.notice_published	assert s.engine.root_published() == root		An assertion about the caller, or about the engine. No test can see a trap.
 disk/export.blood	Export.copy_to	assert count.tables_copied + count.tables_kept == manifest.tables.files().len()		An assertion about the caller, or about the engine. No test can see a trap.
-disk/export.blood	Store.import	assert engine.root_published() == root		An assertion about the caller, or about the engine. No test can see a trap.
+disk/export.blood	Store.import_at	assert engine.root_published() == root		An assertion about the caller, or about the engine. No test can see a trap.
 disk/loan.blood	Store.lend	assert manifest.lsn == root.lsn		An assertion about the caller, or about the engine. No test can see a trap.
 disk/loan.blood	Store.take_back	assert waiting is .None // Or nobody would publish that root.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/snapshot.blood	Scan.skip_key	assert first < s.memtables.len() + s.runs.len()		An assertion about the caller, or about the engine. No test can see a trap.

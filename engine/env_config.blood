@@ -2,9 +2,8 @@
 namespace xf
 
 /// How much memory an `Env` gives out. Stores that share it need not know this.
+@derive(Copy)
 pub struct EnvConfig {
-    /// The size of the pieces that memtables grow by. Only 1 MiB for now.
-    pub slab_bytes: u64,
     /// What all stores together may reserve for their own memtables. The preset takes about 139 MiB
     /// for each store.
     pub memtable_bytes_max: u64,
@@ -64,8 +63,7 @@ priv const DEFAULT_SNAPSHOTS_MAX: u64 = 1_024
 
 /// Checks the limits that `Env` relies on.
 pub fn EnvConfig.validate(c: EnvConfig) fails { ConfigError } {
-    if c.slab_bytes < SLAB_BYTES || c.memtable_bytes_max < SLAB_BYTES { fail ConfigError.TooSmall }
-    if c.slab_bytes > SLAB_BYTES { fail ConfigError.TooLarge }
+    if c.memtable_bytes_max < SLAB_BYTES { fail ConfigError.TooSmall }
     if c.memtable_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.snapshot_slab_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.cache_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
@@ -86,7 +84,6 @@ pub fn EnvConfig.validate(c: EnvConfig) fails { ConfigError } {
 /// that wants a limit has to set one.
 pub fn EnvConfig.for_store(c: Config, o: LocalOptions) -> EnvConfig {
     EnvConfig {
-        slab_bytes: SLAB_BYTES,
         memtable_bytes_max: memtable_slabs_reserved(c, SLAB_BYTES) * SLAB_BYTES,
         snapshot_slab_bytes_max: std.num.min(o.snapshot_memory_bytes_max, ENV_BYTES_LIMIT),
         cache_bytes_max: std.num.min(o.cache_bytes_max, ENV_BYTES_LIMIT),

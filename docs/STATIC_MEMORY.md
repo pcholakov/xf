@@ -80,7 +80,7 @@ The corrected design splits node memory cleanly under an explicit **`Env`** valu
 
 ### Pool 2: Reserved Memtable Slabs and Elastic Snapshot Pool
 
-Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `Env`) drawn from `Env`'s `SlabPool`, so 500 idle stores hold at most ~500 MiB (or 0 MiB untouched) rather than 2 GiB at 4 MiB per slab.
+Each memtable grows from **uniform 1 MiB slabs** drawn from `Env`'s `SlabPool`, so 500 idle stores hold at most ~500 MiB (or 0 MiB untouched) rather than 2 GiB at 4 MiB per slab.
 
 - **Hard reservation at `open` / `import` (no `apply` deadlock):**
   - An active memtable ends only through the log, and the previous memtable releases only when *the same store* applies a record crossing `1/16` of the next cycle. An unreserved elastic pool for active/flushing memtables can deadlock permanently—and restarting replays the exact same log into the same deadlock.
@@ -134,7 +134,7 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
 - **No checkpoint advisory for memory relief:**
   - A follower cannot log a checkpoint, the leader is often on another node, ending cycles on one node's memory breaks [STYLE.md](STYLE.md#determinism), and frequent checkpoints are expensive (1 checkpoint per 3,000 records wrote **25 bytes per byte received**, vs. **3.3**). Instead, `Env` exposes a **gauge of memtable bytes held by quiet stores** for operator visibility.
 
-- **As built in Step 3** ([`engine/env.blood`](../engine/env.blood)). `Store.create_in` and `Store.open_in` take an `Env`. `Store.create` and `Store.open` make one that fits the store exactly. The memory of that one goes when the store is closed, even if somebody still holds a snapshot or a reader. `disk/` adds `Store.create_in`, `Store.open_in`, `Store.import_in` and `Store.id`; `embed/` adds the `xf_env_*` calls and `xf_*_in`; and `rust/` exposes `Env` with `Store::create_in`, `Store::open_in` and `Store::import_in`, reclaiming a stopped store when it is dropped.
+- **As built in Step 3** ([`engine/env.blood`](../engine/env.blood)). `Store.create_in` and `Store.open_in` take an `Env`. `Store.create` and `Store.open` make one that fits the store exactly. The memory of that one goes when the store is closed, even if somebody still holds a snapshot or a reader. `disk/` adds `Store.create_in`, `Store.open_in`, `Store.import_in` and `Store.id`; `embed/` adds the `xf_env_*` calls and unified `xf_create`, `xf_open`, `xf_import`; and `rust/` exposes `Env` with `Store::create_in`, `Store::open_in` and `Store::import_in`, reclaiming a stopped store when it is dropped.
   - **A store reserves its memtables last,** after it has read its tables and planned its first work. So a disk error or a trap before that takes no memtables away. It also asks for room first, and reads no table if there is none. Since Step 5, part 5, it counts its tables from the start. An error gives that back, but a trap does not: see [Pool 5](#pool-5-accounted-table-metadata-budget-and-shared-table-sets).
   - **Nothing allocates under the lock of `Env`.** Its lists are fixed-capacity backing arrays allocated once in `Env.new`: up to 4,096 stores and 65,536 free slabs, or all slabs with `prefault` (`EnvConfig.validate` refuses a `prefault` above that cap). A store refused when the store list is full fails with `MemoryFull`, and slabs returned beyond the free capacity go back to the system outside the lock. There are no runtime growth loops.
   - **No thread holds the locks of a store and of `Env` at once.** The proposal ordered them instead. Before a record goes into the memtable, the store counts under its own lock how many slabs it lacks, and lets go. It takes them from `Env`, and only then locks its state again. What it frees goes back the same way, in one turn with the new count of what its snapshots keep. Only [`read_handle.blood`](../engine/read_handle.blood) uses both locks, and `gate/layers.tsv` forbids the two files below it to use each other.
@@ -354,7 +354,7 @@ One unified sequence—each step is useful on its own and changes **no stored by
 
 ## 10. Decisions Resolved
 
-- **Slab size:** **1 MiB** (or less), with bodies and rare long keys spanning slabs.
+- **Slab size:** **1 MiB**, with bodies and rare long keys spanning slabs.
 - **Prefault:** **off by default**, opt-in (`prefault: true`) for strict appliances.
 - **Checkpoint advisory:** **dropped** as a memory-relief mechanism (violates determinism across nodes and multiplies write amp to 25×); expose a **quiet-store memtable byte gauge** instead.
 - **Metadata full on a running store:** **escalating relief** (warn + refuse `open`/`import` → shrink cache → expire snapshots → retryable `MemoryFull` on `apply` keeping reads open). As built, it never stops a store.

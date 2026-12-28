@@ -23,7 +23,6 @@ priv fn table_files_in(dir: str) -> u64
 priv fn env_for(stores: u64) -> xf.Env {
     let one = xf.EnvConfig.for_store(xf.tiny(), xf.local())
     xf.Env.new(xf.EnvConfig {
-        slab_bytes: one.slab_bytes,
         memtable_bytes_max: stores * one.memtable_bytes_max,
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,

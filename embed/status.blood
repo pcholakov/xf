@@ -1,0 +1,87 @@
+/// The status values that the C interface returns.
+namespace xf.embed
+
+/// The call trapped. See the top of `store.blood`.
+@export("XF_TRAPPED")
+priv const TRAPPED: i32 = 0
+/// The call did what was asked.
+@export("XF_OK")
+priv const OK: i32 = 1
+/// There is no value for the key, or the scan is over.
+@export("XF_NONE")
+priv const NONE: i32 = 2
+/// The buffer is too small. The length says how much room is needed. Nothing was consumed.
+@export("XF_TOO_SMALL")
+priv const TOO_SMALL: i32 = 3
+/// Another call is using the same store, snapshot or scan, or one trapped while it did.
+@export("XF_BUSY")
+priv const BUSY: i32 = -1
+/// Not a number that this library gave out, or already closed.
+@export("XF_INVALID")
+priv const INVALID: i32 = -2
+/// The disk did not answer. The same read can be tried again.
+@export("XF_IO")
+priv const IO: i32 = -3
+/// A file holds the wrong bytes, or is missing.
+@export("XF_CORRUPT")
+priv const CORRUPT: i32 = -4
+/// `xf.Config.validate` rejects the configuration.
+@export("XF_CONFIG")
+priv const CONFIG: i32 = -5
+/// As `StoreRefused.Locked`. The next five are the refusals with the same names.
+@export("XF_LOCKED")
+priv const LOCKED: i32 = -6
+/// As `StoreRefused.NoManifest`.
+@export("XF_NO_MANIFEST")
+priv const NO_MANIFEST: i32 = -7
+/// As `StoreRefused.Exists`.
+@export("XF_EXISTS")
+priv const EXISTS: i32 = -8
+/// As `StoreRefused.LogTrimmed`.
+@export("XF_LOG_TRIMMED")
+priv const LOG_TRIMMED: i32 = -9
+/// As `StoreRefused.LogBehind`.
+@export("XF_LOG_BEHIND")
+priv const LOG_BEHIND: i32 = -10
+/// As `StoreRefused.WrongOperators`.
+@export("XF_WRONG_OPERATORS")
+priv const WRONG_OPERATORS: i32 = -11
+/// The LSN is at or below the applied one. The store is as before.
+@export("XF_OUT_OF_ORDER")
+priv const OUT_OF_ORDER: i32 = -12
+/// Every replica rejects this record. Apply an empty one at its LSN.
+@export("XF_RECORD_TOO_LARGE")
+priv const RECORD_TOO_LARGE: i32 = -13
+/// The store has met a failure and takes no more records.
+@export("XF_STOPPED")
+priv const STOPPED: i32 = -14
+/// The snapshot has expired, or its store is closed.
+@export("XF_SNAPSHOT_TOO_OLD")
+priv const SNAPSHOT_TOO_OLD: i32 = -15
+/// The library can hold no more stores, snapshots and scans.
+@export("XF_TOO_MANY")
+priv const TOO_MANY: i32 = -16
+/// Only for a call that must not wait for the disk: it would have to.
+@export("XF_WOULD_BLOCK")
+priv const WOULD_BLOCK: i32 = -17
+/// The store of a reader is closed.
+@export("XF_STORE_CLOSED")
+priv const STORE_CLOSED: i32 = -18
+/// The record needs work that is lent out: see `xf_lend`. Nothing was applied.
+@export("XF_WAITING")
+priv const WAITING: i32 = -19
+/// The directory for exports holds a store, or files that are not an export's.
+@export("XF_TAKEN")
+priv const TAKEN: i32 = -20
+/// The newest export in the directory is damaged. Use another directory.
+@export("XF_TARGET_DAMAGED")
+priv const TARGET_DAMAGED: i32 = -21
+/// An earlier export of this store is not released yet.
+@export("XF_EXPORT_UNDERWAY")
+priv const EXPORT_UNDERWAY: i32 = -22
+/// As `StoreRefused.MemoryFull`.
+@export("XF_MEMORY_FULL")
+priv const MEMORY_FULL: i32 = -23
+/// Readers have as many scans or snapshots open as the environment allows; retry later.
+@export("XF_TOO_BUSY")
+priv const TOO_BUSY: i32 = -24

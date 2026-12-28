@@ -112,8 +112,9 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | Layer | File | Offers |
 |---:|---|---|
 | 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
-| 18 | `embed/store.blood` | Store `c_*` C ABI functions, status codes, boxed handles, `xf_host_lend` zero-copy buffer |
-| 19 | `embed/env.blood` | Environment and `*_in` C ABI functions: `xf_env_*`, `xf_create_in`, `xf_open_in`, `xf_import_in` |
+| 17 | `embed/status.blood` | The `XF_*` status constants of the C ABI |
+| 18 | `embed/store.blood` | Store `c_*` C ABI functions, boxed handles, `xf_host_lend` zero-copy buffer |
+| 19 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
 | Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Reader`, `Snapshot`), `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
 
 ---

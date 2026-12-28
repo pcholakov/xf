@@ -475,7 +475,8 @@ fn run(seed: u64) {
         open_files_max: r.below(3),
     };
     let path = dir.join("store");
-    let (store, lock) = create(&shared, &path, LogRange::default(), config, options).unwrap();
+    let (store, lock, _) =
+        create(None, &shared, &path, LogRange::default(), config, options).unwrap();
     let world = Arc::new(World {
         shared,
         numbers: Mutex::new(vec![store]),
@@ -566,7 +567,7 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
             cache_bytes_max: 0,
             open_files_max: 0,
         };
-        let refused = create(&shared, &path, LogRange::default(), config, options);
+        let refused = create(None, &shared, &path, LogRange::default(), config, options);
         assert_eq!(refused, Err(Error::BadConfig), "{config:?}");
     }
 }
@@ -606,7 +607,7 @@ fn env_numbers_have_the_length_that_the_store_expects() {
         c.level_growth,
         c.levels,
     ];
-    for len in [0, 7, 9] {
+    for len in [0, 6, 8] {
         let mut out = [7u64; 9];
         // SAFETY: the pointers cover the numbers that go with them.
         let status =
@@ -669,4 +670,92 @@ fn an_env_without_room_for_a_large_step_is_refused() {
         ..fits
     };
     env_release(env_new(least).unwrap());
+}
+
+/// Calls `xf_create` with the test's config and no options, returning status/store/lock.
+fn try_create(
+    shared: &Shared,
+    env: u64,
+    path: &[u8],
+    config: &[u64],
+    out_store_id: *mut u64,
+) -> (i32, u64, i32) {
+    let (mut store, mut lock) = (0u64, -1i32);
+    // SAFETY: the arrays and pointers cover live values, and the context belongs to `shared`.
+    let status = unsafe {
+        xf_create(
+            env,
+            path.as_ptr(),
+            path.len(),
+            0,
+            0,
+            config.as_ptr(),
+            config.len(),
+            0,
+            0,
+            0,
+            0,
+            context_of(shared),
+            &mut store,
+            &mut lock,
+            out_store_id,
+        )
+    };
+    (status, store, lock)
+}
+
+#[test]
+fn create_writes_the_store_id_only_for_a_shared_environment() {
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let c = Config::default();
+    let config = [
+        c.memtable_bytes_max,
+        c.cycle_records_max,
+        c.record_bytes_max,
+        c.table_bytes_target,
+        c.block_bytes_target,
+        c.level_1_bytes_max,
+        c.level_growth,
+        c.levels,
+    ];
+    let options = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 0,
+        open_files_max: 0,
+    };
+    let fits = env_for_store(c, options).unwrap();
+    let env = env_new(fits).unwrap();
+    let path = std::env::temp_dir().join(format!("xf-ffi-create-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    assert!(!path.exists());
+    let path_bytes = path.to_str().unwrap().as_bytes().to_vec();
+    // A shared environment needs a place for its store id.
+    let (status, store, lock) =
+        try_create(&shared, env, &path_bytes, &config, std::ptr::null_mut());
+    assert_eq!((status, store, lock), (INVALID, 0, -1));
+    assert!(
+        !path.exists(),
+        "the rejected call left its directory behind"
+    );
+    // The same call with room for the store id succeeds and writes it.
+    let mut store_id = 777u64;
+    let (status, store, lock) = try_create(&shared, env, &path_bytes, &config, &mut store_id);
+    assert_eq!(status, OK);
+    assert_ne!(store_id, 0);
+    assert!(store != 0 && lock >= 0);
+    assert!(close(&shared, store));
+    env_release(env);
+    let _ = std::fs::remove_dir_all(&path);
+    // A private environment may receive zero in a non-null store id output.
+    let mut store_id = 777u64;
+    let (status, store, lock) = try_create(&shared, 0, &path_bytes, &config, &mut store_id);
+    assert_eq!(status, OK);
+    assert_eq!(store_id, 0);
+    assert!(store != 0 && lock >= 0);
+    assert!(close(&shared, store));
+    let _ = std::fs::remove_dir_all(&path);
 }

@@ -1,0 +1,69 @@
+/// What a manifest may and may not say.
+namespace xf
+
+priv fn named_table(n: u64) -> TableInfo {
+    TableInfo {
+        id: ContentId.of(key_of(n)),
+        entry_bytes: 100 + n,
+        entries: 2,
+        deletes: 0,
+        operands: 0,
+        file_bytes: 150 + n,
+        tail_bytes: 50,
+        key_first: key_of(n),
+        key_last: key_of(n + 1),
+    }
+}
+
+test "a manifest with a table twice in one level is refused" {
+    let (first, second) = (named_table(1), named_table(4))
+    second.id = first.id
+    let manifest = provide { Tail } { manifest_empty(tiny()) }
+    manifest.tables.levels[0] = level_run_of([first.clone(), second])
+    let bytes = manifest.encode()
+    let refused = try { let _ = Manifest.decode(bytes, ContentId.of(bytes))?; false } catch {
+        Corrupt.BadFormat => true
+        Corrupt.BadHash | Corrupt.Missing => false
+    }
+    assert refused
+}
+
+/// Decodes a manifest with one huge level under a step budget, so a quadratic scan cannot pass:
+/// 15,000 tables fit under 150M steps linearly, while the old quadratic check needs more.
+@budget(max_steps: 135_000_000)
+priv fn decode_huge_level(bytes: [u8], id: ContentId) -> u64 {
+    let manifest = Manifest.decode(bytes, id) catch { _ => assert false }
+    level_run_len(manifest.tables.levels[0])
+}
+
+test "a manifest with many tables in one level decodes in linear steps" {
+    let config = Config {
+        memtable_bytes_max: 4096,
+        cycle_records_max: 64,
+        record_bytes_max: 160,
+        table_bytes_target: 256,
+        block_bytes_target: 64,
+        level_1_bytes_max: 1_048_576,
+        level_growth: 2,
+        levels: 2,
+    }
+    let manifest = provide { Tail } { manifest_empty(config) }
+    let tables: u64 = 15_000
+    let level = level_run_new()
+    for i in 0..tables {
+        level.push(TableInfo {
+            id: ContentId.of(key_of(i)),
+            entry_bytes: 16,
+            entries: 1,
+            deletes: 0,
+            operands: 0,
+            file_bytes: 20,
+            tail_bytes: 10,
+            key_first: key_of(2 * i),
+            key_last: key_of(2 * i + 1),
+        })
+    }
+    manifest.tables.levels[0] = level
+    let bytes = manifest.encode()
+    assert decode_huge_level(bytes, ContentId.of(bytes)) == tables
+}
