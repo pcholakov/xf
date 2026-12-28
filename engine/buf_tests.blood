@@ -1,0 +1,144 @@
+/// Checks the checked buffer and the memtable slab reservation, including real worst cases.
+namespace xf
+
+test "a fixed buffer holds and drops bytes within its ceiling" {
+    let b = fixedbuf_new(32)
+    assert fixedbuf_len(b) == 0
+    assert fixedbuf_cap(b) == 32
+    assert fixedbuf_remaining(b) == 32
+    assert fixedbuf_as_slice(b).len() == 0
+    fixedbuf_push_byte(mut b, 1)
+    fixedbuf_push_bytes(mut b, [2, 3])
+    fixedbuf_push_u32_le(mut b, 0x0403_0201)
+    fixedbuf_push_u64_le(mut b, 0x0807_0605_0403_0201)
+    assert fixedbuf_len(b) == 15
+    assert fixedbuf_remaining(b) == 17
+    assert fixedbuf_as_slice(b) == [1u8, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8]
+    fixedbuf_truncate(mut b, 3)
+    assert fixedbuf_len(b) == 3
+    assert fixedbuf_as_slice(b) == [1u8, 2, 3]
+    fixedbuf_clear(mut b)
+    assert fixedbuf_len(b) == 0
+    assert fixedbuf_remaining(b) == 32
+    let exact = fixedbuf_new(15)
+    for i in 0..15u8 { fixedbuf_push_byte(mut exact, i) }
+    assert fixedbuf_len(exact) == 15
+    assert fixedbuf_remaining(exact) == 0
+    assert fixedbuf_as_slice(exact).len() == 15
+}
+
+test "a fixed buffer rejects a one-byte overflow on every push without changing bytes" {
+    let b = fixedbuf_new(8)
+    fixedbuf_push_bytes(mut b, [1, 2, 3, 4, 5, 6, 7, 8])
+    assert !fixedbuf_try_push_byte(mut b, 9)
+    assert fixedbuf_len(b) == 8
+    fixedbuf_truncate(mut b, 7)
+    assert !fixedbuf_try_push_bytes(mut b, [8, 9])
+    assert fixedbuf_len(b) == 7
+    fixedbuf_truncate(mut b, 5)
+    assert !fixedbuf_try_push_u32_le(mut b, 1)
+    assert fixedbuf_len(b) == 5
+    fixedbuf_truncate(mut b, 1)
+    assert !fixedbuf_try_push_u64_le(mut b, 1)
+    assert fixedbuf_len(b) == 1
+    assert fixedbuf_as_slice(b) == [1u8]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 50_000)
+priv fn fill_and_clear(mut b: FixedBuf) -> u64 {
+    for i in 0..32u64 {
+        fixedbuf_clear(mut b)
+        fixedbuf_push_u32_le(mut b, i.to_u32()) // Fits: below 32.
+        fixedbuf_push_u64_le(mut b, i)
+        fixedbuf_push_bytes(mut b, [9u8; 4])
+        assert fixedbuf_len(b) == 16
+    }
+    fixedbuf_len(b)
+}
+
+test "a fixed buffer pushes and clears without allocating once it has room" {
+    let b = fixedbuf_new(256)
+    assert fill_and_clear(mut b) == 16
+}
+
+test "the default configuration reserves about 139 MiB of memtable slabs" {
+    let slabs = memtable_slabs_reserved(Config.default(), 1_048_576)
+    assert slabs >= 135
+    assert slabs <= 150
+}
+
+/// Fills a memtable with one-byte descending keys (cycling) and empty bodies.
+priv fn fill_one_byte_descending(mut pool: SlabPool, bytes: u64) -> Memtable {
+    let m = Memtable.new()
+    let lsn: u64 = 0
+    while m.bytes() < bytes {
+        lsn += 1
+        let key: Vec<u8> = [(255 - lsn % 256).to_u8()] // Fits: below 256.
+        m.write(mut pool, Lsn { raw: lsn + 1 }, key, .Value, [])
+    }
+    m
+}
+
+/// Fills a memtable with empty keys and empty bodies.
+priv fn fill_empty_keys(mut pool: SlabPool, bytes: u64) -> Memtable {
+    let m = Memtable.new()
+    let lsn: u64 = 0
+    while m.bytes() < bytes {
+        lsn += 1
+        m.write(mut pool, Lsn { raw: lsn + 1 }, [], .Value, [])
+    }
+    m
+}
+
+/// Fills a memtable with descending 4 KiB keys that cross a slab boundary.
+priv fn fill_boundary_keys(mut pool: SlabPool, bytes: u64) -> Memtable {
+    let m = Memtable.new()
+    let lsn: u64 = 0
+    while m.bytes() < bytes {
+        lsn += 1
+        let key = Vec.zeroed_u8(4096)
+        // Descending, and positive. Fits: below one million.
+        key.put_u32_be(0, (1_000_000 - lsn).to_u32())
+        m.write(mut pool, Lsn { raw: lsn + 1 }, key, .Value, [])
+    }
+    m
+}
+
+test "reserved slabs cover tiny-key memtables that split leaves and inner nodes" {
+    let pool = SlabPool.new()
+    let c = tiny()
+    c.memtable_bytes_max = 32_768
+    let previous = fill_one_byte_descending(mut pool, c.memtable_bytes_max)
+    assert previous.bytes() >= c.memtable_bytes_max
+    assert previous.height >= 2
+    let next = fill_one_byte_descending(mut pool, (c.memtable_bytes_max + 15) / 16)
+    let used = previous.memory_bytes() + next.memory_bytes()
+    assert used > 0
+    let reserved = memtable_slabs_reserved(c, SLAB_BYTES) * SLAB_BYTES
+    assert used <= reserved
+    Memtable.release(move next, mut pool)
+    Memtable.release(move previous, mut pool)
+}
+
+test "reserved slabs cover empty-key and 4 KiB slab-boundary memtables" {
+    let pool = SlabPool.new()
+    let c = tiny()
+    c.memtable_bytes_max = 2048
+    let empty_prev = fill_empty_keys(mut pool, c.memtable_bytes_max)
+    let empty_next = fill_empty_keys(mut pool, (c.memtable_bytes_max + 15) / 16)
+    let empty_used = empty_prev.memory_bytes() + empty_next.memory_bytes()
+    assert empty_used <= memtable_slabs_reserved(c, SLAB_BYTES) * SLAB_BYTES
+    Memtable.release(move empty_next, mut pool)
+    Memtable.release(move empty_prev, mut pool)
+    let b = tiny()
+    b.memtable_bytes_max = 1_048_576
+    b.record_bytes_max = 8_192
+    b.level_1_bytes_max = 1_048_576
+    let prev = fill_boundary_keys(mut pool, b.memtable_bytes_max)
+    assert prev.memory_bytes() >= 3 * SLAB_BYTES
+    let next = fill_boundary_keys(mut pool, (b.memtable_bytes_max + 15) / 16)
+    let used = prev.memory_bytes() + next.memory_bytes()
+    assert used <= memtable_slabs_reserved(b, SLAB_BYTES) * SLAB_BYTES
+    Memtable.release(move next, mut pool)
+    Memtable.release(move prev, mut pool)
+}

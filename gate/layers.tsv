@@ -5,11 +5,13 @@ engine/bytes.blood	0
 engine/config.blood	0
 engine/filter.blood	0
 engine/slabs.blood	0
+engine/buf.blood	1
 engine/compress.blood	1
 engine/entry.blood	1
 engine/block.blood	2
 engine/entry_list.blood	2
 engine/cache.blood	3
+engine/cache_shards.blood	4
 engine/memtable.blood	3
 engine/table.blood	3
 # Tables in files, and roots.

@@ -9,9 +9,7 @@ xf.BlockBuilder.check_packed
 xf.BlockBuilder.end_block
 xf.BlockBuilder.new
 xf.BlockBuilder.push
-xf.BlockCache.add
-xf.BlockCache.shrink_new
-xf.BlockCache.shrink_proven
+xf.BlockTable.new
 xf.ByteReader.bytes
 xf.ByteReader.new
 xf.Compressor.new
@@ -25,6 +23,7 @@ xf.FlushShares.new
 xf.Job.advance
 xf.Job.install
 xf.Job.outputs
+xf.KeyTable.new
 xf.Manifest.decode
 xf.Memtable.bytes_at
 xf.Memtable.push_pieces
@@ -33,6 +32,7 @@ xf.ReadState.drop_unused
 xf.ReadState.find
 xf.ReadState.kept_ids
 xf.ReadState.kept_only
+xf.Ring.new
 xf.RunReader.starting_at
 xf.Scan.expect_blocks
 xf.Scan.expect_blocks$clos0

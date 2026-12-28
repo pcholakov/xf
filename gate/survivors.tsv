@@ -98,7 +98,7 @@ engine/table_files.blood	table_file	if info.tail_bytes > info.file_bytes { fail 
 engine/entry.blood	entry_combine	assert older.key == newer.key		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry.blood	entry_combine	assert combined.body.len() <= older.body.len() + operand.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry.blood	entry_resolve	assert applied.len() <= body.len()		An assertion about the caller, or about the engine. No test can see a trap.
-engine/cache.blood	BlockCache.add	if size > c.bytes_max { return }	if size >= c.bytes_max { return }	Keeps no block that would fill the whole cache by itself.
+engine/cache.blood	BlockCache.add	if size > c.data_bytes_max { return }	if size >= c.data_bytes_max { return }	Keeps no block that would fill the whole cache by itself.
 engine/cache.blood	BlockCache.add	while c.gone.len() > c.blocks.len() {	while c.gone.len() >= c.blocks.len() {	Remembers one name less of the blocks that it let go.
 disk/open_files.blood	read_file	assert start <= end		An assertion about the caller, or about the engine. No test can see a trap.
 disk/open_files.blood	read_file	assert bytes.len() == end - start		An assertion about the caller, or about the engine. No test can see a trap.

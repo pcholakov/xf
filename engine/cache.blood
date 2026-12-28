@@ -6,6 +6,9 @@
 /// The policy is S3-FIFO (Yang et al., SOSP 2023), counted in bytes. New blocks go through a short
 /// queue, and only those that are used again there move to the long one. So a scan, which uses each
 /// block once, does not push out the blocks that point reads keep using.
+///
+/// The tables are fixed-capacity open addressing, sized from the budget, so steady-state churn
+/// never reallocates them.
 namespace xf
 
 /// Roughly what the cache needs for a block besides its bytes: its place in a map and a queue, and
@@ -18,37 +21,418 @@ priv const CACHE_NEW_SHARE: u64 = 10
 /// Further uses do not count. It bounds how often a block can go round before it leaves.
 priv const CACHE_USES_MAX: u8 = 3
 
+/// Small budgets size their tables from the minimum block cost.
+priv const CACHE_SMALL_BUDGET_MAX: u64 = 16_384
+/// Realistic budgets expect blocks of at least this many bytes on average.
+priv const CACHE_BYTES_PER_ENTRY: u64 = 8_192
+
+@derive(Copy)
+priv enum SlotState { Empty, Full }
+
+priv struct CacheSlot {
+    priv state: SlotState,
+    priv key: ContentId,
+    priv block: Block,
+    priv uses: u8,
+}
+
+/// A power-of-two open-addressed table of cached blocks.
+priv struct BlockTable {
+    priv slots: Vec<CacheSlot>,
+    priv count: u64,
+}
+
+@derive(Copy)
+priv struct KeySlot {
+    priv state: SlotState,
+    priv key: ContentId,
+    priv gen: u64,
+}
+
+/// A power-of-two open-addressed table of names alone, for the ghost list.
+priv struct KeyTable {
+    priv slots: Vec<KeySlot>,
+    priv count: u64,
+}
+
+/// The id and generation remembered in the ghost ring.
+@derive(Copy)
+priv struct GhostEntry {
+    priv id: ContentId,
+    priv gen: u64,
+}
+
+priv struct Ring<T: Copy + std.Storable> {
+    priv slots: Vec<T>,
+    priv head: u64,
+    priv count: u64,
+}
+
+priv fn empty_cache_slot() -> CacheSlot {
+    CacheSlot { state: .Empty, key: ContentId { raw: [0; 32] }, block: Block.empty(), uses: 0 }
+}
+
+priv fn empty_key_slot() -> KeySlot {
+    KeySlot { state: .Empty, key: ContentId { raw: [0; 32] }, gen: 0 }
+}
+
+/// The second eight bytes of BLAKE3 are independent of the first byte that routes shards.
+priv fn id_slot(id: ContentId, mask: u64) -> u64 {
+    std.bytes.load_u64_le(id.raw, 8) & mask
+}
+
+/// How far forward around a circular table `to` is from `from`.
+priv fn probe_distance(from: u64, to: u64, cap: u64) -> u64 {
+    if to >= from { to - from } else { cap - (from - to) }
+}
+
+@inline(never)
+priv fn BlockTable.new(cap: u64) -> BlockTable {
+    let slots: Vec<CacheSlot> = Vec.with_capacity<CacheSlot>(cap)
+    for _ in 0..cap { slots.push(empty_cache_slot()) }
+    BlockTable { slots, count: 0 }
+}
+priv fn BlockTable.empty() -> BlockTable { BlockTable { slots: [], count: 0 } }
+priv fn BlockTable.len(t: BlockTable) -> u64 { t.count }
+priv fn BlockTable.capacity(t: BlockTable) -> u64 { t.slots.len() }
+
+priv fn BlockTable.find_slot(t: BlockTable, id: ContentId) -> Option<u64> {
+    let cap = t.slots.len()
+    if cap == 0 || t.count == 0 { return .None }
+    let mask = cap - 1
+    let at = id_slot(id, mask)
+    let steps: u64 = 0
+    while steps < cap {
+        let state = t.slots[at].state
+        if state is .Empty { return .None }
+        if state is .Full && t.slots[at].key == id { return .Some(at) }
+        at = (at + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+priv fn BlockTable.contains(t: BlockTable, id: ContentId) -> bool {
+    t.find_slot(id).is_some()
+}
+
+priv fn BlockTable.insert(mut t: BlockTable, id: ContentId, move block: Block, uses: u8) {
+    let cap = t.slots.len()
+    assert cap > 0
+    let mask = cap - 1
+    let at = id_slot(id, mask)
+    let steps: u64 = 0
+    while steps < cap {
+        let state = t.slots[at].state
+        if state is .Empty { break }
+        if state is .Full && t.slots[at].key == id { return }
+        at = (at + 1) & mask
+        steps += 1
+    }
+    assert t.slots[at].state is .Empty
+    t.slots[at].state = .Full
+    t.slots[at].key = id
+    t.slots[at].uses = uses
+    let old = std.mem.replace(mut t.slots[at].block, move block)
+    assert old.bytes_len() == 0
+    t.count += 1
+}
+
+/// Removes the entry for `id`, shifting the rest of its probe run back.
+priv fn BlockTable.remove(mut t: BlockTable, id: ContentId) -> Option<CachedBlock> {
+    let .Some(at) = t.find_slot(id) else { return .None }
+    let old_block = std.mem.replace(mut t.slots[at].block, Block.empty())
+    let old_uses = t.slots[at].uses
+    t.slots[at].state = .Empty
+    t.count -= 1
+    let cap = t.slots.len()
+    let mask = cap - 1
+    let hole = at
+    let j = (at + 1) & mask
+    let steps: u64 = 0
+    while steps < cap {
+        if !(t.slots[j].state is .Full) { break }
+        let home = id_slot(t.slots[j].key, mask)
+        if probe_distance(home, j, cap) >= probe_distance(hole, j, cap) {
+            let moved = std.mem.replace(mut t.slots[j].block, Block.empty())
+            let _ = std.mem.replace(mut t.slots[hole].block, move moved)
+            t.slots[hole].key = t.slots[j].key
+            t.slots[hole].uses = t.slots[j].uses
+            t.slots[hole].state = .Full
+            t.slots[j].state = .Empty
+            t.slots[j].uses = 0
+            hole = j
+        }
+        j = (j + 1) & mask
+        steps += 1
+    }
+    t.slots[hole].state = .Empty
+    .Some(CachedBlock { block: old_block, uses: old_uses })
+}
+
+priv fn BlockTable.clear(mut t: BlockTable) {
+    for slot in mut t.slots {
+        if slot.state is .Full {
+            let _ = std.mem.replace(mut slot.block, Block.empty())
+            assert slot.block.bytes_len() == 0
+        }
+        slot.state = .Empty
+        slot.uses = 0
+    }
+    t.count = 0
+}
+
+/// Rebuilds the table at `new_cap`, keeping every live entry.
+priv fn BlockTable.rebuilt(mut t: BlockTable, new_cap: u64) {
+    let old = std.mem.replace(mut t, BlockTable.empty())
+    t = BlockTable.new(new_cap)
+    for i in 0..old.slots.len() {
+        if old.slots[i].state is .Full {
+            let key = old.slots[i].key
+            let uses = old.slots[i].uses
+            let moved = std.mem.replace(mut old.slots[i].block, Block.empty())
+            t.insert(key, move moved, uses)
+        }
+    }
+}
+
+@inline(never)
+priv fn KeyTable.new(cap: u64) -> KeyTable {
+    let slots: Vec<KeySlot> = Vec.with_capacity<KeySlot>(cap)
+    for _ in 0..cap { slots.push(empty_key_slot()) }
+    KeyTable { slots, count: 0 }
+}
+priv fn KeyTable.empty() -> KeyTable { KeyTable { slots: [], count: 0 } }
+priv fn KeyTable.len(t: KeyTable) -> u64 { t.count }
+
+priv fn KeyTable.find_slot(t: KeyTable, id: ContentId) -> Option<u64> {
+    let cap = t.slots.len()
+    if cap == 0 || t.count == 0 { return .None }
+    let mask = cap - 1
+    let at = id_slot(id, mask)
+    let steps: u64 = 0
+    while steps < cap {
+        let state = t.slots[at].state
+        if state is .Empty { return .None }
+        if state is .Full && t.slots[at].key == id { return .Some(at) }
+        at = (at + 1) & mask
+        steps += 1
+    }
+    .None
+}
+
+/// Inserts `id` with `gen`, or replaces the generation if it is already there.
+priv fn KeyTable.insert(mut t: KeyTable, id: ContentId, gen: u64) {
+    let cap = t.slots.len()
+    assert cap > 0
+    let mask = cap - 1
+    let at = id_slot(id, mask)
+    let steps: u64 = 0
+    while steps < cap {
+        let state = t.slots[at].state
+        if state is .Empty { break }
+        if state is .Full && t.slots[at].key == id {
+            t.slots[at].gen = gen
+            return
+        }
+        at = (at + 1) & mask
+        steps += 1
+    }
+    assert t.slots[at].state is .Empty
+    t.slots[at].state = .Full
+    t.slots[at].key = id
+    t.slots[at].gen = gen
+    t.count += 1
+}
+
+/// Removes the entry at `at`, shifting the rest of its probe run back.
+priv fn KeyTable.erase_at(mut t: KeyTable, at: u64) {
+    t.slots[at].state = .Empty
+    t.count -= 1
+    let cap = t.slots.len()
+    let mask = cap - 1
+    let hole = at
+    let j = (at + 1) & mask
+    let steps: u64 = 0
+    while steps < cap {
+        if !(t.slots[j].state is .Full) { break }
+        let home = id_slot(t.slots[j].key, mask)
+        if probe_distance(home, j, cap) >= probe_distance(hole, j, cap) {
+            t.slots[hole].key = t.slots[j].key
+            t.slots[hole].gen = t.slots[j].gen
+            t.slots[hole].state = .Full
+            t.slots[j].state = .Empty
+            hole = j
+        }
+        j = (j + 1) & mask
+        steps += 1
+    }
+    t.slots[hole].state = .Empty
+}
+
+priv fn KeyTable.remove(mut t: KeyTable, id: ContentId) -> bool {
+    let .Some(at) = t.find_slot(id) else { return false }
+    t.erase_at(at)
+    true
+}
+
+/// Removes `id` only if its remembered generation is still `gen`.
+priv fn KeyTable.remove_if_gen(mut t: KeyTable, id: ContentId, gen: u64) -> bool {
+    let .Some(at) = t.find_slot(id) else { return false }
+    if t.slots[at].gen != gen { return false }
+    t.erase_at(at)
+    true
+}
+
+priv fn KeyTable.clear(mut t: KeyTable) {
+    for slot in mut t.slots { slot.state = .Empty }
+    t.count = 0
+}
+
+/// Rebuilds the table at `new_cap`, keeping every live entry.
+priv fn KeyTable.rebuilt(mut t: KeyTable, new_cap: u64) {
+    let old = std.mem.replace(mut t, KeyTable.empty())
+    t = KeyTable.new(new_cap)
+    for i in 0..old.slots.len() {
+        if old.slots[i].state is .Full { t.insert(old.slots[i].key, old.slots[i].gen) }
+    }
+}
+
+priv fn Ring.new<T: Copy + std.Storable>(cap: u64, move init: T) -> Ring<T> {
+    Ring { slots: Vec.filled<T>(cap, move init), head: 0, count: 0 }
+}
+
+priv fn Ring.empty<T: Copy + std.Storable>() -> Ring<T> { Ring { slots: [], head: 0, count: 0 } }
+
+priv fn Ring.len<T: Copy + std.Storable>(r: Ring<T>) -> u64 { r.count }
+
+priv fn Ring.push_back<T: Copy + std.Storable>(mut r: Ring<T>, item: T) {
+    assert r.count < r.slots.len()
+    let at = (r.head + r.count) % r.slots.len()
+    r.slots[at] = item
+    r.count += 1
+}
+
+priv fn Ring.pop_front<T: Copy + std.Storable>(mut r: Ring<T>) -> Option<T> {
+    if r.count == 0 { return .None }
+    let item = r.slots[r.head]
+    r.head = if r.head + 1 == r.slots.len() { 0 } else { r.head + 1 }
+    r.count -= 1
+    .Some(item)
+}
+
+priv fn Ring.clear<T: Copy + std.Storable>(mut r: Ring<T>) {
+    r.head = 0
+    r.count = 0
+}
+
+/// Rebuilds the ring at `new_cap`, keeping its items in order.
+priv fn Ring.rebuilt<T: Copy + std.Storable>(mut r: Ring<T>, new_cap: u64, move init: T) {
+    let old = std.mem.replace(mut r, Ring.empty<T>())
+    r = Ring.new(new_cap, move init)
+    for i in 0..old.count {
+        let at = (old.head + i) % old.slots.len()
+        r.push_back(old.slots[at])
+    }
+}
+
 priv struct CachedBlock { priv block: Block, priv uses: u8 }
+
+/// How many live blocks a budget caps the cache at.
+priv fn cache_entries_max(bytes_max: u64) -> u64 {
+    if bytes_max == 0 { return 0 }
+    if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max / CACHE_BLOCK_OVERHEAD }
+    bytes_max / CACHE_BYTES_PER_ENTRY
+}
+
+/// The smallest power of two at least `n`.
+priv fn next_power_of_two(n: u64) -> u64 {
+    let out: u64 = 1
+    while out < n { out = out * 2 }
+    out
+}
+
+/// Slots for a table that keeps `entries_max + 1` entries at half load or below.
+priv fn cache_slots_for(bytes_max: u64) -> u64 {
+    let entries = cache_entries_max(bytes_max)
+    if entries == 0 { return 0 }
+    next_power_of_two(2 * (entries + 1))
+}
+
+/// Fixed overhead per shard outside its slot arrays (mutex, cache padding, and struct fields).
+priv const CACHE_SHARD_OVERHEAD: u64 = 1600
+
+/// Bytes taken by the fixed tables and rings for `entries` live blocks.
+priv fn cache_metadata_bytes(entries: u64) -> u64 {
+    if entries == 0 { return 0 }
+    let table_entries = entries + 1
+    let slots = next_power_of_two(2 * table_entries)
+    let blocks_bytes = slots * std.mem.size_of<CacheSlot>()
+    let keys_bytes = slots * std.mem.size_of<KeySlot>()
+    let id_rings = 2 * table_entries * std.mem.size_of<ContentId>()
+    let ghost_ring = 2 * table_entries * std.mem.size_of<GhostEntry>()
+    CACHE_SHARD_OVERHEAD + blocks_bytes + keys_bytes + id_rings + ghost_ring
+}
+
+/// Bytes left for cached blocks after accounting for fixed table metadata on realistic budgets.
+priv fn cache_data_bytes_max(bytes_max: u64, entries: u64) -> u64 {
+    if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max }
+    bytes_max.saturating_sub(cache_metadata_bytes(entries))
+}
 
 /// Blocks that were read before, up to a budget of bytes. A block that is used again stays longer
 /// than one that a scan passed once.
 pub struct BlockCache {
     priv bytes_max: u64,
-    priv blocks: Map<ContentId, CachedBlock>,
+    priv data_bytes_max: u64,
+    priv entries_max: u64,
+    priv blocks: BlockTable,
     /// Every block is in exactly one of these two, oldest first.
-    priv new: std.VecDeque<ContentId>,
-    priv proven: std.VecDeque<ContentId>,
+    priv new: Ring<ContentId>,
+    priv proven: Ring<ContentId>,
     priv new_bytes: u64,
     priv proven_bytes: u64,
     /// Blocks that left `new` without another use, oldest first. One that comes back was needed
     /// after all. Never more than there are blocks.
-    priv gone: std.VecDeque<ContentId>,
+    priv gone: Ring<GhostEntry>,
     /// The names in `gone`, less those that came back.
-    priv gone_names: Set<ContentId>,
+    priv gone_names: KeyTable,
+    priv ghost_gen: u64,
 }
 
 /// An empty cache. With a budget of zero it stays empty.
-pub fn BlockCache.new(bytes_max: u64) -> BlockCache {
+pub fn BlockCache.new(bytes_max: u64) -> BlockCache { BlockCache.allocated(bytes_max) }
+
+/// Allocates the fixed tables and rings once, so later churn never allocates.
+@inline(never)
+priv fn BlockCache.allocated(bytes_max: u64) -> BlockCache {
+    let slots = cache_slots_for(bytes_max)
+    let entries = cache_entries_max(bytes_max)
+    let data_bytes_max = cache_data_bytes_max(bytes_max, entries)
+    let table_entries = if entries == 0 { 0 } else { entries + 1 }
     BlockCache {
         bytes_max,
-        blocks: Map.new(),
-        new: std.VecDeque.new(),
-        proven: std.VecDeque.new(),
+        data_bytes_max,
+        entries_max: entries,
+        blocks: BlockTable.new(slots),
+        new: Ring.new<ContentId>(table_entries, ContentId { raw: [0; 32] }),
+        proven: Ring.new<ContentId>(table_entries, ContentId { raw: [0; 32] }),
         new_bytes: 0,
         proven_bytes: 0,
-        gone: std.VecDeque.new(),
-        gone_names: Set.new(),
+        gone: Ring.new<GhostEntry>(2 * table_entries, GhostEntry {
+            id: ContentId { raw: [0; 32] },
+            gen: 0,
+        }),
+        gone_names: KeyTable.new(slots),
+        ghost_gen: 0,
     }
+}
+
+/// Whether eviction should take from `new` rather than `proven`, under byte or entry pressure.
+priv fn BlockCache.should_shrink_new(c: BlockCache) -> bool {
+    let new_bytes_over = c.new_bytes > c.data_bytes_max / CACHE_NEW_SHARE
+    let new_count_over = c.new.len() > c.entries_max / CACHE_NEW_SHARE
+    new_bytes_over || new_count_over || c.proven.count == 0
 }
 
 /// What the cache takes now, counting `CACHE_BLOCK_OVERHEAD` for each block.
@@ -59,21 +443,20 @@ pub fn BlockCache.contains(c: BlockCache, id: ContentId) -> bool { c.blocks.cont
 
 /// The block, if it is held. This counts as a use.
 pub fn BlockCache.find(mut c: BlockCache, id: ContentId) -> Option<view Block> {
-    let is_held = c.blocks.modify(id) { mut held =>
-        held.uses = std.num.min(held.uses + 1, CACHE_USES_MAX)
-    }
-    if !is_held { return .None }
-    let .Some(held) = c.blocks.get_view(id) else { return .None }
-    .Some(held.block)
+    let .Some(at) = c.blocks.find_slot(id) else { return .None }
+    let uses = c.blocks.slots[at].uses
+    c.blocks.slots[at].uses = std.num.min(uses + 1, CACHE_USES_MAX)
+    .Some(c.blocks.slots[at].block)
 }
 
 /// Holds on to a block, and lets go of others to stay within the budget. `id` is the hash of
 /// its bytes.
 pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move block: Block) {
+    if c.entries_max == 0 { return }
     // Two readers can miss the same block at once.
     if c.blocks.contains(id) { return }
     let size = block.bytes_len() + CACHE_BLOCK_OVERHEAD
-    if size > c.bytes_max { return }
+    if size > c.data_bytes_max { return }
     if c.gone_names.remove(id) {
         c.proven.push_back(id)
         c.proven_bytes += size
@@ -81,17 +464,15 @@ pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move block: Block) {
         c.new.push_back(id)
         c.new_bytes += size
     }
-    c.blocks.insert(id, CachedBlock { block, uses: 0 })
+    c.blocks.insert(id, move block, 0)
     // Bounded: a pass drops a block, moves one out of `new`, or uses up one of its uses.
-    while c.bytes() > c.bytes_max {
-        if c.new_bytes > c.bytes_max / CACHE_NEW_SHARE || c.proven.is_empty() {
-            c.shrink_new()
-        } else {
-            c.shrink_proven()
-        }
+    while c.bytes() > c.data_bytes_max || c.blocks.len() > c.entries_max {
+        if c.should_shrink_new() { c.shrink_new() } else { c.shrink_proven() }
     }
     while c.gone.len() > c.blocks.len() {
-        if c.gone.pop_front() is .Some(oldest) { let _ = c.gone_names.remove(oldest) }
+        if c.gone.pop_front() is .Some(oldest) {
+            let _ = c.gone_names.remove_if_gen(oldest.id, oldest.gen)
+        }
     }
 }
 
@@ -102,11 +483,13 @@ priv fn BlockCache.shrink_new(mut c: BlockCache) {
     let size = held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
     c.new_bytes -= size
     if held.uses == 0 {
-        c.gone.push_back(id)
-        c.gone_names.insert(id)
+        let gen = c.ghost_gen + 1
+        c.ghost_gen = gen
+        c.gone.push_back(GhostEntry { id, gen })
+        c.gone_names.insert(id, gen)
         return
     }
-    c.blocks.insert(id, CachedBlock { block: held.block, uses: 0 })
+    c.blocks.insert(id, held.block, 0)
     c.proven.push_back(id)
     c.proven_bytes += size
 }
@@ -119,6 +502,63 @@ priv fn BlockCache.shrink_proven(mut c: BlockCache) {
         c.proven_bytes -= held.block.bytes_len() + CACHE_BLOCK_OVERHEAD
         return
     }
-    c.blocks.insert(id, CachedBlock { block: held.block, uses: held.uses - 1 })
+    let uses = held.uses - 1
+    c.blocks.insert(id, held.block, uses)
     c.proven.push_back(id)
 }
+
+/// Changes the budget and entry cap, freeing or growing tables and rings as needed.
+priv fn BlockCache.resize(mut c: BlockCache, new_bytes_max: u64) {
+    c.bytes_max = new_bytes_max
+    c.entries_max = cache_entries_max(new_bytes_max)
+    c.data_bytes_max = cache_data_bytes_max(new_bytes_max, c.entries_max)
+    if c.entries_max == 0 {
+        c.blocks = BlockTable.empty()
+        c.gone_names = KeyTable.empty()
+        c.new = Ring.empty<ContentId>()
+        c.proven = Ring.empty<ContentId>()
+        c.gone = Ring.empty<GhostEntry>()
+        c.new_bytes = 0
+        c.proven_bytes = 0
+        return
+    }
+    while c.bytes() > c.data_bytes_max || c.blocks.len() > c.entries_max {
+        if c.should_shrink_new() { c.shrink_new() } else { c.shrink_proven() }
+    }
+    while c.gone.len() > c.blocks.len() {
+        if c.gone.pop_front() is .Some(oldest) {
+            let _ = c.gone_names.remove_if_gen(oldest.id, oldest.gen)
+        }
+    }
+    let slots = cache_slots_for(new_bytes_max)
+    if slots > c.blocks.capacity() || slots * 2 <= c.blocks.capacity() {
+        c.blocks.rebuilt(slots)
+        c.gone_names.rebuilt(slots)
+    }
+    let table_entries = c.entries_max + 1
+    if table_entries > c.new.slots.len() || table_entries * 2 <= c.new.slots.len() {
+        c.new.rebuilt(table_entries, ContentId { raw: [0; 32] })
+        c.proven.rebuilt(table_entries, ContentId { raw: [0; 32] })
+    }
+    let gone_cap = 2 * table_entries
+    if gone_cap > c.gone.slots.len() || gone_cap * 2 <= c.gone.slots.len() {
+        c.gone.rebuilt(gone_cap, GhostEntry { id: ContentId { raw: [0; 32] }, gen: 0 })
+    }
+}
+
+/// Drops every held block, keeping the budget and table room.
+priv fn BlockCache.clear(mut c: BlockCache) {
+    c.blocks.clear()
+    c.new.clear()
+    c.proven.clear()
+    c.new_bytes = 0
+    c.proven_bytes = 0
+    c.gone.clear()
+    c.gone_names.clear()
+}
+
+/// Package-visible resize for tests and later phases; `priv fn T.f` is file-local.
+priv fn blockcache_resize(mut c: BlockCache, new_bytes_max: u64) { c.resize(new_bytes_max) }
+
+/// Package-visible clear for tests and later phases.
+priv fn blockcache_clear(mut c: BlockCache) { c.clear() }

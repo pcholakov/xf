@@ -1,0 +1,141 @@
+/// Checked buffers with a hard ceiling, and the worst-case slab budget of memtables.
+namespace xf
+
+/// A byte buffer that asserts its ceiling before every push, so `Vec` cannot grow past it.
+priv struct FixedBuf {
+    priv bytes: Vec<u8>,
+    priv cap_max: u64,
+}
+
+/// An empty buffer with room for `cap_max` bytes and no more.
+priv fn FixedBuf.new(cap_max: u64) -> FixedBuf {
+    FixedBuf { bytes: Vec.with_capacity_u8(cap_max), cap_max }
+}
+
+/// How many bytes it holds now.
+priv fn FixedBuf.len(b: FixedBuf) -> u64 { b.bytes.len() }
+
+/// The most bytes it may hold.
+priv fn FixedBuf.cap(b: FixedBuf) -> u64 { b.cap_max }
+
+/// How many bytes it can still take.
+priv fn FixedBuf.remaining(b: FixedBuf) -> u64 { b.cap_max - b.bytes.len() }
+
+/// What it holds.
+priv fn FixedBuf.as_slice(b: FixedBuf) -> [u8] { b.bytes }
+
+/// Drops everything it holds, keeping its room.
+priv fn FixedBuf.clear(mut b: FixedBuf) { b.bytes.clear() }
+
+/// Keeps only the first `len` bytes.
+priv fn FixedBuf.truncate(mut b: FixedBuf, len: u64) {
+    assert len <= b.bytes.len()
+    b.bytes.truncate(len)
+}
+
+/// Adds one byte if room remains. Returns false and leaves the buffer unchanged on overflow.
+priv fn FixedBuf.try_push_byte(mut b: FixedBuf, value: u8) -> bool {
+    if b.bytes.len() + 1 > b.cap_max { return false }
+    b.bytes.push_byte(value)
+    true
+}
+
+/// Adds all of `bytes` if room remains. Returns false and leaves the buffer unchanged on overflow.
+priv fn FixedBuf.try_push_bytes(mut b: FixedBuf, bytes: [u8]) -> bool {
+    if b.bytes.len() + bytes.len() > b.cap_max { return false }
+    b.bytes.push_bytes(bytes)
+    true
+}
+
+/// Adds `value` in little-endian order if room remains, or returns false unchanged.
+priv fn FixedBuf.try_push_u32_le(mut b: FixedBuf, value: u32) -> bool {
+    if b.bytes.len() + 4 > b.cap_max { return false }
+    b.bytes.push_u32_le(value)
+    true
+}
+
+/// Adds `value` in little-endian order if room remains, or returns false unchanged.
+priv fn FixedBuf.try_push_u64_le(mut b: FixedBuf, value: u64) -> bool {
+    if b.bytes.len() + 8 > b.cap_max { return false }
+    b.bytes.push_u64_le(value)
+    true
+}
+
+/// Adds one byte, if the ceiling leaves room.
+priv fn FixedBuf.push_byte(mut b: FixedBuf, value: u8) { assert b.try_push_byte(value) }
+
+/// Adds all of `bytes`, if the ceiling leaves room.
+priv fn FixedBuf.push_bytes(mut b: FixedBuf, bytes: [u8]) { assert b.try_push_bytes(bytes) }
+
+/// Adds `value` in little-endian order, if the ceiling leaves room.
+priv fn FixedBuf.push_u32_le(mut b: FixedBuf, value: u32) { assert b.try_push_u32_le(value) }
+
+/// Adds `value` in little-endian order, if the ceiling leaves room.
+priv fn FixedBuf.push_u64_le(mut b: FixedBuf, value: u64) { assert b.try_push_u64_le(value) }
+
+// `priv fn T.f` is file-local in Blood, so other files of this package call these short forwarders.
+// They let the building blocks stay private, within `gate/surface.tsv`.
+priv fn fixedbuf_new(cap_max: u64) -> FixedBuf { FixedBuf.new(cap_max) }
+priv fn fixedbuf_len(b: FixedBuf) -> u64 { b.len() }
+priv fn fixedbuf_cap(b: FixedBuf) -> u64 { b.cap() }
+priv fn fixedbuf_remaining(b: FixedBuf) -> u64 { b.remaining() }
+priv fn fixedbuf_as_slice(b: FixedBuf) -> [u8] { b.as_slice() }
+priv fn fixedbuf_clear(mut b: FixedBuf) { b.clear() }
+priv fn fixedbuf_truncate(mut b: FixedBuf, len: u64) { b.truncate(len) }
+priv fn fixedbuf_try_push_byte(mut b: FixedBuf, value: u8) -> bool { b.try_push_byte(value) }
+priv fn fixedbuf_try_push_bytes(mut b: FixedBuf, bytes: [u8]) -> bool { b.try_push_bytes(bytes) }
+priv fn fixedbuf_try_push_u32_le(mut b: FixedBuf, value: u32) -> bool { b.try_push_u32_le(value) }
+priv fn fixedbuf_try_push_u64_le(mut b: FixedBuf, value: u64) -> bool { b.try_push_u64_le(value) }
+priv fn fixedbuf_push_byte(mut b: FixedBuf, value: u8) { b.push_byte(value) }
+priv fn fixedbuf_push_bytes(mut b: FixedBuf, bytes: [u8]) { b.push_bytes(bytes) }
+priv fn fixedbuf_push_u32_le(mut b: FixedBuf, value: u32) { b.push_u32_le(value) }
+priv fn fixedbuf_push_u64_le(mut b: FixedBuf, value: u64) { b.push_u64_le(value) }
+
+/// What a memtable stores before an entry's key and body: LSN, key length, body-kind, and the
+/// bytes of all versions of its key so far.
+priv const MEM_HEADER_BYTES: u64 = 20
+/// The most key bytes kept in one piece beside an entry's header. It is also the most that the
+/// end of a slab loses before one entry.
+priv const MEM_KEY_TOGETHER_MAX: u64 = 4096
+/// The size of one node of the B+ tree.
+priv const MEM_NODE_BYTES: u64 = 256
+/// Every leaf has at least this many entries, except the last.
+priv const MEM_LEAF_MIN: u64 = 30
+/// Every inner node has at least this many children, except the root and maybe the last.
+priv const MEM_INNER_MIN: u64 = 16
+/// The bound on the tree's height in `memtable.blood`.
+priv const MEM_HEIGHT_MAX: u64 = 8
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// Whole slabs that one memtable can take when its cycle has counted `bytes`.
+priv fn memtable_slabs_for(bytes: u64, slab_bytes: u64) -> u64 {
+    if bytes == 0 { return 0 }
+    // Every entry counts at least the 9-byte header, so there are at most this many entries.
+    let entries = bytes / ENTRY_HEADER_BYTES
+    // An entry's stored header is 20 bytes, its key and body are the same, so its slots take
+    // `bytes` plus 11 more for each entry than the cycle counted.
+    let raw_entries = bytes + (MEM_HEADER_BYTES - ENTRY_HEADER_BYTES) * entries
+    // `keep_together` skips at most one header and key prefix before an entry, once per slab.
+    let slack = MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
+    let skips = raw_entries / (slab_bytes - slack) + 1
+    let entry_slabs = ceil_div(raw_entries + skips * slack, slab_bytes)
+    // Leaves have at least 30 entries; inner nodes have at least 16 children. Summing the
+    // levels at 16 children a node gives at most 1/15 of a node per leaf, plus ceilings and root.
+    let leaves = ceil_div(entries, MEM_LEAF_MIN)
+    let inner = ceil_div(leaves, MEM_INNER_MIN - 1) + MEM_HEIGHT_MAX
+    let node_slabs = ceil_div((leaves + inner) * MEM_NODE_BYTES, slab_bytes)
+    if entries == 0 { return entry_slabs }
+    entry_slabs + node_slabs
+}
+
+/// Whole `slab_bytes` slabs reserved for one store's active and flushing memtables: one full
+/// previous memtable (which may overshoot by a record), plus the next cycle's part before the
+/// previous one is released at 1/16, which also may overshoot by a record.
+priv fn memtable_slabs_reserved(c: Config, slab_bytes: u64) -> u64 {
+    assert slab_bytes > MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
+    assert slab_bytes % MEM_NODE_BYTES == 0
+    let previous = c.memtable_bytes_max + c.record_bytes_max
+    let next = ceil_div(c.memtable_bytes_max, 16) + c.record_bytes_max
+    memtable_slabs_for(previous, slab_bytes) + memtable_slabs_for(next, slab_bytes)
+}
