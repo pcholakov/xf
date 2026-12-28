@@ -641,7 +641,7 @@ priv fn assert_left_alone(s: Store, root: xf.Root, path: str)
         StoreRefused.Exists => true
         std.sys.IoError { .. } | StoreRefused.Locked | StoreRefused.NoManifest => false
         StoreRefused.Corrupt | StoreRefused.LogTrimmed | StoreRefused.LogBehind => false
-        StoreRefused.WrongOperators => false
+        StoreRefused.WrongOperators | StoreRefused.MemoryFull => false
     }
     assert contents_of(path)? == before
 }

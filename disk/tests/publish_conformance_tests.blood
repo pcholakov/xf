@@ -96,7 +96,8 @@ priv fn publish_once(mut t: Told) needs { DiskLock, std.sys.Fs, Director, xf.Ope
             let _ = Director.reach(.Stopped)
             return
         }
-        StoreRefused.Locked | StoreRefused.Exists | StoreRefused.WrongOperators => {
+        StoreRefused.Locked | StoreRefused.Exists | StoreRefused.WrongOperators
+            | StoreRefused.MemoryFull => {
             let _ = Director.reach(.Astray)
             return
         }

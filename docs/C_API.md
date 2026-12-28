@@ -1,15 +1,15 @@
 # `xf` C Interface Reference
 
-`embed/store.blood` and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
+`embed/store.blood`, `embed/env.blood`, and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
 
 ---
 
 ## 1. Handles and Concurrency
 
-Every live object is an opaque `u64` handle: **store**, **loan**, **reader**, **snapshot**, **scan**, or **export**.
+Every live object is an opaque `u64` handle: **environment**, **store**, **loan**, **reader**, **snapshot**, **scan**, or **export**.
 
 - **Cross-handle concurrency is safe.** Calls on *different* handles may run concurrently on any OS threads.
-- **Same-handle concurrency is refused.** Two simultaneous calls on the same handle do not race; the second immediately returns `XF_BUSY` (`-1`).
+- **Same-handle concurrency is refused while a lease is held.** Two calls on the same handle do not race; if one overlaps another's box lease, the second immediately returns `XF_BUSY` (`-1`). For `*_in` calls on an environment handle, that lease ends before disk I/O.
 - **Invalid or retired handles** return `XF_INVALID` (`-2`).
 - **One `context` per store.** Every call that may invoke host operators accepts a `u64 context` pointer. Pass the same `context` for a store and all loans, snapshots, and scans derived from it, and keep what it points to alive until all calls return.
 
@@ -40,6 +40,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | `XF_STORE_CLOSED` | `-18` | Parent store of `reader` or `export` closed. |
 | `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced. |
 | `XF_TAKEN` / `XF_TARGET_DAMAGED` / `XF_EXPORT_UNDERWAY` | `-20` .. `-22` | Export directory has non-export files (`-20`), newest export corrupt (`-21`), or another export already holds the store's root (`-22`). |
+| `XF_MEMORY_FULL` | `-23` | The shared environment has no room for the store's memtables. Retry after another store is closed or reclaimed. |
 
 ---
 
@@ -47,7 +48,8 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 
 - Blood catches traps inside every `xf_*` entry point and returns `XF_TRAPPED` (`0`) without unwinding across C.
 - A trapped handle stays `XF_BUSY` and its Blood memory remains allocated until process exit.
-- `xf_create`, `xf_open`, and `xf_import` write the directory's lock file descriptor into `*lock`. If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay. A trap during `xf_create`, `xf_open`, or `xf_import` before a store handle is returned leaves the directory locked until the process exits.
+- `xf_create`, `xf_open`, `xf_import`, and their `*_in` forms write the directory's lock file descriptor into `*lock`. The `*_in` forms also write the store's id into `*store_id`, which `xf_env_reclaim` takes. The `store`, `lock`, and `store_id` outputs are written only on `XF_OK`; on any failure, including `XF_TOO_MANY`, they are left unchanged.
+- If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay. With a shared environment, call `xf_env_reclaim(env, store_id)` as well. A trap during create, open, or import before a store handle is returned leaves the directory locked until the process exits.
 
 ---
 
@@ -78,10 +80,17 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 
 ## 6. Exported Functions Summary
 
-- **Lifecycle:** `xf_defaults`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
+- **Environment:** `xf_env_new`, `xf_env_share`, `xf_env_release`, `xf_env_resize_cache`, `xf_env_stats`, `xf_env_reclaim`, `xf_env_for_store`
+- **Lifecycle:** `xf_defaults`, `xf_create`, `xf_open`, `xf_import`, `xf_create_in`, `xf_open_in`, `xf_import_in`, `xf_close`
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
 - **Reads:** `xf_snapshot`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
+
+### Environment calls
+
+`xf_env_new` takes the slab size, memtable budget, snapshot slab budget, cache budget, and a nonzero `prefault` flag, and writes an environment handle. `xf_env_share` makes another handle on the same environment; `xf_env_release` gives one back. `xf_env_resize_cache` changes the shared cache budget. `xf_env_stats` writes the seven `EnvStats` fields in order (`stores_open`, `reserved_memtable_bytes`, `active_memtable_bytes`, `quiet_memtable_bytes`, `snapshot_slab_bytes`, `cache_bytes`, `cache_bytes_max`). `xf_env_for_store` computes the tight configuration for one store from an `xf.Config` array and the snapshot and cache budgets, writing `[slab_bytes, memtable_bytes_max, snapshot_slab_bytes_max, cache_bytes_max]`.
+
+The `*_in` create, open, and import calls take `env` first and `store_id` after `lock`, and otherwise take the arguments and outputs of their plain counterparts. They lease the environment box only to take a counted share, and restore it before any disk I/O, so contention on one `env` handle is brief. Callers that share a single `env` handle across threads must still serialize access to it, retry `XF_BUSY`, or call `xf_env_share` to give each thread its own handle.
 
 ---
 

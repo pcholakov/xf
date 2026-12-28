@@ -66,6 +66,9 @@ pub enum StoreRefused {
     Corrupt,
     /// The root was written with other operators.
     WrongOperators,
+    /// The shared `Env` has no room for this store's memtables. Retry after another store is closed
+    /// or reclaimed.
+    MemoryFull,
 }
 
 /// An `xf.Store` in a directory that it has locked. Close it when done.
@@ -82,6 +85,28 @@ pub linear struct Store {
     priv leftovers: Vec<xf.ContentId>,
 }
 
+/// Makes the empty directory of a new store. Checks the log before changing anything.
+priv fn Store.new_directory(path: str, log: LogRange) -> Directory
+    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
+{
+    // An empty store lacks every record that was trimmed.
+    if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
+    Directory.create(path) catch {
+        DirectoryLocked {} => fail StoreRefused.Locked
+        DirectoryTaken {} => fail StoreRefused.Exists
+        e => fail e
+    }
+}
+
+/// Publishes the empty root of a new store, and removes a mark that an import left.
+priv fn write_first_root(engine: xf.Store, directory: Directory)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    directory.permit.write_manifest(engine.manifest_defined())?
+    // An import may have left the directory.
+    directory.permit.unmark()?
+}
+
 /// Makes a store in `path`, and its empty root durable. The directory above must exist and be
 /// durable, and `path` itself must not exist, unless an earlier `create` left it.
 ///
@@ -95,13 +120,7 @@ pub fn Store.create(
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
 {
     config.validate()?
-    // An empty store lacks every record that was trimmed.
-    if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
-    let directory = Directory.create(path) catch {
-        DirectoryLocked {} => fail StoreRefused.Locked
-        DirectoryTaken {} => fail StoreRefused.Exists
-        e => fail e
-    }
+    let directory = Store.new_directory(path, log)?
     errdefer Directory.close(move directory)
     let engine = provide { TablesToRead(path) } {
         xf.Store.create(config, options) catch {
@@ -112,9 +131,39 @@ pub fn Store.create(
         }
     }
     errdefer xf.Store.close(move engine)
-    directory.permit.write_manifest(engine.manifest_defined())?
-    // An import may have left the directory.
-    directory.permit.unmark()?
+    assert engine.applied().raw == 0
+    assert engine.config().levels == config.levels
+    write_first_root(engine, directory)?
+    Store.at_root(move engine, move directory, options)
+}
+
+/// Makes a store in `path` in the memory of `env`, and its empty root durable. The other rules are
+/// those of `Store.create`.
+pub fn Store.create_in(
+    env: xf.Env,
+    path: str,
+    log: LogRange,
+    config: xf.Config,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    config.validate()?
+    if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
+    if !env.has_room(config) { fail StoreRefused.MemoryFull }
+    let directory = Store.new_directory(path, log)?
+    errdefer Directory.close(move directory)
+    let engine = provide { TablesToRead(path) } {
+        xf.Store.create_in(env, config, options) catch {
+            xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
+                fail StoreRefused.Corrupt
+            }
+            xf.MemoryFull {} => fail StoreRefused.MemoryFull
+            e => fail e
+        }
+    }
+    errdefer xf.Store.close(move engine)
+    write_first_root(engine, directory)?
     Store.at_root(move engine, move directory, options)
 }
 
@@ -132,16 +181,9 @@ pub fn Store.at_root(
     Store { engine, directory: shared, files, turn, stopped: .None, leftovers: [] }
 }
 
-/// Opens the store in `path` at the newest root it can see. The caller then replays the records
-/// after `lsn_durable`.
-///
-/// The order of the steps matters: nothing changes before every reason to refuse is ruled out, and
-/// nothing is deleted before the root is durable (rules 3, 4 and 5).
-pub fn Store.open(
-    path: str,
-    log: LogRange,
-    options: xf.LocalOptions,
-) -> Store
+/// Locks the directory of a store and reads its newest root. Checks the log and operators before
+/// changing any file (rules 3, 4 and 5).
+priv fn Store.find_root(path: str, log: LogRange) -> (Directory, xf.Manifest)
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
     // Also when there is no directory.
@@ -159,20 +201,17 @@ pub fn Store.open(
     if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
     // `xf.Store.open` checks this too, but the tables should not have to be there first.
     if manifest.operators_id != xf.Operators.id() { fail StoreRefused.WrongOperators }
+    (directory, manifest)
+}
 
-    let engine = try {
-        // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
-        provide { TablesToRead(path) } {
-            xf.Store.open(manifest.clone(), options)?
-        }
-    } catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        xf.WrongOperators {} => fail StoreRefused.WrongOperators
-        e => fail e
-    }
-
-    errdefer xf.Store.close(move engine)
-
+/// Makes the visible root durable, then removes what no root needs (rules 3 and 4).
+priv fn Store.rewrite_root_on_open(
+    path: str,
+    engine: xf.Store,
+    directory: Directory,
+    manifest: xf.Manifest,
+) needs { std.sys.Fs } fails { std.sys.IoError }
+{
     // The root can be visible and yet not durable, so write its name again before relying on it.
     directory.permit.write_manifest_again(manifest)?
     directory.permit.unmark()?
@@ -181,6 +220,58 @@ pub fn Store.open(
     for id in leftovers_in(path, engine.held())? { directory.permit.delete_table(id)? }
     directory.permit.reserve_again(manifest)?
     assert engine.root_published().lsn == manifest.lsn
+}
+
+/// Opens the store in `path` at the newest root it can see. The caller then replays the records
+/// after `lsn_durable`.
+///
+/// The order of the steps matters: nothing changes before every reason to refuse is ruled out, and
+/// nothing is deleted before the root is durable (rules 3, 4 and 5).
+pub fn Store.open(
+    path: str,
+    log: LogRange,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    let (directory, manifest) = Store.find_root(path, log)?
+    errdefer Directory.close(move directory)
+    let engine = try {
+        // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
+        provide { TablesToRead(path) } { xf.Store.open(manifest.clone(), options)? }
+    } catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        xf.WrongOperators {} => fail StoreRefused.WrongOperators
+        e => fail e
+    }
+    errdefer xf.Store.close(move engine)
+    Store.rewrite_root_on_open(path, engine, directory, manifest)?
+    Store.at_root(move engine, move directory, options)
+}
+
+/// Opens a store at its newest root in the memory of `env`. The other rules are those of
+/// `Store.open`.
+pub fn Store.open_in(
+    env: xf.Env,
+    path: str,
+    log: LogRange,
+    options: xf.LocalOptions,
+) -> Store
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
+{
+    let (directory, manifest) = Store.find_root(path, log)?
+    errdefer Directory.close(move directory)
+    let engine = try {
+        // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
+        provide { TablesToRead(path) } { xf.Store.open_in(env, manifest.clone(), options)? }
+    } catch {
+        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        xf.WrongOperators {} => fail StoreRefused.WrongOperators
+        xf.MemoryFull {} => fail StoreRefused.MemoryFull
+        e => fail e
+    }
+    errdefer xf.Store.close(move engine)
+    Store.rewrite_root_on_open(path, engine, directory, manifest)?
     Store.at_root(move engine, move directory, options)
 }
 
@@ -322,6 +413,9 @@ pub fn Store.config(s: Store) -> xf.Config { s.engine.config() }
 
 /// The last record applied. Replay continues after it.
 pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
+
+/// The name of the store within its `Env`, which `Env.reclaim` takes after a trap.
+pub fn Store.id(s: Store) -> xf.StoreId { s.engine.id() }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined(s: Store) -> xf.Root { s.engine.root_defined() }

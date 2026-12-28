@@ -228,7 +228,7 @@ After hook installation, Git runs [`gate/run.sh`](../gate/README.md) before ever
 
 | Check | Where it lives | What it blocks |
 |---|---|---|
-| Acyclic module dependencies | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 19 layers of `engine/`, `disk/`, and `embed/`, plus source files missing from their package's `README.md` |
+| Acyclic module dependencies | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 20 layers of `engine/`, `disk/`, and `embed/`, plus source files missing from their package's `README.md` |
 | Public API size and file length | `gate/surface.tsv` | Exceeding the cap on total public items or longest non-test file; raising a cap needs a `Checks:` line, and maintainers lower caps by hand when they simplify code |
 | Assertion density | `gate/density.tsv` | Letting the density of assertions active in release builds fall below the floor per 100 non-trivial functions (`engine` ≥ 40, `disk` ≥ 39, `embed` ≥ 12) or packing multiple conditions into one `assert` |
 | Allocation & step budgets | `gate/allocating.tsv`, `@budget` | Introducing a new allocating function in `engine/` or breaking zero-allocation / zero-copy / step budgets on hot-path functions |

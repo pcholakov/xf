@@ -273,4 +273,4 @@ pub fn step_five(mut primary: xf.disk.Store, exports_dir: str, replica_dir: str)
 
 To test your own service's recovery loop under power loss, failed `fsync`, or `ENOSPC`, change zero lines of application code: replace `provide { xf.disk.RealFiles, ... }` with a faulty `std.sys.Fs` layer and a `xf.disk.ReadAhead` layer of your own, which may do nothing (see `disk/tests/faulty_disk_tests.blood` and `disk/tests/simulation_tests.blood`).
 
-**Next:** Read [INTEGRATING.md](INTEGRATING.md) for the six caller duties and error matrix, [ARCHITECTURE.md](ARCHITECTURE.md) for the 18-layer codebase map, or [PAPER.md](PAPER.md) for the compaction proof, Blood's compile-time guarantees, and RocksDB benchmarks.
+**Next:** Read [INTEGRATING.md](INTEGRATING.md) for the six caller duties and error matrix, [ARCHITECTURE.md](ARCHITECTURE.md) for the 20-layer codebase map, or [PAPER.md](PAPER.md) for the compaction proof, Blood's compile-time guarantees, and RocksDB benchmarks.

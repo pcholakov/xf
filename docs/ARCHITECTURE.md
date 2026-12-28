@@ -1,6 +1,6 @@
 # `xf` Architecture
 
-This document maps the codebase from top to bottom: the four packages, the 19 dependency layers checked by `gate/layers.tsv`, and the four runtime paths through the store. Run `gate/run.sh map` to regenerate the file-by-file symbol and dependency table.
+This document maps the codebase from top to bottom: the four packages, the 20 dependency layers checked by `gate/layers.tsv`, and the four runtime paths through the store. Run `gate/run.sh map` to regenerate the file-by-file symbol and dependency table.
 
 ---
 
@@ -26,16 +26,16 @@ flowchart TD
 |---|---:|---|---|
 | [`engine/`](../engine/README.md) (`xf`) | 0–11 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
 | [`disk/`](../disk/README.md) (`xf.disk`) | 11–16 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
-| [`embed/`](../embed/README.md) (`xf.embed`) | 17–18 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
+| [`embed/`](../embed/README.md) (`xf.embed`) | 17–19 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
 | [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked zero-copy reads, `Transaction` buffering, background `Helper` thread, panic containment |
 
 Because `engine/` declares `caps: []`, the Blood compiler rejects any direct clock read, random source, or filesystem call inside `engine/` (layers 0–11). Code in `engine/` reaches external state only through `TableFiles` and `Operators`.
 
 ---
 
-## 2. The 19 dependency layers (`gate/layers.tsv`)
+## 2. The 20 dependency layers (`gate/layers.tsv`)
 
-[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `18`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 11 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
+[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `19`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 11 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
 
 This lets a reader understand any file by reading only files below it.
 
@@ -98,17 +98,18 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | 12 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
 | 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
 | 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
-| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `open`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
-| 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `exports_in`: incremental verified root copies |
+| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
+| 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
 | 16 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
 
-### Band E — C ABI and Rust binding (`embed/` layers 17–18, `rust/`)
+### Band E — C ABI and Rust binding (`embed/` layers 17–19, `rust/`)
 
 | Layer | File | Offers |
 |---:|---|---|
 | 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
-| 18 | `embed/store.blood` | All `c_*` C ABI functions, status codes, boxed handles, `xf_host_lend` zero-copy buffer |
-| Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Reader`, `Snapshot`), `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
+| 18 | `embed/store.blood` | Store `c_*` C ABI functions, status codes, boxed handles, `xf_host_lend` zero-copy buffer |
+| 19 | `embed/env.blood` | Environment and `*_in` C ABI functions: `xf_env_*`, `xf_create_in`, `xf_open_in`, `xf_import_in` |
+| Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Reader`, `Snapshot`), `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
 
 ---
 

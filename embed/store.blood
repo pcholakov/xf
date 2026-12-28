@@ -1,17 +1,13 @@
 /// The C interface of a store. `rust/src/ffi.rs` is the other side of it.
-///
-/// A store, a snapshot or a scan is a number that the host passes back. Calls on different ones may
-/// run at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
-///
+/// A store, a snapshot or a scan is a number the host passes back. Calls on different ones may run
+/// at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
 /// The operators are the host's. Every call that may need them takes the `context` they expect,
 /// which must be the same one for a store and all that came from it.
-///
-/// Every function returns a status. A trap returns `TRAPPED`, which nothing else does, and
-/// `blood_last_trap_msg` then describes it to the same thread. What the call worked on is lost: its
-/// number stays `BUSY`, and its memory and files stay taken until the process ends. So does the
-/// store's lock, unless the host closes `*lock` after it stops using the store to reopen the
-/// directory. A trap during `xf_create`, `xf_open`, or `xf_import` before a store handle is
-/// returned leaves the directory locked until the process ends.
+/// Every function returns a status. A trap returns `TRAPPED`, and `blood_last_trap_msg` describes
+/// it to the same thread. What the call worked on is lost: its number stays `BUSY`, and its memory
+/// and files stay taken until the process ends; the host closes a stopped store's lock instead.
+/// A trap during `xf_create`, `xf_open` or `xf_import` before a handle returns leaves the
+/// directory locked until the process ends.
 namespace xf.embed
 
 /// The call trapped. See the top of this file.
@@ -92,6 +88,8 @@ pub const TARGET_DAMAGED: i32 = -21
 /// An earlier export of this store is not released yet.
 @export("XF_EXPORT_UNDERWAY")
 pub const EXPORT_UNDERWAY: i32 = -22
+/// As `StoreRefused.MemoryFull`; exported with the environment calls in `env.blood`.
+priv const MEMORY_FULL_STATUS: i32 = -23
 
 /// A snapshot, and the value that was read last. That is lent to the host until the next call.
 priv linear struct HostSnapshot { priv snapshot: xf.disk.Snapshot, priv value: Vec<u8> }
@@ -198,8 +196,7 @@ priv enum Origin {
     Export { from: str, root: xf.Root },
 }
 
-/// Makes or opens the store in `path`. After a call that trapped, the host has to close `lock` in
-/// place of `xf_close`: see `xf.disk.Store.lock_raw`.
+/// Makes or opens the store in `path`. After a trap, close `lock` to reopen: see `Store.lock_raw`.
 priv fn start(
     path: [u8],
     log: xf.disk.LogRange,
@@ -225,15 +222,31 @@ priv fn start(
         xf.disk.StoreRefused.LogBehind => return LOG_BEHIND
         xf.disk.StoreRefused.Corrupt => return CORRUPT
         xf.disk.StoreRefused.WrongOperators => return WRONG_OPERATORS
+        xf.disk.StoreRefused.MemoryFull => return MEMORY_FULL_STATUS
         std.sys.IoError { .. } => return IO
         xf.ConfigError.TooSmall => return CONFIG
         xf.ConfigError.TooLarge => return CONFIG
         xf.ConfigError.TooFewLevels => return CONFIG
     }
-    lock = started.lock_raw()
+    let store_id: u64 = 0
+    box_started(move started, mut store, mut lock, mut store_id)
+}
+
+/// Boxes `started` and writes its handle, lock descriptor and store id.
+priv fn box_started(
+    move started: xf.disk.Store,
+    mut store: u64,
+    mut lock: i32,
+    mut store_id: u64,
+) -> i32
+    needs { std.sys.Fs }
+{
+    let (id, fd) = (started.id().raw, started.lock_raw())
     match std.hot.try_box_new_shared_with_key<xf.disk.Store>(move started, STORE) {
         .Ok(raw) => {
             store = raw
+            lock = fd
+            store_id = id
             OK
         }
         .Err(extra) => {
@@ -243,8 +256,7 @@ priv fn start(
     }
 }
 
-/// Creates a store. `config` has the fields of `xf.Config` in order. On `OK`, `store` is its
-/// number, and `lock` the descriptor that `start` describes.
+/// Creates a store. On `OK`, `store` is its number and `lock` the descriptor `start` describes.
 @export("xf_create")
 pub fn c_create(
     path: [u8],
@@ -300,8 +312,7 @@ pub fn c_open(
     }
 }
 
-/// Makes a store in `path` from the export of a root in the directory `from`. `root_id` has the 32
-/// bytes that name it. The outputs are those of `xf_create`.
+/// Makes a store in `path` from the export of `root` in `from`. The outputs are `xf_create`'s.
 @export("xf_import")
 pub fn c_import(
     from: [u8],
@@ -343,8 +354,7 @@ pub fn c_close(store: u64) -> i32 {
     }
 }
 
-/// What comes before the key and body of each write: its kind, and two lengths. As much as an
-/// entry's header, so that the host can tell from its encoding whether a record is too large.
+/// What comes before each write's key and body: its kind and two lengths, as wide as an entry.
 @export("XF_WRITE_HEADER_BYTES")
 pub const WRITE_HEADER_BYTES: u64 = 9
 
@@ -373,8 +383,7 @@ priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corr
     record
 }
 
-/// Applies the record at `lsn`, whose writes are laid out as `record_of` reads them. Returns
-/// `WAITING` if it needs a loan back first, or more of it done.
+/// Applies the record at `lsn` as `record_of` reads it. Returns `WAITING` if a loan must come back.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
     let record = record_of(writes, is_checkpoint != 0) catch {
@@ -394,8 +403,7 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: 
     }
 }
 
-/// Lends out the store's next work on tables, for another thread to do. `NONE` if there is none
-/// now, or if some is lent already. The store must get the loan back before it is closed.
+/// Lends the store's next work on tables. `NONE` if none or already lent. Return it to close.
 @export("xf_lend")
 pub fn c_lend(store: u64, mut loan: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
@@ -417,8 +425,7 @@ pub fn c_lend(store: u64, mut loan: u64) -> i32 {
     }
 }
 
-/// Does about `bytes` of the work that was lent. `NONE` once `xf_take_back` can have it, which also
-/// says whether it failed.
+/// Does about `bytes` of the work that was lent. `NONE` once `xf_take_back` can have it back.
 @export("xf_loan_advance")
 pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
     with_box<xf.disk.Loan>(loan, LOAN) { held =>
@@ -429,8 +436,7 @@ pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
     }
 }
 
-/// Gives a loan back to its store. If `is_over` is zero, the work is dropped, whatever is left of
-/// it, and the store can only be closed.
+/// Gives a loan back. If `is_over` is zero the work is dropped and the store can only be closed.
 @export("xf_take_back")
 pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
@@ -456,8 +462,7 @@ pub fn c_publish(store: u64) -> i32 {
     }
 }
 
-/// Why the store returned `STOPPED`: `kind` is one of the three below, and `out` gets a text for
-/// people. `NONE` if the store has not stopped.
+/// Why the store returned `STOPPED`: `kind` is one of the three below and `out` gets a text.
 @export("xf_stop_cause")
 pub fn c_stop_cause(store: u64, mut kind: i32, mut out: [u8], mut len: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
@@ -572,8 +577,7 @@ priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
     }
 }
 
-/// Something that takes snapshots while another thread uses the store. One thread at a time may
-/// use it.
+/// Something that takes snapshots while another thread uses the store, one thread at a time.
 @export("xf_reader")
 pub fn c_reader(store: u64, mut reader: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
@@ -630,8 +634,8 @@ priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     OK
 }
 
-/// Lends the value of `key` to the host with `Host.lend`, until the next call on the same snapshot.
-/// With `in_memory` set, returns `WOULD_BLOCK` instead of reading a file.
+/// Lends `key`'s value with `Host.lend` until the next call. With `in_memory`, returns
+/// `WOULD_BLOCK` instead of reading a file.
 @export("xf_snapshot_get")
 pub fn c_snapshot_get(
     snapshot: u64,
@@ -666,8 +670,7 @@ pub fn c_snapshot_get(
     }
 }
 
-/// Starts a scan of the keys in `from..to`, from the last to the first if `is_backward` is set. It
-/// keeps its own hold on the snapshot's state.
+/// Starts a scan of `from..to`, backward if `is_backward` is set, with its own hold on the state.
 @export("xf_scan")
 pub fn c_scan(
     snapshot: u64,
@@ -712,9 +715,8 @@ priv fn push_pair(mut out: Vec<u8>, key: [u8], value: [u8]) {
     out.push_bytes(value)
 }
 
-/// Lends the next pairs to the host with `Host.lend`, about `bytes_max` bytes of them, until the
-/// next call on the same scan. `NONE` at the end. With `in_memory` set, returns `WOULD_BLOCK`
-/// instead of reading a file.
+/// Lends the next pairs with `Host.lend`, about `bytes_max` of them. `NONE` at the end; with
+/// `in_memory`, `WOULD_BLOCK` instead of reading a file.
 @export("xf_scan_next")
 pub fn c_scan_next(
     scan: u64,
@@ -809,8 +811,7 @@ pub fn c_export_root(made: u64, mut lsn: u64, mut id: [u8]) -> i32 {
     }
 }
 
-/// Copies the root to the directory `to`. On `OK` it is durable, and `count` has the fields of
-/// `xf.disk.ExportCount` in order.
+/// Copies the root to `to`. On `OK` it is durable; `count` has the fields of `ExportCount`.
 @export("xf_export_copy_to")
 pub fn c_export_copy_to(made: u64, to: [u8], mut count: [u64]) -> i32 {
     if count.len != 4 { return INVALID }
@@ -844,8 +845,7 @@ pub fn c_export_release(made: u64) -> i32 {
     }
 }
 
-/// The exports in a directory, oldest first: for each, its LSN in eight bytes, little-endian, and
-/// the 32 bytes that name its root.
+/// Exports in `path`, oldest first: each LSN as eight bytes little-endian, then its 32-byte id.
 @export("xf_exports_in")
 pub fn c_exports_in(path: [u8], mut out: [u8], mut len: u64) -> i32 {
     let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }

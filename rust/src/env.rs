@@ -1,0 +1,152 @@
+//! Memory shared by several stores in one process.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::{Config, Error, LocalOptions, ffi};
+
+/// The memory budgets of an [`Env`]. Every value is in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvConfig {
+    /// The size of one memtable slab.
+    pub slab_bytes: u64,
+    /// The most that all stores together may reserve for their own memtables.
+    pub memtable_bytes_max: u64,
+    /// The most that memtables needed only by snapshots may take. An idle store that holds a
+    /// pinned snapshot cannot let go of its memtables, so the total can exceed this budget until
+    /// the store applies a record or is closed.
+    pub snapshot_slab_bytes_max: u64,
+    /// The block cache budget. A store in a shared environment uses this budget instead of
+    /// [`LocalOptions::cache_bytes_max`].
+    pub cache_bytes_max: u64,
+    /// Whether to take all slabs from the system at once.
+    pub prefault: bool,
+}
+
+impl EnvConfig {
+    /// The smallest environment that fits one store with `config` and `options`.
+    pub fn for_store(config: Config, options: LocalOptions) -> Result<EnvConfig, Error> {
+        ffi::env_for_store(config, options)
+    }
+}
+
+/// What an [`Env`] has given out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnvStats {
+    /// How many stores are open in the environment.
+    pub stores_open: u64,
+    /// The most memtable memory that open stores may reserve.
+    pub reserved_memtable_bytes: u64,
+    /// Memtable memory in use now.
+    pub active_memtable_bytes: u64,
+    /// The part of [`EnvStats::active_memtable_bytes`] held by quiet stores. Calling
+    /// [`Env::stats`] resets the observation window: a store counts as quiet on the next call if
+    /// it has applied no record since this one.
+    pub quiet_memtable_bytes: u64,
+    /// Memtable memory needed only by snapshots. This can exceed the snapshot budget for a while
+    /// while idle stores hold pinned snapshots.
+    pub snapshot_slab_bytes: u64,
+    /// Block cache memory in use now.
+    pub cache_bytes: u64,
+    /// The block cache budget.
+    pub cache_bytes_max: u64,
+}
+
+/// Memory shared by several stores. Cloning a handle keeps the same memory alive.
+///
+/// Every store in the environment uses its cache budget instead of
+/// [`LocalOptions::cache_bytes_max`].
+#[derive(Clone)]
+pub struct Env(Arc<HostEnv>);
+
+struct HostEnv {
+    raw: u64,
+    /// Serializes calls that may hold the environment's box lease, never disk I/O.
+    turn: Mutex<()>,
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        ffi::env_release(self.raw);
+    }
+}
+
+impl From<&Env> for Env {
+    fn from(env: &Env) -> Env {
+        env.clone()
+    }
+}
+
+/// A temporary handle that keeps an environment alive during one C call.
+pub(crate) struct SharedEnv {
+    raw: u64,
+}
+
+impl SharedEnv {
+    /// The C handle of the shared environment.
+    pub(crate) fn raw(&self) -> u64 {
+        self.raw
+    }
+}
+
+impl Drop for SharedEnv {
+    fn drop(&mut self) {
+        ffi::env_release(self.raw);
+    }
+}
+
+impl Env {
+    /// Makes an environment with these budgets.
+    pub fn new(config: EnvConfig) -> Result<Env, Error> {
+        let raw = ffi::env_new(config)?;
+        Ok(Env(Arc::new(HostEnv {
+            raw,
+            turn: Mutex::new(()),
+        })))
+    }
+
+    /// Changes the block cache budget. A smaller budget is met before this returns.
+    pub fn resize_cache(&self, bytes_max: u64) -> Result<(), Error> {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        ffi::env_resize_cache(self.0.raw, bytes_max)
+    }
+
+    /// What the environment has given out now.
+    ///
+    /// Calling this resets the observation window for [`EnvStats::quiet_memtable_bytes`]: a store
+    /// counts as quiet on the next call if it has applied no record since this one.
+    pub fn stats(&self) -> Result<EnvStats, Error> {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        ffi::env_stats(self.0.raw)
+    }
+
+    /// Takes a counted share of the environment without holding its box during disk calls.
+    pub(crate) fn share_temp(&self) -> Result<SharedEnv, Error> {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let raw = ffi::env_share(self.0.raw)?;
+        Ok(SharedEnv { raw })
+    }
+
+    /// Gives back what a stopped store reserved.
+    pub(crate) fn reclaim(&self, store_id: u64) {
+        let _turn = self.0.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        // During drop or unwind, a failed FFI call must never abort the process.
+        let _ = ffi::env_reclaim(self.0.raw, store_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::{Env, HostEnv};
+
+    #[test]
+    fn share_temp_reports_an_ffi_error_without_panicking() {
+        // A raw handle the FFI does not know makes `env_share` fail.
+        let env = Env(Arc::new(HostEnv {
+            raw: 0,
+            turn: Mutex::new(()),
+        }));
+        assert!(env.share_temp().is_err());
+    }
+}

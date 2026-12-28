@@ -26,7 +26,8 @@ priv fn read_all(r: Reference, whole: Whole) -> ReadOutcome
         StoreRefused.Corrupt => return .Refused
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
         StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
-            | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.WrongOperators => {
+            | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.WrongOperators
+            | StoreRefused.MemoryFull => {
             return .Wrong
         }
     }

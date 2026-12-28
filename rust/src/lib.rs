@@ -19,6 +19,7 @@
 #![doc = include_str!("../examples/words.rs")]
 #![doc = "```"]
 
+mod env;
 mod error;
 mod export;
 mod ffi;
@@ -33,6 +34,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+pub use env::{Env, EnvConfig, EnvStats};
 pub use error::{Error, Stop};
 pub use export::{Export, ExportCount, Root, exports_in};
 use ffi::Wait;
@@ -82,7 +84,8 @@ pub struct LocalOptions {
     /// The same for memory. The writes of a cycle that a snapshot keeps in memory take at least
     /// 2 MiB, however few they are.
     pub snapshot_memory_bytes_max: u64,
-    /// The memory for blocks that reads may need again. Zero keeps none.
+    /// The memory for blocks that reads may need again. Zero keeps none. A store in a shared
+    /// [`Env`] uses the environment's cache budget instead.
     pub cache_bytes_max: u64,
     /// The most files of tables that stay open while nobody reads them. Zero keeps none.
     pub open_files_max: u64,
@@ -146,6 +149,10 @@ pub struct Store {
     /// For the next record that `apply` gets. Empty, and kept for its memory.
     encoded: Vec<u8>,
     helper: Option<Helper>,
+    /// The shared environment, when this store has one.
+    env: Option<Env>,
+    /// This store's name in `env`.
+    store_id: u64,
 }
 
 /// The state after one record. Reads the same however far the store has gone on.
@@ -184,7 +191,24 @@ impl Store {
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
         let (raw, lock) = ffi::create(&shared, path, log, config, options)?;
-        Store::new(raw, lock, shared)
+        Store::new(raw, lock, shared, None, 0)
+    }
+
+    /// Makes a new store in `path`, in the memory of `env`. Its parent must exist and be durable.
+    pub fn create_in(
+        env: impl Into<Env>,
+        path: &Path,
+        log: LogRange,
+        config: Config,
+        options: LocalOptions,
+        operators: impl Operators,
+    ) -> Result<Store, Error> {
+        let env = env.into();
+        let shared = Shared::new(operators);
+        let shared_env = env.share_temp()?;
+        let (raw, lock, store_id) =
+            ffi::create_in(shared_env.raw(), &shared, path, log, config, options)?;
+        Store::new(raw, lock, shared, Some(env), store_id)
     }
 
     /// Opens a store at its published root. Replay the records after [`Progress::durable`].
@@ -196,7 +220,22 @@ impl Store {
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
         let (raw, lock) = ffi::open(&shared, path, log, options)?;
-        Store::new(raw, lock, shared)
+        Store::new(raw, lock, shared, None, 0)
+    }
+
+    /// Opens a store at its published root, in the memory of `env`.
+    pub fn open_in(
+        env: impl Into<Env>,
+        path: &Path,
+        log: LogRange,
+        options: LocalOptions,
+        operators: impl Operators,
+    ) -> Result<Store, Error> {
+        let env = env.into();
+        let shared = Shared::new(operators);
+        let shared_env = env.share_temp()?;
+        let (raw, lock, store_id) = ffi::open_in(shared_env.raw(), &shared, path, log, options)?;
+        Store::new(raw, lock, shared, Some(env), store_id)
     }
 
     /// Makes a store in `path` from the export of `root` in the directory `from`: see
@@ -217,10 +256,34 @@ impl Store {
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
         let (raw, lock) = ffi::import(&shared, from, root, path, log, options)?;
-        Store::new(raw, lock, shared)
+        Store::new(raw, lock, shared, None, 0)
     }
 
-    fn new(raw: u64, lock: RawFd, shared: Arc<Shared>) -> Result<Store, Error> {
+    /// Makes a store in `path` from an export, in the memory of `env`.
+    pub fn import_in(
+        env: impl Into<Env>,
+        from: &Path,
+        root: Root,
+        path: &Path,
+        log: LogRange,
+        options: LocalOptions,
+        operators: impl Operators,
+    ) -> Result<Store, Error> {
+        let env = env.into();
+        let shared = Shared::new(operators);
+        let shared_env = env.share_temp()?;
+        let (raw, lock, store_id) =
+            ffi::import_in(shared_env.raw(), &shared, from, root, path, log, options)?;
+        Store::new(raw, lock, shared, Some(env), store_id)
+    }
+
+    fn new(
+        raw: u64,
+        lock: RawFd,
+        shared: Arc<Shared>,
+        env: Option<Env>,
+        store_id: u64,
+    ) -> Result<Store, Error> {
         let mut store = Store {
             raw,
             lock,
@@ -229,6 +292,8 @@ impl Store {
             spare: transaction::Buffer::default(),
             encoded: Vec::new(),
             helper: None,
+            env,
+            store_id,
         };
         store.record_bytes_max = ffi::record_bytes_max(&store.shared, raw)?;
         Ok(store)
@@ -409,6 +474,12 @@ impl Drop for Store {
             // the store has stopped, whatever it finds.
             // SAFETY: `lock` is open, since only `ffi::close` closes it, and nothing uses it now.
             drop(unsafe { OwnedFd::from_raw_fd(self.lock) });
+            // A trap or operator panic did not reach `xf_close`, so return its reservation here.
+            if let Some(env) = &self.env
+                && self.store_id != 0
+            {
+                env.reclaim(self.store_id);
+            }
         }
     }
 }

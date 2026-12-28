@@ -22,6 +22,12 @@ use std::time::Duration;
 use super::*;
 use crate::{Operators, Output};
 
+#[test]
+fn too_many_status_maps_to_its_error() {
+    assert_eq!(error_of(TOO_MANY), Error::TooMany);
+    assert_eq!(status_result(TOO_MANY), Err(Error::TooMany));
+}
+
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 

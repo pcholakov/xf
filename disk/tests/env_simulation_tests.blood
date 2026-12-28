@@ -1,0 +1,406 @@
+/// Several disk stores sharing one `Env`, and the refusal paths that keep its reservation exact.
+namespace xf.disk
+
+/// The log range that keeps every record of `log`, with nothing trimmed.
+priv fn range_of(log: Vec<(xf.Lsn, xf.Batch)>) -> LogRange {
+    let zero = xf.Lsn { raw: 0 }
+    let highest = if log.len() > 0 { log[log.len() - 1].0 } else { zero }
+    LogRange { trimmed: zero, highest }
+}
+
+/// How many table files an export directory holds.
+priv fn table_files_in(dir: str) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let count: u64 = 0
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".table") { count += 1 }
+    }
+    count
+}
+
+/// An environment with room for exactly `stores` stores with `tiny()`.
+priv fn env_for(stores: u64) -> xf.Env {
+    let one = xf.EnvConfig.for_store(xf.tiny(), xf.local())
+    xf.Env.new(xf.EnvConfig {
+        slab_bytes: one.slab_bytes,
+        memtable_bytes_max: stores * one.memtable_bytes_max,
+        snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
+        cache_bytes_max: one.cache_bytes_max,
+        prefault: false,
+    }) catch { _ => assert false }
+}
+
+/// The last root that an undisturbed in-memory store defines for `log`.
+priv fn solo_root(log: Vec<(xf.Lsn, xf.Batch)>) -> xf.Root
+    fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
+{
+    provide { xf.MemoryTables, xf.Tail } {
+        let s = xf.Store.create(xf.tiny(), xf.local())?
+        defer xf.Store.close(move s)
+        for record in log { xf.apply(mut s, record.0, record.1)? }
+        s.root_defined()
+    }
+}
+
+/// Applies every record of `log` after those the store already has, and publishes.
+priv fn finish_log(mut s: Store, log: Vec<(xf.Lsn, xf.Batch)>)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    for record in log {
+        if record.0 <= s.applied() { continue }
+        s.apply(record.0, record.1)?
+    }
+    s.publish()?
+}
+
+/// Publishes and closes `s`, for a store that needs no more records.
+priv fn publish_and_close(move s: Store)
+    needs { DiskLock, std.sys.Fs } fails { Stopped }
+{
+    defer Store.close(move s)
+    s.publish()?
+}
+
+/// Publishes `s`, exports its root to `to`, and closes it.
+priv fn publish_and_export(move s: Store, to: str) -> xf.Root
+    needs { DiskLock, std.sys.Fs, std.test.Asserts }
+    fails { Stopped, std.sys.IoError, xf.Corrupt, ExportRefused, ExportUnderway }
+{
+    defer Store.close(move s)
+    s.publish()?
+    export_root(s, to)?
+}
+
+/// Applies what `log` still has, publishes, checks the root and closes `s`.
+priv fn finish_and_close(move s: Store, log: Vec<(xf.Lsn, xf.Batch)>, expected: xf.Root)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    defer Store.close(move s)
+    for record in log {
+        if record.0 <= s.applied() { continue }
+        s.apply(record.0, record.1)?
+    }
+    s.publish()?
+    assert s.root_defined() == expected
+}
+
+test "stores sharing one env on the disk simulator match solo roots" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let r = xf.Random { state: seed }
+        let log_a = xf.log_of(r.next(), .Uniform, 90)
+        let log_b = xf.log_of(r.next(), .Hot, 90)
+        let log_c = xf.log_of(r.next(), .Rising, 90)
+        let env = env_for(3)
+        defer xf.Env.release(move env)
+        let solo_a = solo_root(log_a)?
+        let solo_b = solo_root(log_b)?
+        let solo_c = solo_root(log_c)?
+        let options = xf.local()
+        let live: Vec<Store> = Vec.new_linear<Store>()
+        defer Vec.drain_with(move live) { move s => Store.close(move s) }
+        live.push_linear(Store.create_in(env, "/a", range_of(log_a), xf.tiny(), options)?)
+        live.push_linear(Store.create_in(env, "/b", range_of(log_b), xf.tiny(), options)?)
+        live.push_linear(Store.create_in(env, "/c", range_of(log_c), xf.tiny(), options)?)
+        // Interleave records while all three stores share the environment.
+        for i in 0..40 {
+            live[0].apply(log_a[i].0, log_a[i].1)?
+            live[1].apply(log_b[i].0, log_b[i].1)?
+            live[2].apply(log_c[i].0, log_c[i].1)?
+        }
+        // Close and reopen one while its siblings keep going.
+        publish_and_close(live.remove(0)?)?
+        live.push_linear(Store.open_in(env, "/a", range_of(log_a), options)?)
+        // Export one and import it into a new path in the freed slot, while the rest go on.
+        let root_c = publish_and_export(live.remove(1)?, "/exports")?
+        live.push_linear(Store.import_in(
+            env, "/exports", root_c, "/imported", range_of(log_c), options,
+        )?)
+        assert xf.Env.stats(env).stores_open == 3
+        // Finish each log; closing one frees its slot for the next.
+        finish_and_close(live.remove(0)?, log_b, solo_b)?
+        finish_and_close(live.remove(0)?, log_a, solo_a)?
+        finish_and_close(live.remove(0)?, log_c, solo_c)?
+        assert xf.Env.stats(env).stores_open == 0
+        // A power loss after the published roots restores the same roots on open.
+        Nemesis.power_loss()
+        let again: Vec<Store> = Vec.new_linear<Store>()
+        defer Vec.drain_with(move again) { move s => Store.close(move s) }
+        again.push_linear(Store.open_in(env, "/a", range_of(log_a), options)?)
+        again.push_linear(Store.open_in(env, "/b", range_of(log_b), options)?)
+        again.push_linear(Store.open_in(env, "/imported", range_of(log_c), options)?)
+        assert again[0].root_defined() == solo_a
+        assert again[1].root_defined() == solo_b
+        assert again[2].root_defined() == solo_c
+    }
+}
+
+/// Applies the start of each log in one shared env, then loses power before closing any store.
+priv fn crash_mid_work(
+    log_a: Vec<(xf.Lsn, xf.Batch)>,
+    log_b: Vec<(xf.Lsn, xf.Batch)>,
+    log_c: Vec<(xf.Lsn, xf.Batch)>,
+) needs { DiskLock, std.sys.Fs, Nemesis, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let env = env_for(3)
+    defer xf.Env.release(move env)
+    let options = xf.local()
+    let live: Vec<Store> = Vec.new_linear<Store>()
+    defer Vec.drain_with(move live) { move s => Store.close(move s) }
+    live.push_linear(Store.create_in(env, "/a", range_of(log_a), xf.tiny(), options)?)
+    live.push_linear(Store.create_in(env, "/b", range_of(log_b), xf.tiny(), options)?)
+    live.push_linear(Store.create_in(env, "/c", range_of(log_c), xf.tiny(), options)?)
+    for i in 0..55 {
+        live[0].apply(log_a[i].0, log_a[i].1)?
+        live[1].apply(log_b[i].0, log_b[i].1)?
+        live[2].apply(log_c[i].0, log_c[i].1)?
+    }
+    Nemesis.power_loss()
+}
+
+test "stores lost mid-work open in a fresh env and replay to solo roots" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let r = xf.Random { state: seed }
+        let log_a = xf.log_of(r.next(), .Uniform, 120)
+        let log_b = xf.log_of(r.next(), .Hot, 120)
+        let log_c = xf.log_of(r.next(), .Rising, 120)
+        let solo_a = solo_root(log_a)?
+        let solo_b = solo_root(log_b)?
+        let solo_c = solo_root(log_c)?
+        let options = xf.local()
+        crash_mid_work(log_a, log_b, log_c)?
+        let fresh = env_for(3)
+        defer xf.Env.release(move fresh)
+        let again: Vec<Store> = Vec.new_linear<Store>()
+        defer Vec.drain_with(move again) { move s => Store.close(move s) }
+        again.push_linear(Store.open_in(fresh, "/a", range_of(log_a), options)?)
+        again.push_linear(Store.open_in(fresh, "/b", range_of(log_b), options)?)
+        again.push_linear(Store.open_in(fresh, "/c", range_of(log_c), options)?)
+        finish_and_close(again.remove(0)?, log_a, solo_a)?
+        finish_and_close(again.remove(0)?, log_b, solo_b)?
+        finish_and_close(again.remove(0)?, log_c, solo_c)?
+        assert xf.Env.stats(fresh).stores_open == 0
+        assert xf.Env.stats(fresh).reserved_memtable_bytes == 0
+    }
+}
+
+/// Writes a small store at `path`, applies `log`, publishes and closes it. Returns its root.
+priv fn make_closed(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> xf.Root
+    needs { DiskLock, std.sys.Fs, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
+{
+    let s = Store.create(path, range_of(log), xf.tiny(), xf.local())?
+    defer Store.close(move s)
+    finish_log(mut s, log)?
+    s.root_defined()
+}
+
+/// Flips one bit of the file at `path`.
+priv fn corrupt_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len() > 0
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let changed: Vec<u8> = [bytes[0] ^ 1]
+    std.sys.Fs.write_all(fd, changed)?
+}
+
+/// Flips one bit of the newest export's manifest in `dir`.
+priv fn corrupt_export(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = ""
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".root") { name = entry.name.clone() }
+    }
+    assert !name.is_empty()
+    corrupt_file(std.path.join(dir, name))?
+}
+
+/// Exports the published root of `s` to `/exports`, or to `to`.
+priv fn export_root(s: Store, to: str) -> xf.Root
+    needs { std.sys.Fs, std.test.Asserts }
+    fails { std.sys.IoError, xf.Corrupt, ExportRefused, ExportUnderway }
+{
+    let export = s.export()?
+    defer Export.release(move export)
+    let root = export.root()
+    assert root == s.engine.root_published()
+    let _ = export.copy_to(to)?
+    root
+}
+
+test "a full env refuses create, open and import, and damage reserves nothing" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let r = xf.Random { state: seed }
+        let log_c = xf.log_of(r.next(), .Uniform, 30)
+        let log_bad = xf.log_of(r.next(), .Uniform, 30)
+        let root_c = {
+            let c = Store.create("/c", range_of(log_c), xf.tiny(), xf.local())?
+            defer Store.close(move c)
+            finish_log(mut c, log_c)?
+            let root = export_root(c, "/exports")?
+            let _ = export_root(c, "/exports_bad")?
+            root
+        }
+        let _ = make_closed("/bad", log_bad)?
+        corrupt_file("/bad/manifest")?
+        corrupt_export("/exports_bad")?
+        // The export files are made before the bad one is damaged.
+        let _ = root_c
+        let env = env_for(2)
+        defer xf.Env.release(move env)
+        let one = xf.EnvConfig.for_store(xf.tiny(), xf.local()).memtable_bytes_max
+        let options = xf.local()
+        let live: Vec<Store> = Vec.new_linear<Store>()
+        defer Vec.drain_with(move live) { move s => Store.close(move s) }
+        live.push_linear(Store.create_in(env, "/a", range_of(log_c), xf.tiny(), options)?)
+        live.push_linear(Store.create_in(env, "/b", range_of(log_bad), xf.tiny(), options)?)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        assert xf.Env.stats(env).stores_open == 2
+
+        let refused: Option<StoreRefused> = try {
+            Store.close(move Store.create_in(env, "/new", range_of(log_c), xf.tiny(), options)?)
+            .None
+        } catch {
+            StoreRefused.MemoryFull => .Some(.MemoryFull)
+            e => fail e
+        }
+        assert refused == .Some(.MemoryFull)
+        assert !std.sys.Fs.exists("/new")?
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        let refused_open: Option<StoreRefused> = try {
+            Store.close(move Store.open_in(env, "/c", range_of(log_c), options)?)
+            .None
+        } catch {
+            StoreRefused.MemoryFull => .Some(.MemoryFull)
+            e => fail e
+        }
+        assert refused_open == .Some(.MemoryFull)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        let refused_import: Option<StoreRefused> = try {
+            Store.close(move Store.import_in(
+                env, "/exports", root_c, "/imp_full", range_of(log_c), options,
+            )?)
+            .None
+        } catch {
+            StoreRefused.MemoryFull => .Some(.MemoryFull)
+            e => fail e
+        }
+        assert refused_import == .Some(.MemoryFull)
+        assert !std.sys.Fs.exists("/imp_full")?
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        assert xf.Env.stats(env).stores_open == 2
+
+        let corrupt_open: Option<StoreRefused> = try {
+            Store.close(move Store.open_in(env, "/bad", range_of(log_bad), options)?)
+            .None
+        } catch {
+            StoreRefused.Corrupt => .Some(.Corrupt)
+            e => fail e
+        }
+        assert corrupt_open == .Some(.Corrupt)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        let corrupt_import: Option<StoreRefused> = try {
+            Store.close(move Store.import_in(
+                env, "/exports_bad", root_c, "/imp_bad", range_of(log_c), options,
+            )?)
+            .None
+        } catch {
+            StoreRefused.Corrupt => .Some(.Corrupt)
+            e => fail e
+        }
+        assert corrupt_import == .Some(.Corrupt)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 2 * one
+        while live.len_linear() > 0 { Store.close(move live.pop_linear()?) }
+        assert xf.Env.stats(env).reserved_memtable_bytes == 0
+    }
+}
+
+test "a call that fails with io error leaves the env reservation unchanged" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let r = xf.Random { state: seed }
+        let log_c = xf.log_of(r.next(), .Uniform, 30)
+        let root_c = {
+            let c = Store.create("/c", range_of(log_c), xf.tiny(), xf.local())?
+            defer Store.close(move c)
+            finish_log(mut c, log_c)?
+            export_root(c, "/exports")?
+        }
+        let env = env_for(1)
+        defer xf.Env.release(move env)
+        let options = xf.local()
+        let one = xf.EnvConfig.for_store(xf.tiny(), xf.local()).memtable_bytes_max
+        let tables = table_files_in("/exports")?
+
+        // Sync 1 makes the directory's name durable before admission. Sync 2 publishes the
+        // manifest after admission, and the reservation must come back when it fails.
+        Nemesis.inject(.SyncFails, 2)
+        let create_failed = try {
+            Store.close(move Store.create_in(env, "/x", range_of(log_c), xf.tiny(), options)?)
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
+                | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.Corrupt
+                | StoreRefused.WrongOperators | StoreRefused.MemoryFull => false
+            xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => false
+        }
+        assert create_failed
+        assert Nemesis.fired().contains(.SyncFails)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 0
+        Nemesis.calm()
+        let recovered_create = Store.create_in(env, "/x", range_of(log_c), xf.tiny(), options)?
+        assert xf.Env.stats(env).reserved_memtable_bytes == one
+        Store.close(move recovered_create)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 0
+
+        Nemesis.inject(.SyncFails, 1)
+        let open_failed = try {
+            Store.close(move Store.open_in(env, "/c", range_of(log_c), options)?)
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
+                | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.Corrupt
+                | StoreRefused.WrongOperators | StoreRefused.MemoryFull => false
+        }
+        assert open_failed
+        assert Nemesis.fired().contains(.SyncFails)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 0
+        Nemesis.calm()
+
+        // Importing takes three syncs before copying, one per copied table, then sync_names and
+        // manifest publication after admission. Fail in each of those last two windows.
+        for offset in [4u64, 5] {
+            let path = if offset == 4 { "/y4" } else { "/y5" }
+            Nemesis.inject(.SyncFails, tables + offset)
+            let import_failed = try {
+                Store.close(move Store.import_in(
+                    env, "/exports", root_c, path, range_of(log_c), options,
+                )?)
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+                StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
+                    | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.Corrupt
+                    | StoreRefused.WrongOperators | StoreRefused.MemoryFull => false
+            }
+            assert import_failed
+            assert Nemesis.fired().contains(.SyncFails)
+            assert xf.Env.stats(env).reserved_memtable_bytes == 0
+            Nemesis.calm()
+            let recovered_import = Store.import_in(
+                env, "/exports", root_c, path, range_of(log_c), options,
+            )?
+            assert xf.Env.stats(env).reserved_memtable_bytes == one
+            Store.close(move recovered_import)
+            assert xf.Env.stats(env).reserved_memtable_bytes == 0
+        }
+
+        // A later store still gets its reservation, and gives it back on close.
+        let s = Store.create_in(env, "/ok", range_of(log_c), xf.tiny(), options)?
+        assert xf.Env.stats(env).reserved_memtable_bytes == one
+        Store.close(move s)
+        assert xf.Env.stats(env).reserved_memtable_bytes == 0
+    }
+}

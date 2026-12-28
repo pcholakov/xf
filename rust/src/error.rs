@@ -30,6 +30,10 @@ pub enum Error {
     /// The record writes more than `Config::record_bytes_max`. Every replica refuses it. Apply one
     /// without writes at its LSN instead.
     RecordTooLarge,
+    /// The shared [`Env`](crate::Env) has no room for this store's memtables. Retry after another
+    /// store is closed or reclaimed. This can persist indefinitely if even an empty `Env` cannot
+    /// fit the store's reservation.
+    MemoryFull,
     /// The snapshot kept more than [`LocalOptions`](crate::LocalOptions) allows, or its store is
     /// closed.
     SnapshotTooOld,
@@ -95,6 +99,7 @@ impl fmt::Display for Error {
             Error::Unexpected(status) => return write!(f, "unexpected status {status}"),
             Error::OutOfOrder => "the LSN is not above the last one",
             Error::RecordTooLarge => "the record is too large",
+            Error::MemoryFull => "the shared environment has no room for the store",
             Error::SnapshotTooOld => "the snapshot has expired",
             Error::StoreClosed => "the store is closed",
             Error::Outdated => "the store has applied records since the transaction began",

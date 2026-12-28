@@ -346,6 +346,10 @@ priv fn run_store(
             blame(board, "the directory was taken")
             return .Closed
         }
+        StoreRefused.MemoryFull => {
+            blame(board, "the environment is full")
+            return .Closed
+        }
         StoreRefused.WrongOperators => {
             blame(board, "the operators were refused")
             return .Closed

@@ -47,7 +47,7 @@ disk/directory.blood	DiskPermit.publish_in_turn	if turn.published() is .Some(new
 disk/store.blood	Store.at_root	assert engine.unpublished() is .None		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.at_root	assert engine.root_defined() == engine.root_published()		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.at_root	assert engine.applied() == engine.root_published().lsn		An assertion about the caller, or about the engine. No test can see a trap.
-disk/store.blood	Store.open	assert engine.root_published().lsn == manifest.lsn		An assertion about the caller, or about the engine. No test can see a trap.
+disk/store.blood	Store.rewrite_root_on_open	assert engine.root_published().lsn == manifest.lsn		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.apply_record	assert s.applied() == lsn		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.apply_record	assert s.engine.root_defined().lsn <= lsn		An assertion about the caller, or about the engine. No test can see a trap.
 disk/store.blood	Store.apply_record	assert s.lsn_durable() >= durable		An assertion about the caller, or about the engine. No test can see a trap.
