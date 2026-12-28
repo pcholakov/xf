@@ -400,8 +400,12 @@ published root, the newest defined root, the cycle in progress (tables visible n
 still being built), a hold, or a snapshot. Deleting at *define* rather than *publish* would lose
 data in a crash; `engine/tests/root_lifecycle_tests.blood` finds that in 12 steps.
 
-This rule covers one store's own directory. Deleting from storage shared by several machines needs a
-protocol of its own. Until it is designed and checked, nothing is deleted from shared storage.
+A deleted table can come back under the same name, because the name is a hash of its content. So the
+store checks again, just before it deletes a file, that no new table has taken the name.
+
+This rule covers one store's own directory. Deleting from storage shared by several machines needs
+[a protocol of its own](#deleting-shared-tables). Until it is designed and checked, nothing is
+deleted from shared storage.
 
 ### Exports
 
@@ -517,6 +521,63 @@ each byte received costs about 1.1 bytes downloaded and 1.1 uploaded, for each r
 level was only about twice the size of the one above. At the full growth factor of 8, expect several
 times more. Sharing tables by name keeps replicas from multiplying the uploads. Only receipts would
 reduce the downloads, and those of tables that are in the local cache cost nothing.
+
+### Deleting shared tables
+
+**This is open, and must be settled before [M6](#milestones) is built.** Nothing here is decided or
+checked by a model.
+
+Replicas share a table because they give the same content the same name. For the same reason, a name
+can be needed again after its table was deleted:
+
+- A replica that is behind, or replays its log, makes tables that the others have already dropped.
+- A later cycle can produce the same content again.
+
+A table that comes back is harmless to readers, since the same name means the same bytes. The danger
+is the delete:
+
+1. Replica A finds that the table is there, and skips the upload.
+2. A cleaner, which decided earlier that nothing needs the table, deletes it.
+3. A publishes a root that names a missing table.
+
+Uploading every time does not help, because a delete that was sent before the upload can arrive after
+it. Nor can we count on the storage to tell the two copies apart. S3 can delete [only if the ETag
+matches](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html), but the
+same bytes can have the same ETag.
+
+There are two directions, and they can be combined:
+
+- **One replica at a time.** A replica holds a lease from before it looks for a table until its root
+  is published, and cleaning needs the same lease. This suits exports, which one replica can write
+  for all. It suits overflow less, because every replica's running store needs the shared tables, so
+  the cleaner must know all their roots anyway. A lease also needs a clock. A delete that is still on
+  its way when the lease expires can do harm, so a lease makes the gap small but does not close it.
+- **Names that do not come back.** Put a cycle in a table's name, beside the hash: that of the first
+  root to name the table. Replicas still agree on names, because cycles depend only on the log. A
+  replica that is behind still makes old names, so this is not enough alone. The cleaner may delete
+  a table only if no listed root names it, and every replica has published the root of the table's
+  cycle or a later one. No replica then makes that name again, so a late delete does no harm.
+
+The second looks better for overflow. An old reading of a replica's progress only delays a delete, and
+no clock is needed. It has a price: the names in the manifest change, and with them the file format,
+and equal tables from different cycles are stored twice. It also leaves questions:
+
+- **Who lists the roots?** The list needs the published root of every replica, and each export, hold
+  and snapshot that uses shared tables. A store does not know its replicas, so the caller must keep
+  the list.
+- **When does a replica join or leave?** One that starts from an old export makes old names again. So
+  its root must be on the list before that export goes. A replica that was taken off the list must
+  start again from a root that is on it.
+
+Some rules hold in either direction:
+
+- Upload the tables before the manifest that names them. When deleting, the manifest goes last, so
+  that a cleaner that crashed can find the rest.
+- If the list or any manifest on it cannot be read, delete nothing.
+- Delete only files whose names have the form of ours.
+
+A model comes before the code. It needs a replica that is behind, a delete that arrives late, a crash
+at each step, and a replica that joins or leaves.
 
 ### Configuration and versions
 
@@ -1206,7 +1267,7 @@ storage.
 - *Now, pauses first:* [speed](#speed).
 - *If M3 shows values that need it:* large values in files of their own. See
   [TENANTS.md](TENANTS.md#large-values).
-- *Not placed yet:* deleting shared tables.
+- *Before M6:* decide how to [delete shared tables](#deleting-shared-tables).
 - *Only ideas:* [speculative near future](#speculative-near-future).
 
 A throughput target comes later. For pauses, see [Pauses](#pauses).
