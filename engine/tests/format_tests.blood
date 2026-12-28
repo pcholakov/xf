@@ -73,7 +73,9 @@ test "every damaged byte is noticed" {
             table_write(info.id, file)?
             assert !is_damaged(root)?
             let missing = root.clone()
-            missing.tables.flush[0].id = ContentId.of([])
+            let flush = level_run_tables(missing.tables.flush)
+            flush[0].id = ContentId.of([])
+            missing.tables.flush = level_run_of(flush)
             assert is_damaged(missing)?
         }
     }
@@ -166,7 +168,7 @@ test "a manifest that breaks a limit is refused" {
         assert !is_manifest_refused(sound)
         for broken in 0..7u64 {
             let m = sound.clone()
-            let t = m.tables.flush[0].clone()
+            let t = level_run_info(m.tables.flush, 0)
             t.deletes = 0
             t.operands = 0
             match broken {
@@ -178,16 +180,16 @@ test "a manifest that breaks a limit is refused" {
                 5 => { t.entries = 0 }
                 _ => { t.entry_bytes = std.u64.MAX }
             }
-            m.tables.levels[bottom] = [t]
+            m.tables.levels[bottom] = level_run_of([t])
             assert is_manifest_refused(m)
         }
         // Exactly at the limits, everything is fine.
         let edge = sound.clone()
-        edge.tables.flush = []
+        edge.tables.flush = level_run_new()
         let flush_max = c.memtable_bytes_max + c.record_bytes_max
         let most = c.table_bytes_max()
         for bytes in [most, most, flush_max - 2 * most] {
-            let key = key_of(edge.tables.flush.len())
+            let key = key_of(level_run_len(edge.tables.flush))
             edge.tables.flush.push(TableInfo {
                 entry_bytes: bytes,
                 entries: 1,
@@ -195,21 +197,23 @@ test "a manifest that breaks a limit is refused" {
                 operands: 0,
                 key_first: key.clone(),
                 key_last: key,
-                ..sound.tables.flush[0].clone()
+                ..level_run_info(sound.tables.flush, 0)
             })
         }
         assert !is_manifest_refused(edge)
         // Two tables of a run may not even share one key.
-        edge.tables.flush[1].key_first = edge.tables.flush[0].key_last.clone()
+        let flush = level_run_tables(edge.tables.flush)
+        flush[1].key_first = flush[0].key_last.clone()
+        edge.tables.flush = level_run_of(flush)
         assert is_manifest_refused(edge)
         let full = sound.clone()
-        let t = full.tables.levels[0][0].clone()
+        let t = level_run_info(full.tables.levels[0], 0)
         t.entry_bytes = c.table_bytes_max()
-        full.tables.levels[0] = []
+        full.tables.levels[0] = level_run_new()
         for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
             t.key_first = key_of(i)
             t.key_last = key_of(i)
-            full.tables.levels[0].push(t.clone())
+            full.tables.levels[0].push(t)
         }
         assert is_manifest_refused(full)
     }

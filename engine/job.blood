@@ -215,37 +215,40 @@ priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: boo
 }
 
 /// Puts a finished job's outputs in the place of its inputs in `set`, but leaves the flush tables
-/// there. Returns the new tables.
-pub fn Job.install(move j: Job, mut set: TableSet) -> Vec<Table> {
+/// there. Returns the new tables, and the depths whose runs changed.
+pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64) {
     assert j.is_done()
     let Job { parts, outputs, .. } = move j
     let new: Vec<Table> = []
+    let changed: u64 = 0
+    let gone: Vec<Set<ContentId>> = [Set.new() for _ in 0..set.levels.len()]
+    let added_by_level: Vec<Vec<TableInfo>> = [[] for _ in 0..set.levels.len()]
     let at: u64 = 0
     for output in move outputs {
         let part = parts[at]
         at += 1
-        let added: Vec<TableInfo> = if part.is_move { part.sources.clone() } else { [] }
+        let target = part.target_level.to_u64() - 1
+        changed = changed | (1 << part.target_level.to_u64())
+        if part.source_level > 0 {
+            changed = changed | (1 << part.source_level.to_u64())
+            for g in part.sources { gone[part.source_level.to_u64() - 1].insert(g.id) }
+        }
+        for g in part.targets { gone[target].insert(g.id) }
+        if part.is_move {
+            for info in part.sources { added_by_level[target].push(info.clone()) }
+        }
         for table in move output {
-            added.push(table.info.clone())
+            added_by_level[target].push(table.info.clone())
             new.push(table)
         }
-        if part.source_level > 0 {
-            remove_tables(mut set.levels[part.source_level.to_u64() - 1], part.sources)
+    }
+    for i in 0..set.levels.len() {
+        if is_changed(changed, i + 1) {
+            let added = std.mem.take(mut added_by_level[i])
+            set.levels[i] = level_run_replaced(set.levels[i], gone[i], move added)
         }
-        let target = part.target_level.to_u64() - 1
-        remove_tables(mut set.levels[target], part.targets)
-        for info in move added { set.levels[target].push(info) }
     }
-    for level in mut set.levels { level.sort_by { a, b => a.key_first.cmp(b.key_first) } }
-    new
-}
-
-priv fn remove_tables(mut level: Vec<TableInfo>, gone: Vec<TableInfo>) {
-    level.retain { t =>
-        let is_kept = true
-        for g in gone { if g.id == t.id { is_kept = false } }
-        is_kept
-    }
+    (new, changed)
 }
 
 /// The tables that a finished job has written. None is visible before `install`.
@@ -278,7 +281,7 @@ pub struct Flush {
 }
 
 /// A flush of the cycle that ended at `lsn`, before any of its `work` is done.
-pub fn Flush.new(c: Config, level_1: [TableInfo], lsn: Lsn, cycle: u64, work: u64) -> Flush {
+pub fn Flush.new(c: Config, level_1: LevelRun, lsn: Lsn, cycle: u64, work: u64) -> Flush {
     Flush {
         lsn,
         cycle,

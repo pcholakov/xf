@@ -30,8 +30,11 @@ pub struct ReadState {
     priv memtables: Map<u64, Memtable>,
     /// The memory of memtables that nothing needs any more, for the next ones.
     priv slabs: SlabPool,
-    /// The visible tables, and older sets that a pin needs. Numbered in the order they appeared.
-    priv sets: Map<u64, TableSet>,
+    /// The immutable runs that the sets name. Run id zero is always the empty run.
+    priv runs: Map<u64, LevelRun>,
+    priv run_next: u64,
+    /// The visible sets, and older ones that a pin needs. Numbered in the order they appeared.
+    priv sets: Map<u64, RunSet>,
     priv tables: Map<ContentId, Table>,
     /// Snapshots that are neither released nor expired.
     priv pins: Map<u64, Pin>,
@@ -63,6 +66,8 @@ pub fn ReadHandle.new(
         now: ReadPoint { lsn: manifest.lsn, cycle, cycle_oldest: cycle, set: 0 },
         memtables: Map.new(),
         slabs: SlabPool.new(),
+        runs: Map.new(),
+        run_next: 0,
         sets: Map.new(),
         tables,
         pins: Map.new(),
@@ -72,7 +77,21 @@ pub fn ReadHandle.new(
         lent_done: 0,
     }
     state.memtables.insert(cycle, Memtable.new())
-    state.sets.insert(0, manifest.tables.clone())
+    state.runs.insert(0, level_run_new())
+    state.run_next = 1
+    let set = run_set_new(manifest.tables.levels.len().to_u8()) // Fits: at most 8 levels.
+    if !level_run_empty(manifest.tables.flush) {
+        state.runs.insert(state.run_next, manifest.tables.flush.clone())
+        set = run_set_with(set, 0, state.run_next)
+        state.run_next += 1
+    }
+    for i in 0..manifest.tables.levels.len() {
+        if level_run_empty(manifest.tables.levels[i]) { continue }
+        state.runs.insert(state.run_next, manifest.tables.levels[i].clone())
+        set = run_set_with(set, i + 1, state.run_next)
+        state.run_next += 1
+    }
+    state.sets.insert(0, set)
     ReadHandle {
         shared: std.sync.Shared.new_mutex<ReadState>(state),
         cache: std.sync.Shared.new_mutex<BlockCache>(BlockCache.new(cache_bytes_max)),
@@ -186,6 +205,8 @@ pub fn ReadHandle.clear(h: ReadHandle) {
     h.with { mut s =>
         s.memtables = Map.new()
         s.slabs = SlabPool.new()
+        s.runs = Map.new()
+        s.run_next = 0
         s.sets = Map.new()
         s.tables = Map.new()
         s.pins = Map.new()
@@ -245,20 +266,6 @@ pub fn ReadState.claim(mut s: ReadState, id: ContentId) -> bool {
     is_written
 }
 
-/// Makes `set` the visible one. `added` has the tables in it that were not held before.
-pub fn ReadState.show(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
-    s.hold(move added)
-    s.now.set += 1
-    s.sets.insert(s.now.set, set.clone())
-}
-
-/// Makes `set` the visible one, which holds the last cycle's writes in tables. So reads no longer
-/// need that cycle's memtable.
-pub fn ReadState.show_flush(mut s: ReadState, set: TableSet, move added: Vec<Table>) {
-    s.show(set, move added)
-    s.now.cycle_oldest = s.now.cycle
-}
-
 /// Starts the next cycle with an empty memtable. Reads still need the last one's, until
 /// `show_flush`. The one before that must be in tables.
 pub fn ReadState.next_cycle(mut s: ReadState) {
@@ -274,12 +281,26 @@ priv const SET_TABLE_BYTES: u64 = 256
 priv struct Needed {
     priv cycles: Set<u64>,
     priv sets: Set<u64>,
+    priv runs: Set<u64>,
     priv tables: Set<ContentId>,
 }
 
 /// Counts the memtables that reads at `point` need.
 priv fn Needed.add_cycles(mut n: Needed, point: ReadPoint) {
     for cycle in point.cycle_oldest..point.cycle + 1 { n.cycles.insert(cycle) }
+}
+
+priv fn Needed.add_run_ids(mut n: Needed, set: RunSet) {
+    for depth in 0..set.count.to_u64() + 1 { n.runs.insert(run_set_at(set, depth)) }
+}
+
+priv fn Needed.add_run_tables(mut n: Needed, s: ReadState, set: RunSet) {
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        for i in 0..level_run_len(run) { n.tables.insert(level_run_id(run, level_run_row(run, i))) }
+    }
 }
 
 /// What one more snapshot would keep that nothing else needs.
@@ -297,26 +318,45 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, point: ReadPoint) -> K
     }
     if needed.sets.contains(point.set) { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
-    for info in set.files() {
-        out.memory_bytes += SET_TABLE_BYTES
-        if needed.tables.contains(info.id) { continue }
-        out.tables.push(info.id)
-        out.disk_bytes += info.file_bytes
-        if s.tables.get_view(info.id) is .Some(table) { out.memory_bytes += table.memory_bytes() }
+    let set = set.clone()
+    let seen: Set<ContentId> = Set.new()
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        for i in 0..level_run_len(run) {
+            let row = level_run_row(run, i)
+            if !seen.insert(level_run_id(run, row)) { continue }
+            out.memory_bytes += SET_TABLE_BYTES
+            if needed.tables.contains(level_run_id(run, row)) { continue }
+            out.tables.push(level_run_id(run, row))
+            out.disk_bytes += row.file_bytes
+            if s.tables.get_view(level_run_id(run, row)) is .Some(table) {
+                out.memory_bytes += table.memory_bytes()
+            }
+        }
     }
     out
 }
 
 /// Expires the oldest snapshots, until the others stay within the limits in `options`. Then drops
-/// everything that neither they, the visible set, the root on hold nor `roots` needs.
-pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, roots: Vec<ContentId>) {
-    let needed = Needed { cycles: Set.new(), sets: Set.new(), tables: Set.new() }
+/// everything that neither they, the visible set, the root on hold nor `root_sets` needs.
+pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, root_sets: Vec<RunSet>) {
+    let needed = Needed {
+        cycles: Set.new(), sets: Set.new(), runs: Set.new(), tables: Set.new(),
+    }
+    needed.runs.insert(0)
     needed.add_cycles(s.now)
     needed.sets.insert(s.now.set)
-    for id in roots { needed.tables.insert(id) }
     if s.root_held is .Some(ids) { for id in ids { needed.tables.insert(id) } }
     if s.sets.get_view(s.now.set) is .Some(set) {
-        for id in set.ids() { needed.tables.insert(id) }
+        let set = set.clone()
+        needed.add_run_ids(set)
+        needed.add_run_tables(s, set)
+    }
+    for set in root_sets {
+        needed.add_run_ids(set)
+        needed.add_run_tables(s, set)
     }
     // From the newest to the oldest. Pins are numbered in the order they were taken.
     let pins = s.pins.keys_view().to_vec()
@@ -335,6 +375,10 @@ pub fn ReadState.drop_unused(mut s: ReadState, options: LocalOptions, roots: Vec
                 needed.add_cycles(point)
                 needed.sets.insert(point.set)
                 for table in kept.tables { needed.tables.insert(table) }
+                if s.sets.get_view(point.set) is .Some(set) {
+                    let set = set.clone()
+                    needed.add_run_ids(set)
+                }
                 continue
             }
             is_full = true
@@ -358,6 +402,9 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
     }
     for id in s.tables.keys_view().to_vec() {
         if !needed.tables.contains(id) { let _ = s.tables.remove(id) }
+    }
+    for id in s.runs.keys_view().to_vec() {
+        if !needed.runs.contains(id) { let _ = s.runs.remove(id) }
     }
 }
 
@@ -428,12 +475,17 @@ pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
         if is_settled { return l }
     }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
+    let set = set.clone()
     let hash = filter_hash(key)
-    for depth in 0..set.levels.len() + 1 {
-        let run = set.run(depth)
-        let at = run_seek(run, key)
-        if at == run.len() || is_key_before(key, run[at].key_first) { continue }
-        let .Some(table) = s.tables.get_view(run[at].id) else { assert false }
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        let at = level_run_seek(run, key)
+        if at == level_run_len(run) { continue }
+        let row = level_run_row(run, at)
+        if is_key_before(key, level_run_key_first(run, row)) { continue }
+        let .Some(table) = s.tables.get_view(level_run_id(run, row)) else { assert false }
         if !filter_may_have(table.filter(), hash) { continue }
         l.blocks.push(table.place(table.block_for(key)))
     }
@@ -451,12 +503,17 @@ pub fn ReadState.runs_between(
     let out: Vec<Vec<ContentId>> = []
     if to <= from { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
-    for depth in 0..set.levels.len() + 1 {
-        let run = set.run(depth)
+    let set = set.clone()
+    for depth in 0..set.count.to_u64() + 1 {
         let some: Vec<ContentId> = []
-        for at in run_seek(run, from)..run.len() {
-            if to <= run[at].key_first { break }
-            some.push(run[at].id)
+        let id = run_set_at(set, depth)
+        if id != 0 {
+            let .Some(run) = s.runs.get_view(id) else { assert false }
+            for at in level_run_seek(run, from)..level_run_len(run) {
+                let row = level_run_row(run, at)
+                if !is_key_before(level_run_key_first(run, row), to) { break }
+                some.push(level_run_id(run, row))
+            }
         }
         out.push(some)
     }

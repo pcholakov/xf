@@ -6,12 +6,12 @@ disk/export.blood	exports_in	names.sort()		The only file system there is lists n
 engine/plan.blood	FlushShares.read	if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }	if entries.bytes_between(0, entries.len()) <= c.block_bytes_target { continue }	Only decides how many entries are handed on at once. The shares are the same.
 engine/plan.blood	plan_flush	if target.key_first < first { first = target.key_first.clone() }	if target.key_first <= first { first = target.key_first.clone() }	Equal keys, so the assignment changes nothing.
 engine/plan.blood	plan_flush	if last < target.key_last { last = target.key_last.clone() }	if last <= target.key_last { last = target.key_last.clone() }	Equal keys, so the assignment changes nothing.
-engine/plan.blood	plan_flush	assert bytes == tables_bytes(set.flush)		An assertion that fires only if the engine has a bug, and no test can plant one.
+engine/plan.blood	plan_flush	assert bytes == level_run_entry_bytes(set.flush)		An assertion that fires only if the engine has a bug, and no test can plant one.
 engine/plan.blood	plan_flush	assert parts_work(parts) - work_before <= c.flush_work_max()		An assertion that fires only if the engine has a bug, and no test can plant one.
 engine/plan.blood	is_ratio_less	if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }	if left.hi == right.hi { left.lo < right.lo } else { left.hi <= right.hi }	The two sides differ here: the line is about the case where they do not.
 engine/plan.blood	push_level_part	if targets[0].key_first < first { first = targets[0].key_first.clone() }	if targets[0].key_first <= first { first = targets[0].key_first.clone() }	Equal keys, so the assignment changes nothing.
 engine/plan.blood	push_level_part	if last < target_last { last = target_last }	if last <= target_last { last = target_last }	Equal keys, so the assignment changes nothing.
-engine/manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }	if t.tail_bytes >= t.file_bytes || t.key_last < t.key_first { return false }	A table has at least one block before its tail, so the two are never equal.
+engine/manifest.blood	is_run_valid	if t.tail_bytes > t.file_bytes { return false }	if t.tail_bytes >= t.file_bytes { return false }	A table has at least one block before its tail, so the two are never equal.
 engine/snapshot.blood	Scan.visit	while pairs == 0 || bytes < bytes_max {	while pairs == 0 || bytes <= bytes_max {	The limit is approximate: a scan may return one record more.
 engine/plan.blood	level_bytes_goal	if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	if bytes >= c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }	With equal numbers the difference is 0, and a goal is never below that.
 engine/plan.blood	groups_of	g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }	g = Group { low: i + 1, high: i, entry_bytes: 0, overlap_bytes: 0 }	The next pass sets `high` before anything reads it.
@@ -63,25 +63,23 @@ engine/snapshot.blood	Scan.merge_next	assert s.source_kind(first) is .Operand //
 engine/store.blood	Record.push	assert !(kind is .Delete) || body.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.close	assert !s.is_lent() // The loan would find that everything is gone.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.apply_record	assert !(s.phase is .Taken)		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Store.apply_record	assert Operators.id() == s.defined.manifest.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.apply_record	assert Operators.id() == s.defined.operators_id		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.apply_record	assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
 engine/store.blood	Store.work_for	if s.is_lending && progress < PROGRESS_HALF { return }	if s.is_lending && progress <= PROGRESS_HALF { return }	Differs only for a record that finishes a flush and ends exactly at the half. The next record then shows the first half's tables, with the same contents, and no root changes.
-engine/store.blood	Store.start_second	assert set.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.start_second	assert s.visible.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.show_second	assert s.visible.is_valid(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.end_cycle	assert s.published.root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Store.end_cycle	assert s.visible.flush.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/store.blood	Store.end_cycle	assert level_run_len(s.visible.flush) == 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.finish_flush	assert s.visible.is_valid_root(s.config)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.apply_record	assert s.work.record <= s.planned.record_work_max(steps)		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.start	assert job.work <= planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.start_second	assert job.work <= s.planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/store.blood	Store.start_second	if s.planned.level_growth < planned.level_growth { s.planned = planned }	if s.planned.level_growth <= planned.level_growth { s.planned = planned }	With the same growth both plans are the same: `TableSet.grown` changes nothing else.
 engine/store.blood	Store.finish_flush	assert job.work <= s.planned.cycle_work_max()		An assertion about the caller, or about the engine. No test can see a trap.
-engine/store.blood	Store.drop_unused	for id in s.defined.manifest.tables.ids() { roots.push(id) }	for id in s.defined.manifest.tables.ids() {}	Every caller has just published that root, or made its tables visible. This is there for the next caller.
 engine/store.blood	Store.mark_published	assert root == s.defined.root		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.next_cycle	assert s.now.cycle_oldest == s.now.cycle		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.hold_root	for id in tables { assert s.tables.contains(id) }	for id in tables {}	An assertion about the caller, or about the engine. No test can see a trap.
-engine/read_state.blood	ReadState.runs_between	if to <= run[at].key_first { break }	if to < run[at].key_first { break }	Goes on to a table that begins where the range ends, and finds nothing there.
 engine/job.blood	Cutter.push	assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max		An assertion about the caller, or about the engine. No test can see a trap.
 engine/job.blood	Cutter.cut	} else if cutter.builder.finished().len() >= target / TABLE_PIECES {	} else if cutter.builder.finished().len() > target / TABLE_PIECES {	Only decides when a piece of a table is written. The table is the same.
 engine/job.blood	Job.advance	while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {	while !j.is_done() && (j.work_done <= work_wanted || work_wanted >= j.work) {	Only decides how much one call does. The tables are the same.

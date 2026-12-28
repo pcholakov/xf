@@ -402,14 +402,14 @@ test "a manifest is accepted only as it would be written, and can be planned" (
     mut t: std.Tape,
 ) {
     let config = if t.pick(4) == 3 { drawn_config(mut t) } else { tiny() }
-    let levels: Vec<Vec<TableInfo>> = []
-    for _ in 0..config.levels { levels.push(drawn_run(mut t, 6)) }
+    let levels: Vec<LevelRun> = []
+    for _ in 0..config.levels { levels.push(level_run_of(drawn_run(mut t, 6))) }
     let bytes = Manifest {
         config,
         operators_id: 1,
         lsn: Lsn { raw: t.pick(100) },
         cycle: 3,
-        tables: TableSet { flush: drawn_run(mut t, 3), levels },
+        tables: TableSet { flush: level_run_of(drawn_run(mut t, 3)), levels },
     }.encode()
     harm(mut t, mut bytes)
     let m = Manifest.decode(bytes, ContentId.of(bytes)) catch {
@@ -419,7 +419,7 @@ test "a manifest is accepted only as it would be written, and can be planned" (
     // The first half also needs the flush's entries, but the second is planned from the root's own
     // tables once the flush has gone.
     let set = m.tables.clone()
-    set.flush = []
+    set.flush = level_run_new()
     let first = parts_work(plan(m.config, .First, set, []))
     let second = parts_work(plan(m.config, .Second, set, []))
     assert first + second <= set.grown(m.config).cycle_work_max()

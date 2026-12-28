@@ -26,3 +26,135 @@ test "readers see a record that takes several locks only when all of it is there
     ReadHandle.release(move h)
     assert seen == [0, 0, 0, record.len()]
 }
+
+/// A table with a key starting at `n`.
+priv fn run_table(n: u64) -> TableInfo {
+    TableInfo {
+        id: ContentId.of(key_of(n)),
+        entry_bytes: 100 + n,
+        entries: 2,
+        deletes: n % 2,
+        operands: 0,
+        file_bytes: 150 + n,
+        tail_bytes: 50,
+        key_first: key_of(n),
+        key_last: key_of(n + 1),
+    }
+}
+
+test "level runs keep the format and binary search of their tables" {
+    let tables: Vec<TableInfo> = []
+    for i in 0..6u64 { tables.push(run_table(3 * i)) }
+    let run = level_run_of(tables)
+    assert level_run_len(run) == tables.len()
+    for i in 0..tables.len() {
+        let info = level_run_info(run, i)
+        assert info.id == tables[i].id
+        assert info.entry_bytes == tables[i].entry_bytes
+        assert info.entries == tables[i].entries
+        assert info.deletes == tables[i].deletes
+        assert info.operands == tables[i].operands
+        assert info.file_bytes == tables[i].file_bytes
+        assert info.tail_bytes == tables[i].tail_bytes
+        assert info.key_first == tables[i].key_first
+        assert info.key_last == tables[i].key_last
+    }
+    for n in [0u64, 1, 3, 4, 15, 40] {
+        let key = key_of(n)
+        assert level_run_seek(run, key) == run_seek(tables, key)
+    }
+    let set = TableSet {
+        flush: run,
+        levels: [level_run_new(), level_run_new(), level_run_new(), level_run_new()],
+    }
+    let manifest = Manifest {
+        config: tiny(), operators_id: 1, lsn: Lsn { raw: 0 }, cycle: 0, tables: set,
+    }
+    let bytes = manifest.encode()
+    let again = Manifest.decode(bytes, ContentId.of(bytes))?
+    assert again.encode() == bytes
+    assert level_run_tables(again.tables.flush) == tables
+}
+
+test "unchanged levels reuse their run id across cycles" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let previous_ids: Vec<Vec<ContentId>> = []
+        let previous_runs: Vec<u64> = []
+        let reuses: u64 = 0
+        let changes: u64 = 0
+        for (lsn, batch) in log_of(seed, .Uniform, 400) {
+            apply(mut s, lsn, batch)?
+            let runs: Vec<u64> = []
+            s.state.with { mut state =>
+                let set = read_state_now_set(state)
+                for depth in 0..set.count.to_u64() + 1 { runs.push(run_set_at(set, depth)) }
+            }
+            let visible = s.tables_visible()
+            let ids: Vec<Vec<ContentId>> = []
+            let flush_ids: Vec<ContentId> = []
+            for i in 0..level_run_len(visible.flush) {
+                flush_ids.push(level_run_id(visible.flush, level_run_row(visible.flush, i)))
+            }
+            ids.push(flush_ids)
+            for level in 0..visible.levels.len() {
+                let level_ids: Vec<ContentId> = []
+                let run = visible.levels[level]
+                for i in 0..level_run_len(run) {
+                    level_ids.push(level_run_id(run, level_run_row(run, i)))
+                }
+                ids.push(level_ids)
+            }
+            if previous_ids.len() > 0 {
+                for depth in 0..ids.len() {
+                    if ids[depth] == previous_ids[depth] {
+                        assert runs[depth] == previous_runs[depth]
+                        if ids[depth].len() > 0 { reuses += 1 }
+                    } else {
+                        changes += 1
+                    }
+                }
+            }
+            previous_ids = ids
+            previous_runs = runs
+        }
+        assert reuses > 0
+        assert changes > 0
+    }
+}
+
+test "drop_unused sweeps run ids that no set or root names" {
+    let h = ReadHandle.new(empty_manifest(), Map.new(), 0)
+    let ids: Vec<u64> = []
+    let old_root: Option<RunSet> = .None
+    let sets_left: u64 = 0
+    let has_oldest = true
+    let has_dead = true
+    let has_root = false
+    let has_now = false
+    h.with { mut s =>
+        for i in 0..6u64 {
+            let set = TableSet.new(2)
+            set.flush.push(run_table(3 * i))
+            let runs = read_state_intern_set(mut s, set, 1)
+            read_state_show_set(mut s, runs, [])
+            ids.push(run_set_at(runs, 0))
+            if i == 4 { old_root = .Some(runs) }
+        }
+        let roots: Vec<RunSet> = []
+        if old_root is .Some(set) { roots.push(set) }
+        s.drop_unused(local_brief(), roots)
+        sets_left = s.sets.len()
+        has_oldest = s.runs.contains(ids[0])
+        has_dead = s.runs.contains(ids[3])
+        has_root = s.runs.contains(ids[4])
+        has_now = s.runs.contains(ids[5])
+    }
+    ReadHandle.release(move h)
+    assert sets_left == 1
+    assert !has_oldest
+    assert !has_dead
+    assert has_root
+    assert has_now
+}

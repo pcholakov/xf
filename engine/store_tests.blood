@@ -385,9 +385,9 @@ priv fn is_too_old(s: Snapshot) -> bool
 /// What `s` holds for its snapshots only: files, and memory for memtables and indexes.
 priv fn kept_bytes(s: Store) -> (u64, u64) {
     let needed: Set<ContentId> = Set.new()
-    for id in s.published.manifest.tables.ids() { needed.insert(id) }
-    for id in s.defined.manifest.tables.ids() { needed.insert(id) }
-    for id in s.visible.ids() { needed.insert(id) }
+    for id in read_handle_manifest_of(s.state, s.published).tables.ids() { needed.insert(id) }
+    for id in read_handle_manifest_of(s.state, s.defined).tables.ids() { needed.insert(id) }
+    for id in s.tables_visible().ids() { needed.insert(id) }
     for id in s.ids_halfway() { needed.insert(id) }
     s.state.with { mut state =>
         let files: u64 = 0
@@ -959,7 +959,7 @@ test "a flush is spread over its records, and what is visible changes at exact o
                 if cycle == 0 { continue }
                 let end_last = Lsn { raw: cycle * 64 }
                 assert (s.root_defined().lsn == end_last) == (i >= 4)
-                assert (s.tables_visible().flush.len() > 0) == (i >= 4 && i < 32)
+                assert (level_run_len(s.tables_visible().flush) > 0) == (i >= 4 && i < 32)
                 // Every record writes as much.
                 let entry = received / cycle / 64
                 let flushed = s.work().record_flush

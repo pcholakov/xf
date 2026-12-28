@@ -73,8 +73,10 @@ priv fn choose_line(mut r: Random, c: Config) -> str {
     let targets = some_level(mut r, c, count * width / width_below, width_below)
     let level = 1 + r.below(c.levels.to_u64() - 1).to_u8() // Fits: at most 8 levels.
     let goal = r.below(tables_bytes(sources) + 1)
-    let overlaps = overlaps_of(sources, targets)
-    let chosen = choose(c, level, goal, sources, targets, overlaps)
+    let source_run = level_run_of(sources)
+    let target_run = level_run_of(targets)
+    let overlaps = overlaps_of(source_run, target_run)
+    let chosen = choose(c, level, goal, source_run, target_run, overlaps)
     let out = "${config_text(2, c)} | $level $goal |"
     for i in 0..sources.len() {
         out.push(" ${sources[i].entry_bytes} ${overlaps[i].low} ${overlaps[i].high}")

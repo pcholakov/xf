@@ -137,7 +137,9 @@ priv fn write_golden(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> str
     assert s.lsn_durable() == s.applied()
     // Enough for tables in the flush and in two levels, with every kind of entry.
     let set = s.engine.tables_visible()
-    assert !set.flush.is_empty()
+    let levels = set.level(1).len() + set.level(2).len() + set.level(3).len() +
+        set.level(4).len()
+    assert set.all().len() > levels
     assert !set.level(1).is_empty()
     assert !set.level(2).is_empty()
     let e = s.export()?

@@ -18,6 +18,7 @@ engine/table_files.blood	4
 engine/read_state.blood	5
 engine/root_hold.blood	6
 engine/run_reader.blood	6
+engine/table_runs.blood	6
 # Reads and compaction.
 engine/plan.blood	7
 engine/snapshot.blood	7

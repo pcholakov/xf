@@ -1,0 +1,111 @@
+/// Names of table runs and the helpers that read or change them.
+namespace xf
+
+priv fn read_state_now_set(s: ReadState) -> RunSet {
+    let .Some(set) = s.sets.get_view(s.now.set) else { return run_set_new(0) }
+    set.to_owned()
+}
+
+/// Names the current visible set.
+priv fn read_handle_current_set(h: ReadHandle) -> RunSet {
+    let out = run_set_new(0)
+    h.with { mut s => { out = read_state_now_set(s) } }
+    out
+}
+
+/// Adds `run` under a new run id, unless it is empty. Returns the id.
+priv fn read_state_take_run(mut s: ReadState, run: LevelRun) -> u64 {
+    if level_run_empty(run) { return 0 }
+    let id = s.run_next
+    s.run_next += 1
+    s.runs.insert(id, level_run_clone(run))
+    id
+}
+
+/// Makes a run set for `set`, sharing every unchanged depth's run with the current set.
+priv fn read_state_intern_set(mut s: ReadState, set: TableSet, changed: u64) -> RunSet {
+    let base = read_state_now_set(s)
+    let out = run_set_new(set.levels.len().to_u8()) // Fits: at most 8 levels.
+    if is_changed(changed, 0) {
+        out = run_set_with(out, 0, read_state_take_run(mut s, set.flush))
+    } else {
+        out = run_set_with(out, 0, run_set_at(base, 0))
+    }
+    for i in 0..set.levels.len() {
+        let depth = i + 1
+        if is_changed(changed, depth) {
+            let id = read_state_take_run(mut s, set.levels[i])
+            out = run_set_with(out, depth, id)
+        } else {
+            out = run_set_with(out, depth, run_set_at(base, depth))
+        }
+    }
+    out
+}
+
+/// Makes `set` the visible one. `added` has the tables in it that were not held before.
+priv fn read_state_show_set(mut s: ReadState, set: RunSet, move added: Vec<Table>) {
+    s.hold(move added)
+    s.now.set += 1
+    s.sets.insert(s.now.set, set.clone())
+}
+
+/// Makes `set` the visible one, which holds the last cycle's writes in tables. So reads no longer
+/// need that cycle's memtable.
+priv fn read_state_show_flush_set(mut s: ReadState, set: RunSet, move added: Vec<Table>) {
+    read_state_show_set(mut s, set, move added)
+    s.now.cycle_oldest = s.now.cycle
+}
+
+/// The tables that a run set names. Copies them out of the state.
+priv fn read_state_table_set(s: ReadState, set: RunSet) -> TableSet {
+    let flush = if set.flush == 0 {
+        level_run_new()
+    } else {
+        let .Some(run) = s.runs.get_view(set.flush) else { assert false }
+        level_run_clone(run)
+    }
+    let levels: Vec<LevelRun> = []
+    for i in 0..set.count.to_u64() {
+        let id = set.levels[i]
+        if id == 0 {
+            levels.push(level_run_new())
+        } else {
+            let .Some(run) = s.runs.get_view(id) else { assert false }
+            levels.push(level_run_clone(run))
+        }
+    }
+    TableSet { flush, levels }
+}
+
+/// The names of the tables that a run set names.
+priv fn read_state_run_set_ids(s: ReadState, set: RunSet) -> Vec<ContentId> {
+    let out: Vec<ContentId> = []
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        for i in 0..level_run_len(run) { out.push(level_run_id(run, level_run_row(run, i))) }
+    }
+    out
+}
+
+/// The tables of the current visible set.
+priv fn read_handle_table_set_current(h: ReadHandle) -> TableSet {
+    let set = read_handle_current_set(h)
+    read_handle_table_set(h, set)
+}
+
+/// The tables of a run set.
+priv fn read_handle_table_set(h: ReadHandle, set: RunSet) -> TableSet {
+    let out: Option<TableSet> = .None
+    h.with { mut s => { out = .Some(read_state_table_set(s, set)) } }
+    let .Some(tables) = out else { assert false }
+    tables
+}
+
+/// The manifest of `root`, with its tables copied out of the state.
+priv fn read_handle_manifest_of(h: ReadHandle, root: RootMeta) -> Manifest {
+    let tables = read_handle_table_set(h, root.tables)
+    root_meta_manifest(root, move tables)
+}

@@ -4,29 +4,157 @@ namespace xf
 /// when the same log makes other tables.
 pub const MANIFEST_MAGIC: u32 = 0x354d_4658
 
+/// One table's fixed-size metadata in a `LevelRun`. Its keys lie in the run's buffer.
+priv struct TableRow {
+    priv id: ContentId,
+    priv entry_bytes: u64,
+    priv entries: u64,
+    priv deletes: u64,
+    priv operands: u64,
+    priv file_bytes: u64,
+    priv tail_bytes: u64,
+    /// Where the first key starts in `LevelRun.keys`. The last key follows it.
+    priv keys_at: u64,
+    priv first_len: u64,
+    priv last_len: u64,
+}
+
+/// A sorted run of tables. The keys of every table are in one buffer, so a clone takes O(1)
+/// allocations and rebuilding a run takes two.
+pub struct LevelRun {
+    priv keys: Vec<u8>,
+    priv rows: Vec<TableRow>,
+}
+
+/// An empty run.
+priv fn level_run_new() -> LevelRun { LevelRun { keys: [], rows: [] } }
+
+/// How many tables the run has.
+priv fn level_run_len(r: LevelRun) -> u64 { r.rows.len() }
+
+/// Whether the run has no tables.
+priv fn level_run_empty(r: LevelRun) -> bool { r.rows.len() == 0 }
+
+/// A table of `tables` in order.
+priv fn level_run_of(tables: [TableInfo]) -> LevelRun {
+    let out = level_run_new()
+    for t in tables { out.push(t) }
+    out
+}
+
+/// Adds `row` with these keys, wherever its keys were before.
+priv fn level_run_push_row(mut r: LevelRun, row: TableRow, first: [u8], last: [u8]) {
+    let keys_at = r.keys.len()
+    r.keys.push_bytes(first)
+    r.keys.push_bytes(last)
+    r.rows.push(TableRow { keys_at, first_len: first.len(), last_len: last.len(), ..row })
+}
+
+/// Adds `t` at the end.
+pub fn LevelRun.push(mut r: LevelRun, t: TableInfo) {
+    let row = TableRow {
+        id: t.id,
+        entry_bytes: t.entry_bytes,
+        entries: t.entries,
+        deletes: t.deletes,
+        operands: t.operands,
+        file_bytes: t.file_bytes,
+        tail_bytes: t.tail_bytes,
+        keys_at: 0,
+        first_len: 0,
+        last_len: 0,
+    }
+    level_run_push_row(mut r, row, t.key_first, t.key_last)
+}
+
+/// `r` without the tables named in `gone`, and with `added` merged in by first key.
+priv fn level_run_replaced(
+    r: LevelRun,
+    gone: Set<ContentId>,
+    move added: Vec<TableInfo>,
+) -> LevelRun {
+    added.sort_by { a, b => a.key_first.cmp(b.key_first) }
+    let out = level_run_new()
+    let next: u64 = 0
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        if gone.contains(row.id) { continue }
+        let first = level_run_key_first(r, row)
+        while next < added.len() && is_key_before(added[next].key_first, first) {
+            out.push(added[next])
+            next += 1
+        }
+        level_run_push_row(mut out, row, first, level_run_key_last(r, row))
+    }
+    for rest in next..added.len() { out.push(added[rest]) }
+    out
+}
+
+/// Entry `i` of the run, with its keys copied out.
+priv fn level_run_info(r: LevelRun, i: u64) -> TableInfo {
+    let row = r.rows[i]
+    TableInfo {
+        id: row.id,
+        entry_bytes: row.entry_bytes,
+        entries: row.entries,
+        deletes: row.deletes,
+        operands: row.operands,
+        file_bytes: row.file_bytes,
+        tail_bytes: row.tail_bytes,
+        key_first: bytes_copy(level_run_key_first(r, row)),
+        key_last: bytes_copy(level_run_key_last(r, row)),
+    }
+}
+
+/// Every table of the run, with its keys copied out.
+priv fn level_run_tables(r: LevelRun) -> Vec<TableInfo> {
+    let out: Vec<TableInfo> = []
+    for i in 0..level_run_len(r) { out.push(level_run_info(r, i)) }
+    out
+}
+
+priv fn level_run_clone(r: LevelRun) -> LevelRun {
+    LevelRun { keys: r.keys.clone(), rows: r.rows.clone() }
+}
+
+priv fn level_run_row(r: LevelRun, i: u64) -> TableRow { r.rows[i] }
+
+priv fn level_run_key_first(r: LevelRun, row: TableRow) -> [u8] {
+    r.keys[row.keys_at..row.keys_at + row.first_len]
+}
+
+priv fn level_run_key_last(r: LevelRun, row: TableRow) -> [u8] {
+    let start = row.keys_at + row.first_len
+    r.keys[start..start + row.last_len]
+}
+
+priv fn level_run_id(_r: LevelRun, row: TableRow) -> ContentId { row.id }
+
+/// The sum of `Entry.bytes_len` over every table.
+priv fn level_run_entry_bytes(r: LevelRun) -> u64 {
+    let total: u64 = 0
+    for row in r.rows { total += row.entry_bytes }
+    total
+}
+
 /// The tables a read consults, newest first: the last cycle's flush, then each level.
 pub struct TableSet {
     /// The last cycle's writes, not yet merged into level 1. Sorted, with distinct keys.
-    pub flush: Vec<TableInfo>,
+    pub flush: LevelRun,
     /// Level 1 is at index 0. Tables in a level are sorted and do not overlap.
-    pub levels: Vec<Vec<TableInfo>>,
+    pub levels: Vec<LevelRun>,
 }
 
 /// A set without tables, for a store with this many levels.
 pub fn TableSet.new(levels: u8) -> TableSet {
-    let all: Vec<Vec<TableInfo>> = []
-    for _ in 0..levels { all.push([]) }
-    TableSet { flush: [], levels: all }
+    let all: Vec<LevelRun> = []
+    for _ in 0..levels { all.push(level_run_new()) }
+    TableSet { flush: level_run_new(), levels: all }
 }
 
 /// The tables of `level`, where level 1 is the newest.
-pub fn TableSet.level(s: TableSet, level: u8) -> [TableInfo] requires level >= 1 {
-    s.levels[level.to_u64() - 1]
-}
-
-/// The runs of the set, newest first: the flush at 0, then each level at its number.
-pub fn TableSet.run(s: TableSet, depth: u64) -> [TableInfo] {
-    if depth == 0 { s.flush } else { s.levels[depth - 1] }
+pub fn TableSet.level(s: TableSet, level: u8) -> Vec<TableInfo> requires level >= 1 {
+    level_run_tables(s.levels[level.to_u64() - 1])
 }
 
 /// The index of the first table that ends at or after `key`.
@@ -39,17 +167,34 @@ priv fn run_seek(run: [TableInfo], key: [u8]) -> u64 {
     }
 }
 
+/// The same for a `LevelRun`.
+priv fn level_run_seek(run: LevelRun, key: [u8]) -> u64 {
+    loop (low: u64 = 0, high: u64 = level_run_len(run)) {
+        if low == high { break low }
+        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
+        if is_key_before(level_run_key_last(run, level_run_row(run, middle)), key) {
+            continue(middle + 1, high)
+        }
+        continue(low, middle)
+    }
+}
+
 /// The names of all tables.
 pub fn TableSet.ids(s: TableSet) -> Vec<ContentId> {
     let out: Vec<ContentId> = []
-    for depth in 0..s.levels.len() + 1 { for t in s.run(depth) { out.push(t.id) } }
+    for i in 0..level_run_len(s.flush) {
+        out.push(level_run_id(s.flush, level_run_row(s.flush, i)))
+    }
+    for level in s.levels {
+        for i in 0..level_run_len(level) { out.push(level_run_id(level, level_run_row(level, i))) }
+    }
     out
 }
 
 /// Every table, newest first.
 pub fn TableSet.all(s: TableSet) -> Vec<TableInfo> {
-    let out = s.flush.clone()
-    for level in s.levels { for t in level { out.push(t.clone()) } }
+    let out = level_run_tables(s.flush)
+    for level in s.levels { for t in level_run_tables(level) { out.push(t.clone()) } }
     out
 }
 
@@ -64,7 +209,7 @@ pub fn TableSet.files(s: TableSet) -> Vec<TableInfo> {
 
 /// The configuration that this set is compacted with: see `Config.grown_for`.
 pub fn TableSet.grown(s: TableSet, c: Config) -> Config {
-    c.grown_for(tables_bytes(s.level(c.levels)))
+    c.grown_for(level_run_entry_bytes(s.levels[c.levels.to_u64() - 1]))
 }
 
 /// The bytes of all entries in the tables, as `Entry.bytes_len` counts them.
@@ -79,19 +224,29 @@ priv fn tables_bytes(tables: [TableInfo]) -> u64 {
 pub fn TableSet.is_valid(s: TableSet, c: Config) -> bool {
     if s.levels.len() != c.levels.to_u64() || !is_run_valid(s.flush, c) { return false }
     for level in s.levels { if !is_run_valid(level, c) { return false } }
-    for t in s.levels[s.levels.len() - 1] { if t.deletes + t.operands > 0 { return false } }
+    let deepest = s.levels[s.levels.len() - 1]
+    for i in 0..level_run_len(deepest) {
+        let t = level_run_row(deepest, i)
+        if t.deletes > 0 || t.operands > 0 { return false }
+    }
     true
 }
 
-priv fn is_run_valid(run: [TableInfo], c: Config) -> bool {
-    for i in 0..run.len() {
-        let t = run[i]
+priv fn is_run_valid(run: LevelRun, c: Config) -> bool {
+    for i in 0..level_run_len(run) {
+        let t = level_run_row(run, i)
         if t.entry_bytes == 0 || t.entry_bytes > c.table_bytes_max() { return false }
         // Every entry takes at least its header, which also keeps the sum below from overflowing.
         if t.entries == 0 || t.entries > t.entry_bytes / ENTRY_HEADER_BYTES { return false }
         if t.deletes > t.entries || t.operands > t.entries - t.deletes { return false }
-        if t.tail_bytes > t.file_bytes || t.key_last < t.key_first { return false }
-        if i > 0 && t.key_first <= run[i - 1].key_last { return false }
+        if t.tail_bytes > t.file_bytes { return false }
+        let first = level_run_key_first(run, t)
+        let last = level_run_key_last(run, t)
+        if is_key_before(last, first) { return false }
+        if i > 0 {
+            let before = level_run_key_last(run, level_run_row(run, i - 1))
+            if !is_key_before(before, first) { return false }
+        }
     }
     true
 }
@@ -100,8 +255,8 @@ priv fn is_run_valid(run: [TableInfo], c: Config) -> bool {
 /// flush into level 1 fits its budget.
 pub fn TableSet.is_valid_root(s: TableSet, c: Config) -> bool {
     s.is_valid(c)
-        && tables_bytes(s.flush) <= c.memtable_bytes_max + c.record_bytes_max
-        && tables_bytes(s.level(1)) <= c.level_1_bytes_max
+        && level_run_entry_bytes(s.flush) <= c.memtable_bytes_max + c.record_bytes_max
+        && level_run_entry_bytes(s.levels[0]) <= c.level_1_bytes_max
 }
 
 /// Everything needed to rebuild a store's state from its tables.
@@ -118,30 +273,93 @@ pub struct Manifest {
 @derive(Eq, Copy)
 pub struct Root { pub id: ContentId, pub lsn: Lsn }
 
-priv fn push_table(mut out: Vec<u8>, t: TableInfo) {
-    out.push_bytes(t.id.raw)
-    out.push_u64_le(t.entry_bytes)
-    out.push_u64_le(t.entries)
-    out.push_u64_le(t.deletes)
-    out.push_u64_le(t.operands)
-    out.push_u64_le(t.file_bytes)
-    out.push_u64_le(t.tail_bytes)
-    out.push_u64_le(t.key_first.len())
-    out.push_bytes(t.key_first)
-    out.push_u64_le(t.key_last.len())
-    out.push_bytes(t.key_last)
+/// The runs a table set names: the flush, then each level. Run id zero is the empty run.
+priv struct RunSet {
+    priv flush: u64,
+    priv levels: [u64; 8],
+    priv count: u8,
 }
 
-priv fn push_run(mut out: Vec<u8>, run: [TableInfo]) {
-    out.push_u64_le(run.len())
-    for t in run { push_table(mut out, t) }
+priv fn run_set_new(count: u8) -> RunSet {
+    RunSet { flush: 0, levels: [0; 8], count }
+}
+
+priv fn run_set_at(s: RunSet, depth: u64) -> u64 {
+    if depth == 0 { s.flush } else { s.levels[depth - 1] }
+}
+
+priv fn run_set_with(s: RunSet, depth: u64, id: u64) -> RunSet {
+    let out = s.clone()
+    if depth == 0 { out.flush = id } else { out.levels[depth - 1] = id }
+    out
+}
+
+priv fn is_changed(changed: u64, depth: u64) -> bool { changed & (1 << depth) != 0 }
+
+/// A root that a store holds: the small manifest fields, and its tables as run ids.
+priv struct RootMeta {
+    priv root: Root,
+    priv config: Config,
+    priv operators_id: u64,
+    priv lsn: Lsn,
+    priv cycle: u64,
+    priv tables: RunSet,
+}
+
+priv fn root_meta_new(
+    c: Config,
+    operators_id: u64,
+    lsn: Lsn,
+    cycle: u64,
+    tables: RunSet,
+    view: TableSet,
+) -> RootMeta {
+    let bytes = manifest_bytes(c, operators_id, lsn, cycle, view)
+    let root = Root { id: ContentId.of(bytes), lsn }
+    RootMeta { root, config: c, operators_id, lsn, cycle, tables: tables.clone() }
+}
+
+priv fn root_meta_manifest(r: RootMeta, move tables: TableSet) -> Manifest {
+    Manifest {
+        config: r.config,
+        operators_id: r.operators_id,
+        lsn: r.lsn,
+        cycle: r.cycle,
+        tables,
+    }
+}
+
+priv fn push_row(mut out: Vec<u8>, run: LevelRun, row: TableRow) {
+    out.push_bytes(row.id.raw)
+    out.push_u64_le(row.entry_bytes)
+    out.push_u64_le(row.entries)
+    out.push_u64_le(row.deletes)
+    out.push_u64_le(row.operands)
+    out.push_u64_le(row.file_bytes)
+    out.push_u64_le(row.tail_bytes)
+    let first = level_run_key_first(run, row)
+    out.push_u64_le(first.len())
+    out.push_bytes(first)
+    let last = level_run_key_last(run, row)
+    out.push_u64_le(last.len())
+    out.push_bytes(last)
+}
+
+priv fn push_run(mut out: Vec<u8>, run: LevelRun) {
+    out.push_u64_le(level_run_len(run))
+    for i in 0..level_run_len(run) { push_row(mut out, run, level_run_row(run, i)) }
 }
 
 /// The manifest's bytes. Their hash is the root hash.
-pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
+priv fn manifest_bytes(
+    c: Config,
+    operators_id: u64,
+    lsn: Lsn,
+    cycle: u64,
+    tables: TableSet,
+) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_u32_le(MANIFEST_MAGIC)
-    let c = m.config
     out.push_u64_le(c.memtable_bytes_max)
     out.push_u64_le(c.cycle_records_max)
     out.push_u64_le(c.record_bytes_max)
@@ -150,12 +368,17 @@ pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
     out.push_u64_le(c.level_1_bytes_max)
     out.push_u64_le(c.level_growth)
     out.push_byte(c.levels)
-    out.push_u64_le(m.operators_id)
-    out.push_u64_le(m.lsn.raw)
-    out.push_u64_le(m.cycle)
-    push_run(mut out, m.tables.flush)
-    for level in m.tables.levels { push_run(mut out, level) }
+    out.push_u64_le(operators_id)
+    out.push_u64_le(lsn.raw)
+    out.push_u64_le(cycle)
+    push_run(mut out, tables.flush)
+    for level in tables.levels { push_run(mut out, level) }
     out
+}
+
+/// The manifest's bytes. Their hash is the root hash.
+pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
+    manifest_bytes(m.config, m.operators_id, m.lsn, m.cycle, m.tables)
 }
 
 priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
@@ -183,9 +406,9 @@ priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
     }
 }
 
-priv fn read_run(mut r: ByteReader) -> Vec<TableInfo> fails { Corrupt } {
+priv fn read_run(mut r: ByteReader) -> LevelRun fails { Corrupt } {
     let count = r.u64()?
-    let run: Vec<TableInfo> = []
+    let run = level_run_new()
     for _ in 0..count { run.push(read_table(mut r)?) }
     run
 }
@@ -210,7 +433,7 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
     let lsn = Lsn { raw: r.u64()? }
     let cycle = r.u64()?
     let flush = read_run(mut r)?
-    let levels: Vec<Vec<TableInfo>> = []
+    let levels: Vec<LevelRun> = []
     for _ in 0..config.levels { levels.push(read_run(mut r)?) }
     if !r.is_done() { fail Corrupt.BadFormat }
     let tables = TableSet { flush, levels }

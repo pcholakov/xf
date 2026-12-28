@@ -41,8 +41,11 @@ priv fn shares_key(a: TableInfo, b: TableInfo) -> bool {
 test "a range is at the bottom only if no deeper table shares a key with it" (seed: u64) {
     let r = Random { state: seed }
     for _ in 0..200 {
-        let levels: Vec<Vec<TableInfo>> = [some_run(mut r), some_run(mut r), some_run(mut r)]
-        let set = TableSet { flush: [], levels }
+        let levels: Vec<LevelRun> = [
+            level_run_of(some_run(mut r)), level_run_of(some_run(mut r)),
+            level_run_of(some_run(mut r)),
+        ]
+        let set = TableSet { flush: level_run_new(), levels }
         let first = r.below(KEYS_MAX.to_u64()).to_u8() // Fits: below KEYS_MAX.
         let range = spanning(first, first + r.below(3).to_u8()) // Fits: below 3.
         for level in 1..4u8 {
@@ -60,7 +63,7 @@ test "a table overlaps exactly those that share a key with it" (seed: u64) {
     for _ in 0..200 {
         let sources = some_run(mut r)
         let targets = some_run(mut r)
-        let overlaps = overlaps_of(sources, targets)
+        let overlaps = overlaps_of(level_run_of(sources), level_run_of(targets))
         assert overlaps.len() == sources.len()
         for i in 0..sources.len() {
             let o = overlaps[i]
@@ -79,7 +82,9 @@ test "small neighbours move together, and pay once for what they overlap" (seed:
         let sources = some_run(mut r)
         for i in 0..sources.len() { sources[i].entry_bytes = 1 + r.below(enough + 50) }
         let targets = some_run(mut r)
-        let groups = groups_of(c, sources, targets, overlaps_of(sources, targets))
+        let source_run = level_run_of(sources)
+        let target_run = level_run_of(targets)
+        let groups = groups_of(c, source_run, target_run, overlaps_of(source_run, target_run))
         let next: u64 = 0
         for g in groups {
             assert g.low == next
@@ -107,7 +112,7 @@ priv fn chosen_of(c: Config, count: u64, bytes: u64, goal: u64, cost: u64) -> Ve
     let target = TableInfo { entry_bytes: cost, ..spanning(0, 0) }
     let sources: Vec<TableInfo> = [source.clone() for _ in 0..count]
     let overlaps: Vec<Overlap> = [Overlap { low: 0, high: 1 } for _ in 0..count]
-    let chosen = choose(c, 2, goal, sources, [target], overlaps)
+    let chosen = choose(c, 2, goal, level_run_of(sources), level_run_of([target]), overlaps)
     [ i for i in 0..count if chosen[i] ]
 }
 
@@ -132,7 +137,10 @@ test "a table moves unread, unless that would leave deletes or operands at the b
         for deletes in 0..2u64 {
             for has_target in [false, true] {
                 let below: Vec<TableInfo> = if is_deep { [spanning(1, 1)] } else { [] }
-                let set = TableSet { flush: [], levels: [[], [], below] }
+                let levels: Vec<LevelRun> = [
+                    level_run_new(), level_run_new(), level_run_of(below),
+                ]
+                let set = TableSet { flush: level_run_new(), levels }
                 let targets: Vec<TableInfo> = if has_target { [spanning(0, 2)] } else { [] }
                 let parts: Vec<Part> = []
                 let source = TableInfo { deletes, ..spanning(1, 1) }

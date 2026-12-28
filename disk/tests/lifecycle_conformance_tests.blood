@@ -50,7 +50,7 @@ priv fn cycle_names() -> Vec<RootNames>
                 if m.lsn.raw < BEFORE || is_known { continue }
                 assert m.tables.files().len() == 2
                 let output = m.tables.level(1)[0].id
-                out.push(RootNames { lsn: m.lsn, flush: m.tables.flush[0].id, output })
+                out.push(RootNames { lsn: m.lsn, flush: m.tables.all()[0].id, output })
             }
         }
     }

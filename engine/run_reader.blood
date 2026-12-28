@@ -35,6 +35,17 @@ pub struct RunReader {
 /// block once, and the tables it reads are about to go.
 pub fn RunReader.new(run: [TableInfo]) -> RunReader { RunReader.starting_at(run, []) }
 
+/// A reader at the first entry of a flat run.
+pub fn RunReader.new_run(run: LevelRun) -> RunReader {
+    let r = RunReader.starting_at([], [])
+    let ids: Vec<ContentId> = []
+    for i in 0..level_run_len(run) { ids.push(level_run_id(run, level_run_row(run, i))) }
+    r.run = ids
+    r.tables_low = level_run_seek(run, [])
+    r.tables_high = level_run_len(run)
+    r
+}
+
 /// The same, at the first entry whose key is at or after `from`.
 pub fn RunReader.starting_at(run: [TableInfo], from: Vec<u8>) -> RunReader {
     RunReader {
