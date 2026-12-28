@@ -91,7 +91,7 @@ priv fn due_line(mut r: Random) -> str {
     let edges: [u64; 4] = [0, PROGRESS_FLUSH, PROGRESS_HALF, PROGRESS_FULL]
     let near = edges[r.below(4)] + r.below(3)
     let at = if r.below(2) == 0 { std.num.min(near, PROGRESS_FULL) } else { r.below(PROGRESS_FULL) }
-    let job = Job.new(tiny(), [])
+    let job = Job.new([], work_buffers_new(tiny()))
     job.work = r.below(1 << r.below(40))
     let progress = Progress(at)
     let (first, second) = (work_due(job, .First, progress), work_due(job, .Second, progress))

@@ -1,0 +1,172 @@
+/// A flush of keys with thousands of versions: it must write the tables that it would write if it
+/// copied each key whole, however its work is sliced and whoever does it.
+namespace xf
+
+/// Large enough for every write of `hot_log` in one cycle, which its last record ends.
+priv fn hot_config(records: u64) -> Config {
+    Config {
+        memtable_bytes_max: 16_777_216,
+        cycle_records_max: records,
+        record_bytes_max: 1_048_576,
+        table_bytes_target: 65_536,
+        block_bytes_target: 4096,
+        level_1_bytes_max: 16_777_216,
+        level_growth: 4,
+        levels: 3,
+    }
+}
+
+priv fn hot_body(mut r: Random, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < bytes { out.push_u64_le(r.next()) }
+    out.truncate(bytes)
+    out
+}
+
+/// The hot keys lie among the ones that `key_of` makes, so tables have both.
+priv const HOT_RECORDS: u64 = 400
+
+/// Every record writes the hot keys more than once, so versions share an LSN. In order of the keys:
+/// - `key_of(100)` has only operands, 8,000 of them, and one is larger than a slice.
+/// - `key_of(200)` has operands and values, then a value, then thousands of operands.
+/// - `key_of(300)` has thousands of values, of which only the last counts.
+/// - `key_of(400)` has one operand, which is larger than a slice.
+/// - `key_of(500)` is deleted halfway, and has operands before and after that.
+///
+/// All other keys have odd numbers, so that no value there replaces what a hot key has.
+priv fn hot_log(seed: u64) -> Vec<(Lsn, Batch)> {
+    let r = Random { state: seed }
+    let out: Vec<(Lsn, Batch)> = []
+    for i in 0..HOT_RECORDS {
+        let writes: Vec<Write> = []
+        for _ in 0..20u64 {
+            writes.push(.Merge { key: key_of(100), operand: hot_body(mut r, 150) })
+            let body = hot_body(mut r, r.below(200))
+            if i == 100 || (i < 100 && r.below(4) == 0) {
+                writes.push(.Put { key: key_of(200), value: body })
+            } else {
+                writes.push(.Merge { key: key_of(200), operand: body })
+            }
+            writes.push(.Put { key: key_of(300), value: hot_body(mut r, r.below(100)) })
+            writes.push(.Merge { key: key_of(500), operand: hot_body(mut r, 40) })
+            let odd = 2 * r.below(KEY_SPACE / 2) + 1 // Exact, since `KEY_SPACE` is even.
+            writes.push(.Put { key: key_of(odd), value: hot_body(mut r, 60) })
+        }
+        if i == 200 {
+            writes.push(.Merge { key: key_of(100), operand: hot_body(mut r, 600_000) })
+            writes.push(.Delete { key: key_of(500) })
+        }
+        if i == 201 { writes.push(.Merge { key: key_of(400), operand: hot_body(mut r, 700_000) }) }
+        out.push((Lsn { raw: 3 * i + 1 }, Batch { writes, is_checkpoint: false }))
+    }
+    out
+}
+
+/// Keeps the last 3,000 bytes ever merged, so that what a key comes to so far is not small.
+priv layer LongTail: Operators {
+    fn id() -> u64 { 77 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { long_tail(v, operand) } else { long_tail([], operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> { long_tail(older, newer) }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+priv fn long_tail(older: [u8], newer: [u8]) -> Vec<u8> {
+    let all = bytes_copy(older)
+    all.push_bytes(newer)
+    bytes_copy(all[all.len().saturating_sub(3000)..all.len()])
+}
+
+/// Applies the cycle, then flushes it in steps of up to `step_max` bytes, by a loan if `is_lent`.
+priv fn hot_root(seed: u64, step_max: u64, is_lent: bool) -> str
+    needs { TableFiles, Operators }
+    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create(hot_config(HOT_RECORDS), local())?
+    defer Store.close(move s)
+    for (lsn, batch) in hot_log(seed) { s.apply(lsn, batch)? }
+    let last = s.applied()
+    let r = Random { state: seed }
+    if is_lent {
+        let .Some(loan) = s.lend(true) else { assert false }
+        while !loan.is_done() {
+            loan.advance(1 + r.below(step_max)) catch {
+                e => {
+                    s.give_up(move loan)
+                    fail e
+                }
+            }
+        }
+        s.take_back(move loan)
+    } else {
+        while s.phase is .Flush(f) && !f.is_done() { s.compact_ahead(1 + r.below(step_max))? }
+    }
+    // The root is defined at a fixed record of the next cycle.
+    let lsn = last.raw
+    while s.root_defined().lsn < last {
+        lsn += 1
+        s.apply(Lsn { raw: lsn }, Batch { writes: [], is_checkpoint: false })?
+    }
+    assert s.root_defined().lsn == last
+    hex(s.root_defined().id)
+}
+
+/// The roots of `hot_log` for the seeds 1 to 3, as they were when a flush copied each key whole.
+priv const ROOTS_LONG_TAIL: [str; 3] = [
+    "31f28bf2782f40d48340e2b42bcd724467b63dca90840954f5fe3e6dcb32e92f",
+    "b08e681d3ebba9128ddd111d39dd11db35fd8885e546eb6349df4a00031dbf0b",
+    "aefd926b8b3db4cdc7c4ad02033ed09e326dcaa53a1e751391fda94d5750654f",
+]
+priv const ROOTS_TAIL: [str; 3] = [
+    "80d295613d11c66c7fd1c0d3836e2ef79bae9c41d5ac10cf0ed69a04965ad0ae",
+    "0e75c80c7cb5712cdeb2e6e67d45b893e1bede7b3a9f1fe9f20fd5d39706f080",
+    "ce1fc7e85a1c9ab2b422785daec6037148c56322b031284892e229e527c6c397",
+]
+
+test "the hot keys have the versions that the log promises" {
+    provide { MemoryTables, Tail } {
+        for seed in 1..4u64 {
+            let s = Store.create(hot_config(HOT_RECORDS), local())?
+            defer Store.close(move s)
+            for (lsn, batch) in hot_log(seed) { s.apply(lsn, batch)? }
+            // What decides each key, from the oldest version to the newest.
+            let out = EntryList.new()
+            let last = s.applied()
+            s.state.with { mut state =>
+                let _ = state.chunk(1, last, [], .None, std.u64.MAX, mut out)
+            }
+            let count_of_key = Map.new<Vec<u8>, u64>()
+            let largest: u64 = 0
+            for i in 0..out.len() {
+                let key = bytes_copy(out.key(i))
+                if key == key_of(400) { largest = out.body(i).len() }
+                let count = count_of_key.get(key) ?? 0
+                count_of_key.insert(key, count + 1)
+            }
+            assert (count_of_key.get(key_of(100)) ?? 0) == 8001
+            assert (count_of_key.get(key_of(200)) ?? 0) == 5981
+            assert 5981 > FLUSH_SEARCH_MAX
+            assert (count_of_key.get(key_of(300)) ?? 0) == 1
+            assert (count_of_key.get(key_of(400)) ?? 0) == 1
+            assert largest == 700_000
+            assert largest > FLUSH_SLICE_BYTES
+            assert (count_of_key.get(key_of(500)) ?? 0) == 3981
+        }
+    }
+}
+
+test "keys with thousands of versions give the same root, however their flush is sliced" {
+    provide { MemoryTables, LongTail } {
+        for i in 0..3u64 {
+            assert hot_root(i + 1, 1_000_000_000, false)? == ROOTS_LONG_TAIL[i]
+            assert hot_root(i + 1, 20_000, false)? == ROOTS_LONG_TAIL[i]
+            assert hot_root(i + 1, 900_000, true)? == ROOTS_LONG_TAIL[i]
+        }
+        // Mostly one version at a time.
+        assert hot_root(1, 200, true)? == ROOTS_LONG_TAIL[0]
+    }
+    provide { MemoryTables, Tail } {
+        for i in 0..3u64 { assert hot_root(i + 1, 300_000, i % 2 == 0)? == ROOTS_TAIL[i] }
+    }
+}

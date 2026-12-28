@@ -156,6 +156,68 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
     }
 }
 
+/// Reads all of a memtable both ways, into lists that have room.
+@budget(max_heap_allocs: 0)
+priv fn read_both_ways(m: Memtable, to: Vec<u8>, mut out: EntryList, mut back: EntryList) -> bool {
+    let end = m.chunk(LSN_LAST, [], .None, std.u64.MAX, mut out)
+    let lowest = m.chunk_back(LSN_LAST, [], to, std.u64.MAX, mut back)
+    end.rest is .None && lowest is .None
+}
+
+test "the versions of a key in several pieces are found without taking memory" {
+    let pool = SlabPool.new()
+    let m = Memtable.new()
+    let w = Written { entries: [], lsns: [] }
+    // Longer than what stays together. They differ only in length, or in the last four bytes. Some
+    // of each lie across the end of a slab, and the longest does always.
+    let keys: Vec<Vec<u8>> = []
+    for len in [KEY_TOGETHER_MAX + 1, 9000, 60_000, SLAB_BYTES + 5] {
+        let same: Vec<u8> = []
+        same.resize_u8(len, 7)
+        keys.push(same.clone())
+        for n in 0..3u64 {
+            let key = same.clone()
+            key.push_bytes(key_of(n))
+            keys.push(key)
+        }
+    }
+    let r = Random { state: 5 }
+    let split: u64 = 0
+    for i in 0..400u64 {
+        // Mostly the shorter ones, so that this does not take much memory.
+        let key = keys[r.below(if i % 8 == 0 { keys.len() } else { 8 })]
+        let kind: EntryKind = if r.below(6) == 0 { .Value } else { .Operand }
+        let body = some_body(mut r, kind, false)
+        let lsn = Lsn { raw: i / 2 + 1 }
+        m.write(mut pool, lsn, key, kind, body)
+        let at = m.entries.end - body.len() - key.len()
+        if at / SLAB_BYTES != (at + key.len() - 1) / SLAB_BYTES { split += 1 }
+        w.entries.push(Entry { key: key.clone(), kind, body })
+        w.lsns.push(lsn)
+    }
+    assert split > 10
+    let last: Vec<u8> = [8]
+    let sorted = w.keys([], last)
+    let (out, back) = (EntryList.new(), EntryList.new())
+    // The first time makes room, and the second must need no more.
+    assert m.chunk(LSN_LAST, [], .None, std.u64.MAX, mut out).rest is .None
+    assert m.chunk_back(LSN_LAST, [], last, std.u64.MAX, mut back) is .None
+    out.clear()
+    back.clear()
+    assert read_both_ways(m, last, mut out, mut back)
+    w.check(out, sorted, LSN_LAST)
+    sorted.reverse()
+    w.check(back, sorted, LSN_LAST)
+    // Older states, which take a search for an LSN between the versions of a key.
+    sorted.reverse()
+    for raw in [1u64, 57, 120, 199] {
+        out.clear()
+        assert m.chunk(Lsn { raw }, [], .None, std.u64.MAX, mut out).rest is .None
+        w.check(out, sorted, Lsn { raw })
+    }
+    Memtable.release(move m, mut pool)
+}
+
 test "a memtable finds many small writes, and takes little more memory than they need" {
     let pool = SlabPool.new()
     for is_rising in [false, true] {

@@ -115,7 +115,7 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
 /// Adds an entry, whose key is after the last one added.
 pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: [u8]) {
     if t.entries == 0 {
-        t.key_first = bytes_copy(key)
+        t.key_first.push_bytes(key)
     } else if !t.builder.is_open() {
         let shared = std.bytes.common_prefix_len(t.builder.key_last(), key)
         t.lower.clear()
@@ -138,6 +138,7 @@ priv fn TableBuilder.end_block(mut t: TableBuilder) {
     t.index.push_u64_le(t.blocks_end)
     t.index.push_u32_le(t.lower.len().to_u32()) // Fits: `Config.validate` limits keys.
     t.index.push_bytes(t.lower)
+    work_buf_reset(mut t.lower, WORK_BUF_KEPT_BYTES)
 }
 
 /// `TableInfo.entry_bytes` so far.
@@ -155,28 +156,49 @@ pub fn TableBuilder.take_finished(mut t: TableBuilder) { t.builder.take_finished
 
 /// Ends the table, which must have an entry. Returns it with the rest of its file.
 pub fn TableBuilder.finish(move t: TableBuilder) -> (Table, Vec<u8>) {
+    let table = table_builder_end(mut t)
+    (table, bytes_copy(t.finished()))
+}
+
+/// The same for a builder that is used again: `finished` then returns the rest of the file, and
+/// `table_builder_reset` must come before the next entry.
+priv fn table_builder_end(mut t: TableBuilder) -> Table {
     assert t.entries > 0
     if t.builder.is_open() { t.end_block() }
-    let tail = std.mem.take(mut t.index)
-    let index_bytes = tail.len()
-    filter_add(t.hashes, mut tail)
-    tail.push_u64_le(index_bytes)
-    tail.push_u32_le(TABLE_MAGIC)
+    let index_bytes = t.index.len()
+    filter_add(t.hashes, mut t.index)
+    t.index.push_u64_le(index_bytes)
+    t.index.push_u32_le(TABLE_MAGIC)
+    block_builder_add_tail(mut t.builder, t.index)
     let info = TableInfo {
-        id: ContentId.of(tail),
+        id: ContentId.of(t.index),
         entry_bytes: t.entry_bytes,
         entries: t.entries,
         deletes: t.deletes,
         operands: t.operands,
-        file_bytes: t.blocks_end + tail.len(),
-        tail_bytes: tail.len(),
-        key_first: t.key_first.clone(),
+        file_bytes: t.blocks_end + t.index.len(),
+        tail_bytes: t.index.len(),
+        key_first: bytes_copy(t.key_first),
         key_last: bytes_copy(t.builder.key_last()),
     }
-    let rest = bytes_copy(t.builder.finished())
-    rest.push_bytes(tail)
     // Copies, because what grew has room to spare.
-    (Table { info, tail: bytes_copy(tail), entries_at: t.entries_at.clone() }, rest)
+    Table { info, tail: bytes_copy(t.index), entries_at: t.entries_at.clone() }
+}
+
+/// Makes the builder like a new one, but keeps memory: up to `BlockBuilder.bytes_kept_max` for
+/// finished blocks, and `WORK_BUF_KEPT_BYTES` for everything else that grows.
+priv fn table_builder_reset(mut t: TableBuilder) {
+    block_builder_reset(mut t.builder)
+    work_buf_reset(mut t.index, WORK_BUF_KEPT_BYTES)
+    work_buf_reset(mut t.entries_at, WORK_BUF_KEPT_BYTES)
+    t.blocks_end = 0
+    work_buf_reset(mut t.lower, WORK_BUF_KEPT_BYTES)
+    t.entry_bytes = 0
+    t.entries = 0
+    t.deletes = 0
+    t.operands = 0
+    work_buf_reset(mut t.hashes, WORK_BUF_KEPT_BYTES)
+    work_buf_reset(mut t.key_first, WORK_BUF_KEPT_BYTES)
 }
 
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be

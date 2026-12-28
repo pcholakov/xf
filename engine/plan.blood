@@ -88,23 +88,39 @@ pub fn FlushShares.add(mut f: FlushShares, entries: EntryList) {
     let at: u64 = 0
     while at < entries.len() {
         let key = entries.key(at)
-        while f.owner < f.edges.len() && is_key_before(f.edges[f.owner], key) { f.owner += 1 }
+        flush_shares_seek(mut f, key)
         let end = entries.len()
         if f.owner < f.edges.len() { end = entries.seek_after(at, f.edges[f.owner]) }
-        let count = f.shares.len()
-        if count == 0 || f.shares[count - 1].owner != f.owner {
-            f.shares.push(FlushShare {
-                owner: f.owner,
-                bytes: 0,
-                key_first: bytes_copy(key),
-                key_last: [],
-            })
-            count += 1
-        }
-        f.shares[count - 1].bytes += entries.bytes_between(at, end)
-        f.shares[count - 1].key_last = bytes_copy(entries.key(end - 1))
+        flush_shares_count(mut f, key, entries.key(end - 1), entries.bytes_between(at, end))
         at = end
     }
+}
+
+/// The same for one entry, without a list to put it in.
+priv fn flush_shares_add_entry(mut f: FlushShares, e: Entry) {
+    flush_shares_seek(mut f, e.key)
+    flush_shares_count(mut f, e.key, e.key, e.bytes_len())
+}
+
+/// Goes on to the owner of `key`.
+priv fn flush_shares_seek(mut f: FlushShares, key: [u8]) {
+    while f.owner < f.edges.len() && is_key_before(f.edges[f.owner], key) { f.owner += 1 }
+}
+
+/// Counts entries of the current owner, from the key `first` to `last`.
+priv fn flush_shares_count(mut f: FlushShares, first: [u8], last: [u8], bytes: u64) {
+    let count = f.shares.len()
+    if count == 0 || f.shares[count - 1].owner != f.owner {
+        f.shares.push(FlushShare {
+            owner: f.owner,
+            bytes: 0,
+            key_first: bytes_copy(first),
+            key_last: [],
+        })
+        count += 1
+    }
+    f.shares[count - 1].bytes += bytes
+    f.shares[count - 1].key_last = bytes_copy(last)
 }
 
 /// Divides a flush that is only on disk, by reading all of it.

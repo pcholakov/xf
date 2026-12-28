@@ -586,6 +586,19 @@ pub fn ReadState.chunk(
     m.chunk(lsn, from, to, bytes_max, mut out)
 }
 
+/// Copies the next part of a finished cycle's memtable for its flush: see `memtable_flush_slice`.
+priv fn read_state_flush_slice(
+    s: ReadState,
+    cycle: u64,
+    mut point: Option<FlushPoint>,
+    bytes_max: u64,
+    mut out: EntryList,
+) -> u64 {
+    assert cycle < s.now.cycle // The memtable takes no more writes.
+    let .Some(m) = s.memtables.get_view(cycle) else { assert false }
+    memtable_flush_slice(m, mut point, bytes_max, mut out)
+}
+
 /// The point after the last applied record.
 pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
 

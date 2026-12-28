@@ -5,31 +5,49 @@ namespace xf
 /// shorter pauses, but some disks take long to sync even a little.
 priv const TABLE_PIECES: u64 = 4
 
+/// The memory that a store works with when it writes tables.
+///
+/// It goes from each flush to the two halves of compaction after it, and on to the next flush, so
+/// that none of them allocates its own. It is empty between tables, and between slices of a flush.
+priv struct WorkBuffers {
+    priv builder: TableBuilder,
+    /// What a flush copied from the memtable, and one entry for each key that is made from that.
+    priv entries: EntryList,
+    priv combined: EntryList,
+}
+
+/// Buffers that have grown for nothing yet.
+priv fn work_buffers_new(c: Config) -> WorkBuffers {
+    let builder = TableBuilder.new(c.block_bytes_target)
+    builder.builder.bytes_kept_max = finished_kept_max(c)
+    WorkBuffers { builder, entries: EntryList.new(), combined: EntryList.new() }
+}
+
+/// The most memory that the builder keeps for finished blocks. `Cutter.cut` lets them grow to one
+/// piece of a table and a block. The buffer doubles, so that takes about two pieces.
+priv fn finished_kept_max(c: Config) -> u64 {
+    2 * (c.table_bytes_target / TABLE_PIECES) + WORK_BUF_KEPT_BYTES // Rounds down.
+}
+
 /// Cuts a sorted stream of entries into tables, and writes each while it grows.
 priv struct Cutter {
-    priv block_bytes_target: u64,
-    priv builder: TableBuilder,
+    priv buffers: WorkBuffers,
     /// The unfinished file, and how much it has, once there is one.
     priv file: Option<u64>,
     priv file_bytes: u64,
     priv tables: Vec<Table>,
 }
 
-priv fn Cutter.new(c: Config) -> Cutter {
-    Cutter {
-        block_bytes_target: c.block_bytes_target,
-        builder: TableBuilder.new(c.block_bytes_target),
-        file: .None,
-        file_bytes: 0,
-        tables: [],
-    }
+priv fn Cutter.new(move buffers: WorkBuffers) -> Cutter {
+    assert buffers.builder.entry_bytes() == 0
+    Cutter { buffers, file: .None, file_bytes: 0, tables: [] }
 }
 
 /// Adds an entry. Call `cut` before adding another.
 priv fn Cutter.push(mut cutter: Cutter, key: [u8], kind: EntryKind, body: [u8], c: Config) {
     // Only operators that break their laws make an entry larger than a record.
     assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max
-    cutter.builder.push(key, kind, body)
+    cutter.buffers.builder.push(key, kind, body)
 }
 
 /// Ends the table if it is large enough, unless what can still come would make too small a table.
@@ -38,13 +56,13 @@ priv fn Cutter.cut(mut cutter: Cutter, left: u64, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
     let target = c.table_bytes_target
-    if cutter.builder.entry_bytes() >= target && left >= target / 2 {
-        cutter.finish(state)?
-    } else if cutter.builder.finished().len() >= target / TABLE_PIECES {
+    if cutter.buffers.builder.entry_bytes() >= target && left >= target / 2 {
+        cutter.finish(c, state)?
+    } else if cutter.buffers.builder.finished().len() >= target / TABLE_PIECES {
         let file = cutter.file_started()?
-        TableFiles.add(file, cutter.file_bytes, cutter.builder.finished())?
-        cutter.file_bytes += cutter.builder.finished().len()
-        cutter.builder.take_finished()
+        TableFiles.add(file, cutter.file_bytes, cutter.buffers.builder.finished())?
+        cutter.file_bytes += cutter.buffers.builder.finished().len()
+        cutter.buffers.builder.take_finished()
     }
 }
 
@@ -60,19 +78,19 @@ priv fn Cutter.file_started(mut cutter: Cutter) -> u64
 
 /// Ends the table, if it has any entry. Leaves its file unfinished if there is one for the same
 /// table already.
-priv fn Cutter.finish(mut cutter: Cutter, state: ReadHandle)
+priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
-    if cutter.builder.entry_bytes() == 0 { return }
-    let next = TableBuilder.new(cutter.block_bytes_target)
-    let (table, rest) = TableBuilder.finish(std.mem.replace(mut cutter.builder, next))
+    if cutter.buffers.builder.entry_bytes() == 0 { return }
+    let table = table_builder_end(mut cutter.buffers.builder)
     let id = table.info.id
     let is_held = state.with { mut s => s.claim(id) }
     if !is_held {
         let file = cutter.file_started()?
-        TableFiles.add(file, cutter.file_bytes, rest)?
+        TableFiles.add(file, cutter.file_bytes, cutter.buffers.builder.finished())?
         TableFiles.finish(file, id)?
     }
+    table_builder_reset(mut cutter.buffers.builder)
     cutter.file = .None
     cutter.file_bytes = 0
     cutter.tables.push(table)
@@ -96,7 +114,7 @@ pub struct Job {
 }
 
 /// A job that has read nothing yet.
-pub fn Job.new(c: Config, move parts: Vec<Part>) -> Job {
+pub fn Job.new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
     let work = parts_work(parts)
     Job {
         parts,
@@ -107,7 +125,7 @@ pub fn Job.new(c: Config, move parts: Vec<Part>) -> Job {
         part_end: 0,
         source: RunReader.new([]),
         target: RunReader.new([]),
-        cutter: Cutter.new(c),
+        cutter: Cutter.new(move buffers),
         outputs: [],
     }
 }
@@ -139,7 +157,7 @@ pub fn Job.advance(
         }
         let is_finished = j.parts[j.part].is_move || !j.merge_next(c, state)?
         if is_finished {
-            j.cutter.finish(state)?
+            j.cutter.finish(c, state)?
             j.outputs.push(std.mem.take(mut j.cutter.tables))
             j.part += 1
             j.is_started = false
@@ -215,10 +233,11 @@ priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: boo
 }
 
 /// Puts a finished job's outputs in the place of its inputs in `set`, but leaves the flush tables
-/// there. Returns the new tables, and the depths whose runs changed.
-pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64) {
+/// there. Returns the new tables, the depths whose runs changed, and the buffers for other work.
+pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuffers) {
     assert j.is_done()
-    let Job { parts, outputs, .. } = move j
+    let Job { parts, outputs, cutter, .. } = move j
+    let Cutter { buffers, .. } = move cutter
     let new: Vec<Table> = []
     let changed: u64 = 0
     let gone: Vec<Set<ContentId>> = [Set.new() for _ in 0..set.levels.len()]
@@ -248,7 +267,7 @@ pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64) {
             set.levels[i] = level_run_replaced(set.levels[i], gone[i], move added)
         }
     }
-    (new, changed)
+    (new, changed, buffers)
 }
 
 /// The tables that a finished job has written. None is visible before `install`.
@@ -259,7 +278,8 @@ pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
     out
 }
 
-/// The most bytes of a memtable that are copied at once, since readers wait meanwhile.
+/// The most bytes of a memtable that are copied at once, since readers wait meanwhile. The last
+/// entry can go beyond it.
 priv const FLUSH_SLICE_BYTES: u64 = 262_144
 
 /// Writes the memtable of a finished cycle as tables, in slices, cut the way compaction does. The
@@ -271,25 +291,31 @@ pub struct Flush {
     /// The bytes that the cycle's records wrote, and how many of those were looked at so far.
     pub work: u64,
     pub work_done: u64,
-    /// The key to go on from. `None` once the tables are finished.
-    priv rest: Option<Vec<u8>>,
-    /// Holds nothing between slices. Kept for its memory.
-    priv entries: EntryList,
+    /// Where to go on in the memtable. `None` once the tables are finished.
+    priv rest: Option<FlushPoint>,
+    /// What the versions of a key come to that were copied so far, while more of them are left.
+    priv pending: Option<Entry>,
     priv cutter: Cutter,
     /// How level 1 divides the entries.
     priv divided: FlushShares,
 }
 
 /// A flush of the cycle that ended at `lsn`, before any of its `work` is done.
-pub fn Flush.new(c: Config, level_1: LevelRun, lsn: Lsn, cycle: u64, work: u64) -> Flush {
+pub fn Flush.new(
+    level_1: LevelRun,
+    lsn: Lsn,
+    cycle: u64,
+    work: u64,
+    move buffers: WorkBuffers,
+) -> Flush {
     Flush {
         lsn,
         cycle,
         work,
         work_done: 0,
-        rest: .Some([]),
-        entries: EntryList.new(),
-        cutter: Cutter.new(c),
+        rest: .Some(.Start),
+        pending: .None,
+        cutter: Cutter.new(move buffers),
         divided: FlushShares.new(level_1),
     }
 }
@@ -298,37 +324,82 @@ pub fn Flush.new(c: Config, level_1: LevelRun, lsn: Lsn, cycle: u64, work: u64) 
 pub fn Flush.is_done(f: Flush) -> bool { f.rest is .None }
 
 /// Goes on until `work_done` reaches `work_wanted` or the flush is done. It may overshoot by the
-/// writes to one key. After a failure, the flush is of no more use.
+/// writes to one key that a later one replaced, and by one more. After a failure, the flush is of
+/// no more use.
 pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
-    // Bounded: each pass looks at one key at least.
-    while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {
+    // Bounded: each pass copies a version, or searches `FLUSH_SEARCH_MAX` of them for the first.
+    while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted >= f.work) {
         let slice = std.num.min(work_wanted.saturating_sub(f.work_done), FLUSH_SLICE_BYTES)
-        let (cycle, lsn) = (f.cycle, f.lsn)
-        let entries = std.mem.replace(mut f.entries, EntryList.new())
-        let end = ChunkEnd { rest: .None, bytes: 0 }
-        state.with { mut s => end = s.chunk(cycle, lsn, from, .None, slice, mut entries) }
-        entries.combine_versions()
-        f.divided.add(entries)
-        for i in 0..entries.len() {
-            f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
-            f.cutter.cut(std.u64.MAX, c, state)?
+        let entries = std.mem.replace(mut f.cutter.buffers.entries, EntryList.new())
+        let (cycle, rest, bytes) = (f.cycle, f.rest, 0u64)
+        state.with { mut s =>
+            bytes = read_state_flush_slice(s, cycle, mut rest, slice, mut entries)
         }
-        entries.clear()
-        f.entries = entries
-        if end.rest is .None { f.cutter.finish(state)? }
-        f.work_done += end.bytes
-        f.rest = end.rest
+        f.work_done += bytes
+        f.rest = rest
+        f.write(entries, c, state)?
+        entry_list_reset(mut entries)
+        f.cutter.buffers.entries = entries
+        if f.rest is .None { f.cutter.finish(c, state)? }
     }
-    if f.is_done() { assert f.work_done == f.work }
+    if f.is_done() {
+        assert f.work_done == f.work
+        assert f.pending is .None
+    }
 }
 
-/// The tables of a flush that is done, and how level 1 divides them.
-pub fn Flush.finish(move f: Flush) -> (Vec<Table>, Vec<FlushShare>) {
+/// Writes what the versions in `entries` come to, except for a key that goes on in the next slice.
+priv fn Flush.write(mut f: Flush, entries: EntryList, c: Config, state: ReadHandle)
+    needs { TableFiles, Operators } fails { std.sys.IoError }
+{
+    let goes_on = f.rest is .Some(.Copy(_))
+    let from: u64 = 0
+    match std.mem.take(mut f.pending) {
+        .Some(older) => {
+            let (entry, end) = entry_list_fold(entries, 0, older)
+            if goes_on && end == entries.len() {
+                f.pending = .Some(entry)
+                return
+            }
+            // It can be as large as a record. So it does not go into `combined`, where the largest
+            // entry of this slice may have to fit too.
+            flush_shares_add_entry(mut f.divided, entry)
+            f.cutter.push(entry.key, entry.kind, entry.body, c)
+            f.cutter.cut(std.u64.MAX, c, state)?
+            from = end
+        }
+        .None => if !goes_on && !entry_list_has_versions(entries) {
+            f.write_combined(entries, c, state)?
+            return
+        }
+    }
+    let combined = std.mem.replace(mut f.cutter.buffers.combined, EntryList.new())
+    f.pending = entry_list_combine(entries, from, goes_on, mut combined)
+    // Operators never make more bytes than they get, so this list is as small as the slice.
+    assert combined.bytes_between(0, combined.len()) <= entries.bytes_between(0, entries.len())
+    f.write_combined(combined, c, state)?
+    entry_list_reset(mut combined)
+    f.cutter.buffers.combined = combined
+}
+
+/// Adds the next entries, one for each key.
+priv fn Flush.write_combined(mut f: Flush, entries: EntryList, c: Config, state: ReadHandle)
+    needs { TableFiles } fails { std.sys.IoError }
+{
+    f.divided.add(entries)
+    for i in 0..entries.len() {
+        f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
+        f.cutter.cut(std.u64.MAX, c, state)?
+    }
+}
+
+/// The tables of a flush that is done, how level 1 divides them, and the buffers for other work.
+pub fn Flush.finish(move f: Flush) -> (Vec<Table>, Vec<FlushShare>, WorkBuffers) {
     assert f.is_done()
     let Flush { cutter, divided, .. } = move f
-    let Cutter { tables, .. } = move cutter
+    let Cutter { tables, buffers, .. } = move cutter
     let FlushShares { shares, .. } = move divided
-    (tables, shares)
+    (tables, shares, buffers)
 }

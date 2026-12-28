@@ -112,26 +112,60 @@ pub fn EntryList.drop_front(mut l: EntryList, count: u64) {
 /// Makes one entry of those next to each other that have the same key, which go from the oldest to
 /// the newest. Copies nothing if every key is there once.
 pub fn EntryList.combine_versions(mut l: EntryList) needs { Operators } {
-    for i in 1..std.num.max(l.len(), 1) {
-        if std.bytes.eq(l.key(i - 1), l.key(i)) { break }
-    } else {
-        return
-    }
+    if !entry_list_has_versions(l) { return }
     let out = EntryList.new()
-    let at: u64 = 0
+    let pending = entry_list_combine(l, 0, false, mut out)
+    assert pending is .None
+    l = out
+}
+
+/// Whether any key is there more than once. Entries with the same key are next to each other.
+priv fn entry_list_has_versions(l: EntryList) -> bool {
+    for i in 1..std.num.max(l.len(), 1) {
+        if std.bytes.eq(l.key(i - 1), l.key(i)) { return true }
+    }
+    false
+}
+
+/// Combines `older` with the entries from `from` on that are newer versions of its key. Returns
+/// what they come to, and where the next key starts.
+priv fn entry_list_fold(l: EntryList, from: u64, move older: Entry) -> (Entry, u64)
+    needs { Operators }
+{
+    let entry = older
+    let at = from
+    while at < l.len() && std.bytes.eq(l.key(at), entry.key) {
+        entry = entry_combine(entry, l.entry(at))
+        at += 1
+    }
+    (entry, at)
+}
+
+/// Adds one entry for each key from entry `from` on to `out`: what its versions, from the oldest
+/// to the newest, come to.
+///
+/// `goes_on` says that the next list has more versions of the last key. This then returns what
+/// there is of it so far, and does not add it.
+priv fn entry_list_combine(l: EntryList, from: u64, goes_on: bool, mut out: EntryList)
+    -> Option<Entry>
+    needs { Operators }
+{
+    let at = from
     while at < l.len() {
-        let end = at + 1
-        while end < l.len() && std.bytes.eq(l.key(at), l.key(end)) { end += 1 }
-        if end == at + 1 {
+        let next = at + 1
+        let has_newer = goes_on
+        if next < l.len() { has_newer = std.bytes.eq(l.key(at), l.key(next)) }
+        if !has_newer {
             out.push(l.key(at), l.kind(at), l.body(at))
-        } else {
-            let entry = l.entry(at)
-            for i in at + 1..end { entry = entry_combine(entry, l.entry(i)) }
-            out.push(entry.key, entry.kind, entry.body)
+            at = next
+            continue
         }
+        let (entry, end) = entry_list_fold(l, next, l.entry(at))
+        if goes_on && end == l.len() { return .Some(entry) }
+        out.push(entry.key, entry.kind, entry.body)
         at = end
     }
-    l = out
+    .None
 }
 
 /// A copy of entry `i`.
@@ -141,3 +175,10 @@ priv fn EntryList.entry(l: EntryList, i: u64) -> Entry {
 
 /// Drops all entries, but keeps the memory for others.
 pub fn EntryList.clear(mut l: EntryList) { l.drop_front(l.len()) }
+
+/// Drops all entries, and the memory too if it is more than a buffer for work may keep.
+priv fn entry_list_reset(mut l: EntryList) {
+    work_buf_reset(mut l.bytes, WORK_BUF_KEPT_BYTES)
+    work_buf_reset(mut l.slots, WORK_BUF_KEPT_BYTES)
+    l.first = 0
+}

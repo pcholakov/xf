@@ -1,0 +1,382 @@
+/// The slices in which a flush reads a memtable, and the tables it makes, against reading each key
+/// whole.
+namespace xf
+
+/// The memtable of the first cycle, which takes no more writes, with a list of what is in it.
+priv linear struct Frozen {
+    priv state: ReadHandle,
+    priv lsn: Lsn,
+    /// `Entry.bytes_len` of all the writes, and of the largest one.
+    priv bytes: u64,
+    priv largest: u64,
+}
+
+priv fn frozen_config() -> Config {
+    Config {
+        memtable_bytes_max: 33_554_432,
+        cycle_records_max: 65_536,
+        record_bytes_max: 4_194_304,
+        table_bytes_target: 131_072,
+        block_bytes_target: 4096,
+        level_1_bytes_max: 33_554_432,
+        level_growth: 4,
+        levels: 3,
+    }
+}
+
+/// The memtable that these records make, one after another.
+priv fn Frozen.of(records: Vec<EntryList>) -> Frozen {
+    let config = frozen_config()
+    let manifest = Manifest {
+        config, operators_id: 1, lsn: Lsn { raw: 0 }, cycle: 0, tables: TableSet.new(config.levels),
+    }
+    let state = ReadHandle.new(manifest, Map.new(), 0)
+    let (bytes, largest) = (0u64, 0u64)
+    for i in 0..records.len() {
+        let l = records[i]
+        state.write(Lsn { raw: i + 1 }, l)
+        bytes += l.bytes_between(0, l.len())
+        for j in 0..l.len() { largest = std.num.max(largest, l.bytes_between(j, j + 1)) }
+    }
+    state.with { mut s => s.next_cycle() }
+    Frozen { state, lsn: Lsn { raw: records.len() }, bytes, largest }
+}
+
+priv fn Frozen.close(move f: Frozen) {
+    let Frozen { state, .. } = move f
+    ReadHandle.release(move state)
+}
+
+/// The versions that decide each key, with every key copied whole.
+priv fn Frozen.whole(f: Frozen) -> EntryList {
+    let out = EntryList.new()
+    f.state.with { mut s =>
+        let end = s.chunk(1, f.lsn, [], .None, std.u64.MAX, mut out)
+        assert end.rest is .None
+        assert end.bytes == f.bytes
+    }
+    out
+}
+
+/// Random writes to few keys, some of them long, large or both. A key can be there twice in a
+/// record.
+priv fn mixed_records(seed: u64) -> Vec<EntryList> {
+    let r = Random { state: seed }
+    let out: Vec<EntryList> = []
+    for _ in 0..150u64 {
+        let l = EntryList.new()
+        for _ in 0..1 + r.below(8) {
+            let key: Vec<u8> = []
+            if r.below(16) == 0 { key.resize_u8([5000u64, SLAB_BYTES + 9][r.below(8) / 7], 3) }
+            key.push_bytes(key_of(r.below(12)))
+            let body: Vec<u8> = []
+            let len = if r.below(64) == 0 { r.below(700_000) } else { r.below(60) }
+            body.resize_u8(len, r.below(256).to_u8()) // Fits: below 256.
+            match r.below(12) {
+                0 => l.push(key, .Value, body)
+                1 => l.push(key, .Delete, [])
+                _ => l.push(key, .Operand, body)
+            }
+        }
+        out.push(l)
+    }
+    out
+}
+
+/// Keys with one version around three hot ones. The first has `count` operands. The second has as
+/// many older writes, then a value, then as many operands. The third has as many values.
+priv fn hot_records(count: u64, body_bytes: u64) -> Vec<EntryList> {
+    let r = Random { state: count }
+    let out: Vec<EntryList> = []
+    let each: u64 = 50
+    for i in 0..2 * count / each { // Rounds down.
+        let l = EntryList.new()
+        let is_late = i >= count / each
+        for j in 0..each {
+            let body = hot_body(mut r, body_bytes)
+            if is_late { l.push(key_of(10), .Operand, body) }
+            let kind: EntryKind = if i == count / each && j == 0 { .Value } else { .Operand }
+            l.push(key_of(20), kind, body)
+            if is_late { l.push(key_of(30), .Value, body) }
+        }
+        l.push(key_of(1000 + i), .Value, [1, 2, 3])
+        l.push(key_of(i % 40 * 2 + 1), .Operand, [4, 5])
+        out.push(l)
+    }
+    out
+}
+
+priv fn check_slices(f: Frozen, bytes_max: u64) needs { std.test.Asserts } {
+    let whole = f.whole()
+    let (at, bytes, slices) = (0u64, 0u64, 0u64)
+    let point: Option<FlushPoint> = .Some(.Start)
+    while point is .Some(_) {
+        let out = EntryList.new()
+        let passed: u64 = 0
+        f.state.with { mut s =>
+            passed = read_state_flush_slice(s, 1, mut point, bytes_max, mut out)
+        }
+        assert out.bytes_between(0, out.len()) <= bytes_max + f.largest
+        assert passed >= out.bytes_between(0, out.len())
+        // Only a slice that is still searching a key copies nothing.
+        if out.len() == 0 { assert passed == 0 || point is .Some(.Search(_)) || point is .None }
+        for i in 0..out.len() {
+            assert std.bytes.eq(out.key(i), whole.key(at))
+            assert out.kind(i) == whole.kind(at)
+            assert std.bytes.eq(out.body(i), whole.body(at))
+            at += 1
+        }
+        bytes += passed
+        slices += 1
+        assert slices <= 2 * f.bytes + 1 // It comes to an end.
+    }
+    assert at == whole.len()
+    assert bytes == f.bytes
+}
+
+test "slices of a flush copy each version that counts once, and count each write once" {
+    for seed in 1..13u64 {
+        let f = Frozen.of(mixed_records(seed))
+        defer Frozen.close(move f)
+        for bytes_max in [0u64, 1, 70, 3000, FLUSH_SLICE_BYTES, std.u64.MAX] {
+            // Without room to spare, the sum in the check overflows.
+            check_slices(f, std.num.min(bytes_max, 1 << 40))
+        }
+    }
+}
+
+test "slices of a flush stay small, however many versions a key has" {
+    // More versions than one slice searches.
+    let f = Frozen.of(hot_records(3 * FLUSH_SEARCH_MAX, 100))
+    defer Frozen.close(move f)
+    assert f.largest < 200
+    for bytes_max in [1000u64, 50_000, FLUSH_SLICE_BYTES] { check_slices(f, bytes_max) }
+}
+
+test "a memtable without entries is flushed in one slice" {
+    let f = Frozen.of([])
+    defer Frozen.close(move f)
+    check_slices(f, 1000)
+}
+
+/// The names of the tables that a flush must write, and the bytes of each share.
+priv fn tables_wanted(f: Frozen, c: Config, level_1: LevelRun) -> (Vec<ContentId>, Vec<u64>)
+    needs { Operators }
+{
+    let all = f.whole()
+    all.combine_versions()
+    let shares = FlushShares.new(level_1)
+    shares.add(all)
+    let ids: Vec<ContentId> = []
+    let builder = TableBuilder.new(c.block_bytes_target)
+    for i in 0..all.len() {
+        builder.push(all.key(i), all.kind(i), all.body(i))
+        if builder.entry_bytes() >= c.table_bytes_target || i + 1 == all.len() {
+            let full = std.mem.replace(mut builder, TableBuilder.new(c.block_bytes_target))
+            ids.push(TableBuilder.finish(move full).0.info.id)
+        }
+    }
+    (ids, [share.bytes for share in shares.shares])
+}
+
+/// Level 1 as it could be, so that a flush has several shares. One ends within the hot keys.
+priv fn some_level_1() -> LevelRun {
+    level_run_of([TableInfo {
+        id: ContentId.of(key_of(last)),
+        entry_bytes: 100,
+        entries: 1,
+        deletes: 0,
+        operands: 0,
+        file_bytes: 100,
+        tail_bytes: 50,
+        key_first: key_of(last - 1),
+        key_last: key_of(last),
+    } for last in [5u64, 20, 1100, 1300]])
+}
+
+/// Flushes in steps of `step` bytes with `buffers`, and returns those.
+priv fn check_flush(f: Frozen, step: u64, is_small: bool, move buffers: WorkBuffers) -> WorkBuffers
+    needs { TableFiles, Operators, std.test.Asserts } fails { std.sys.IoError }
+{
+    let c = frozen_config()
+    let (ids, shares) = tables_wanted(f, c, some_level_1())
+    let flush = Flush.new(some_level_1(), f.lsn, 1, f.bytes, move buffers)
+    while !flush.is_done() {
+        flush.advance(c, f.state, flush.work_done.saturating_add(step))?
+        let entries = flush.cutter.buffers.entries.bytes.cap()
+        assert entries <= WORK_BUF_KEPT_BYTES
+        // A slice that was larger than that would have left no memory at all. A buffer doubles.
+        if is_small {
+            assert entries > 0
+            assert entries <= 2 * (FLUSH_SLICE_BYTES + f.largest)
+        }
+    }
+    let (tables, divided, left) = Flush.finish(move flush)
+    assert [t.info.id for t in tables] == ids
+    assert [share.bytes for share in divided] == shares
+    left
+}
+
+test "a flush writes the tables that it would if it copied every key whole" {
+    let c = frozen_config()
+    provide { MemoryTables, LongTail } {
+        let buffers = work_buffers_new(c)
+        let hot = Frozen.of(hot_records(3 * FLUSH_SEARCH_MAX, 100))
+        defer Frozen.close(move hot)
+        for step in [30_000u64, 1_000_000, std.u64.MAX] {
+            buffers = check_flush(hot, step, true, move buffers)?
+        }
+        for seed in 20..26u64 {
+            let f = Frozen.of(mixed_records(seed))
+            defer Frozen.close(move f)
+            for step in [5000u64, std.u64.MAX] {
+                buffers = check_flush(f, step, false, move buffers)?
+            }
+        }
+    }
+}
+
+/// Keeps all that was ever merged, so that what a key comes to stays large.
+priv layer Append: Operators {
+    fn id() -> u64 { 78 }
+    fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
+        if value is .Some(v) { joined(v, operand) } else { bytes_copy(operand) }
+    }
+    fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> { joined(older, newer) }
+    fn keep(_key: [u8], _value: [u8]) -> bool { true }
+}
+
+priv fn joined(older: [u8], newer: [u8]) -> Vec<u8> {
+    let all = bytes_copy(older)
+    all.push_bytes(newer)
+    all
+}
+
+test "a large entry carried from one slice is never listed with a large one of the next" {
+    let r = Random { state: 5 }
+    let first = EntryList.new()
+    first.push(key_of(1), .Value, hot_body(mut r, 3_000_000))
+    let second = EntryList.new()
+    second.push(key_of(1), .Operand, [7])
+    second.push(key_of(2), .Value, hot_body(mut r, 3_000_000))
+    let f = Frozen.of([first, second])
+    defer Frozen.close(move f)
+    let c = frozen_config()
+    provide { MemoryTables, Append } {
+        // The first slice ends after the value of key 1. The second has the operand, and key 2.
+        // `Flush.write` asserts that it lists no more than the slice has.
+        for step in [1000u64, std.u64.MAX] {
+            let _ = check_flush(f, step, false, work_buffers_new(c))?
+        }
+    }
+}
+
+test "a flush that waits within a table does not hold on to what a large block took" {
+    let c = Config.default()
+    let l = EntryList.new()
+    l.push(key_of(1), .Value, [0 for _ in 0..3_000_000u64])
+    l.push(key_of(2), .Value, [1, 2, 3])
+    let f = Frozen.of([l])
+    defer Frozen.close(move f)
+    provide { MemoryTables, Tail } {
+        let flush = Flush.new(level_run_new(), f.lsn, 1, f.bytes, work_buffers_new(c))
+        flush.advance(c, f.state, 1)?
+        assert !flush.is_done()
+        let table = flush.cutter.buffers.builder
+        assert table.entry_bytes() > 3_000_000
+        assert table.builder.packed.cap() <= WORK_BUF_KEPT_BYTES
+        assert table.builder.unpacked.cap() <= WORK_BUF_KEPT_BYTES
+        assert table.builder.bytes.cap() <= finished_kept_max(c)
+        // The values of a paused flush are in its table, and nowhere else.
+        assert memory_of(flush.cutter.buffers) < WORK_BUF_KEPT_BYTES
+        flush.advance(c, f.state, std.u64.MAX)?
+        let _ = Flush.finish(move flush)
+    }
+}
+
+test "a block builder lets go of what a large block took when it ends or is taken" {
+    let b = BlockBuilder.new()
+    // Enough restarts for more memory than a buffer keeps, as a block of 16 MiB can have.
+    let restarts = WORK_BUF_KEPT_BYTES / 8 + 1
+    for i in 0..restarts * RESTART_INTERVAL { b.push(key_of(i), .Value, []) }
+    assert b.restarts.cap() * 8 > WORK_BUF_KEPT_BYTES
+    let _ = b.end_block()
+    assert b.restarts.cap() * 8 <= WORK_BUF_KEPT_BYTES
+    assert b.finished().len() > WORK_BUF_KEPT_BYTES
+    b.take_finished()
+    assert b.bytes.cap() <= WORK_BUF_KEPT_BYTES
+}
+
+/// The memory that work buffers hold on to.
+priv fn memory_of(w: WorkBuffers) -> u64 {
+    w.builder.index.cap() + w.builder.lower.cap() + w.builder.key_first.cap()
+        + 8 * (w.builder.entries_at.cap() + w.builder.hashes.cap())
+        + 8 * w.builder.builder.restarts.cap()
+        + w.builder.builder.bytes.cap() + w.builder.builder.key_last.cap()
+        + w.builder.builder.packed.cap() + w.builder.builder.unpacked.cap()
+        + w.entries.bytes.cap() + w.combined.bytes.cap()
+        + std.mem.size_of<EntrySlot>() * (w.entries.slots.cap() + w.combined.slots.cap())
+}
+
+test "work buffers keep what ordinary tables need, and let go of what one large record took" {
+    let c = Config.default()
+    // Enough for two tables of about the size that Restate's are.
+    let records: Vec<EntryList> = []
+    let r = Random { state: 3 }
+    for i in 0..1200u64 {
+        let l = EntryList.new()
+        for j in 0..100u64 { l.push(key_of(i * 100 + j), .Value, hot_body(mut r, 120)) }
+        records.push(l)
+    }
+    provide { MemoryTables, Tail } {
+        let ordinary = Frozen.of(records)
+        defer Frozen.close(move ordinary)
+        let first = Flush.new(level_run_new(), ordinary.lsn, 1, ordinary.bytes, work_buffers_new(c))
+        first.advance(c, ordinary.state, std.u64.MAX)?
+        let (tables, _, buffers) = Flush.finish(move first)
+        assert tables.len() == 2
+        // No buffer that such tables need was too large to keep.
+        assert buffers.builder.builder.bytes.cap() > c.table_bytes_target / TABLE_PIECES
+        assert buffers.builder.hashes.cap() * 8 > c.table_bytes_target / 20
+        assert buffers.builder.index.cap() > 0
+        assert buffers.entries.bytes.cap() >= FLUSH_SLICE_BYTES
+        let kept = memory_of(buffers)
+        // Two large keys, which go through all of them. Half of the second value is zeros, so that
+        // its block is stored compressed, and is unpacked again for a check.
+        let key = hot_body(mut r, 2_000_000)
+        let large = EntryList.new()
+        for _ in 0..2u64 { large.push(key, .Operand, hot_body(mut r, 1_000_000)) }
+        let body = hot_body(mut r, 1_500_000)
+        for _ in 0..1_500_000u64 { body.push(0) }
+        large.push(key_of(1), .Value, body)
+        let rare = Frozen.of([large])
+        defer Frozen.close(move rare)
+        let second = Flush.new(level_run_new(), rare.lsn, 1, rare.bytes, move buffers)
+        second.advance(c, rare.state, std.u64.MAX)?
+        let (_, _, left) = Flush.finish(move second)
+        assert memory_of(left) <= kept
+        assert left.builder.builder.bytes.cap() <= finished_kept_max(c)
+        assert left.builder.builder.packed.cap() <= WORK_BUF_KEPT_BYTES
+        assert left.builder.builder.unpacked.cap() <= WORK_BUF_KEPT_BYTES
+    }
+}
+
+test "large keys and shared prefixes do not stay in builder buffers past their block" {
+    let t = TableBuilder.new(16_384)
+    let big_key = [1u8 for _ in 0..3_000_000u64]
+    t.push(big_key, .Value, [1])
+    let prefix_a = [2u8 for _ in 0..1_200_001u64]
+    prefix_a[1_200_000] = 1
+    let prefix_b = [2u8 for _ in 0..1_200_001u64]
+    prefix_b[1_200_000] = 2
+    t.push(prefix_a, .Value, [1])
+    t.push(prefix_b, .Value, [1])
+    // A subsequent block ending in a 1-byte key trims both `key_last` and `lower`.
+    let tail_a = [3u8 for _ in 0..20_000u64]
+    t.push(tail_a, .Value, [1])
+    t.push([4u8], .Value, [1])
+    let pad = [5u8 for _ in 0..20_000u64]
+    t.push(pad, .Value, [1])
+    assert t.builder.key_last.cap() <= WORK_BUF_KEPT_BYTES
+    assert t.lower.cap() <= WORK_BUF_KEPT_BYTES
+}

@@ -1,16 +1,14 @@
 Where a flush is cut into tables depends on how its work was sliced, so replicas can differ.
 
 diff --git a/engine/job.blood b/engine/job.blood
-index d831510..17f5b58 100644
 --- a/engine/job.blood
 +++ b/engine/job.blood
-@@ -310,7 +310,8 @@ pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u6
-         f.divided.add(entries)
-         for i in 0..entries.len() {
-             f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
--            f.cutter.cut(std.u64.MAX, c, state)?
-+            let is_last = i + 1 == entries.len()
-+            f.cutter.cut(if is_last { 0 } else { std.u64.MAX }, c, state)?
-         }
-         entries.clear()
-         f.entries = entries
+@@ -375,6 +375,7 @@
+     f.divided.add(entries)
+     for i in 0..entries.len() {
+         f.cutter.push(entries.key(i), entries.kind(i), entries.body(i), c)
+-        f.cutter.cut(std.u64.MAX, c, state)?
++        let is_last = i + 1 == entries.len()
++        f.cutter.cut(if is_last { 0 } else { std.u64.MAX }, c, state)?
+     }
+ }

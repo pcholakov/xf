@@ -19,7 +19,7 @@ engine/loan.blood	Store.take_back	assert l.is_done()		An assertion about the cal
 engine/loan.blood	Store.give_up	assert s.is_lent()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/loan.blood	Store.give_up	assert s.phase is .FlushLent { .. }		An assertion about the caller, or about the engine. No test can see a trap.
 engine/loan.blood	Store.is_waiting_for	done < due	done <= due	Waits for the first step of a helper a little sooner, and as often in all.
-engine/table.blood	TableBuilder.finish	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/table.blood	table_builder_end	assert t.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/table.blood	Table.of_tail	if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }	if tail.len() != info.tail_bytes || tail.len() <= FOOTER_BYTES { fail Corrupt.BadFormat }	With nothing before the footer, the index cannot be shorter than what is there, which the next check wants.
 engine/table.blood	Table.of_tail	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A file that is all tail has no room for a block, which the last check wants.
 engine/table.blood	Table.of_tail	if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }	if footer.u32()? != TABLE_MAGIC || index_bytes > filter_end { fail Corrupt.BadFormat }	The filter would be empty, and a table with an entry has a longer one.
@@ -30,6 +30,8 @@ engine/block.blood	BlockBuilder.check_packed	assert std.bytes.eq(b.unpacked, b.b
 engine/block.blood	BlockBuilder.end_block	assert b.entries > 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.end_block	assert b.bytes_len() <= 0xffff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.end_block	b.check_packed()		Reads back what was just compressed, and fails only if the compressor has a bug.
+engine/block.blood	BlockBuilder.end_block	let is_mostly_free = b.bytes.len() < b.bytes.cap() / 2 // Rounds down.	let is_mostly_free = b.bytes.len() <= b.bytes.cap() / 2 // Rounds down.	Only decides whether a buffer exactly at the limit is copied. Its bytes are the same.
+engine/block.blood	BlockBuilder.end_block	if is_mostly_free && b.bytes.cap() > b.bytes_kept_max { b.bytes = bytes_copy(b.bytes) }	if is_mostly_free && b.bytes.cap() >= b.bytes_kept_max { b.bytes = bytes_copy(b.bytes) }	Only decides whether a buffer exactly at the limit is copied. Its bytes are the same.
 engine/block.blood	BlockBuilder.finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	BlockBuilder.take_finished	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/block.blood	Block.unpack	if packed.len() < 4 { fail Corrupt.BadFormat }	if packed.len() <= 4 { fail Corrupt.BadFormat }	No bytes before the length make no block, which `Block.check` or `decompress` refuses.
@@ -37,6 +39,7 @@ engine/block.blood	Block.unpack	if bytes_len / 255 > end { fail Corrupt.BadForma
 engine/block.blood	Block.check	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
 engine/block.blood	Block.check	if restart < restarts && block.restart(restart) == start {	if restart <= restarts && block.restart(restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
 engine/block.blood	BlockPosition.key	assert p.at is .Some(_)		An assertion about the caller, or about the engine. No test can see a trap.
+engine/block.blood	block_builder_add_tail	assert !b.is_open()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/compress.blood	Compressor.add	assert input.len() <= 0x7fff_ffff		An assertion about the caller, or about the engine. No test can see a trap.
 engine/compress.blood	decompress	assert out.len() == 0		An assertion about the caller, or about the engine. No test can see a trap.
 engine/compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
@@ -84,18 +87,21 @@ engine/store.blood	Store.mark_published	assert root == s.defined.root		An assert
 engine/read_state.blood	ReadState.next_cycle	assert s.now.cycle_oldest == s.now.cycle		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	ReadState.hold_root	for id in tables { assert s.tables.contains(id) }	for id in tables {}	An assertion about the caller, or about the engine. No test can see a trap.
 engine/job.blood	Cutter.push	assert ENTRY_HEADER_BYTES + key.len() + body.len() <= c.record_bytes_max		An assertion about the caller, or about the engine. No test can see a trap.
-engine/job.blood	Cutter.cut	} else if cutter.builder.finished().len() >= target / TABLE_PIECES {	} else if cutter.builder.finished().len() > target / TABLE_PIECES {	Only decides when a piece of a table is written. The table is the same.
+engine/job.blood	Cutter.cut	} else if cutter.buffers.builder.finished().len() >= target / TABLE_PIECES {	} else if cutter.buffers.builder.finished().len() > target / TABLE_PIECES {	Only decides when a piece of a table is written. The table is the same.
 engine/job.blood	Job.advance	while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {	while !j.is_done() && (j.work_done <= work_wanted || work_wanted >= j.work) {	Only decides how much one call does. The tables are the same.
 engine/job.blood	Job.install	assert j.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/job.blood	Job.outputs	assert j.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
-engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done <= work_wanted || work_wanted >= f.work) {	Only decides how much one call does. The tables are the same.
-engine/job.blood	Flush.advance	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(from) && (f.work_done < work_wanted || work_wanted > f.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Flush.advance	while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(_) && (f.work_done <= work_wanted || work_wanted >= f.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Flush.advance	while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted > f.work) {	Only decides how much one call does. The tables are the same.
+engine/job.blood	Flush.advance	assert f.work_done == f.work		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Flush.advance	assert f.pending is .None		An assertion about the caller, or about the engine. No test can see a trap.
 engine/job.blood	Flush.finish	assert f.is_done()		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Cutter.new	assert buffers.builder.entry_bytes() == 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/job.blood	Flush.write	assert combined.bytes_between(0, combined.len()) <= entries.bytes_between(0, entries.len())		Holds for this code. A test fails here if a carried entry is listed with the slice again.
 engine/entry_list.blood	EntryList.bytes_between	assert from <= to		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.drop_front	assert count <= l.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.drop_front	if gone < l.bytes.len() - gone { return }	if gone <= l.bytes.len() - gone { return }	Only decides when memory is used again.
-engine/entry_list.blood	EntryList.combine_versions	if std.bytes.eq(l.key(i - 1), l.key(i)) { break }	if std.bytes.eq(l.key(i), l.key(i)) { break }	Copies the entries although no key is there twice. They are the same.
-engine/entry_list.blood	EntryList.combine_versions	let end = at + 1	let end = at	The loop below compares the entry with itself first, and gets to the same place.
+engine/entry_list.blood	entry_list_has_versions	if std.bytes.eq(l.key(i - 1), l.key(i)) { return true }	if std.bytes.eq(l.key(i), l.key(i)) { return true }	Copies the entries although no key is there twice. They are the same.
 engine/table_files.blood	Table.open	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A table has at least one block before its tail, so the two are never equal.
 engine/table_files.blood	table_file	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A table has at least one block before its tail, so the two are never equal.
 engine/entry.blood	entry_combine	assert older.key == newer.key		An assertion about the caller, or about the engine. No test can see a trap.
@@ -117,7 +123,9 @@ engine/memtable.blood	Memtable.split_leaf	assert count == LEAF_MAX		An assertion
 engine/memtable.blood	Memtable.split_leaf	let is_left = slot <= kept && !is_last	let is_left = slot < kept && !is_last	The new entry goes to the start of the right leaf instead of the end of the left one.
 engine/memtable.blood	Memtable.add_child	for i in INNER_PAIRS + 2 * half + 1..INNER_PAIRS + 2 * count {	for i in INNER_PAIRS + 2 * half..INNER_PAIRS + 2 * count {	Copies one more word, over the count of the new node, which is set right after.
 engine/memtable.blood	Memtable.add_child	assert m.height <= HEIGHT_MAX		An assertion about the caller, or about the engine. No test can see a trap.
-engine/memtable.blood	Memtable.seek_same	if e.key_len <= KEY_TOGETHER_MAX {	if e.key_len < KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
+engine/memtable_read.blood	Memtable.deciding	assert is_found		An assertion about the caller, or about the engine. No test can see a trap.
+engine/memtable_read.blood	memtable_flush_slice	if bytes >= std.num.max(bytes_max, 1) { break }	if bytes > std.num.max(bytes_max, 1) { break }	Only decides whether a slice that is exactly full takes one more entry. The tables are the same.
+engine/memtable_read.blood	memtable_flush_slice	if bytes + held_bytes_len(next) > bytes_max { break }	if bytes + held_bytes_len(next) >= bytes_max { break }	Only decides whether the version that exactly fills a slice waits for the next. The tables are the same.
 engine/env.blood	Env.new	slab_zero_used(mut slab)		The system gives zeros. This only makes it back them with memory.
 engine/slabs.blood	slab_hand_over	assert slab.bytes.len() == SLAB_BYTES		An assertion about the caller, or about the engine. No test can see a trap.
 engine/slabs.blood	SlabBytes.keep_together	if left < count { b.end += left }	if left <= count { b.end += left }	Skips room that is just enough. The next slab is as good.
@@ -127,6 +135,7 @@ engine/slabs.blood	SlabBytes.piece	assert at + count <= b.end		An assertion abou
 engine/slabs.blood	SlabBytes.copy_within	assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.extend_key	assert l.slots[last].body_start + piece.len() == l.bytes.len()		An assertion about the caller, or about the engine. No test can see a trap.
 engine/entry_list.blood	EntryList.extend_body	assert l.len() > 0		An assertion about the caller, or about the engine. No test can see a trap.
+engine/entry_list.blood	EntryList.combine_versions	assert pending is .None		An assertion about the caller, or about the engine. No test can see a trap.
 engine/read_state.blood	slice_end	if entries.bytes_between(first, end) <= WRITE_SLICE_BYTES { return end }	if entries.bytes_between(first, end) < WRITE_SLICE_BYTES { return end }	The loop below then ends at the same place, only later.
 engine/read_state.blood	slice_end	while next < end && entries.bytes_between(first, next) < WRITE_SLICE_BYTES { next += 1 }	while next <= end && entries.bytes_between(first, next) < WRITE_SLICE_BYTES { next += 1 }	All entries together are larger than a slice here, so the loop ends before.
 engine/read_state.blood	read_state_slabs_short	if wanted <= s.slabs.free.len() { return 0 }	if wanted < s.slabs.free.len() { return 0 }	The line below gives the same.

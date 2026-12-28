@@ -765,6 +765,9 @@ by giving its slabs back.
 - Each entry says how many bytes all versions of its key have up to there. Nearly every record may
   write the same key, and a flush has to know the size of all that to keep its pace. Reading 34,000
   versions one by one, far apart in memory, once took it 3 ms.
+- A flush copies the versions of one key in slices too, and carries what they come to so far from
+  one slice to the next. So a key that thousands of records merged into neither fills the memory nor
+  makes readers wait.
 - A record goes in under the lock in parts of about 256 KiB, so that a large one does not hold up
   readers. They see none of it before the last part.
 

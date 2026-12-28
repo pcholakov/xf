@@ -33,6 +33,16 @@ pub fn bytes_copy(bytes: [u8]) -> Vec<u8> {
     out
 }
 
+/// The most memory that most buffers for work keep for the next use. A rare large record makes them
+/// grow to several MiB, which every store on a machine would hold on to otherwise.
+priv const WORK_BUF_KEPT_BYTES: u64 = 1_048_576
+
+/// Empties a buffer for work. It keeps its memory, unless that is more than `kept_max` bytes.
+priv fn work_buf_reset<T>(mut buf: Vec<T>, kept_max: u64) {
+    buf.clear()
+    if buf.cap() * std.mem.size_of<T>() > kept_max { buf = [] }
+}
+
 /// The most bytes `push_varint` writes.
 priv const VARINT_BYTES_MAX: u64 = 5
 

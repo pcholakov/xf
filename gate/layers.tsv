@@ -13,6 +13,7 @@ engine/entry_list.blood	2
 engine/cache.blood	3
 engine/cache_shards.blood	4
 engine/memtable.blood	3
+engine/memtable_read.blood	4
 engine/record.blood	3
 engine/table.blood	3
 # Tables in files, and roots.

@@ -38,6 +38,8 @@ pub struct BlockBuilder {
     /// These hold nothing between blocks. They are kept for their memory.
     priv packed: Vec<u8>,
     priv unpacked: Vec<u8>,
+    /// The most memory that `bytes` keeps for blocks that are still to come.
+    priv bytes_kept_max: u64,
 }
 
 /// A builder of one empty block.
@@ -52,6 +54,7 @@ pub fn BlockBuilder.new() -> BlockBuilder {
         compressor: Compressor.new(),
         packed: [],
         unpacked: [],
+        bytes_kept_max: WORK_BUF_KEPT_BYTES,
     }
 }
 
@@ -93,10 +96,13 @@ priv fn BlockBuilder.check_packed(mut b: BlockBuilder) {
     }
     assert is_read
     assert std.bytes.eq(b.unpacked, b.bytes[b.start..b.bytes.len()])
-    b.unpacked.clear()
+    work_buf_reset(mut b.unpacked, WORK_BUF_KEPT_BYTES)
 }
 
 /// Finishes the block in progress, so that the next entry starts another. Returns it packed.
+///
+/// A store can wait in the middle of a table for as long as it gets no records. So what one large
+/// block took goes back now, and not when the table ends.
 pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     assert b.entries > 0
     // `Config.validate` keeps a block this small.
@@ -111,11 +117,19 @@ pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
         b.bytes.truncate(start)
         b.bytes.push_bytes(b.packed)
     }
-    b.packed.clear()
+    work_buf_reset(mut b.packed, WORK_BUF_KEPT_BYTES)
     b.bytes.push_u32_le(bytes_len.to_u32()) // Fits: asserted above.
     b.start = b.bytes.len()
-    b.restarts.clear()
+    work_buf_reset(mut b.restarts, WORK_BUF_KEPT_BYTES)
     b.entries = 0
+    // Compressed, a large block can leave little here. This copies at most once for each time that
+    // the buffer doubles.
+    let is_mostly_free = b.bytes.len() < b.bytes.cap() / 2 // Rounds down.
+    if is_mostly_free && b.bytes.cap() > b.bytes_kept_max { b.bytes = bytes_copy(b.bytes) }
+    let is_key_slack = b.key_last.len() < b.key_last.cap() / 2 // Rounds down.
+    if is_key_slack && b.key_last.cap() > WORK_BUF_KEPT_BYTES {
+        b.key_last = bytes_copy(b.key_last)
+    }
     b.bytes[start..b.bytes.len()]
 }
 
@@ -134,8 +148,22 @@ pub fn BlockBuilder.finished(b: BlockBuilder) -> [u8] {
 /// Drops what `finished` returned.
 pub fn BlockBuilder.take_finished(mut b: BlockBuilder) {
     assert !b.is_open()
-    b.bytes.clear()
+    work_buf_reset(mut b.bytes, b.bytes_kept_max)
     b.start = 0
+}
+
+/// Adds `tail`, which is not a block, to what `finished` returns. No block may follow it.
+priv fn block_builder_add_tail(mut b: BlockBuilder, tail: [u8]) {
+    assert !b.is_open()
+    b.bytes.push_bytes(tail)
+}
+
+/// Makes the builder like a new one, but keeps memory. No block may be in progress, so the buffers
+/// that only a block needs are empty already.
+priv fn block_builder_reset(mut b: BlockBuilder) {
+    b.take_finished()
+    b.is_new = true
+    work_buf_reset(mut b.key_last, WORK_BUF_KEPT_BYTES)
 }
 
 /// A block that was checked from end to end, so that parts of it can be read without looking at

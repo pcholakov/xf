@@ -115,7 +115,8 @@ priv fn Store.start(
     let published = root_meta_new(config, operators_id, lsn, cycle, set, visible)
     let defined = published.clone()
     let divided = FlushShares.read(config, visible, state)?
-    let job = Job.new(config, plan(config, .First, visible, divided.shares))
+    let parts = plan(config, .First, visible, divided.shares)
+    let job = Job.new(move parts, work_buffers_new(config))
     let planned = visible.grown(config)
     assert job.work <= planned.cycle_work_max()
     read_handle_admit(state, config)?
@@ -394,13 +395,13 @@ priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
 pub fn Store.start_second(mut s: Store, move first: Job) {
     s.traffic.written += tables_bytes(first.outputs())
-    let (added, changed) = first.install(mut s.visible)
+    let (added, changed, buffers) = first.install(mut s.visible)
     s.visible.flush = level_run_new() // The first half has merged it into level 1.
     assert s.visible.is_valid(s.config)
     // The second half reads these tables.
     s.state.with { mut state => state.hold(std.mem.take(mut added)) }
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, changed | 1) }
-    let job = Job.new(s.config, plan(s.config, .Second, s.visible, []))
+    let job = Job.new(plan(s.config, .Second, s.visible, []), move buffers)
     let planned = s.visible.grown(s.config)
     if s.planned.level_growth < planned.level_growth { s.planned = planned }
     assert job.work <= s.planned.cycle_work_max()
@@ -434,8 +435,9 @@ priv fn Store.show_halfway(mut s: Store, move halfway: Option<RunSet>) {
     s.state.with { mut state => read_state_show_set(mut state, set, []) }
 }
 
-/// Finishes the second half and makes its output visible. That of the first must be.
-priv fn Store.show_second(mut s: Store)
+/// Finishes the second half and makes its output visible. That of the first must be. Returns the
+/// buffers that it worked with.
+priv fn Store.show_second(mut s: Store) -> WorkBuffers
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let .Second { job, halfway: .None } = std.mem.replace(mut s.phase, Phase.Taken) else {
@@ -443,12 +445,13 @@ priv fn Store.show_second(mut s: Store)
     }
     s.advance(mut job, job.work)?
     s.traffic.written += tables_bytes(job.outputs())
-    let (added, changed) = job.install(mut s.visible)
+    let (added, changed, buffers) = job.install(mut s.visible)
     assert s.visible.is_valid(s.config)
     s.state.with { mut state =>
         let set = read_state_intern_set(mut state, s.visible, changed)
         read_state_show_set(mut state, set, std.mem.take(mut added))
     }
+    buffers
 }
 
 /// Finishes the cycle's compaction and starts the next cycle. The memtable is written later.
@@ -457,10 +460,11 @@ priv fn Store.end_cycle(mut s: Store)
 {
     assert s.published.root == s.defined.root
     s.show_first()?
-    s.show_second()?
+    let buffers = s.show_second()?
     assert level_run_len(s.visible.flush) == 0
     let level_1 = s.visible.levels[0]
-    s.phase = .Flush(Flush.new(s.config, level_1, s.applied, s.cycle, s.cycle_bytes))
+    let flush = Flush.new(level_1, s.applied, s.cycle, s.cycle_bytes, move buffers)
+    s.phase = .Flush(flush)
     s.state.with { mut state => state.next_cycle() }
     s.cycle += 1
     s.cycle_bytes = 0
@@ -493,7 +497,7 @@ priv fn Store.finish_flush(mut s: Store)
     flush_until(mut s, std.u64.MAX)?
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
-    let (added, shares) = Flush.finish(move flush)
+    let (added, shares, buffers) = Flush.finish(move flush)
     let infos: Vec<TableInfo> = []
     for table in added {
         s.traffic.written += table.info.entry_bytes
@@ -506,7 +510,7 @@ priv fn Store.finish_flush(mut s: Store)
     s.defined = root_meta_new(s.config, Operators.id(), lsn, cycle, set.clone(), s.visible)
     s.state.with { mut state => read_state_show_flush_set(mut state, set, std.mem.take(mut added)) }
     s.drop_unused()
-    let job = Job.new(s.config, plan(s.config, .First, s.visible, shares))
+    let job = Job.new(plan(s.config, .First, s.visible, shares), move buffers)
     s.planned = s.visible.grown(s.config)
     assert job.work <= s.planned.cycle_work_max()
     s.phase = .First(job)

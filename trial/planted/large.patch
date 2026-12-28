@@ -1,10 +1,9 @@
 A value that lies in three slabs or more loses its last byte on the way into a table.
 
-diff --git a/engine/memtable.blood b/engine/memtable.blood
-index 2130627..8e00504 100644
---- a/engine/memtable.blood
-+++ b/engine/memtable.blood
-@@ -505,8 +505,9 @@ priv fn Memtable.push_pieces(m: Memtable, e: Held, mut out: EntryList) {
+diff --git a/engine/memtable_read.blood b/engine/memtable_read.blood
+--- a/engine/memtable_read.blood
++++ b/engine/memtable_read.blood
+@@ -106,8 +106,9 @@
          done += piece.len()
      }
      done = 0
