@@ -1,6 +1,6 @@
 # `xf` Architecture
 
-This document maps the codebase from top to bottom: the four packages, the 18 dependency layers checked by `gate/layers.tsv`, and the four runtime paths through the store. Run `gate/run.sh map` to regenerate the file-by-file symbol and dependency table.
+This document maps the codebase from top to bottom: the four packages, the 19 dependency layers checked by `gate/layers.tsv`, and the four runtime paths through the store. Run `gate/run.sh map` to regenerate the file-by-file symbol and dependency table.
 
 ---
 
@@ -24,18 +24,18 @@ flowchart TD
 
 | Package | Layers | Allowed capabilities | Responsibility |
 |---|---:|---|---|
-| [`engine/`](../engine/README.md) (`xf`) | 0–10 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
-| [`disk/`](../disk/README.md) (`xf.disk`) | 10–15 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
-| [`embed/`](../embed/README.md) (`xf.embed`) | 16–17 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
+| [`engine/`](../engine/README.md) (`xf`) | 0–11 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
+| [`disk/`](../disk/README.md) (`xf.disk`) | 11–16 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
+| [`embed/`](../embed/README.md) (`xf.embed`) | 17–18 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
 | [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked zero-copy reads, `Transaction` buffering, background `Helper` thread, panic containment |
 
-Because `engine/` declares `caps: []`, the Blood compiler rejects any direct clock read, random source, or filesystem call inside `engine/` (layers 0–10). Code in `engine/` reaches external state only through `TableFiles` and `Operators`.
+Because `engine/` declares `caps: []`, the Blood compiler rejects any direct clock read, random source, or filesystem call inside `engine/` (layers 0–11). Code in `engine/` reaches external state only through `TableFiles` and `Operators`.
 
 ---
 
-## 2. The 18 dependency layers (`gate/layers.tsv`)
+## 2. The 19 dependency layers (`gate/layers.tsv`)
 
-[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `17`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 10 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
+[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `18`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 11 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
 
 This lets a reader understand any file by reading only files below it.
 
@@ -49,15 +49,17 @@ Pure data structures with no state-machine logic and no I/O services.
 | 0 | `engine/config.blood` | `Config`, `LocalOptions`, `Lsn`, `Progress` (`<= 65,536`), work-budget math |
 | 0 | `engine/filter.blood` | Split-block Bloom filter (`filter_hash`, `filter_add`, `filter_may_have`) |
 | 0 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: reused 1 MiB slabs for memtables |
+| 1 | `engine/buf.blood` | `FixedBuf`, and how many slabs the memtables of a store can need |
 | 1 | `engine/compress.blood` | Deterministic LZ4 `Compressor` and strict `decompress` |
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
 | 2 | `engine/block.blood` | Prefix-compressed 16 KiB `Block`, `BlockBuilder`, `BlockPosition` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
 | 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
 | 3 | `engine/memtable.blood` | `Memtable`: one cycle's writes, sorted by a B+ tree in slabs, with forward and backward chunk reads |
+| 3 | `engine/record.blood` | `Batch` and `Record`: the writes of one log record |
 | 3 | `engine/table.blood` | `Table` (tail index + filter), `TableBuilder`, `TableInfo`, `BlockPlace` |
 
-### Band B — Roots, Shared Read State, and Runs (`engine/`, layers 4–6)
+### Band B — Roots, Shared Read State, and Runs (`engine/`, layers 4–7)
 
 Files that connect immutable tables to manifests, snapshots, and the `TableFiles` service.
 
@@ -65,43 +67,47 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 |---:|---|---|
 | 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `Root`, `TableSet`, level validation and growth |
 | 4 | `engine/table_files.blood` | `TableFiles` service, `Table.open`, `BlockPlace.read`, `table_write` |
-| 5 | `engine/read_state.blood` | `ReadState` and `ReadHandle` (mutex-shared view of memtables, tables, cache, snapshot pins) |
-| 6 | `engine/root_hold.blood` | `RootHold`: linear pin that keeps a published root's tables alive during export |
-| 6 | `engine/run_reader.blood` | `RunReader`: forward and backward streaming iterator across a sorted run of tables |
+| 4 | `engine/cache_shards.blood` | The block cache that stores share: up to 64 `BlockCache`s, each with its own lock |
+| 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
+| 5 | `engine/read_state.blood` | `ReadState`: what reads need from one store (memtables, tables, snapshot pins) |
+| 6 | `engine/read_handle.blood` | `ReadHandle`: the way to a `ReadState` and to `Env`, which never holds the locks of both |
+| 7 | `engine/root_hold.blood` | `RootHold`: linear pin that keeps a published root's tables alive during export |
+| 7 | `engine/run_reader.blood` | `RunReader`: forward and backward streaming iterator across a sorted run of tables |
+| 7 | `engine/table_runs.blood` | How a `ReadState` holds sets of tables, whose levels they share |
 
-### Band C — Planning, Compaction, Store, and Loans (`engine/`, layers 7–10)
+### Band C — Planning, Compaction, Store, and Loans (`engine/`, layers 8–11)
 
 The deterministic state machine that turns log records into roots.
 
 | Layer | File | Offers |
 |---:|---|---|
-| 7 | `engine/plan.blood` | `plan`, `FlushShares`, `level_bytes_goal`: mirrors `proof/budget.lean` |
-| 7 | `engine/snapshot.blood` | `Reader`, `Snapshot`, `Scan`, `Lookup.finish`: concurrent reads outside the write path |
-| 8 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
-| 9 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
-| 10 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
+| 8 | `engine/plan.blood` | `plan`, `FlushShares`, `level_bytes_goal`: mirrors `proof/budget.lean` |
+| 8 | `engine/snapshot.blood` | `Reader`, `Snapshot`, `Scan`, `Lookup.finish`: concurrent reads outside the write path |
+| 9 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
+| 10 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
+| 11 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
 
-### Band D — Durability, Recovery, and Exports (`disk/`, layers 10–15)
+### Band D — Durability, Recovery, and Exports (`disk/`, layers 11–16)
 
 Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](FAULTS.md) (1–10 for stores, 11–17 for exports and imports).
 
 | Layer | File | Offers |
 |---:|---|---|
-| 10 | `disk/read_ahead.blood` | `ReadAhead` and `AheadOfReads`: ask the OS to start reading upcoming scan blocks (hint only) |
-| 11 | `disk/sync_once.blood` | `SyncCall` FFI to `fsync` without `EINTR` retry; `SyncOnce` and `RealFiles` layers |
-| 11 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
-| 12 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
-| 13 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
-| 14 | `disk/store.blood` | `xf.disk.Store`: `create`, `open`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
-| 15 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `exports_in`: incremental verified root copies |
-| 15 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
+| 11 | `disk/read_ahead.blood` | `ReadAhead` and `AheadOfReads`: ask the OS to start reading upcoming scan blocks (hint only) |
+| 12 | `disk/sync_once.blood` | `SyncCall` FFI to `fsync` without `EINTR` retry; `SyncOnce` and `RealFiles` layers |
+| 12 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
+| 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
+| 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
+| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `open`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
+| 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `exports_in`: incremental verified root copies |
+| 16 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
 
-### Band E — C ABI and Rust binding (`embed/` layers 16–17, `rust/`)
+### Band E — C ABI and Rust binding (`embed/` layers 17–18, `rust/`)
 
 | Layer | File | Offers |
 |---:|---|---|
-| 16 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
-| 17 | `embed/store.blood` | All `c_*` C ABI functions, status codes, boxed handles, `xf_host_lend` zero-copy buffer |
+| 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
+| 18 | `embed/store.blood` | All `c_*` C ABI functions, status codes, boxed handles, `xf_host_lend` zero-copy buffer |
 | Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Reader`, `Snapshot`), `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
 
 ---
@@ -112,7 +118,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 
 1. A Blood caller calls `disk/store.blood::Store.apply` (foreign callers enter through `embed/store.blood::c_apply`, which `rust/src/ffi.rs` wraps).
 2. `disk/store.blood` runs `engine/store.blood::Store.apply_record` under `SharedTables` (so table writes go through `DiskTurn`).
-3. Inside `engine/store.blood`, writes enter the active `Memtable` via `ReadHandle.write`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
+3. Inside `engine/store.blood`, writes enter the active `Memtable` via `ReadHandle.write`, which first takes the slabs that it lacks from `Env`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
 4. During the next cycle, `Flush` builds the flush table in `[0, 1/16)` of progress, defining the new `Root`. Then `Job` runs odd-half compaction in `[1/16, 1/2)` and even-half compaction in `[1/2, 1]`.
 5. `disk/directory.blood::publish_root` syncs the new tables, syncs the directory, writes and syncs `manifest.new`, renames it over `manifest`, and syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 

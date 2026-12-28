@@ -1,0 +1,66 @@
+/// The writes of one log record, as a caller has them and as the store applies them.
+namespace xf
+
+/// One change to a key.
+pub enum Write {
+    Put { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+    /// Changes the value through the merge operator.
+    Merge { key: Vec<u8>, operand: Vec<u8> },
+}
+
+/// The writes of one log record, applied atomically and in order.
+pub struct Batch {
+    pub writes: Vec<Write>,
+    /// Ends the cycle after this record, so that a quiet log still becomes durable.
+    pub is_checkpoint: bool,
+}
+
+/// The same writes in one buffer, for a caller that has them in another form than `Batch`.
+pub struct Record {
+    priv entries: EntryList,
+    priv is_checkpoint: bool,
+}
+
+/// A record without writes. `is_checkpoint` is that of `Batch`.
+pub fn Record.new(is_checkpoint: bool) -> Record {
+    Record { entries: EntryList.new(), is_checkpoint }
+}
+
+/// Adds a write. An operand is a merge, and a delete has no body.
+pub fn Record.push(mut r: Record, key: [u8], kind: EntryKind, body: [u8]) {
+    assert !(kind is .Delete) || body.len() == 0
+    r.entries.push(key, kind, body)
+}
+
+/// The writes that were added, in order.
+pub fn Record.entries(r: Record) -> view EntryList { r.entries }
+
+/// The sum of `Entry.bytes_len`: see `Batch.bytes`.
+pub fn Record.bytes(r: Record) -> u64 { r.entries.bytes_between(0, r.entries.len()) }
+
+/// The record that `b` stands for.
+pub fn Batch.record(b: Batch) -> Record {
+    let r = Record.new(b.is_checkpoint)
+    for w in b.writes {
+        match w {
+            .Put { key, value } => r.push(key, .Value, value)
+            .Delete { key } => r.push(key, .Delete, [])
+            .Merge { key, operand } => r.push(key, .Operand, operand)
+        }
+    }
+    r
+}
+
+/// What the record counts for in a cycle and against `record_bytes_max`.
+pub fn Batch.bytes(b: Batch) -> u64 {
+    let bytes: u64 = 0
+    for w in b.writes {
+        bytes += ENTRY_HEADER_BYTES + match w {
+            .Put { key, value } => key.len() + value.len()
+            .Delete { key } => key.len()
+            .Merge { key, operand } => key.len() + operand.len()
+        }
+    }
+    bytes
+}

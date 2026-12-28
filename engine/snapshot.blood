@@ -17,7 +17,7 @@ pub linear struct Snapshot {
 
 /// Pins the state after the last applied record.
 pub fn Snapshot.new(state: ReadHandle) -> Snapshot {
-    let (pin, lsn) = state.with { mut s => (s.pin(), s.now().lsn) }
+    let .Some((pin, lsn)) = state.pin() else { assert false } // A store has it, so it is open.
     Snapshot { lsn, state: state.share(), pin }
 }
 
@@ -32,11 +32,8 @@ pub struct StoreClosed {}
 
 /// The store after the last applied record. That may be a newer one by the time this returns.
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
-    let taken: Option<(u64, Lsn)> = r.state.with { mut s =>
-        if s.is_cleared() { .None } else { .Some((s.pin(), s.now().lsn)) }
-    }
-    let .Some(at) = taken else { fail StoreClosed {} }
-    Snapshot { lsn: at.1, state: r.state.share(), pin: at.0 }
+    let .Some((pin, lsn)) = r.state.pin() else { fail StoreClosed {} }
+    Snapshot { lsn, state: r.state.share(), pin }
 }
 
 /// Gives the reader back. Its snapshots stay.
@@ -55,7 +52,7 @@ pub fn Snapshot.share(s: Snapshot) -> Snapshot {
 /// Gives the snapshot back. Its scans keep a share of their own.
 pub fn Snapshot.release(move s: Snapshot) {
     let Snapshot { state, pin, .. } = move s
-    state.with { mut shared => shared.unpin(pin) }
+    read_handle_unpin(state, pin)
     ReadHandle.release(move state)
 }
 

@@ -106,6 +106,21 @@ pub fn local_brief() -> LocalOptions {
     }
 }
 
+/// The state after `manifest`, in an `Env` of its own. A test of reads needs no store.
+pub fn ReadHandle.new(
+    manifest: Manifest,
+    move tables: Map<ContentId, Table>,
+    cache_bytes_max: u64,
+) -> ReadHandle {
+    let options = local()
+    options.cache_bytes_max = cache_bytes_max
+    let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch { _ => assert false }
+    defer Env.release(move env)
+    let state = ReadHandle.open(env, true, manifest, move tables)
+    read_handle_admit(state, manifest.config) catch { MemoryFull {} => assert false }
+    state
+}
+
 priv struct FileMap {
     priv files: Map<ContentId, Vec<u8>>,
     priv unfinished: Map<u64, Vec<u8>>,

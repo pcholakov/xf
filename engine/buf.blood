@@ -108,25 +108,33 @@ priv const MEM_HEIGHT_MAX: u64 = 8
 
 priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
 
-/// Whole slabs that one memtable can take when its cycle has counted `bytes`.
-priv fn memtable_slabs_for(bytes: u64, slab_bytes: u64) -> u64 {
-    if bytes == 0 { return 0 }
-    // Every entry counts at least the 9-byte header, so there are at most this many entries.
-    let entries = bytes / ENTRY_HEADER_BYTES
+/// The most bytes of slabs that `entries` entries can take whose cycle has counted `bytes`.
+priv fn memtable_stored_max(entries: u64, bytes: u64, slab_bytes: u64) -> u64 {
     // An entry's stored header is 20 bytes, its key and body are the same, so its slots take
     // `bytes` plus 11 more for each entry than the cycle counted.
     let raw_entries = bytes + (MEM_HEADER_BYTES - ENTRY_HEADER_BYTES) * entries
     // `keep_together` skips at most one header and key prefix before an entry, once per slab.
     let slack = MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
     let skips = raw_entries / (slab_bytes - slack) + 1
-    let entry_slabs = ceil_div(raw_entries + skips * slack, slab_bytes)
+    raw_entries + skips * slack
+}
+
+/// The most nodes that a tree of `entries` entries can have.
+priv fn memtable_nodes_max(entries: u64) -> u64 {
     // Leaves have at least 30 entries; inner nodes have at least 16 children. Summing the
     // levels at 16 children a node gives at most 1/15 of a node per leaf, plus ceilings and root.
     let leaves = ceil_div(entries, MEM_LEAF_MIN)
-    let inner = ceil_div(leaves, MEM_INNER_MIN - 1) + MEM_HEIGHT_MAX
-    let node_slabs = ceil_div((leaves + inner) * MEM_NODE_BYTES, slab_bytes)
+    leaves + ceil_div(leaves, MEM_INNER_MIN - 1) + MEM_HEIGHT_MAX
+}
+
+/// Whole slabs that one memtable can take when its cycle has counted `bytes`.
+priv fn memtable_slabs_for(bytes: u64, slab_bytes: u64) -> u64 {
+    if bytes == 0 { return 0 }
+    // Every entry counts at least the 9-byte header, so there are at most this many entries.
+    let entries = bytes / ENTRY_HEADER_BYTES
+    let entry_slabs = ceil_div(memtable_stored_max(entries, bytes, slab_bytes), slab_bytes)
     if entries == 0 { return entry_slabs }
-    entry_slabs + node_slabs
+    entry_slabs + ceil_div(memtable_nodes_max(entries) * MEM_NODE_BYTES, slab_bytes)
 }
 
 /// Whole `slab_bytes` slabs reserved for one store's active and flushing memtables: one full

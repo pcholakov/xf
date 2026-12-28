@@ -96,6 +96,18 @@ pub fn Memtable.memory_bytes(m: Memtable) -> u64 {
     m.entries.memory_bytes() + m.nodes.memory_bytes()
 }
 
+/// The most slabs that it may take to write `count` more entries that count for `bytes`. Close to
+/// what they do take: more than none only if they come near the end of a slab.
+priv fn memtable_slabs_wanted(m: Memtable, count: u64, bytes: u64) -> u64 {
+    if count == 0 { return 0 }
+    // An entry can split its leaf and every node above that, and add a root.
+    let split = count * (HEIGHT_MAX + 1)
+    let entries = m.bytes / ENTRY_HEADER_BYTES + count // Rounds down: none counts for less.
+    let nodes = memtable_nodes_max(entries).saturating_sub(m.nodes.end / NODE_BYTES)
+    slab_bytes_wanted(m.entries, memtable_stored_max(count, bytes, SLAB_BYTES))
+        + slab_bytes_wanted(m.nodes, std.num.min(split, nodes) * NODE_BYTES)
+}
+
 /// Gives its memory back, once nobody reads it any more.
 pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
     let Memtable { entries, nodes, .. } = move m

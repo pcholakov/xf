@@ -9,57 +9,6 @@
 /// but takes no more records: open it again at the published root and replay.
 namespace xf
 
-/// One change to a key.
-pub enum Write {
-    Put { key: Vec<u8>, value: Vec<u8> },
-    Delete { key: Vec<u8> },
-    /// Changes the value through the merge operator.
-    Merge { key: Vec<u8>, operand: Vec<u8> },
-}
-
-/// The writes of one log record, applied atomically and in order.
-pub struct Batch {
-    pub writes: Vec<Write>,
-    /// Ends the cycle after this record, so that a quiet log still becomes durable.
-    pub is_checkpoint: bool,
-}
-
-/// The same writes in one buffer, for a caller that has them in another form than `Batch`.
-pub struct Record {
-    priv entries: EntryList,
-    priv is_checkpoint: bool,
-}
-
-/// A record without writes. `is_checkpoint` is that of `Batch`.
-pub fn Record.new(is_checkpoint: bool) -> Record {
-    Record { entries: EntryList.new(), is_checkpoint }
-}
-
-/// Adds a write. An operand is a merge, and a delete has no body.
-pub fn Record.push(mut r: Record, key: [u8], kind: EntryKind, body: [u8]) {
-    assert !(kind is .Delete) || body.len() == 0
-    r.entries.push(key, kind, body)
-}
-
-/// The writes that were added, in order.
-pub fn Record.entries(r: Record) -> view EntryList { r.entries }
-
-/// The sum of `Entry.bytes_len`: see `Batch.bytes`.
-pub fn Record.bytes(r: Record) -> u64 { r.entries.bytes_between(0, r.entries.len()) }
-
-/// The record that `b` stands for.
-pub fn Batch.record(b: Batch) -> Record {
-    let r = Record.new(b.is_checkpoint)
-    for w in b.writes {
-        match w {
-            .Put { key, value } => r.push(key, .Value, value)
-            .Delete { key } => r.push(key, .Delete, [])
-            .Merge { key, operand } => r.push(key, .Operand, operand)
-        }
-    }
-    r
-}
-
 /// Why `Store.apply` refused a record. The store is as it was before the call.
 @derive(Copy)
 pub enum ApplyError {
@@ -144,22 +93,32 @@ priv enum Phase {
 /// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
 priv const LEAD: u64 = 2
 
+/// Opens the tables of a store, and lets it into `env`: see `ReadHandle.open` for `is_private`.
+///
+/// It reserves memory last. Before that, the disk, the host's code or an assertion can stop this,
+/// and nobody would know which store to reclaim.
 priv fn Store.start(
-    options: LocalOptions,
+    env: Env,
+    is_private: bool,
     move manifest: Manifest,
-    move tables: Map<ContentId, Table>,
+    options: LocalOptions,
 ) -> Store
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+    needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
 {
-    let state = ReadHandle.new(manifest, tables, options.cache_bytes_max)
+    env_has_room(env, manifest.config)? // Reads no table in vain.
+    let tables: Map<ContentId, Table> = Map.new()
+    for info in manifest.tables.files() { tables.insert(info.id, Table.open(info)?) }
+    let state = ReadHandle.open(env, is_private, manifest, tables)
     errdefer ReadHandle.release(move state)
     let Manifest { config, operators_id, lsn, cycle, tables: visible } = move manifest
     let set = read_handle_current_set(state)
-    let root = root_meta_new(config, operators_id, lsn, cycle, set, visible)
+    let published = root_meta_new(config, operators_id, lsn, cycle, set, visible)
+    let defined = published.clone()
     let divided = FlushShares.read(config, visible, state)?
     let job = Job.new(config, plan(config, .First, visible, divided.shares))
     let planned = visible.grown(config)
     assert job.work <= planned.cycle_work_max()
+    read_handle_admit(state, config)?
     Store {
         config,
         options,
@@ -171,8 +130,8 @@ priv fn Store.start(
         state,
         phase: .First(job),
         is_lending: false,
-        defined: root.clone(),
-        published: root,
+        defined,
+        published,
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
         traffic: Traffic { received: 0, written: 0 },
         lead_from: 0,
@@ -180,7 +139,7 @@ priv fn Store.start(
     }
 }
 
-/// An empty store.
+/// An empty store with an `Env` of its own, which has room for exactly this one.
 pub fn Store.create(
     config: Config,
     options: LocalOptions,
@@ -188,18 +147,40 @@ pub fn Store.create(
     needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
 {
     config.validate()?
-    let manifest = Manifest {
+    let env = Env.new(EnvConfig.for_store(config, options))?
+    defer Env.release(move env)
+    Store.start(env, true, manifest_empty(config), options) catch {
+        MemoryFull {} => assert false
+        e => fail e
+    }
+}
+
+/// An empty store that shares the memory of `env`, which decides about the cache instead of
+/// `options`. Fails with `MemoryFull` if `env` has no room for its memtables.
+pub fn Store.create_in(
+    env: Env,
+    config: Config,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
+{
+    config.validate()?
+    Store.start(env, false, manifest_empty(config), options)?
+}
+
+priv fn manifest_empty(config: Config) -> Manifest needs { Operators } {
+    Manifest {
         config,
         operators_id: Operators.id(),
         lsn: Lsn { raw: 0 },
         cycle: 0,
         tables: TableSet.new(config.levels),
     }
-    Store.start(options, move manifest, Map.new())?
 }
 
 /// The store as of a root that was published before. Checks the index of every table, but a block
-/// only when it is read. The caller replays the records after the manifest's LSN.
+/// only when it is read. The caller replays the records after the manifest's LSN. The store has an
+/// `Env` of its own.
 pub fn Store.open(
     move manifest: Manifest,
     options: LocalOptions,
@@ -207,10 +188,31 @@ pub fn Store.open(
     needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
 {
     if manifest.operators_id != Operators.id() { fail WrongOperators {} }
-    let tables: Map<ContentId, Table> = Map.new()
-    for info in manifest.tables.files() { tables.insert(info.id, Table.open(info)?) }
-    Store.start(options, move manifest, tables)?
+    let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => assert false
+    }
+    defer Env.release(move env)
+    Store.start(env, true, move manifest, options) catch {
+        MemoryFull {} => assert false
+        e => fail e
+    }
 }
+
+/// The same as `open`, in the memory of `env`: see `create_in`.
+pub fn Store.open_in(
+    env: Env,
+    move manifest: Manifest,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { WrongOperators, MemoryFull, std.sys.IoError, Corrupt }
+{
+    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
+    Store.start(env, false, move manifest, options)?
+}
+
+/// The name of the store within its `Env`. If a call traps, the host passes it to `Env.reclaim`, so
+/// ask for it before that.
+pub fn Store.id(s: Store) -> StoreId { read_handle_store(s.state) }
 
 /// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
 pub fn Store.close(move s: Store) {
@@ -218,19 +220,6 @@ pub fn Store.close(move s: Store) {
     let Store { state, .. } = move s
     state.clear()
     ReadHandle.release(move state)
-}
-
-/// What the record counts for in a cycle and against `record_bytes_max`.
-pub fn Batch.bytes(b: Batch) -> u64 {
-    let bytes: u64 = 0
-    for w in b.writes {
-        bytes += ENTRY_HEADER_BYTES + match w {
-            .Put { key, value } => key.len() + value.len()
-            .Delete { key } => key.len()
-            .Merge { key, operand } => key.len() + operand.len()
-        }
-    }
-    bytes
 }
 
 /// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
@@ -296,6 +285,7 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let steps = if is_ending { PROGRESS_FULL - from } else { progress - from }
     assert s.work.record <= s.planned.record_work_max(steps)
     if is_checkpoint { s.finish_flush()? }
+    if read_handle_is_pressed(s.state) { s.drop_unused() }
 }
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
@@ -526,7 +516,7 @@ priv fn Store.finish_flush(mut s: Store)
 priv fn Store.drop_unused(mut s: Store) {
     let root_sets: Vec<RunSet> = [s.published.tables.clone(), s.defined.tables.clone()]
     if s.halfway_set() is .Some(set) { root_sets.push(set) }
-    s.state.with { mut state => state.drop_unused(s.options, root_sets) }
+    read_handle_drop_unused(s.state, s.options, root_sets)
 }
 
 priv fn Store.halfway_set(s: Store) -> Option<RunSet> {

@@ -1,8 +1,9 @@
 /// What the store and its readers share: memtables, table indexes, and who still needs which.
 ///
-/// It sits behind one lock. Nothing here reads a file or calls an operator, so nobody holds the
-/// lock while waiting for a disk or for the host's code. A reader takes it to copy out what it
-/// needs, then reads blocks and combines versions without it.
+/// `ReadHandle` keeps it behind one lock. Nothing here reads a file, calls an operator or asks
+/// `Env` for memory, so nobody holds the lock while waiting for a disk, for the host's code or for
+/// another store. A reader takes it to copy out what it needs, then reads blocks and combines
+/// versions without it.
 namespace xf
 
 /// Which state of the store a read sees.
@@ -19,7 +20,12 @@ pub struct ReadPoint {
 
 /// A point that readers hold on to.
 @derive(Copy)
-priv struct Pin { priv point: ReadPoint, priv holders: u64 }
+priv struct Pin {
+    priv point: ReadPoint,
+    priv holders: u64,
+    /// When it was taken, on the clock of `Env`.
+    priv stamp: u64,
+}
 
 /// What reads need from the store: memtables, sets of tables and their indexes, and who uses which.
 /// `ReadHandle` puts it behind a lock.
@@ -30,6 +36,9 @@ pub struct ReadState {
     priv memtables: Map<u64, Memtable>,
     /// The memory of memtables that nothing needs any more, for the next ones.
     priv slabs: SlabPool,
+    /// The most slabs that `slabs` and the memtables of `now` may have together. The store reserved
+    /// this many.
+    priv slabs_max: u64,
     /// The immutable runs that the sets name. Run id zero is always the empty run.
     priv runs: Map<u64, LevelRun>,
     priv run_next: u64,
@@ -48,24 +57,15 @@ pub struct ReadState {
     priv lent_done: u64,
 }
 
-/// A counted reference to a `ReadState`. Each one must be released.
-pub linear struct ReadHandle {
-    priv shared: std.sync.Shared<std.sync.Mutex<ReadState>>,
-    /// Behind a lock of its own, so that copying a block out does not hold up `apply`.
-    priv cache: std.sync.Shared<std.sync.Mutex<BlockCache>>,
-}
-
 /// The state after `manifest`'s last record. `tables` has every table that it names.
-pub fn ReadHandle.new(
-    manifest: Manifest,
-    move tables: Map<ContentId, Table>,
-    cache_bytes_max: u64,
-) -> ReadHandle {
+priv fn read_state_of(manifest: Manifest, move tables: Map<ContentId, Table>) -> ReadState {
+    let slabs_max = memtable_slabs_reserved(manifest.config, SLAB_BYTES)
     let cycle = manifest.cycle + 1
     let state = ReadState {
         now: ReadPoint { lsn: manifest.lsn, cycle, cycle_oldest: cycle, set: 0 },
         memtables: Map.new(),
-        slabs: SlabPool.new(),
+        slabs: slab_pool_for(slabs_max),
+        slabs_max,
         runs: Map.new(),
         run_next: 0,
         sets: Map.new(),
@@ -92,95 +92,7 @@ pub fn ReadHandle.new(
         state.run_next += 1
     }
     state.sets.insert(0, set)
-    ReadHandle {
-        shared: std.sync.Shared.new_mutex<ReadState>(state),
-        cache: std.sync.Shared.new_mutex<BlockCache>(BlockCache.new(cache_bytes_max)),
-    }
-}
-
-/// Another handle on the same state, for another thread. Each one must be released.
-pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle {
-    ReadHandle { shared: h.shared.share(), cache: h.cache.share() }
-}
-
-/// Gives the handle back. The last one frees the state.
-pub fn ReadHandle.release(move h: ReadHandle) {
-    let ReadHandle { shared, cache } = move h
-    std.sync.Shared.release_mutex(move shared)
-    std.sync.Shared.release_mutex(move cache)
-}
-
-/// Runs `f` with the lock held. `f` must not take the lock again, and cannot fail.
-///
-/// The compiler takes the result for a borrow of `f`. To move it on, assign it to a variable
-/// inside `f` instead.
-pub fn ReadHandle.with<R>(h: ReadHandle, f: |mut ReadState| -> R from { f }) -> R from { f } {
-    std.sync.Shared.with_mutex<ReadState, R>(h.shared, f)
-}
-
-/// The place of a block. `None` if the table is not held.
-pub fn ReadHandle.place(h: ReadHandle, table: ContentId, block: u64) -> Option<BlockPlace> {
-    let found: Option<BlockPlace> = .None
-    h.with { mut s => { found = s.place(table, block) } }
-    found
-}
-
-/// The part of a block that has its entries in `from..to`: see `Block.between`. From memory if it
-/// is there. A block that is read is kept for the next reader, but only once it is known to be
-/// sound.
-pub fn ReadHandle.block_between(h: ReadHandle, place: BlockPlace, from: [u8], to: [u8]) -> Block
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    let id = place.block.id
-    let held: Option<Block> = .None
-    std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        if cache.find(id) is .Some(block) { held = .Some(block.between(from, to)) }
-    }
-    if held is .Some(part) { return part }
-    let block = place.read()?
-    let part = block.between(from, to)
-    let read: Option<Block> = .Some(block)
-    std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        if std.mem.take(mut read) is .Some(sound) { cache.add(id, sound) }
-    }
-    part
-}
-
-/// Asks the disk for those of these blocks that are not in memory, if there are at least
-/// `missing_min`.
-pub fn ReadHandle.expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64)
-    needs { TableFiles }
-{
-    if blocks.len() < missing_min { return }
-    let missing: Vec<BlockBytes> = []
-    std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        for b in blocks { if !cache.contains(b.block) { missing.push(b.clone()) } }
-    }
-    if missing.len() < missing_min { return }
-    for b in missing { TableFiles.expect(b.table, b.start, b.end) }
-}
-
-/// The entry for `key` in a block, if it has one. Copies only that.
-pub fn ReadHandle.find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> Option<Entry>
-    needs { TableFiles } fails { std.sys.IoError, Corrupt }
-{
-    let id = place.block.id
-    let is_held = false
-    let found: Option<Entry> = .None
-    std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        if cache.find(id) is .Some(block) {
-            is_held = true
-            found = block.find(key)
-        }
-    }
-    if is_held { return found }
-    let block = place.read()?
-    found = block.find(key)
-    let read: Option<Block> = .Some(block)
-    std.sync.Shared.with_mutex(h.cache) { mut cache =>
-        if std.mem.take(mut read) is .Some(sound) { cache.add(id, sound) }
-    }
-    found
+    state
 }
 
 /// See `ReadHandle.place`.
@@ -199,52 +111,90 @@ pub fn ReadState.table_seek(s: ReadState, id: ContentId, key: [u8]) -> Option<Ta
     .Some(TableStart { block: t.block_for(key), blocks: t.block_count() })
 }
 
+/// What `read_state_clear` leaves for the caller to give back.
+priv struct Cleared { priv memtables: Map<u64, Memtable>, priv slabs: SlabPool }
+
 /// Expires every snapshot and the hold, and lets go of everything, for a store that is closed.
-/// Handles that are still held keep only the empty state.
-pub fn ReadHandle.clear(h: ReadHandle) {
-    h.with { mut s =>
-        s.memtables = Map.new()
-        s.slabs = SlabPool.new()
-        s.runs = Map.new()
-        s.run_next = 0
-        s.sets = Map.new()
-        s.tables = Map.new()
-        s.pins = Map.new()
-        s.release_root()
-        s.claimed = Set.new()
+priv fn read_state_clear(mut s: ReadState) -> Cleared {
+    s.runs = Map.new()
+    s.run_next = 0
+    s.sets = Map.new()
+    s.tables = Map.new()
+    s.pins = Map.new()
+    s.release_root()
+    s.claimed = Set.new()
+    Cleared {
+        memtables: std.mem.replace(mut s.memtables, Map.new()),
+        slabs: std.mem.replace(mut s.slabs, SlabPool.new()),
     }
-    std.sync.Shared.with_mutex(h.cache) { mut cache => { cache = BlockCache.new(0) } }
 }
 
 /// The most bytes of a record that go into the memtable at once, since readers wait meanwhile. A
 /// larger write goes in whole.
 priv const WRITE_SLICE_BYTES: u64 = 262_144
 
-/// Adds the writes of the record at `lsn`, not much more than `WRITE_SLICE_BYTES` under each lock.
-/// Reads see them all at once, after the last.
-pub fn ReadHandle.write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
-    let next: Option<u64> = .Some(0)
-    while next is .Some(first) { h.with { mut s => next = s.write(lsn, entries, first) } }
+/// Where the writes from `first` on end that go in under one lock.
+priv fn slice_end(entries: EntryList, first: u64) -> u64 {
+    let end = entries.len()
+    if entries.bytes_between(first, end) <= WRITE_SLICE_BYTES { return end }
+    let next = first
+    while next < end && entries.bytes_between(first, next) < WRITE_SLICE_BYTES { next += 1 }
+    next
 }
 
-/// Adds some writes, from `first` on. Returns the first one that is left, or `None` if the record
-/// is complete.
+/// How many slabs the pool lacks for the next slice of a record. Never more than what the store may
+/// still take, which is always enough: see `memtable_slabs_reserved`.
+priv fn read_state_slabs_short(s: ReadState, entries: EntryList, first: u64) -> u64 {
+    let wanted = read_state_slabs_wanted(s, entries, first, slice_end(entries, first))
+    if wanted <= s.slabs.free.len() { return 0 }
+    std.num.min(wanted, s.slabs_max - own_slabs(s)).saturating_sub(s.slabs.free.len())
+}
+
+priv fn read_state_slabs_wanted(s: ReadState, entries: EntryList, from: u64, to: u64) -> u64 {
+    let .Some(m) = s.memtables.get_view(s.now.cycle) else { assert false }
+    memtable_slabs_wanted(m, to - from, entries.bytes_between(from, to))
+}
+
+/// Those in memtables that the store needs itself, and not only its snapshots.
+priv fn own_slabs(s: ReadState) -> u64 {
+    let slabs: u64 = 0
+    for cycle in s.now.cycle_oldest..s.now.cycle + 1 {
+        let .Some(m) = s.memtables.get_view(cycle) else { assert false }
+        slabs += m.memory_bytes() / SLAB_BYTES // Exact.
+    }
+    slabs
+}
+
+/// After a record: a slab that the store is not likely to need soon. None while another record like
+/// `entries` could need it at once.
+priv fn read_state_surplus(mut s: ReadState, entries: EntryList) -> Option<OwnedSlab> {
+    let wanted = read_state_slabs_wanted(s, entries, 0, entries.len())
+    if s.slabs.free.len() <= wanted { return .None }
+    s.slabs.shrink()
+}
+
+/// The free slabs beyond what the store may keep for its own memtables.
+priv fn read_state_excess(mut s: ReadState) -> Vec<OwnedSlab> {
+    let own = own_slabs(s)
+    assert own <= s.slabs_max
+    slab_pool_trim(mut s.slabs, s.slabs_max - own)
+}
+
+/// Adds some writes, from `first` on: not much more than `WRITE_SLICE_BYTES`. Returns the first one
+/// that is left, or `None` if the record is complete. Reads see them all at once, after the last.
 pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
     assert lsn > s.now.lsn
-    let next = first
+    let end = slice_end(entries, first)
     let slabs = std.mem.replace(mut s.slabs, SlabPool.new())
     let is_there = s.memtables.modify(s.now.cycle) { mut m =>
-        let end = m.bytes() + WRITE_SLICE_BYTES
-        while next < entries.len() && m.bytes() < end {
-            m.write(mut slabs, lsn, entries.key(next), entries.kind(next), entries.body(next))
-            next += 1
+        for i in first..end {
+            m.write(mut slabs, lsn, entries.key(i), entries.kind(i), entries.body(i))
         }
     }
     assert is_there
     s.slabs = slabs
-    if next < entries.len() { return .Some(next) }
+    if end < entries.len() { return .Some(end) }
     s.now.lsn = lsn
-    s.slabs.shrink()
     .None
 }
 
@@ -408,26 +358,97 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
     }
 }
 
+/// The slabs in memtables that only pins need. The oldest of those memtables goes once all pins
+/// expire that are not newer than the stamp `relief`. Both are 0 if there are none.
+@derive(Copy)
+priv struct PinnedOnly { priv slabs: u64, priv relief: u64 }
+
+/// Finds what only pins need. Memtables that nothing needs must be gone: see `drop_unused`.
+priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
+    let out = PinnedOnly { slabs: 0, relief: 0 }
+    let oldest = s.now.cycle_oldest
+    s.memtables.for_each { cycle, m =>
+        let slabs = m.memory_bytes() / SLAB_BYTES // Exact.
+        if cycle < s.now.cycle_oldest && slabs > 0 {
+            out.slabs += slabs
+            oldest = std.num.min(oldest, cycle)
+        }
+    }
+    if out.slabs == 0 { return out }
+    s.pins.for_each { _, pin =>
+        if pin.point.cycle_oldest <= oldest && oldest <= pin.point.cycle {
+            out.relief = std.num.max(out.relief, pin.stamp)
+        }
+    }
+    out
+}
+
+/// Whether `Env` wants the pin gone: it is older than `watermark`, and keeps a memtable that the
+/// store does not need itself.
+priv fn Pin.is_pressed(p: Pin, now: ReadPoint, watermark: u64) -> bool {
+    p.stamp < watermark && p.point.cycle_oldest < now.cycle_oldest
+}
+
+/// Whether there is something to let go of for `Env`: a pin that `read_state_relieve` would find,
+/// or a memtable that nothing needs since its last pin was released.
+priv fn read_state_is_pressed(s: ReadState, watermark: u64) -> bool {
+    let is_pressed = false
+    s.pins.for_each { _, pin => { is_pressed = is_pressed || pin.is_pressed(s.now, watermark) } }
+    if is_pressed { return true }
+    s.memtables.for_each { cycle, _ =>
+        if cycle < s.now.cycle_oldest && !read_state_is_pinned(s, cycle) { is_pressed = true }
+    }
+    is_pressed
+}
+
+/// Whether a pin keeps the memtable of `cycle`.
+priv fn read_state_is_pinned(s: ReadState, cycle: u64) -> bool {
+    let is_pinned = false
+    s.pins.for_each { _, pin =>
+        if pin.point.cycle_oldest <= cycle && cycle <= pin.point.cycle { is_pinned = true }
+    }
+    is_pinned
+}
+
+/// Expires the pins that `Env` wants gone. What only they needed goes with the next `drop_unused`.
+priv fn read_state_relieve(mut s: ReadState, watermark: u64) {
+    if watermark == 0 { return }
+    for id in s.pins.keys_view().to_vec() {
+        if s.pins.get_view(id) is .Some(pin) && pin.is_pressed(s.now, watermark) {
+            let _ = s.pins.remove(id)
+        }
+    }
+}
+
 /// Holds on to the state after the last applied record. Returns the pin's number.
-pub fn ReadState.pin(mut s: ReadState) -> u64 {
+priv fn read_state_pin(mut s: ReadState, stamp: u64) -> u64 {
     let id = s.pin_next
     s.pin_next += 1
-    s.pins.insert(id, Pin { point: s.now, holders: 1 })
+    s.pins.insert(id, Pin { point: s.now, holders: 1, stamp })
     id
 }
 
 /// Counts one more holder of a pin. Does nothing if it has expired.
 pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
     if s.pins.remove(id) is .Some(pin) {
-        s.pins.insert(id, Pin { point: pin.point, holders: pin.holders + 1 })
+        s.pins.insert(id, Pin { holders: pin.holders + 1, ..pin })
     }
 }
 
 /// Gives up one holder's claim. What only it needed goes with the next `drop_unused`.
 pub fn ReadState.unpin(mut s: ReadState, id: u64) {
-    if s.pins.remove(id) is .Some(pin) && pin.holders > 1 {
-        s.pins.insert(id, Pin { point: pin.point, holders: pin.holders - 1 })
+    let _ = read_state_unpin_old(mut s, id)
+}
+
+/// Gives up one holder's claim and reports whether the pin is now gone while it kept an older
+/// memtable that the store does not need itself.
+priv fn read_state_unpin_old(mut s: ReadState, id: u64) -> bool {
+    let .Some(pin) = s.pins.remove(id) else { return false }
+    if pin.holders > 1 {
+        s.pins.insert(id, Pin { holders: pin.holders - 1, ..pin })
+        return false
     }
+    pin.point.cycle_oldest < s.now.cycle_oldest
 }
 
 /// The point that a pin holds on to, or `None` if it has expired.

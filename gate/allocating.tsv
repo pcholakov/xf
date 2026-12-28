@@ -1,5 +1,7 @@
 # Functions in engine/ that blood profile --alloc finds with an allocator relocation.
 # No new engine/ function may allocate without being listed here; remove lines as STATIC_MEMORY.md lands.
+# `Env.settle$clos0`, `EnvBook.take` and `env_admit$clos0` run under the lock of `Env`. They only add
+# to lists that have room, so they never allocate: see "an env with free slabs allocates nothing".
 xf.Block.between
 xf.Block.check
 xf.Block.enter
@@ -9,6 +11,7 @@ xf.BlockBuilder.check_packed
 xf.BlockBuilder.end_block
 xf.BlockBuilder.new
 xf.BlockBuilder.push
+xf.BlockCache.allocated
 xf.BlockTable.new
 xf.ByteReader.bytes
 xf.ByteReader.new
@@ -18,6 +21,10 @@ xf.EntryList.drop_front
 xf.EntryList.entry
 xf.EntryList.extend_body
 xf.EntryList.push
+xf.Env.new
+xf.Env.settle
+xf.Env.settle$clos0
+xf.EnvBook.take
 xf.FlushShares.add
 xf.FlushShares.new
 xf.Job.advance
@@ -27,25 +34,29 @@ xf.KeyTable.new
 xf.Manifest.decode
 xf.Memtable.bytes_at
 xf.Memtable.push_pieces
+xf.ReadHandle.clear
+xf.ReadHandle.expect$clos0
+xf.ReadHandle.write$clos0
 xf.ReadState.drop_all_but
 xf.ReadState.drop_unused
 xf.ReadState.find
 xf.ReadState.kept_ids
 xf.ReadState.kept_only
 xf.Ring.new
+xf.Ring.rebuilt
+xf.RoomyList.has_room
+xf.RoomyList.new
 xf.RunReader.starting_at
-xf.Scan.expect_blocks
 xf.Scan.expect_blocks$clos0
 xf.Scan.next$clos0
 xf.SlabBytes.add_slab
-xf.SlabPool.give_back
+xf.SlabPool.take_back
 xf.Snapshot.scan_towards$clos0
 xf.Store.advance
 xf.Store.drop_unused
 xf.Store.finish_flush
 xf.Store.start
 xf.Table.of_tail
-xf.Table.place
 xf.TableBuilder.end_block
 xf.TableBuilder.finish
 xf.TableBuilder.new
@@ -58,6 +69,8 @@ xf.bytes_copy
 xf.choose
 xf.decompress
 xf.decompressed
+xf.env_admit$clos0
+xf.env_take_slabs
 xf.filter_add
 xf.groups_of
 xf.level_run_push_row
@@ -70,4 +83,9 @@ xf.push_length
 xf.push_level_part
 xf.push_row
 xf.push_sequence
+xf.push_varint
+xf.read_state_relieve
 xf.read_state_table_set
+xf.slab_new
+xf.slab_pool_for
+xf.slab_pool_trim

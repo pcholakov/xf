@@ -1,6 +1,6 @@
 # Bounded Node Memory: A Proposal
 
-**Status: a proposal for review. The allocation ratchets of Step 0 (tests and a gate check) and the memtable of Step 2 are built, and part of 0.0.1. Nothing else is built yet.**
+**Status: a proposal, partly built. Steps 0 to 2 are done. Of Step 3, the engine has its part: `Env`, reserved memtables and the shared cache. `disk/`, `embed/` and `rust/` still open each store with an `Env` of its own, so a host cannot share memory yet. [Pool 2](#pool-2-reserved-memtable-slabs-and-elastic-snapshot-pool) says what differs from the proposal.**
 
 `xf` puts **correctness first, availability second, and steady, predictable performance ahead of peak throughput**—we never trade consistent latency and sustained throughput for bursty peak numbers. This proposal defines a node-scoped memory model so an operator can size a server once and sleep at night: **no workload—tiny keys, scan storms, long snapshots, or failover bursts—may silently grow memory past the configured budget and OOM-kill the node.** When a budget fills, `xf` shrinks elastic pools, backpressures, or **fails loudly** instead of guessing that one more allocation is probably fine.
 
@@ -76,6 +76,8 @@ The corrected design splits node memory cleanly under an explicit **`Env`** valu
 - **Always safe for determinism:** blocks are keyed by BLAKE3 hash, so sharing never changes a read or root hash.
 - **Keep variable-size blocks until the next format version:** fixed 17 KiB slots miss roughly half of all blocks when values are ~2 KiB, and the shared cache lands *before* the format change that ends blocks before overfilling them (Step 6). Use variable-size blocks (or size classes) first, and evaluate fixed slots only after Step 6.
 
+- **As built in Step 3:** at most 64 shards, and fewer if each would get less than 256 KiB. A shard keeps no block that is larger than its share, so 64 shards of a small budget would keep nothing. The preset's 64 MiB is enough for all 64, with 1 MiB each. A block that takes more than that is no longer kept. A cache without shards did keep it. When the budget changes, the shards that lose memory go first, so all together never have more than the larger of the two budgets. The 64 empty shards take about 42 KiB beyond any budget.
+
 ### Pool 2: Reserved Memtable Slabs and Elastic Snapshot Pool
 
 Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `Env`) drawn from `Env`'s `SlabPool`, so 500 idle stores hold at most ~500 MiB (or 0 MiB untouched) rather than 2 GiB at 4 MiB per slab.
@@ -126,10 +128,21 @@ Each memtable grows from **uniform 1 MiB slabs** (or smaller, configurable per `
   - When the elastic snapshot slab pool runs low, `Env` expires the oldest snapshot pins (`SnapshotTooOld`).
   - Once a cycle's flush table becomes visible at `1/16`, new reads on a snapshot taken during `[0, 1/16)` no longer need the older frozen memtable. However, an **open `Scan`** still reads that older memtable by cycle (`ReadState.chunk` traps if it is gone), so open scans must keep the older memtable until closed. A snapshot pin also keeps its own cycle's memtable unless cycle-boundary snapshots get separate tracking.
 - **Prefaulting and page return:**
-  - `prefault` is **off by default** (opt-in `prefault: true` for strict appliances). Only `prefault: true` makes "fails at boot on insufficient OS RAM" literally true, at the cost of pinning reserved pages out of Linux's page cache.
+  - `prefault` is **off by default** (opt-in `prefault: true` for strict appliances). `prefault: true` takes `memtable_bytes_max + snapshot_slab_bytes_max` of slabs from the system up front, so a node with too little RAM for those fails at boot. The cost is that Linux cannot use those pages for its page cache.
+  - Demand can still go above that pool for a while. An idle store cannot let go of memtables that its snapshots keep, even once the watermark has passed them. It does so when it next applies a record, or when it is closed. Until then, further slabs come from the system. `snapshot_slab_bytes_max` can be exceeded in the same way, and for as long.
   - On Linux, `Env` can optionally return idle free slabs to the kernel via `madvise(MADV_DONTNEED)` in `disk/`.
 - **No checkpoint advisory for memory relief:**
   - A follower cannot log a checkpoint, the leader is often on another node, ending cycles on one node's memory breaks [STYLE.md](STYLE.md#determinism), and frequent checkpoints are expensive (1 checkpoint per 3,000 records wrote **25 bytes per byte received**, vs. **3.3**). Instead, `Env` exposes a **gauge of memtable bytes held by quiet stores** for operator visibility.
+
+- **As built in Step 3** ([`engine/env.blood`](../engine/env.blood)). `Store.create_in` and `Store.open_in` take an `Env`. `Store.create` and `Store.open` make one that fits the store exactly. The memory of that one goes when the store is closed, even if somebody still holds a snapshot or a reader.
+  - **A store reserves its memory last,** after it has read its tables and planned its first work. So a disk error or a trap before that leaves nothing to reclaim. It also asks for room first, and reads no table if there is none.
+  - **Nothing allocates under the lock of `Env`.** Its lists have room from the start for 1,024 stores, and for 4,096 free slabs, or for all slabs with `prefault`. When one is full, the thread lets go of the lock, allocates a longer list, and tries again.
+  - **No thread holds the locks of a store and of `Env` at once.** The proposal ordered them instead. Before a record goes into the memtable, the store counts under its own lock how many slabs it lacks, and lets go. It takes them from `Env`, and only then locks its state again. What it frees goes back the same way, in one turn with the new count of what its snapshots keep. Only [`read_handle.blood`](../engine/read_handle.blood) uses both locks, and `gate/layers.tsv` forbids the two files below it to use each other.
+  - **`Env` never expires a snapshot itself.** It stamps each one, and keeps a watermark. When the snapshots of all stores keep more than the budget, it raises the watermark past the oldest memtable that only snapshots need. The store that has it finds out at its next record, and expires those snapshots if the budget is still exceeded then.
+  - **A store without records cannot do that.** The snapshots of other stores then go in place of its own. So what stores without records keep can exceed the budget, and so can what a few cycles leave behind. A store also frees a memtable whose snapshots were released only at its next record.
+  - **A store counts as quiet** if it applied no record since the last call of `Env.stats`. The engine has no clock, so the host decides how long that is.
+  - **A slab is zeroed when it changes stores,** as far as any memtable wrote since it was zero. That happens outside the lock of `Env`.
+  - **`Env.reclaim` does not use the slabs of a trapped store again.** It gives back the reservation, and the next store gets new slabs. The old ones are free once the last handle of the trapped store is. If the host lost one, that memory stays taken, and `Env` does not count it.
 
 ### Pool 3: Per-Store Work Buffers and Bounded Oversize Budget
 
@@ -180,7 +193,7 @@ Today a Blood trap stops one store and leaks only that store's memory. Sharing p
 
 1. **Reclaim by store (`StoreId`):** `Env` tags every slab, scan slot, oversize checkout, and reservation with its owning `StoreId`. When a store closes—or drops after a trap or host operator panic—`Env.reclaim(store_id)` returns all of that store's shared resources so one trapped store never leaks capacity from healthy peers.
 2. **Hold no `Env` lock while running code that can trap:** `FixedBuf` bounds assertions, user `Operators`, and complex logic must never execute while holding an `Env` mutex. Critical sections under `Env`'s lock perform only small, infallible bookkeeping (popping/pushing slab IDs, updating counters); all validation and assertions run *outside* the `Env` lock so a trap inside one store cannot poison `Env` for every other store.
-3. **Strict lock order (`Env` before `Store`, never `Store A` → `Store B`):**
+3. **Strict lock order (`Env` before `Store`, never `Store A` → `Store B`).** As built, nobody holds two of them at once:
    - `apply` draws slabs or checks out buffers from `Env` **before** acquiring the store's own `ReadHandle` lock.
    - Expiring another store's snapshot never takes Store B's lock while holding Store A's lock or `Env`'s lock: `Env` advances a shared expiry watermark (or releases its lock before notifying Store B), and Store B drops its expired snapshots on its own turn.
 4. **Zeroing reused slabs ([STYLE.md](STYLE.md#memory)):** whenever `Env` moves a slab from Store A back to the pool and hands it to a different Store B, it zeroes the slab's used bytes first so stale keys or values from one store can never leak into another or break determinism. Within the same store, sequential arena writes overwrite before reading.
@@ -203,7 +216,7 @@ Every limit has one explicit outcome. **No local limit may ever change what a re
 | Oversize work buffer budget busy | Store helper / `apply` | Waits in FIFO queue (bounded termination) | No |
 | Metadata budget full on `open` / `import` | Caller of `open` / `import` | Fails loudly with `MemoryFull` before admitting store | No |
 | Metadata budget full on a running store | That store's writer | 1. Shrinks shared cache.<br>2. Expires snapshots pinning old tables.<br>3. Returns retryable `MemoryFull` on `apply` (reads stay open).<br>4. Stops store only as last resort. | No |
-| OS lacks memory at `Env` boot (`prefault: true`) | Node boot | Fails immediately at boot before serving traffic | No |
+| OS lacks memory at `Env` boot (`prefault: true`) | Node boot | Fails at boot, before it serves traffic. Covers the slabs of both budgets, but not what snapshots of idle stores keep beyond them. | No |
 
 ### Dynamic runtime reconfiguration
 
@@ -267,9 +280,9 @@ One unified sequence—each step is useful on its own and changes **no stored by
 | step | work | changes roots? | what it gives |
 |---:|---|:---:|---|
 | 0 | **Done:** allocation ratchets in `engine/tests/allocation_tests.blood` and `gate/allocating.tsv` (`gate/run.sh allocs`). Extend with allocated-byte checks and a 75,000-table `measure` run. | no | Stops regressions immediately and measures large-store pauses. |
-| 1 | **Single-buffer table indexes: done.** A table keeps its tail as it is in the file, instead of ~500 per-block lowest keys. **Shared immutable table sets: open.** Compare shared copy-on-write `TableSet` levels (preferred first) against 4-byte record IDs. | no | The indexes no longer fragment the allocator, which made a process grow by ~150 MiB an hour. Shared sets kill the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
+| 1 | **Single-buffer table indexes: done.** A table keeps its tail as it is in the file, instead of ~500 per-block lowest keys. **Shared immutable table sets: done,** with copy-on-write levels (Design 1). | no | The indexes no longer fragment the allocator, which made a process grow by ~150 MiB an hour. Shared sets kill the 7–11 ms / 150,002-allocation copy pause at 75,000 tables. |
 | 2 | **Done, for each store on its own:** the arena B+ tree memtable. 1 MiB slabs with spanning bodies and long-key inline prefixes, keeping 9-byte cycle counting (Option A) so roots stay bit-for-bit what they were. Each store has its own `SlabPool` until Step 3 puts one in `Env`. | no | Fixes the one limit that was broken (**746 MiB** for 32 MiB), 2×s memtable writes, drops `retired`/`shrink`/fences. |
-| 3 | **Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
+| 3 | **Done in `engine/`, open elsewhere. Introduce `Env` across `engine/`, `disk/`, `embed/`, and `rust/`,** with `open`/`import` memtable reservations, `StoreId` trap reclamation, slab zeroing, and the **shared sharded S3-FIFO block cache** (variable-size blocks). | no | Enforces hard node memtable admission, isolates trapped stores, lets one smaller cache follow busy stores, and lifts 24-store EBS. |
 | 4 | **Release older frozen memtables from snapshots at `1/16`** (`engine/read_state.blood`), keeping them alive for any already-open `Scan` until that scan closes. | no | Drops the previous frozen memtable for snapshots taken in `[0, 1/16)` once the flush publishes, unless an open scan still reads it. |
 | 5 | **Per-store work buffers (~4 MiB), bounded oversize budget, scan pool (1 reserved per store + shared reader slots), streaming huge-operand reads, and escalating metadata accounting.** | no | Complete node-wide memory bounds with loud failure and zero correlated store stops. |
 | 6 | **Next format version:** separate 26-byte memtable cycle cost (Option B) + cut table blocks *before* overfilling `block_bytes_target` (unlocking fixed-slot cache evaluation). | **yes** | Cuts per-store memtable reservation from ~138 MiB to ~42 MiB and eliminates oversized-block cache misses. |

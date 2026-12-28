@@ -1,0 +1,1121 @@
+/// Several stores in the memory of one `Env`: each writes what it writes alone, and none takes what
+/// belongs to another.
+namespace xf
+
+/// What one store with `tiny()` reserves.
+priv fn tiny_slabs() -> u64 { memtable_slabs_reserved(tiny(), SLAB_BYTES) }
+
+/// Memory for this many stores with `tiny()`, and for `snapshot_slabs` that only snapshots need.
+priv fn env_of(stores: u64, snapshot_slabs: u64, cache_bytes_max: u64) -> Env {
+    env_of_slabs(stores * tiny_slabs(), snapshot_slabs, cache_bytes_max, false)
+}
+
+priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault: bool) -> Env {
+    Env.new(EnvConfig {
+        slab_bytes: SLAB_BYTES,
+        memtable_bytes_max: slabs * SLAB_BYTES,
+        snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
+        cache_bytes_max,
+        prefault,
+    }) catch { _ => assert false }
+}
+
+priv fn free_slabs(e: Env) -> u64 {
+    let count: u64 = 0
+    e.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book => { count = book.free.items.len() } }
+    }
+    count
+}
+
+/// Whether `env` has no room for one more store with `tiny()`.
+priv fn is_full(env: Env) -> bool
+    needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create_in(env, tiny(), local()) catch {
+        MemoryFull {} => return true
+        e => fail e
+    }
+    Store.close(move s)
+    false
+}
+
+/// The root that is defined after each record, for a store that has the process to itself.
+priv fn roots_alone(log: Vec<(Lsn, Batch)>) -> Vec<Root>
+    needs { TableFiles, Operators } fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create(tiny(), local())?
+    defer Store.close(move s)
+    let roots: Vec<Root> = []
+    for record in log {
+        apply(mut s, record.0, record.1)?
+        roots.push(s.root_defined())
+    }
+    roots
+}
+
+/// A store among others, and what it must do as if it were alone.
+priv struct Tenant {
+    priv store: Store,
+    priv log: Vec<(Lsn, Batch)>,
+    priv alone: Vec<Root>,
+    /// How many records of the log it has, and how many it ever had.
+    priv at: u64,
+    priv at_most: u64,
+}
+
+priv const TENANT_RECORDS: u64 = 400
+
+priv fn Tenant.create(env: Env, seed: u64) -> Tenant
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let keys = KEYS_ALL[seed % KEYS_ALL.len()]
+    let log = log_of(seed, keys, TENANT_RECORDS)
+    let alone = roots_alone(log)?
+    let store = Store.create_in(env, tiny(), local())?
+    Tenant { store, log, alone, at: 0, at_most: 0 }
+}
+
+/// Applies up to `count` more records. Returns whether every root was the right one. A store that
+/// was opened again has its root before the record at which the log defines it, so it is compared
+/// only from there on.
+priv fn Tenant.go_on(mut t: Tenant, count: u64) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let is_right = true
+    for _ in 0..count {
+        if t.at == t.log.len() { break }
+        apply(mut t.store, t.log[t.at].0, t.log[t.at].1)?
+        t.at += 1
+        t.at_most = std.num.max(t.at_most, t.at)
+        if t.at == t.at_most && t.store.root_defined() != t.alone[t.at - 1] { is_right = false }
+    }
+    is_right
+}
+
+/// Goes back to the last root in a new store.
+priv fn Tenant.open_again(env: Env, manifest: Manifest, seed: u64, at_most: u64) -> Tenant
+    needs { TableFiles, Operators }
+    fails { ConfigError, WrongOperators, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let log = log_of(seed, KEYS_ALL[seed % KEYS_ALL.len()], TENANT_RECORDS)
+    let at: u64 = 0
+    while at < log.len() && log[at].0 <= manifest.lsn { at += 1 }
+    let alone = roots_alone(log)?
+    let store = Store.open_in(env, manifest.clone(), local())?
+    Tenant { store, log, alone, at, at_most }
+}
+
+priv fn Tenant.close(move t: Tenant) {
+    let Tenant { store, .. } = move t
+    Store.close(move store)
+}
+
+/// Lets each apply up to `count` records, one at a time, in an order that depends on `r`.
+priv fn take_turns(mut tenants: Vec<Tenant>, count: u64, mut r: Random) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let is_right = true
+    for _ in 0..count * tenants.len() {
+        let i = r.below(tenants.len())
+        if !tenants[i].go_on(1)? { is_right = false }
+    }
+    is_right
+}
+
+test "six stores in one tight env write what each writes alone" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let env = env_of(6, 4, 1_000_000)
+        defer Env.release(move env)
+        let tenants = Vec.new_linear<Tenant>()
+        defer Vec.drain_with(move tenants) { move t => Tenant.close(move t) }
+        for i in 0..6 { tenants.push(Tenant.create(env, seed * 100 + i)?) }
+        assert is_full(env)?
+        assert take_turns(mut tenants, 100, mut r)?
+        // Two are closed, and their room goes to one that comes back and one that is new.
+        publish(mut tenants[1].store)
+        let manifest = tenants[1].store.manifest_defined()
+        let at_most = tenants[1].at_most
+        for _ in 0..2 { Tenant.close(tenants.remove(1)?) }
+        assert env.stats().stores_open == 4
+        tenants.push(Tenant.open_again(env, manifest, seed * 100 + 1, at_most)?)
+        tenants.push(Tenant.create(env, seed * 100 + 6)?)
+        assert is_full(env)?
+        assert take_turns(mut tenants, 100, mut r)?
+        for i in 0..tenants.len() { assert tenants[i].go_on(TENANT_RECORDS)? }
+        for i in 0..tenants.len() { assert tenants[i].at == tenants[i].log.len() }
+        for i in 0..tenants.len() {
+            assert tenants[i].store.root_defined() == tenants[i].alone[TENANT_RECORDS - 1]
+        }
+    }
+}
+
+test "a store that is not closed blocks the next one until it is reclaimed" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 0, 0)
+        defer Env.release(move env)
+        let sibling = Tenant.create(env, seed)?
+        defer Tenant.close(move sibling)
+        // As after a trap: the host has the store, but nobody may use it again.
+        let trapped = Tenant.create(env, seed + 1)?
+        defer Tenant.close(move trapped)
+        assert trapped.go_on(100)?
+        assert sibling.go_on(100)?
+        let id = trapped.store.id()
+        assert is_full(env)?
+        assert env.stats().reserved_memtable_bytes == 2 * tiny_slabs() * SLAB_BYTES
+        env.reclaim(id)
+        env.reclaim(id)
+        assert env.stats().stores_open == 1
+        assert env.stats().reserved_memtable_bytes == tiny_slabs() * SLAB_BYTES
+        {
+            let next = Tenant.create(env, seed + 2)?
+            defer Tenant.close(move next)
+            assert next.store.id() != id
+            assert is_full(env)?
+            assert next.go_on(100)?
+            assert sibling.go_on(100)?
+            // What the host does late does not touch the store that has the room now.
+            env.reclaim(id)
+            assert env.stats().stores_open == 2
+        }
+        assert !is_full(env)?
+        assert sibling.go_on(TENANT_RECORDS)?
+    }
+}
+
+test "an env has all its memory back when its stores are closed" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 2, 0)
+        defer Env.release(move env)
+        for round in 0..3 {
+            let a = Tenant.create(env, seed + round)?
+            errdefer Tenant.close(move a)
+            let snapshot = a.store.snapshot()
+            errdefer Snapshot.release(move snapshot)
+            let b = Tenant.create(env, seed + round + 1)?
+            errdefer Tenant.close(move b)
+            assert a.go_on(150)?
+            assert b.go_on(150)?
+            assert env.stats().active_memtable_bytes > 0
+            Tenant.close(move a)
+            Tenant.close(move b)
+            Snapshot.release(move snapshot)
+            let after = env.stats()
+            assert after.stores_open == 0
+            assert after.reserved_memtable_bytes == 0
+            assert after.active_memtable_bytes == 0
+            assert after.quiet_memtable_bytes == 0
+            assert after.snapshot_slab_bytes == 0
+            // It keeps slabs for the next stores, but no more than it may give out.
+            assert free_slabs(env) > 0
+            assert free_slabs(env) <= 2 * tiny_slabs() + 2
+        }
+    }
+}
+
+test "an env that is one slab too small refuses the store" {
+    provide { MemoryTables, Tail } {
+        let small = env_of_slabs(2 * tiny_slabs() - 1, 0, 0, false)
+        defer Env.release(move small)
+        let a = Store.create_in(small, tiny(), local())?
+        defer Store.close(move a)
+        assert is_full(small)?
+        let enough = env_of_slabs(2 * tiny_slabs(), 0, 0, false)
+        defer Env.release(move enough)
+        let b = Store.create_in(enough, tiny(), local())?
+        defer Store.close(move b)
+        assert !is_full(enough)?
+    }
+}
+
+/// Has no file, as after a disk is lost.
+priv layer LostTables: TableFiles {
+    fn start() -> u64 fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
+}
+
+/// The last root of a store that has applied the whole log.
+priv fn manifest_of(log: Vec<(Lsn, Batch)>) -> Manifest
+    needs { TableFiles, Operators } fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create(tiny(), local())?
+    defer Store.close(move s)
+    for record in log { apply(mut s, record.0, record.1)? }
+    publish(mut s)
+    s.manifest_defined()
+}
+
+test "a store that cannot be opened takes no memory" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 300))?
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let is_lost = false
+        provide { LostTables } {
+            is_lost = try {
+                Store.close(Store.open_in(env, manifest.clone(), local())?)
+                false
+            } catch {
+                std.sys.IoError { .. } => true
+                Corrupt.Missing => true
+                WrongOperators {} | MemoryFull {} => false
+                Corrupt.BadHash | Corrupt.BadFormat => false
+            }
+        }
+        assert is_lost
+        assert env.stats().reserved_memtable_bytes == 0
+        let s = Store.open_in(env, manifest, local())?
+        Store.close(move s)
+    }
+}
+
+priv fn filled_u8(count: u64) -> Vec<u8> {
+    let bytes = Vec.zeroed_u8(count)
+    for i in 0..count { bytes[i] = 0xAA }
+    bytes
+}
+
+/// Whether `slab` has nothing but zeros.
+priv fn is_zero(slab: OwnedSlab) -> bool { slab.bytes == Vec.zeroed_u8(SLAB_BYTES) }
+
+test "what one store wrote is gone before another gets the slab" {
+    provide { MemoryTables, Tail } {
+        let c = tiny()
+        c.memtable_bytes_max = 3_000_000
+        c.record_bytes_max = 200_000
+        c.level_1_bytes_max = 3_000_000
+        let env = Env.new(EnvConfig.for_store(c, local()))?
+        defer Env.release(move env)
+        {
+            let a = Store.create_in(env, c, local())?
+            defer Store.close(move a)
+            for lsn in 1..21 {
+                let writes: Vec<Write> = []
+                for i in 0..10 { writes.push(.Put { key: key_of(i), value: filled_u8(9000) }) }
+                apply(mut a, Lsn { raw: lsn }, Batch { writes, is_checkpoint: lsn == 18 })?
+            }
+        }
+        let dirty: u64 = 0
+        env.shared.with { parts =>
+            std.sync.Shared.with_mutex(parts.book) { mut book =>
+                for slab in book.free.items { if !is_zero(slab) { dirty += 1 } }
+            }
+        }
+        assert dirty >= 2
+        let b = env_admit(env, c)?
+        let count = free_slabs(env)
+        let slabs: Vec<OwnedSlab> = []
+        env_take_slabs(env, b, count, mut slabs)
+        assert slabs.len() == count
+        for slab in slabs { assert is_zero(slab) }
+        for slab in slabs { assert slab.last_owner == b.raw }
+        env_return_slabs(env, b, move slabs)
+        env.reclaim(b)
+    }
+}
+
+test "a slab is zeroed as far as any memtable wrote, not only the last" {
+    let env = env_of(2, 0, 0)
+    defer Env.release(move env)
+    let a = env_admit(env, tiny())?
+    let b = env_admit(env, tiny())?
+    let pool = slab_pool_for(1)
+    env_take_slabs(env, a, 1, mut pool.free)
+    for bytes in [300_000u64, 10] {
+        let entries = SlabBytes.new()
+        entries.push(mut pool, filled_u8(bytes))
+        pool.give_back(move entries, SlabBytes.new())
+    }
+    assert pool.grown == 0
+    assert pool.free[0].bytes[299_999] == 0xAA
+    env_return_slabs(env, a, std.mem.take(mut pool.free))
+    let slabs: Vec<OwnedSlab> = []
+    env_take_slabs(env, b, 1, mut slabs)
+    assert is_zero(slabs[0])
+    assert free_slabs(env) == 0 // So it was that slab.
+}
+
+test "an env takes its slabs at once if asked, or else as stores need them" {
+    provide { MemoryTables, Tail } {
+        for prefault in [true, false] {
+            let env = env_of_slabs(tiny_slabs(), 3, 0, prefault)
+            defer Env.release(move env)
+            let all = if prefault { tiny_slabs() + 3 } else { 0 }
+            assert free_slabs(env) == all
+            assert env.stats().active_memtable_bytes == 0
+            let s = Store.create_in(env, tiny(), local())?
+            errdefer Store.close(move s)
+            assert free_slabs(env) == all
+            apply(mut s, Lsn { raw: 1 }, Batch {
+                writes: [.Put { key: key_of(1), value: [1] }],
+                is_checkpoint: false,
+            })?
+            let held = env.stats().active_memtable_bytes / SLAB_BYTES // Exact.
+            assert held == 2
+            assert free_slabs(env) == all.saturating_sub(held)
+            Store.close(move s)
+            assert free_slabs(env) == std.num.max(all, held)
+        }
+    }
+}
+
+/// How many of the keys a store has. Fails if it needs a block that nobody can read.
+priv fn count_keys(s: Store) -> u64
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let found: u64 = 0
+    for n in 0..KEY_SPACE { if s.get(key_of(n))? is .Some(_) { found += 1 } }
+    found
+}
+
+test "stores share one cache, which can shrink, and outlives each of them" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 1000))?
+        let other = manifest_of(log_of(2, .Uniform, 1000))?
+        let env = env_of(3, 0, 16_000_000)
+        defer Env.release(move env)
+        let twin = Store.open_in(env, manifest.clone(), local())?
+        defer Store.close(move twin)
+        let b = Store.open_in(env, other, local())?
+        defer Store.close(move b)
+        let (found, first): (u64, u64) = (0, 0)
+        {
+            let a = Store.open_in(env, manifest, local())?
+            defer Store.close(move a)
+            found = count_keys(a)?
+            first = env.stats().cache_bytes
+        }
+        assert found > 0
+        assert first > 0
+        assert env.stats().cache_bytes == first
+        // A block has the same name in each store that has it, and stays when one of them goes.
+        provide { LostTables } { assert count_keys(twin)? == found }
+        assert env.stats().cache_bytes == first
+        let found_b = count_keys(b)?
+        let both = env.stats().cache_bytes
+        assert both > first
+        provide { LostTables } { assert count_keys(b)? == found_b }
+        env.resize_cache(both / 4)
+        let after = env.stats()
+        assert after.cache_bytes_max == both / 4
+        assert after.cache_bytes <= both / 4
+        assert count_keys(twin)? == found
+        assert env.stats().cache_bytes <= both / 4
+        env.resize_cache(0)
+        assert env.stats().cache_bytes == 0
+        assert count_keys(b)? == found_b
+    }
+}
+
+test "the oldest memtable that snapshots keep goes first, or that of a store that goes on" {
+    let env = env_of(2, 2, 0)
+    defer Env.release(move env)
+    let a = env_admit(env, tiny())?
+    let b = env_admit(env, tiny())?
+    assert env_note_snapshots(env, a, 2, 5) == 0
+    assert env_watermark(env) == 0
+    // Too much, and what `a` has is older.
+    assert env_note_snapshots(env, b, 2, 6) == 6
+    // It has not gone, so now it is the turn of `b`.
+    assert env_note_snapshots(env, b, 2, 6) == 7
+    assert env_note_snapshots(env, b, 0, 0) == 0
+    assert env_note_snapshots(env, b, 2, 9) == 10
+    // Once `a` goes on, its own have to go, and no newer ones.
+    assert env_note_snapshots(env, a, 2, 5) == 10
+    assert env_note_snapshots(env, a, 0, 0) == 0
+    assert env_watermark(env) == 10
+    assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+}
+
+test "blocks that a scan reads stay for the next one, in any store" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(3, .Uniform, 1000))?
+        let env = env_of(2, 0, 16_000_000)
+        defer Env.release(move env)
+        let a = Store.open_in(env, manifest.clone(), local())?
+        defer Store.close(move a)
+        let b = Store.open_in(env, manifest, local())?
+        defer Store.close(move b)
+        let of_a = a.snapshot()
+        defer Snapshot.release(move of_a)
+        let of_b = b.snapshot()
+        defer Snapshot.release(move of_b)
+        let r = Random { state: 3 }
+        let first = scanned(of_a, key_of(0), key_of(KEY_SPACE), mut r)?
+        assert first.len() > 0
+        provide { LostTables } {
+            assert scanned(of_b, key_of(0), key_of(KEY_SPACE), mut r)? == first
+        }
+    }
+}
+
+/// Applies a record with one write.
+priv fn write_one(mut s: Store, is_checkpoint: bool)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let writes: Vec<Write> = [.Put { key: key_of(1), value: [1] }]
+    apply(mut s, Lsn { raw: s.applied().raw + 1 }, Batch { writes, is_checkpoint })?
+}
+
+/// Applies `count` records with one write each. The first ends the cycle.
+priv fn end_cycle(mut s: Store, count: u64)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    for i in 0..count { write_one(mut s, i == 0)? }
+}
+
+/// The records after which the last cycle's memtable is in tables, and only snapshots need it.
+priv const TO_FLUSH: u64 = 20
+
+/// Whether each snapshot can still be read.
+priv fn live_of(snapshots: Vec<Snapshot>) -> Vec<bool>
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let live: Vec<bool> = []
+    for i in 0..snapshots.len() { live.push(!is_too_old(snapshots[i])?) }
+    live
+}
+
+test "the oldest snapshots of all stores go when they keep too much together" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 6, 0)
+        defer Env.release(move env)
+        let stores = Vec.new_linear<Store>()
+        defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+        for i in 0..2 {
+            stores.push(Store.create_in(env, tiny(), local())?)
+            end_cycle(mut stores[i], TO_FLUSH)?
+        }
+        let snapshots = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move snapshots) { move s => Snapshot.release(move s) }
+        for _ in 0..5 {
+            for i in 0..2 {
+                snapshots.push(stores[i].snapshot())
+                end_cycle(mut stores[i], TO_FLUSH)?
+                // One memtable more than the budget, until the store that has the oldest goes on.
+                assert env.stats().snapshot_slab_bytes <= 8 * SLAB_BYTES
+            }
+        }
+        for i in 0..2 { end_cycle(mut stores[i], 1)? }
+        assert env.stats().snapshot_slab_bytes <= 6 * SLAB_BYTES
+        // Ten memtables of two slabs, and room for three.
+        let live = live_of(snapshots)?
+        assert live[live.len() - 3..live.len()] == [true, true, true]
+        assert live[0..live.len() - 3] == [false, false, false, false, false, false, false]
+    }
+}
+
+test "a snapshot has to go only for a memtable that nothing else needs" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 4, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        end_cycle(mut s, TO_FLUSH)?
+        let stamp = env_clock(env)
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        s.state.with { mut state =>
+            assert own_slabs(state) == 2
+            assert !read_state_is_pressed(state, std.u64.MAX)
+            assert read_state_pinned_only(state).slabs == 0
+        }
+        end_cycle(mut s, TO_FLUSH)?
+        s.state.with { mut state =>
+            assert own_slabs(state) == 2
+            assert !read_state_is_pressed(state, stamp)
+            assert read_state_is_pressed(state, stamp + 1)
+            assert read_state_pinned_only(state).slabs == 2
+            assert read_state_pinned_only(state).relief == stamp
+        }
+    }
+}
+
+test "a snapshot of a cycle without writes keeps no memory" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: true })?
+        end_cycle(mut s, TO_FLUSH)?
+        s.state.with { mut state =>
+            assert read_state_pinned_only(state).slabs == 0
+            assert read_state_pinned_only(state).relief == 0
+        }
+        // The next one has to go for its memtable, and not the one that keeps none.
+        let env = env_of_store(s)
+        defer Env.release(move env)
+        let stamp = env_clock(env)
+        let next = s.snapshot()
+        defer Snapshot.release(move next)
+        end_cycle(mut s, TO_FLUSH)?
+        s.state.with { mut state =>
+            assert read_state_pinned_only(state).slabs == 2
+            assert read_state_pinned_only(state).relief == stamp
+        }
+    }
+}
+
+/// Ends a cycle of `a` while somebody has the lock of `b`.
+priv fn end_cycle_beside(mut a: Store, b: Store) -> bool needs { TableFiles, Operators } {
+    let is_done = false
+    b.state.with { mut _locked =>
+        is_done = try { end_cycle(mut a, TO_FLUSH)?; true } catch {
+            ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+            std.sys.IoError { .. } => false
+            Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+        }
+    }
+    is_done
+}
+
+test "a store never takes the lock of another, whose snapshots go once it goes on" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 2, 0)
+        defer Env.release(move env)
+        let quiet = Store.create_in(env, tiny(), local())?
+        defer Store.close(move quiet)
+        let busy = Store.create_in(env, tiny(), local())?
+        defer Store.close(move busy)
+        end_cycle(mut quiet, 2)?
+        end_cycle(mut busy, 2)?
+        let oldest = quiet.snapshot()
+        defer Snapshot.release(move oldest)
+        // Only just newer, so a watermark that takes the first must leave the second.
+        assert env_note_snapshots(env, quiet.id(), 0, 0) == 0
+        let newer = busy.snapshot()
+        defer Snapshot.release(move newer)
+        end_cycle(mut quiet, TO_FLUSH)?
+        assert end_cycle_beside(mut busy, quiet)
+        assert env.stats().snapshot_slab_bytes == 4 * SLAB_BYTES
+        assert !is_too_old(oldest)?
+        write_one(mut quiet, false)?
+        assert is_too_old(oldest)?
+        assert !is_too_old(newer)?
+        assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+    }
+}
+
+test "while a store has no records, the snapshots of others go in place of its own" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 2, 0)
+        defer Env.release(move env)
+        let quiet = Store.create_in(env, tiny(), local())?
+        defer Store.close(move quiet)
+        let busy = Store.create_in(env, tiny(), local())?
+        defer Store.close(move busy)
+        end_cycle(mut quiet, 2)?
+        end_cycle(mut busy, 2)?
+        let oldest = quiet.snapshot()
+        defer Snapshot.release(move oldest)
+        end_cycle(mut quiet, TO_FLUSH)?
+        for _ in 0..4 {
+            let newer = busy.snapshot()
+            defer Snapshot.release(move newer)
+            for _ in 0..2 { assert end_cycle_beside(mut busy, quiet) }
+            assert is_too_old(newer)?
+            assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+        }
+        assert !is_too_old(oldest)?
+    }
+}
+
+test "the memory of stores without records counts as quiet" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 0, 0)
+        defer Env.release(move env)
+        let a = Store.create_in(env, tiny(), local())?
+        defer Store.close(move a)
+        let b = Store.create_in(env, tiny(), local())?
+        defer Store.close(move b)
+        end_cycle(mut a, 1)?
+        end_cycle(mut b, 1)?
+        let first = env.stats()
+        assert first.active_memtable_bytes > 0
+        assert first.quiet_memtable_bytes == 0
+        end_cycle(mut a, 1)?
+        let second = env.stats()
+        assert second.quiet_memtable_bytes > 0
+        assert second.quiet_memtable_bytes < second.active_memtable_bytes
+        let third = env.stats()
+        assert third.quiet_memtable_bytes == third.active_memtable_bytes
+    }
+}
+
+priv fn refusal(c: EnvConfig) -> Option<ConfigError> {
+    c.validate() catch { e => return .Some(e) }
+    .None
+}
+
+test "an env refuses limits that it cannot keep" {
+    let good = EnvConfig.for_store(tiny(), local())
+    assert refusal(good) is .None
+    assert refusal(EnvConfig { slab_bytes: SLAB_BYTES - 1, ..good }) is .Some(.TooSmall)
+    assert refusal(EnvConfig { slab_bytes: SLAB_BYTES + 1, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { memtable_bytes_max: SLAB_BYTES - 1, ..good }) is .Some(.TooSmall)
+    assert refusal(EnvConfig { memtable_bytes_max: SLAB_BYTES, ..good }) is .None
+    let limit = ENV_BYTES_LIMIT
+    assert refusal(EnvConfig { memtable_bytes_max: limit, ..good }) is .None
+    assert refusal(EnvConfig { snapshot_slab_bytes_max: limit, ..good }) is .None
+    assert refusal(EnvConfig { cache_bytes_max: limit, ..good }) is .None
+    let is_refused = try {
+        Env.release(Env.new(EnvConfig { slab_bytes: 1, ..good })?)
+        false
+    } catch {
+        ConfigError.TooSmall => true
+        ConfigError.TooLarge | ConfigError.TooFewLevels => false
+    }
+    assert is_refused
+    let over = limit + 1
+    assert refusal(EnvConfig { memtable_bytes_max: over, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { snapshot_slab_bytes_max: over, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { cache_bytes_max: over, ..good }) is .Some(.TooLarge)
+}
+
+/// Runs one store, with a snapshot now and then. Returns whether each root was the right one.
+priv fn run_beside_others(env: Env, seed: u64) -> bool needs { TableFiles, Operators } {
+    let r = Random { state: seed }
+    try {
+        let t = Tenant.create(env, seed)?
+        defer Tenant.close(move t)
+        let is_right = true
+        let held = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move held) { move s => Snapshot.release(move s) }
+        while t.at < t.log.len() {
+            if !t.go_on(1 + r.below(30))? { is_right = false }
+            held.push(t.store.snapshot())
+            if held.len() > 6 { Snapshot.release(held.remove(0)?) }
+        }
+        is_right
+    } catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
+        MemoryFull {} | std.NotFound => false
+        ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+test "stores on threads of their own write what each writes alone" (seed: u64) {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let env = env_of(4, 4, 1_000_000)
+        defer Env.release(move env)
+        scope {
+            let a = fork { run_beside_others(env, seed * 10) }
+            errdefer std.tasks.Task.cancel(move a)
+            let b = fork { run_beside_others(env, seed * 10 + 1) }
+            errdefer std.tasks.Task.cancel(move b)
+            let c = fork { run_beside_others(env, seed * 10 + 2) }
+            errdefer std.tasks.Task.cancel(move c)
+            assert run_beside_others(env, seed * 10 + 3)
+            assert std.tasks.Task.join_ok(move a)
+            assert std.tasks.Task.join_ok(move b)
+            assert std.tasks.Task.join_ok(move c)
+        }
+        assert env.stats().stores_open == 0
+        assert env.stats().snapshot_slab_bytes == 0
+    }
+}
+
+/// Holds the lock of `env` for as long as it takes to look at a store that waits for it.
+priv fn read_beside(
+    env: Env,
+    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    is_held: std.sync.Shared<std.sync.Semaphore>,
+) -> bool
+    needs { std.tasks.Tasks }
+{
+    let is_seen = false
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut _book =>
+            is_held.with { held => held.release(1) }
+            // By then the record is waiting. If it is not, this shows less, but does not fail.
+            let is_awake = try { std.tasks.sleep(std.time.millis(50))?; true } catch {
+                std.tasks.Cancelled {} => false
+            }
+            std.sync.Shared.with_mutex(state) { mut s =>
+                is_seen = is_awake && s.now().lsn.raw == 0
+            }
+        }
+    }
+    is_seen
+}
+
+test "a store that waits for its env keeps no reader waiting" {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let state = s.state.shared.share()
+        defer std.sync.Shared.release_mutex(move state)
+        let is_held = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer std.sync.Shared.release(move is_held)
+        scope {
+            let other = fork { read_beside(env, state, is_held) }
+            errdefer std.tasks.Task.cancel(move other)
+            is_held.with { held => held.acquire(1) }
+            // The first record needs slabs. Only the other thread can let it go on.
+            end_cycle(mut s, 1)?
+            assert std.tasks.Task.join_ok(move other)
+        }
+        assert s.applied().raw == 1
+    }
+}
+
+/// Uses everything of `env` that a record, a snapshot or an open store can need, while it has
+/// slabs that nobody has. `out` has room for two. Returns how many stores were open.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn use_all_of(env: Env, mut out: Vec<OwnedSlab>) -> u64 {
+    let store = env_admit(env, tiny()) catch { MemoryFull {} => return 0 }
+    env_take_slabs(env, store, 2, mut out)
+    let _ = env_note_snapshots(env, store, 1, 1)
+    env_return_slabs(env, store, std.mem.take(mut out))
+    let stores_open = env.stats().stores_open
+    env.reclaim(store)
+    stores_open
+}
+
+test "an env with free slabs allocates nothing" {
+    let env = env_of_slabs(tiny_slabs(), 2, 1_000_000, true)
+    defer Env.release(move env)
+    for _ in 0..3 {
+        let out = Vec.with_capacity<OwnedSlab>(2)
+        assert use_all_of(env, mut out) == 1
+        assert free_slabs(env) == tiny_slabs() + 2
+        assert env.stats().stores_open == 0
+    }
+}
+
+/// For how many stores and free slabs `env` has room in its lists.
+priv fn rooms(env: Env) -> (u64, u64) {
+    let found: (u64, u64) = (0, 0)
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            found = (book.uses.room, book.free.room)
+        }
+    }
+    found
+}
+
+/// Makes `env` believe that its lists are full, as after `ENV_STORES_LISTED` stores.
+priv fn fill_lists(env: Env) {
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            book.uses.room = book.uses.items.len()
+            book.free.room = book.free.items.len()
+        }
+    }
+}
+
+test "the lists of an env grow, and lose nothing" {
+    let env = env_of(6, 0, 0)
+    defer Env.release(move env)
+    let stores: Vec<StoreId> = []
+    let taken: Vec<Vec<OwnedSlab>> = []
+    for i in 0..6 {
+        fill_lists(env)
+        stores.push(env_admit(env, tiny())?)
+        assert env.stats().stores_open == i + 1
+        assert rooms(env).0 > i
+        let slabs: Vec<OwnedSlab> = []
+        env_take_slabs(env, stores[i], tiny_slabs(), mut slabs)
+        taken.push(slabs)
+    }
+    assert env.stats().active_memtable_bytes == 6 * tiny_slabs() * SLAB_BYTES
+    for i in 0..6 {
+        fill_lists(env)
+        env_return_slabs(env, stores[i], std.mem.take(mut taken[i]))
+        assert free_slabs(env) == tiny_slabs() * (i + 1) // In the end, as many as there can be.
+        assert rooms(env).1 >= free_slabs(env)
+    }
+    assert env.stats().active_memtable_bytes == 0
+    for store in stores { env.reclaim(store) }
+    assert env.stats().stores_open == 0
+    assert env.stats().reserved_memtable_bytes == 0
+}
+
+priv fn is_admitted(env: Env) -> bool {
+    let _ = env_admit(env, tiny()) catch { MemoryFull {} => return false }
+    true
+}
+
+test "an env that has given out its last name lets no store in" {
+    let env = env_of(4, 0, 0)
+    defer Env.release(move env)
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book => { book.store_next = std.u64.MAX - 1 } }
+    }
+    assert env_admit(env, tiny())?.raw == std.u64.MAX - 1
+    assert !is_admitted(env)
+    assert !is_admitted(env)
+    assert env.stats().stores_open == 1
+}
+
+/// How often a table was read, and the sum of what an `Env` had reserved each time.
+@derive(Copy)
+priv struct Admissions { priv reads: u64, priv reserved: u64 }
+
+/// Watches what is reserved in `env` while tables are read.
+priv layer AdmissionTables(
+    env: Env,
+    seen: std.sync.Shared<std.sync.Mutex<Admissions>>,
+): TableFiles needs { TableFiles } {
+    fn start() -> u64 fails { std.sys.IoError } { TableFiles.start()? }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        TableFiles.add(file, at, bytes)?
+    }
+    fn finish(file: u64, id: ContentId) fails { std.sys.IoError } { TableFiles.finish(file, id)? }
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let reserved = env.stats().reserved_memtable_bytes
+        std.sync.Shared.with_mutex(seen) { mut s =>
+            s.reads += 1
+            s.reserved += reserved
+        }
+        TableFiles.read(id, start, end)?
+    }
+    fn expect(id: ContentId, start: u64, end: u64) { TableFiles.expect(id, start, end) }
+}
+
+test "a store reserves memory only once it has read its tables, and reads none without room" {
+    provide { MemoryTables, Tail } {
+        let manifest = manifest_of(log_of(1, .Uniform, 300))?
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let seen = std.sync.Shared.new_mutex<Admissions>(Admissions { reads: 0, reserved: 0 })
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { AdmissionTables(env, seen) } {
+            let s = Store.open_in(env, manifest.clone(), local())?
+            defer Store.close(move s)
+            assert env.stats().stores_open == 1
+            let reads = std.sync.Shared.with_mutex(seen) { mut a => a.reads }
+            assert reads > 0
+            assert std.sync.Shared.with_mutex(seen) { mut a => a.reserved } == 0
+            let is_refused = try {
+                Store.close(Store.open_in(env, manifest, local())?)
+                false
+            } catch {
+                MemoryFull {} => true
+                std.sys.IoError { .. } | WrongOperators {} => false
+                Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+            }
+            assert is_refused
+            assert std.sync.Shared.with_mutex(seen) { mut a => a.reads } == reads
+        }
+    }
+}
+
+/// A handle on the `Env` that a store is in.
+priv fn env_of_store(s: Store) -> Env {
+    s.state.tenancy.with { t => t.env.share() }
+}
+
+/// Writes and reads until the store has slabs and blocks in memory.
+priv fn warm_up(mut s: Store)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    for record in log_of(1, .Uniform, 300) { apply(mut s, record.0, record.1)? }
+    let _ = count_keys(s)?
+}
+
+test "an env of its own keeps nothing once the store is closed, whoever holds a handle" {
+    provide { MemoryTables, Tail } {
+        let options = local()
+        options.cache_bytes_max = 1_000_000
+        let s = Store.create(tiny(), options)?
+        let env = env_of_store(s)
+        defer Env.release(move env)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let snapshot = s.snapshot()
+        defer Snapshot.release(move snapshot)
+        {
+            defer Store.close(move s)
+            warm_up(mut s)?
+            assert env.stats().cache_bytes > 0
+            assert env.stats().active_memtable_bytes > 0
+            // As when it has more than it may keep.
+            let unused: Vec<OwnedSlab> = []
+            s.state.with { mut state => { unused = slab_pool_trim(mut state.slabs, 0) } }
+            env_return_slabs(env, s.id(), move unused)
+            assert free_slabs(env) > 0
+        }
+        let after = env.stats()
+        assert after.cache_bytes == 0
+        assert after.cache_bytes_max == 0
+        assert after.stores_open == 0
+        assert after.active_memtable_bytes == 0
+        assert after.snapshot_slab_bytes == 0
+        assert free_slabs(env) == 0
+        assert rooms(env).1 == 0
+        assert is_too_old(snapshot)?
+    }
+}
+
+test "a shared env keeps its slabs and blocks when a store in it is closed" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(1, 0, 1_000_000)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        errdefer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        warm_up(mut s)?
+        let before = env.stats()
+        assert before.cache_bytes > 0
+        Store.close(move s)
+        assert env.stats().cache_bytes == before.cache_bytes
+        assert env.stats().cache_bytes_max == 1_000_000
+        assert free_slabs(env) > 0
+        assert env.stats().stores_open == 0
+    }
+}
+
+test "a store lets go of a memtable whose snapshot was released, before others must" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 2, 0)
+        defer Env.release(move env)
+        let quiet = Store.create_in(env, tiny(), local())?
+        defer Store.close(move quiet)
+        let busy = Store.create_in(env, tiny(), local())?
+        defer Store.close(move busy)
+        end_cycle(mut quiet, 2)?
+        end_cycle(mut busy, 2)?
+        {
+            let oldest = quiet.snapshot()
+            defer Snapshot.release(move oldest)
+            end_cycle(mut quiet, TO_FLUSH)?
+        }
+        // Keeps nothing that the store does not need itself, so it hides nothing either.
+        let later = quiet.snapshot()
+        defer Snapshot.release(move later)
+        // The store has not heard that it is gone, and only its next record can free the memtable.
+        assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+        let newer = busy.snapshot()
+        defer Snapshot.release(move newer)
+        assert end_cycle_beside(mut busy, quiet)
+        assert env.stats().snapshot_slab_bytes == 4 * SLAB_BYTES
+        write_one(mut quiet, false)?
+        assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+        end_cycle(mut busy, 1)?
+        assert !is_too_old(newer)?
+    }
+}
+
+test "a store sweeps a released snapshot's memtable even when the watermark did not move" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 2, 0)
+        defer Env.release(move env)
+        let quiet = Store.create_in(env, tiny(), local())?
+        defer Store.close(move quiet)
+        let busy = Store.create_in(env, tiny(), local())?
+        defer Store.close(move busy)
+        end_cycle(mut quiet, 2)?
+        end_cycle(mut busy, 2)?
+        {
+            let oldest = quiet.snapshot()
+            defer Snapshot.release(move oldest)
+            end_cycle(mut quiet, TO_FLUSH)?
+        }
+        assert env_watermark(env) == 0
+        assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+        // One ordinary write sweeps the unpinned memtable even though `watermark` is still 0.
+        write_one(mut quiet, false)?
+        assert env.stats().snapshot_slab_bytes == 0
+        let newer = busy.snapshot()
+        defer Snapshot.release(move newer)
+        assert end_cycle_beside(mut busy, quiet)
+        assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+        assert !is_too_old(newer)?
+    }
+}
+
+test "env_take_slabs reserves the output list once outside the lock" {
+    let c = Config.default()
+    c.memtable_bytes_max = 2_097_152
+    c.record_bytes_max = 4096
+    c.level_1_bytes_max = 2_097_152
+    let reserved = memtable_slabs_reserved(c, SLAB_BYTES)
+    assert reserved >= 10
+    let env = env_of_slabs(reserved, 0, 0, true)
+    defer Env.release(move env)
+    let id = env_admit(env, c)?
+    let out: Vec<OwnedSlab> = []
+    let before = std.perf.heap_allocs()
+    env_take_slabs(env, id, 10, mut out)
+    let allocs = std.perf.heap_allocs() - before
+    assert out.len() == 10
+    // One allocation for `out.reserve(10)` outside the lock; without it, 10 pushes grow 3 times.
+    assert allocs == 1
+    env_return_slabs(env, id, move out)
+    env.reclaim(id)
+}
+
+/// As many entries as a record can have for its bytes: one empty key, and all keys of one byte.
+priv fn tiny_writes() -> Vec<Write> {
+    let writes: Vec<Write> = [.Put { key: [], value: [] }]
+    // Fits: below 256.
+    for n in 0..256u64 { writes.push(.Put { key: [n.to_u8()], value: [] }) }
+    writes
+}
+
+test "an env for one store has just enough for the smallest entries" {
+    provide { MemoryTables, Tail } {
+        let c = Config.default()
+        c.memtable_bytes_max = 2_097_152
+        c.record_bytes_max = 4096
+        c.level_1_bytes_max = 2_097_152
+        let env = Env.new(EnvConfig.for_store(c, local()))?
+        defer Env.release(move env)
+        let s = Store.create_in(env, c, local())?
+        defer Store.close(move s)
+        let record = Batch { writes: tiny_writes(), is_checkpoint: false }.record().bytes()
+        let peak: u64 = 0
+        // Three cycles, and the part of a fourth in which it needs the most.
+        for lsn in 1..(3 * c.memtable_bytes_max + c.memtable_bytes_max / 8) / record {
+            // Traps if a slab does not come from `env`: see `ReadHandle.write`.
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: tiny_writes(), is_checkpoint: false })?
+            peak = std.num.max(peak, env.stats().active_memtable_bytes)
+        }
+        let grown = s.state.with { mut state => state.slabs.grown }
+        assert grown == 0
+        let reserved = env.stats().reserved_memtable_bytes
+        assert peak <= reserved
+        assert peak + 2 * SLAB_BYTES >= reserved
+    }
+}
+
+test "a tiny store reaches its full slab reservation across a cycle boundary" {
+    provide { MemoryTables, Tail } {
+        let env = Env.new(EnvConfig.for_store(tiny(), local()))?
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        // Cycle 1 writes take 2 slabs; ending the cycle (non-checkpoint) keeps them until flush
+        // finishes, while the first write of cycle 2 takes 2 more slabs = all 4 reserved slabs.
+        let big = filled_u8(tiny().record_bytes_max - 32)
+        let peak: u64 = 0
+        for lsn in 1..40u64 {
+            apply(mut s, Lsn { raw: lsn }, Batch {
+                writes: [.Put { key: key_of(lsn), value: big.clone() }],
+                is_checkpoint: false,
+            })?
+            peak = std.num.max(peak, env.stats().active_memtable_bytes)
+        }
+        assert s.state.with { mut state => state.slabs.grown } == 0
+        assert peak == env.stats().reserved_memtable_bytes
+    }
+}

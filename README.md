@@ -99,14 +99,14 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Paper](docs/PAPER.md) | Start here: design, determinism, Lean proof, fault tests, automated gates, and benchmarks. |
 | [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
 | [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
-| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 18 dependency layers, and how writes, reads, loans, and exports move through the code. |
+| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 19 dependency layers, and how writes, reads, loans, and exports move through the code. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
 | [Survey](docs/SURVEY.md) | How `xf` fits twelve log-backed systems, and where it does not. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
-| [Bounded memory](docs/STATIC_MEMORY.md) | A proposal for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. |
+| [Bounded memory](docs/STATIC_MEMORY.md) | A plan for fixed memory budgets per node, uniform slabs, and failing loudly instead of running out of memory. The engine has the first parts. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |

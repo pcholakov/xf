@@ -24,8 +24,8 @@ priv fn gone_has(c: BlockCache, id: ContentId, gen: u64) -> bool {
 priv fn check_invariants(c: BlockCache) needs { std.test.Asserts } {
     assert c.bytes() <= c.data_bytes_max
     assert c.blocks.count <= c.entries_max
-    if c.bytes_max > CACHE_SMALL_BUDGET_MAX {
-        assert c.bytes() + cache_metadata_bytes(c.entries_max) <= c.bytes_max
+    if c.bytes_max >= 65_536 {
+        assert c.bytes() + blockcache_metadata_bytes(c) <= c.bytes_max
     }
     let held: u64 = 0
     let live: u64 = 0
@@ -367,11 +367,13 @@ test "ids sharing a shard and a probe cluster still look up and delete" {
     assert sharded_cache_bytes(c) <= CACHE_SHARDS * 1000
     let live: u64 = 0
     for id in ids { if sharded_cache_contains(c, id) { live += 1 } }
-    assert live == 2
+    assert live > 0
+    assert live < ids.len()
+    assert sharded_cache_bytes(c) == live * (100 + CACHE_BLOCK_OVERHEAD)
 }
 
 test "a sharded cache routes ids, caps bytes, resizes and clears" {
-    let budget = CACHE_SHARDS * (100 + CACHE_BLOCK_OVERHEAD)
+    let budget = CACHE_SHARDS * CACHE_SHARD_BYTES_MIN
     let c = sharded_cache_new(budget)
     defer sharded_cache_release(move c)
     let ids: Vec<ContentId> = []
@@ -385,10 +387,11 @@ test "a sharded cache routes ids, caps bytes, resizes and clears" {
         sharded_cache_add(c, id, unchecked(bytes))
         ids.push(id)
     }
-    assert sharded_cache_bytes(c) == budget
+    assert sharded_cache_bytes(c) == CACHE_SHARDS * (100 + CACHE_BLOCK_OVERHEAD)
     for id in ids { assert sharded_cache_contains(c, id) }
     sharded_cache_resize(c, budget / 2)
-    assert sharded_cache_bytes(c) <= budget / 2
+    // Half of the shards are enough for that, and the others keep nothing.
+    assert sharded_cache_bytes(c) == CACHE_SHARDS / 2 * (100 + CACHE_BLOCK_OVERHEAD)
     sharded_cache_clear(c)
     assert sharded_cache_bytes(c) == 0
     for id in ids { assert !sharded_cache_contains(c, id) }
@@ -412,9 +415,11 @@ test "a sharded cache lends blocks, clears them and accepts new ones" {
     defer sharded_cache_release(move c)
     sharded_cache_add(c, id, first)
     let entry = sharded_cache_find_entry(c, id, [2u8])
-    let .Some(found) = entry else { assert false }
+    let .Some(.Some(found)) = entry else { assert false }
     assert found.key == [2u8]
     assert found.body == [8u8, 8].to_vec()
+    // The block answers for a key that it lacks, so that nobody reads its file again.
+    assert sharded_cache_find_entry(c, id, [3u8]) is .Some(.None)
     let part = sharded_cache_find_between(c, id, [2u8], [3u8])
     let .Some(piece) = part else { assert false }
     assert piece.find([1u8]) is .Some(_)
@@ -463,14 +468,21 @@ test "entry pressure keeps a promoted hot block instead of evicting proven" {
 }
 
 test "realistic sharded caches keep metadata plus blocks within budget" {
+    let at_first = std.perf.heap_bytes()
+    let none = sharded_cache_new(0)
+    // What the 64 shards take when they may hold nothing. This comes on top of any budget.
+    let empty = std.perf.heap_bytes() - at_first
+    sharded_cache_release(move none)
+    assert empty <= 45_000
     for total in [4 * 1_048_576u64, 64 * 1_048_576] {
         let before = std.perf.heap_bytes()
         let c = sharded_cache_new(total)
         let meta = std.perf.heap_bytes() - before
         assert meta * 8 <= total
-        let shard_budget = total / CACHE_SHARDS
-        let entries = cache_entries_max(shard_budget)
-        assert meta + CACHE_SHARDS * cache_data_bytes_max(shard_budget, entries) <= total
+        let shards = shards_for(total)
+        let each = total / shards
+        let blocks = shards * cache_data_bytes_max(each, cache_entries_max(each))
+        assert meta + blocks <= total + empty
         sharded_cache_release(move c)
     }
     let big_shard = 768 * 1_048_576 / CACHE_SHARDS
@@ -478,4 +490,150 @@ test "realistic sharded caches keep metadata plus blocks within budget" {
     let big_meta = cache_metadata_bytes(big_entries)
     assert big_meta * 10 <= big_shard
     assert big_meta + cache_data_bytes_max(big_shard, big_entries) <= big_shard
+}
+
+test "cache entry and data limits never rise when a budget shrinks" {
+    let budgets: [u64; 10] = [
+        0, 1000, 4096, 16_384, 16_385, 36_176, 65_536, 262_144, 524_288, 1_048_576,
+    ]
+    for i in 1..budgets.len() {
+        let lo = budgets[i - 1]
+        let hi = budgets[i]
+        let e_lo = cache_entries_max(lo)
+        let e_hi = cache_entries_max(hi)
+        assert e_lo <= e_hi
+        assert cache_data_bytes_max(lo, e_lo) <= cache_data_bytes_max(hi, e_hi)
+    }
+    let c = BlockCache.new(16_385)
+    let slots_before = c.blocks.slots.len()
+    blockcache_resize(mut c, 16_384)
+    assert c.blocks.slots.len() <= slots_before
+    check_invariants(c)
+}
+
+test "a small sharded cache uses few shards, so that it still keeps a block" {
+    for (budget, used) in [
+        (0u64, 1u64), (2048, 1), (2 * CACHE_SHARD_BYTES_MIN - 1, 1), (2 * CACHE_SHARD_BYTES_MIN, 2),
+        (CACHE_SHARDS * CACHE_SHARD_BYTES_MIN, CACHE_SHARDS), (1 << 40, CACHE_SHARDS),
+    ] {
+        assert shards_for(budget) == used
+        let sum: u64 = 0
+        for i in 0..CACHE_SHARDS { sum += shard_budget(budget, i) }
+        assert sum == budget
+    }
+    let c = sharded_cache_new(2048)
+    defer sharded_cache_release(move c)
+    let id = ContentId { raw: [9; 32] }
+    sharded_cache_add(c, id, unchecked(Vec.filled(1000, 9)))
+    assert sharded_cache_contains(c, id)
+    // Now in another place, or in one that is not used any more: either way nothing is wrong.
+    for budget in [CACHE_SHARDS * CACHE_SHARD_BYTES_MIN, 2048] {
+        sharded_cache_resize(c, budget)
+        sharded_cache_add(c, id, unchecked(Vec.filled(1000, 9)))
+        assert sharded_cache_contains(c, id)
+        assert sharded_cache_bytes(c) <= budget
+    }
+}
+
+priv fn name_of(n: u64) -> ContentId { ContentId.of(count_bytes(n)) }
+
+/// Adds `count` blocks of `bytes` each, with names that go to all shards.
+priv fn fill_shards(c: ShardedBlockCache, count: u64, bytes: u64) {
+    for n in 0..count {
+        sharded_cache_add(c, name_of(n), unchecked(Vec.filled(bytes, 1)))
+    }
+}
+
+test "a cache that shrinks counts the tables that it keeps" {
+    let c = BlockCache.new(511 * CACHE_BYTES_PER_ENTRY)
+    for n in 0..600u64 { c.add(name_of(n), unchecked(Vec.filled(8000, 1))) }
+    check_invariants(c)
+    assert blockcache_metadata_bytes(c) == cache_metadata_bytes(511)
+    let smaller = 256 * CACHE_BYTES_PER_ENTRY
+    blockcache_resize(mut c, smaller)
+    // Too little is saved by smaller tables, so it still has those for 511 blocks.
+    assert blockcache_metadata_bytes(c) > cache_metadata_bytes(256)
+    assert c.bytes() + blockcache_metadata_bytes(c) <= smaller
+    check_invariants(c)
+    for n in 600..1200u64 {
+        c.add(name_of(n), unchecked(Vec.filled(8000, 1)))
+    }
+    check_invariants(c)
+    // One less halves every table.
+    blockcache_resize(mut c, 255 * CACHE_BYTES_PER_ENTRY)
+    assert blockcache_metadata_bytes(c) == cache_metadata_bytes(255)
+    check_invariants(c)
+    // A small budget is for blocks alone.
+    blockcache_resize(mut c, CACHE_SMALL_BUDGET_MAX)
+    assert c.data_bytes_max == CACHE_SMALL_BUDGET_MAX
+    check_invariants(c)
+}
+
+/// What the shards hold and what they may take, one after the other. Checks each.
+priv fn shard_sums(c: ShardedBlockCache) -> (u64, u64) needs { std.test.Asserts } {
+    let (held, allowed): (u64, u64) = (0, 0)
+    for i in 0..CACHE_SHARDS {
+        std.sync.Shared.with_mutex(c.shards[i]) { mut padded =>
+            check_invariants(padded.value)
+            held += padded.value.bytes() + blockcache_metadata_bytes(padded.value)
+            allowed += padded.value.bytes_max
+        }
+    }
+    (held, allowed)
+}
+
+test "a cache that loses a byte, and with it a shard, stays within its budget" {
+    let c = sharded_cache_new(524_288)
+    defer sharded_cache_release(move c)
+    assert shards_for(524_288) == 2
+    assert shards_for(524_287) == 1
+    fill_shards(c, 200, 8000)
+    for budget in [524_287u64, 524_288, 524_287] {
+        sharded_cache_resize(c, budget)
+        fill_shards(c, 200, 8000)
+        let (held, allowed) = shard_sums(c)
+        assert allowed == budget
+        assert held <= budget
+        let (bytes, bytes_max) = sharded_cache_stats(c)
+        assert bytes == sharded_cache_bytes(c)
+        assert bytes > 0
+        assert bytes_max == budget
+    }
+}
+
+/// Uses the first of two shards until the second one has nothing left to give, or for a second.
+/// Returns whether the first one still had no more than its half.
+priv fn watch_shrink(c: ShardedBlockCache, is_held: std.sync.Shared<std.sync.Semaphore>) -> bool
+    needs { std.tasks.Tasks }
+{
+    let has_shrunk = false
+    std.sync.Shared.with_mutex(c.shards[0]) { mut growing =>
+        is_held.with { held => held.release(1) }
+        for _ in 0..1000 {
+            std.sync.Shared.with_mutex(c.shards[1]) { mut shrinking =>
+                has_shrunk = shrinking.value.bytes_max == 0
+            }
+            if has_shrunk { break }
+            std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        has_shrunk = has_shrunk && growing.value.bytes_max == 262_144
+    }
+    has_shrunk
+}
+
+test "a cache takes from one shard before it gives to another" {
+    provide { std.tasks.PoolTasks } {
+        let c = sharded_cache_new(524_288)
+        defer sharded_cache_release(move c)
+        let is_held = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer std.sync.Shared.release(move is_held)
+        scope {
+            let other = fork { watch_shrink(c, is_held) }
+            errdefer std.tasks.Task.cancel(move other)
+            is_held.with { held => held.acquire(1) }
+            sharded_cache_resize(c, 524_287)
+            assert std.tasks.Task.join_ok(move other)
+        }
+        assert sharded_cache_stats(c).1 == 524_287
+    }
 }

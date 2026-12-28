@@ -1,35 +1,65 @@
-/// A shared block cache split into 64 shards, each on its own cache line and lock.
+/// A shared block cache split into up to 64 shards, each on its own cache line and lock.
 namespace xf
 
-/// How many shards the shared cache has.
+/// The most shards that the shared cache uses. A power of two. There are always this many, and even
+/// if none may hold a block, they take about 42 KiB. That is not part of any budget.
 priv const CACHE_SHARDS: u64 = 64
 
-/// Which shard `id` belongs to. It routes on the first byte of BLAKE3.
+/// The least that a shard is worth having for: some 15 blocks of the preset. A shard keeps no block
+/// that is larger than its share, so a small budget in many shards would keep nothing.
+priv const CACHE_SHARD_BYTES_MIN: u64 = 262_144
+
+/// How many shards share `bytes_max`. A power of two.
+priv fn shards_for(bytes_max: u64) -> u64 {
+    let count = CACHE_SHARDS
+    // Rounds down.
+    while count > 1 && bytes_max / count < CACHE_SHARD_BYTES_MIN { count = count / 2 }
+    count
+}
+
+/// What shard `i` may take of `bytes_max`. Those that are not used get nothing.
+priv fn shard_budget(bytes_max: u64, i: u64) -> u64 {
+    let count = shards_for(bytes_max)
+    if i >= count { return 0 }
+    bytes_max / count + if i < bytes_max % count { 1 } else { 0 }
+}
+
+/// Which shard `id` belongs to if all are used. It routes on the first byte of BLAKE3.
 priv fn shard_index(id: ContentId) -> u64 {
     id.raw[0].to_u64() & (CACHE_SHARDS - 1)
 }
 
-/// A handle to 64 sharded block caches.
-priv linear struct ShardedBlockCache {
+/// A handle to 64 sharded block caches. Its fields make it linear. With the word itself, Blood
+/// would not let `Env` share it.
+priv struct ShardedBlockCache {
     priv shards: Vec<std.sync.Shared<std.sync.Mutex<std.sync.CachePadded<BlockCache>>>>,
+    /// How many shards are used. After it rises, a block can be in a shard where nobody looks. It
+    /// leaves like any other that is not read.
+    priv used: std.sync.Shared<std.sync.Atomic<u64>>,
     /// Serializes resizes and holds the authoritative total budget.
     priv resize_lock: std.sync.Shared<std.sync.Mutex<u64>>,
 }
 
-/// A shared cache with `bytes_max` split evenly across the shards.
+/// A shared cache with `bytes_max` split evenly across the shards that it is enough for.
 priv fn ShardedBlockCache.new(bytes_max: u64) -> ShardedBlockCache {
     let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<
         std.sync.CachePadded<BlockCache>>>>()
-    let each = bytes_max / CACHE_SHARDS
-    let extra = bytes_max % CACHE_SHARDS
     for i in 0..CACHE_SHARDS {
-        let budget = each + if i < extra { 1 } else { 0 }
         let shard = std.sync.Shared.new_mutex<std.sync.CachePadded<BlockCache>>(
-            std.sync.CachePadded.new(BlockCache.new(budget)),
+            std.sync.CachePadded.new(BlockCache.new(shard_budget(bytes_max, i))),
         )
         shards.push_linear(move shard)
     }
-    ShardedBlockCache { shards, resize_lock: std.sync.Shared.new_mutex<u64>(bytes_max) }
+    ShardedBlockCache {
+        shards,
+        used: std.sync.Shared.new_atomic<u64>(shards_for(bytes_max)),
+        resize_lock: std.sync.Shared.new_mutex<u64>(bytes_max),
+    }
+}
+
+/// The place in `shards` of the one to look in for `id`.
+priv fn ShardedBlockCache.shard_of(c: ShardedBlockCache, id: ContentId) -> u64 {
+    shard_index(id) & (c.used.with { used => used.load(.Acquire) } - 1)
 }
 
 /// Another handle to the same shards. Each must be released.
@@ -37,20 +67,21 @@ priv fn ShardedBlockCache.share(c: ShardedBlockCache) -> ShardedBlockCache {
     let shards = Vec.new_linear<std.sync.Shared<std.sync.Mutex<
         std.sync.CachePadded<BlockCache>>>>()
     for i in 0..CACHE_SHARDS { shards.push_linear(c.shards[i].share()) }
-    ShardedBlockCache { shards, resize_lock: c.resize_lock.share() }
+    ShardedBlockCache { shards, used: c.used.share(), resize_lock: c.resize_lock.share() }
 }
 
 /// Releases one handle.
 priv fn ShardedBlockCache.release(move c: ShardedBlockCache) {
-    let ShardedBlockCache { shards, resize_lock } = move c
+    let ShardedBlockCache { shards, used, resize_lock } = move c
     Vec.drain_with(move shards) { move shard =>
         std.sync.Shared.release_mutex(move shard)
     }
+    std.sync.Shared.release_atomic(move used)
     std.sync.Shared.release_mutex(move resize_lock)
 }
 
 priv fn ShardedBlockCache.contains(c: ShardedBlockCache, id: ContentId) -> bool {
-    let shard = c.shards[shard_index(id)]
+    let shard = c.shards[c.shard_of(id)]
     let found = false
     std.sync.Shared.with_mutex(shard) { mut padded => { found = padded.value.contains(id) } }
     found
@@ -64,7 +95,7 @@ priv fn ShardedBlockCache.find_between(
     from: [u8],
     to: [u8],
 ) -> Option<Block> {
-    let shard = c.shards[shard_index(id)]
+    let shard = c.shards[c.shard_of(id)]
     let out: Option<Block> = .None
     std.sync.Shared.with_mutex(shard) { mut padded =>
         if padded.value.find(id) is .Some(block) { out = .Some(block.between(from, to)) }
@@ -72,23 +103,24 @@ priv fn ShardedBlockCache.find_between(
     out
 }
 
-/// The entry for `key` in block `id`, counting a use. `Block.find` copies the entry out;
-/// caller-buffer reads are Step 5.
+/// What block `id` has for `key`, counting a use: `None` if the block is not held, and
+/// `.Some(.None)` if it is, but lacks the key. `Block.find` copies the entry out; caller-buffer
+/// reads are Step 5.
 priv fn ShardedBlockCache.find_entry(
     c: ShardedBlockCache,
     id: ContentId,
     key: [u8],
-) -> Option<Entry> {
-    let shard = c.shards[shard_index(id)]
-    let out: Option<Entry> = .None
+) -> Option<Option<Entry>> {
+    let shard = c.shards[c.shard_of(id)]
+    let out: Option<Option<Entry>> = .None
     std.sync.Shared.with_mutex(shard) { mut padded =>
-        if padded.value.find(id) is .Some(block) { out = block.find(key) }
+        if padded.value.find(id) is .Some(block) { out = .Some(block.find(key)) }
     }
     out
 }
 
 priv fn ShardedBlockCache.add(c: ShardedBlockCache, id: ContentId, move block: Block) {
-    let shard = c.shards[shard_index(id)]
+    let shard = c.shards[c.shard_of(id)]
     let pending: Option<Block> = .Some(block)
     std.sync.Shared.with_mutex(shard) { mut padded =>
         if std.mem.take(mut pending) is .Some(held) { padded.value.add(id, held) }
@@ -104,24 +136,40 @@ priv fn ShardedBlockCache.bytes(c: ShardedBlockCache) -> u64 {
     total
 }
 
+/// What the cache takes, and its budget. Waits for a resize, so that the two belong together.
+priv fn ShardedBlockCache.stats(c: ShardedBlockCache) -> (u64, u64) {
+    let (bytes, bytes_max): (u64, u64) = (0, 0)
+    std.sync.Shared.with_mutex(c.resize_lock) { mut budget =>
+        bytes = c.bytes()
+        bytes_max = budget
+    }
+    (bytes, bytes_max)
+}
+
 /// Resizes all shards under the shared resize lock.
 priv fn ShardedBlockCache.resize(c: ShardedBlockCache, new_bytes_max: u64) {
     std.sync.Shared.with_mutex(c.resize_lock) { mut budget =>
+        resize_shards(c, budget, new_bytes_max)
         budget = new_bytes_max
-        resize_shards(c, new_bytes_max)
     }
 }
 
-priv fn resize_shards(c: ShardedBlockCache, new_bytes_max: u64) {
-    let each = new_bytes_max / CACHE_SHARDS
-    let extra = new_bytes_max % CACHE_SHARDS
-    for i in 0..CACHE_SHARDS {
-        let budget = each + if i < extra { 1 } else { 0 }
-        let shard = c.shards[i]
-        std.sync.Shared.with_mutex(shard) { mut padded =>
-            blockcache_resize(mut padded.value, budget)
+/// Goes from one budget to another. Shards that get less come first, so that all of them together
+/// never have more than the larger budget. Readers look only in shards that have one.
+priv fn resize_shards(c: ShardedBlockCache, old_bytes_max: u64, new_bytes_max: u64) {
+    let (old_used, new_used) = (shards_for(old_bytes_max), shards_for(new_bytes_max))
+    if new_used < old_used { c.used.with { used => used.store(new_used, .Release) } }
+    for is_growing in [false, true] {
+        for i in 0..CACHE_SHARDS {
+            let (old, new) = (shard_budget(old_bytes_max, i), shard_budget(new_bytes_max, i))
+            if old == new || (old < new) != is_growing { continue }
+            let shard = c.shards[i]
+            std.sync.Shared.with_mutex(shard) { mut padded =>
+                blockcache_resize(mut padded.value, new)
+            }
         }
     }
+    if new_used > old_used { c.used.with { used => used.store(new_used, .Release) } }
 }
 
 priv fn ShardedBlockCache.clear(c: ShardedBlockCache) {
@@ -150,12 +198,13 @@ priv fn sharded_cache_find_entry(
     c: ShardedBlockCache,
     id: ContentId,
     key: [u8],
-) -> Option<Entry> {
+) -> Option<Option<Entry>> {
     c.find_entry(id, key)
 }
 priv fn sharded_cache_add(c: ShardedBlockCache, id: ContentId, move block: Block) {
     c.add(id, move block)
 }
 priv fn sharded_cache_bytes(c: ShardedBlockCache) -> u64 { c.bytes() }
+priv fn sharded_cache_stats(c: ShardedBlockCache) -> (u64, u64) { c.stats() }
 priv fn sharded_cache_resize(c: ShardedBlockCache, new_bytes_max: u64) { c.resize(new_bytes_max) }
 priv fn sharded_cache_clear(c: ShardedBlockCache) { c.clear() }

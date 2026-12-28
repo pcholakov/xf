@@ -142,3 +142,21 @@ test "reserved slabs cover empty-key and 4 KiB slab-boundary memtables" {
     Memtable.release(move next, mut pool)
     Memtable.release(move prev, mut pool)
 }
+
+test "a fixed buffer takes a number that just fits" {
+    let four = fixedbuf_new(4)
+    assert fixedbuf_try_push_u32_le(mut four, 1)
+    assert !fixedbuf_try_push_u32_le(mut four, 1)
+    let eight = fixedbuf_new(8)
+    assert fixedbuf_try_push_u64_le(mut eight, 1)
+    assert !fixedbuf_try_push_u64_le(mut eight, 1)
+}
+
+test "the parts of a reservation round up, but take nothing for what is not there" {
+    assert ceil_div(16, 8) == 2
+    assert ceil_div(17, 8) == 3
+    // Even in one slab, an entry can start after a skip.
+    assert memtable_stored_max(0, 0, SLAB_BYTES) == MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
+    // 240 leaves, a fifteenth of that for the nodes above them, and the height.
+    assert memtable_nodes_max(240 * MEM_LEAF_MIN) == 240 + 16 + MEM_HEIGHT_MAX
+}

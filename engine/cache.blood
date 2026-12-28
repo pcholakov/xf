@@ -21,8 +21,10 @@ priv const CACHE_NEW_SHARE: u64 = 10
 /// Further uses do not count. It bounds how often a block can go round before it leaves.
 priv const CACHE_USES_MAX: u8 = 3
 
-/// Small budgets size their tables from the minimum block cost.
+/// Small budgets size their tables from the minimum block cost, capped so entries never drop when
+/// the budget grows into the realistic range (at 256 KiB both branches equal 32).
 priv const CACHE_SMALL_BUDGET_MAX: u64 = 16_384
+priv const CACHE_SMALL_ENTRIES_MAX: u64 = 32
 /// Realistic budgets expect blocks of at least this many bytes on average.
 priv const CACHE_BYTES_PER_ENTRY: u64 = 8_192
 
@@ -338,11 +340,11 @@ priv fn Ring.rebuilt<T: Copy + std.Storable>(mut r: Ring<T>, new_cap: u64, move 
 
 priv struct CachedBlock { priv block: Block, priv uses: u8 }
 
-/// How many live blocks a budget caps the cache at.
+/// How many live blocks a budget caps the cache at. Monotonically non-decreasing in `bytes_max`.
 priv fn cache_entries_max(bytes_max: u64) -> u64 {
     if bytes_max == 0 { return 0 }
-    if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max / CACHE_BLOCK_OVERHEAD }
-    bytes_max / CACHE_BYTES_PER_ENTRY
+    let small = std.num.min(bytes_max / CACHE_BLOCK_OVERHEAD, CACHE_SMALL_ENTRIES_MAX)
+    std.num.max(bytes_max / CACHE_BYTES_PER_ENTRY, small)
 }
 
 /// The smallest power of two at least `n`.
@@ -375,9 +377,11 @@ priv fn cache_metadata_bytes(entries: u64) -> u64 {
 }
 
 /// Bytes left for cached blocks after accounting for fixed table metadata on realistic budgets.
+/// Monotonically non-decreasing in `bytes_max`; for budgets >= 64 KiB (and every realistic shard
+/// >= 256 KiB), `data_bytes_max + metadata <= bytes_max` holds strictly.
 priv fn cache_data_bytes_max(bytes_max: u64, entries: u64) -> u64 {
     if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max }
-    bytes_max.saturating_sub(cache_metadata_bytes(entries))
+    std.num.max(CACHE_SMALL_BUDGET_MAX, bytes_max.saturating_sub(cache_metadata_bytes(entries)))
 }
 
 /// Blocks that were read before, up to a budget of bytes. A block that is used again stays longer
@@ -465,15 +469,7 @@ pub fn BlockCache.add(mut c: BlockCache, id: ContentId, move block: Block) {
         c.new_bytes += size
     }
     c.blocks.insert(id, move block, 0)
-    // Bounded: a pass drops a block, moves one out of `new`, or uses up one of its uses.
-    while c.bytes() > c.data_bytes_max || c.blocks.len() > c.entries_max {
-        if c.should_shrink_new() { c.shrink_new() } else { c.shrink_proven() }
-    }
-    while c.gone.len() > c.blocks.len() {
-        if c.gone.pop_front() is .Some(oldest) {
-            let _ = c.gone_names.remove_if_gen(oldest.id, oldest.gen)
-        }
-    }
+    c.shrink_to_fit()
 }
 
 /// Takes the oldest new block. It becomes a proven one if it was used again, or leaves.
@@ -507,7 +503,33 @@ priv fn BlockCache.shrink_proven(mut c: BlockCache) {
     c.proven.push_back(id)
 }
 
-/// Changes the budget and entry cap, freeing or growing tables and rings as needed.
+/// What the tables and rings take as they are. After a resize they can have more room than
+/// `entries_max` needs.
+priv fn BlockCache.metadata_bytes(c: BlockCache) -> u64 {
+    if c.entries_max == 0 { return 0 }
+    let id_slots = c.new.slots.len() + c.proven.slots.len()
+    CACHE_SHARD_OVERHEAD
+        + c.blocks.capacity() * std.mem.size_of<CacheSlot>()
+        + c.gone_names.slots.len() * std.mem.size_of<KeySlot>()
+        + id_slots * std.mem.size_of<ContentId>()
+        + c.gone.slots.len() * std.mem.size_of<GhostEntry>()
+}
+
+/// Lets go of blocks until the others fit, and of names until there are no more than blocks.
+priv fn BlockCache.shrink_to_fit(mut c: BlockCache) {
+    // Bounded: a pass drops a block, moves one out of `new`, or uses up one of its uses.
+    while c.bytes() > c.data_bytes_max || c.blocks.len() > c.entries_max {
+        if c.should_shrink_new() { c.shrink_new() } else { c.shrink_proven() }
+    }
+    while c.gone.len() > c.blocks.len() {
+        if c.gone.pop_front() is .Some(oldest) {
+            let _ = c.gone_names.remove_if_gen(oldest.id, oldest.gen)
+        }
+    }
+}
+
+/// Changes the budget and entry cap, freeing or growing tables and rings as needed. Rebuilding a
+/// shard's tables or rings transiently holds both old and new arrays until the copy finishes.
 priv fn BlockCache.resize(mut c: BlockCache, new_bytes_max: u64) {
     c.bytes_max = new_bytes_max
     c.entries_max = cache_entries_max(new_bytes_max)
@@ -522,14 +544,7 @@ priv fn BlockCache.resize(mut c: BlockCache, new_bytes_max: u64) {
         c.proven_bytes = 0
         return
     }
-    while c.bytes() > c.data_bytes_max || c.blocks.len() > c.entries_max {
-        if c.should_shrink_new() { c.shrink_new() } else { c.shrink_proven() }
-    }
-    while c.gone.len() > c.blocks.len() {
-        if c.gone.pop_front() is .Some(oldest) {
-            let _ = c.gone_names.remove_if_gen(oldest.id, oldest.gen)
-        }
-    }
+    c.shrink_to_fit()
     let slots = cache_slots_for(new_bytes_max)
     if slots > c.blocks.capacity() || slots * 2 <= c.blocks.capacity() {
         c.blocks.rebuilt(slots)
@@ -543,6 +558,12 @@ priv fn BlockCache.resize(mut c: BlockCache, new_bytes_max: u64) {
     let gone_cap = 2 * table_entries
     if gone_cap > c.gone.slots.len() || gone_cap * 2 <= c.gone.slots.len() {
         c.gone.rebuilt(gone_cap, GhostEntry { id: ContentId { raw: [0; 32] }, gen: 0 })
+    }
+    // A small budget is for blocks alone: see `cache_data_bytes_max`.
+    if new_bytes_max > CACHE_SMALL_BUDGET_MAX {
+        let fitted = new_bytes_max.saturating_sub(c.metadata_bytes())
+        c.data_bytes_max = std.num.max(CACHE_SMALL_BUDGET_MAX, fitted)
+        c.shrink_to_fit()
     }
 }
 
@@ -559,6 +580,9 @@ priv fn BlockCache.clear(mut c: BlockCache) {
 
 /// Package-visible resize for tests and later phases; `priv fn T.f` is file-local.
 priv fn blockcache_resize(mut c: BlockCache, new_bytes_max: u64) { c.resize(new_bytes_max) }
+
+/// Package-visible size of the tables and rings for tests.
+priv fn blockcache_metadata_bytes(c: BlockCache) -> u64 { c.metadata_bytes() }
 
 /// Package-visible clear for tests and later phases.
 priv fn blockcache_clear(mut c: BlockCache) { c.clear() }
