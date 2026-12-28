@@ -353,7 +353,7 @@ test "a reader lets go of a large block after its last entry, and uses small one
             tables.insert(info.id, table)
             let state = ReadHandle.new(empty_manifest(), tables, 0)
             defer ReadHandle.release(move state)
-            let reader = RunReader.new([info])
+            let reader = RunReader.new([info.id])
             let (at, largest) = (0u64, 0u64)
             for i in 0..400u64 {
                 reader.load(state)?

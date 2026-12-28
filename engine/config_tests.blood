@@ -53,14 +53,14 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
                 if s.root_defined() == last { continue }
                 last = s.root_defined()
                 // The set from which the cycle began can have been the larger one.
-                let now = s.tables_visible().grown(c)
+                let now = table_set_grown(tables_visible(s), c)
                 let growth = now.level_growth
                 now.level_growth = std.num.max(growth, growth_before)
                 growth_before = growth
-                assert s.work().cycle_last <= now.cycle_work_max()
+                assert s.work().cycle_last <= config_cycle_work_max(now)
                 for level in 1..c.levels {
-                    let held = tables_bytes(s.tables_visible().level(level))
-                    assert held <= now.level_bytes_max(level) + c.shed_bytes_max()
+                    let held = tables_bytes(tables_visible(s).level(level))
+                    assert held <= config_level_bytes_max(now, level) + config_shed_bytes_max(c)
                 }
             }
             assert_same_reads(s, reference_of(log))?
@@ -98,9 +98,9 @@ test "limits derived from any valid configuration can be computed" (seed: u64) {
         if !is_accepted(c) { continue }
         accepted += 1
         // Overflow traps, so reaching the end is most of the test.
-        for level in 1..c.levels { assert c.level_tables_max(level) >= 1 }
+        for level in 1..c.levels { assert config_level_tables_max(c, level) >= 1 }
         // Pacing multiplies a cycle's work by up to this.
-        assert c.cycle_work_max() * PROGRESS_HALF >= c.cycle_work_max()
+        assert config_cycle_work_max(c) * PROGRESS_HALF >= config_cycle_work_max(c)
         assert (c.memtable_bytes_max + c.record_bytes_max) * PROGRESS_FULL > 0
     }
     assert accepted > 100
@@ -165,10 +165,10 @@ test "each limit of a configuration is accepted, and nothing beyond it" {
 
 test "the limits that follow from a configuration are these" {
     let c = tiny()
-    assert c.level_tables_max(2) == 48 // 2 * 6144 bytes in tables of 256.
-    assert Config { table_bytes_target: 255, ..c }.level_tables_max(2) == 49 // Rounds up.
+    assert config_level_tables_max(c, 2) == 48 // 2 * 6144 bytes in tables of 256.
+    assert config_level_tables_max(Config { table_bytes_target: 255, ..c }, 2) == 49 // Rounds up.
     // The flush into level 1, then a job for each of the three levels that are not the deepest.
-    assert c.cycle_work_max() == 3232 + 3 * 9 * 2272
+    assert config_cycle_work_max(c) == 3232 + 3 * 9 * 2272
 }
 
 /// A set whose only tables are one per level, with these bytes in it, from level 1 on.
@@ -204,27 +204,27 @@ test "a level should hold its share of the deepest one's bytes" {
     // Far above its share, it sheds only what a level may receive in a cycle.
     let held = 900 * mib
     let goal = level_bytes_goal(c, set_of([0, held, 8 * mib, 0, 0]), 2)
-    assert goal == held - c.shed_bytes_max()
+    assert goal == held - config_shed_bytes_max(c)
 }
 
 test "a store that has outgrown its levels is planned with the smallest growth that fits" {
     let c = Config.default()
     let gib: u64 = 1 << 30
-    assert c.grown_for(0).level_growth == 8
-    assert c.grown_for(512 * gib).level_growth == 8
-    assert c.grown_for(512 * gib + 1).level_growth == 9
-    assert c.grown_for(10_000 * gib / 8).level_growth == 10 // 10^4 times 128 MiB.
-    assert c.grown_for(10_000 * gib / 8 + 1).level_growth == 11
+    assert config_grown_for(c, 0).level_growth == 8
+    assert config_grown_for(c, 512 * gib).level_growth == 8
+    assert config_grown_for(c, 512 * gib + 1).level_growth == 9
+    assert config_grown_for(c, 10_000 * gib / 8).level_growth == 10 // 10^4 times 128 MiB.
+    assert config_grown_for(c, 10_000 * gib / 8 + 1).level_growth == 11
     // The levels above follow, and so does the budget.
-    let grown = c.grown_for(10_000 * gib / 8)
-    assert grown.level_bytes_max(4) == 125 * gib
-    assert grown.level_work_max() == c.shed_bytes_max() * 16
+    let grown = config_grown_for(c, 10_000 * gib / 8)
+    assert config_level_bytes_max(grown, 4) == 125 * gib
+    assert config_level_work_max(grown) == config_shed_bytes_max(c) * 16
     // Nothing overflows, whatever is held.
     c.levels = 2
     c.level_1_bytes_max = 32
-    let most = c.grown_for(std.u64.MAX)
+    let most = config_grown_for(c, std.u64.MAX)
     assert most.level_growth == 1 << 59
-    assert most.cycle_work_max() > 0
+    assert config_cycle_work_max(most) > 0
 }
 
 test "ratios compare exactly where their products pass 2^64" {
@@ -252,9 +252,9 @@ test "records may be larger than the target size of a table" (seed: u64) {
                 let value = Vec.zeroed_u8(size_min + r.below(499 - size_min))
                 value[0] = 1
                 let writes: Vec<Write> = [.Put { key: key_of(r.below(KEY_SPACE)), value }]
-                // Every half checks that no table is larger than `table_bytes_max`.
+                // Every half checks that no table is larger than `config_table_bytes_max`.
                 apply(mut s, Lsn { raw: i + 1 }, Batch { writes, is_checkpoint: false })?
-                assert s.work().cycle_last <= c.cycle_work_max()
+                assert s.work().cycle_last <= config_cycle_work_max(c)
             }
         }
     }

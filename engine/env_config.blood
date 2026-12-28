@@ -2,7 +2,6 @@
 namespace xf
 
 /// How much memory an `Env` gives out. Stores that share it need not know this.
-@derive(Copy)
 pub struct EnvConfig {
     /// The size of the pieces that memtables grow by. Only 1 MiB for now.
     pub slab_bytes: u64,
@@ -18,6 +17,15 @@ pub struct EnvConfig {
     /// The most reader scans that may run at once across all stores. Each store also has one scan
     /// slot reserved for its writer, which this does not count. Zero refuses every reader scan.
     pub scans_max: u64,
+    /// The most snapshots that readers may hold at once across all stores. Each `Snapshot.share`
+    /// counts as one more. Each store also has a slot reserved for one that its writer takes, which
+    /// this does not count. Zero refuses every snapshot of a reader. A snapshot that expired counts
+    /// until it is released.
+    ///
+    /// This also bounds `ReadState.pins`: one store has `snapshots_max + scans_max + 2` at most. An
+    /// open scan keeps the pin of its snapshot after that is released, so scans count too, and the
+    /// 2 are the slots of the writer.
+    pub snapshots_max: u64,
     /// The memory for flushes and compactions to work with blocks and entries of more than 1 MiB,
     /// for all stores together. Those that find too little left wait for each other, in the order
     /// in which they came. A step that needs more than all of it runs alone. 1 MiB at least.
@@ -30,10 +38,10 @@ pub struct EnvConfig {
     /// or one of its snapshots needs counts, and so do the lists of tables. They grow with the data
     /// on disk: by some 20 MiB for each GiB of entries of 130 bytes, and more for smaller ones.
     ///
-    /// Beyond this, they take from `cache_bytes_max`. When that is used up too, the oldest
-    /// snapshots that keep old tables expire, and then stores refuse records with `MemoryFull`
-    /// until there is room. A store that is let in has to fit without the cache: see
-    /// `Env.has_room`.
+    /// Beyond this, they take from `cache_bytes_max`. When that is used up too, each store lets go
+    /// of its own oldest snapshots that keep old tables, whatever the age of those of others. Then
+    /// it refuses records with `MemoryFull` until there is room. A store that is let in has to fit
+    /// without the cache: see `Env.has_room`.
     pub metadata_bytes_max: u64,
     /// Whether to take the memory for all slabs of `memtable_bytes_max` and
     /// `snapshot_slab_bytes_max` from the system at once. Then a machine that has too little for
@@ -48,10 +56,11 @@ priv const ENV_BYTES_LIMIT: u64 = 70_368_744_177_664
 /// The most stores and free slabs that an `Env` lists. Both are sized once in `Env.new`.
 priv const ENV_STORES_MAX: u64 = 4_096
 priv const ENV_FREE_SLABS_MAX: u64 = 65_536
-/// The most reader scans that an `Env` may allow at once.
-priv const ENV_SCANS_LIMIT: u64 = 65_536
-/// The reader scan slots that `EnvConfig.for_store` allows.
+/// The most slots of one kind that an `Env` may give to readers at once.
+priv const ENV_SLOTS_LIMIT: u64 = 65_536
+/// What `EnvConfig.for_store` allows.
 priv const DEFAULT_SCANS_MAX: u64 = 32
+priv const DEFAULT_SNAPSHOTS_MAX: u64 = 1_024
 
 /// Checks the limits that `Env` relies on.
 pub fn EnvConfig.validate(c: EnvConfig) fails { ConfigError } {
@@ -60,7 +69,8 @@ pub fn EnvConfig.validate(c: EnvConfig) fails { ConfigError } {
     if c.memtable_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.snapshot_slab_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.cache_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
-    if c.scans_max > ENV_SCANS_LIMIT { fail ConfigError.TooLarge }
+    if c.scans_max > ENV_SLOTS_LIMIT { fail ConfigError.TooLarge }
+    if c.snapshots_max > ENV_SLOTS_LIMIT { fail ConfigError.TooLarge }
     if c.oversize_bytes_max < OVERSIZE_STEP_BYTES { fail ConfigError.TooSmall }
     if c.oversize_bytes_max > ENV_BYTES_LIMIT { fail ConfigError.TooLarge }
     if c.metadata_bytes_max == 0 { fail ConfigError.TooSmall }
@@ -81,6 +91,7 @@ pub fn EnvConfig.for_store(c: Config, o: LocalOptions) -> EnvConfig {
         snapshot_slab_bytes_max: std.num.min(o.snapshot_memory_bytes_max, ENV_BYTES_LIMIT),
         cache_bytes_max: std.num.min(o.cache_bytes_max, ENV_BYTES_LIMIT),
         scans_max: DEFAULT_SCANS_MAX,
+        snapshots_max: DEFAULT_SNAPSHOTS_MAX,
         oversize_bytes_max: oversize_step_max(c),
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
@@ -120,6 +131,8 @@ pub struct EnvStats {
     pub cache_bytes_max: u64,
     /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
     pub scans_open: u64,
+    /// The shared snapshot slots in use now. Reserved writer snapshot slots are not counted.
+    pub snapshots_open: u64,
     /// The part of `EnvConfig.oversize_bytes_max` that is in use now.
     pub oversize_bytes_in_use: u64,
     /// What the indexes, filters and lists of all tables take that open stores or their snapshots
@@ -135,7 +148,11 @@ pub struct EnvStats {
 @derive(Copy, Eq)
 pub struct MemoryFull {}
 
-/// Every shared reader scan slot is in use. Trying again later helps; the writer's reserved scan
-/// slot is unaffected.
+/// Readers have as many scans or snapshots open as `EnvConfig` allows. Trying again helps once one
+/// of them is closed or released.
 @derive(Copy, Eq)
 pub struct TooBusy {}
+
+/// The store of a reader is closed. It stays so.
+@derive(Copy)
+pub struct StoreClosed {}

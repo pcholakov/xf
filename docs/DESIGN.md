@@ -70,8 +70,8 @@ mainly the job of the layers above.
    records after `lsn_durable` gives the state an uninterrupted store would have.
 4. **Snapshots.** A snapshot's contents never change, and holding one never changes a root.
 5. **Corruption is reported.** A read never returns data whose checksum does not match.
-6. **Bounded work.** No cycle merges more than `Config.cycle_work_max` bytes in compaction, and it
-   reads each input once. No record causes more than its share of that or `Config.record_ahead_max`
+6. **Bounded work.** No cycle merges more than `config_cycle_work_max` bytes in compaction, and it
+   reads each input once. No record causes more than its share of that or `config_record_ahead_max`
    bytes, whichever is more, unless it is a checkpoint record. Entries are merged whole, so each
    half may add the last two: at most twice `record_bytes_max`. During the first sixteenth of a
    cycle, a record writes its share of the last cycle's memtable instead.
@@ -190,11 +190,11 @@ both a source and a target in the same half, so the jobs in a half are independe
   tables: that level's bytes, divided by the growth factor once for each level between. The share is
   never below level 1's limit or above the level's own. Without it, a store of 2 GiB may keep 1 GiB
   of deletes and new values in level 2, and everything they hide in level 3. A level far above its
-  share gets there over several cycles, each of which aims to move `Config.shed_bytes_max` out of
+  share gets there over several cycles, each of which aims to move `config_shed_bytes_max` out of
   it.
-- **Budget:** one job stops choosing tables before it would exceed `Config.level_work_max`.
+- **Budget:** one job stops choosing tables before it would exceed `config_level_work_max`.
 - **A store that outgrows its levels** is planned with a larger growth factor: the smallest one that
-  gives the deepest level room for what it holds (`Config.grown_for`). The limits of the levels
+  gives the deepest level room for what it holds (`config_grown_for`). The limits of the levels
   between, their shares and the budget follow from it. So the deepest level stays in proportion to
   the one above, and the argument under [Pacing](#pacing) holds at any size. The manifest keeps the
   configured factor, and the larger one is worked out from the tables each time.
@@ -244,7 +244,7 @@ store finish both halves at once. That is the longest pause, and one cycle's wor
 
 So that a checkpoint finds less to do, the store works ahead: it goes twice as fast as it must, and
 has usually compacted everything once little more than half of the cycle has passed. A record reads at most
-`Config.record_ahead_max` bytes this way, 1 MiB in the preset.
+`config_record_ahead_max` bytes this way, 1 MiB in the preset.
 
 Working ahead goes from the first half into the second. The second half's plan depends only on the
 first half's outputs, so it is made as soon as they are written. They stay invisible until their
@@ -261,13 +261,13 @@ that `validate` accepts:
 - A store that outgrew its levels and then shrinks has lower limits than before, and gets down to
   them over time. Its levels stay below a bound that follows from the largest growth factor it had.
 
-The same file proves how much compaction one record waits for: `Config.record_work_max`. That is what
+The same file proves how much compaction one record waits for: `config_record_work_max`. That is what
 falls due with the record, or what it may do ahead if that is more, and two entries. `apply` asserts
 it for every record. In the preset, a record of up to 3 KB reads 9.4 MB at most, of which 8.4 MB
 allow for two entries of the largest size. Beyond that, each byte adds up to 284 bytes. A checkpoint
 can have the rest of the cycle to do.
 
-Tests also find that no level ends a cycle over its limit by more than `Config.shed_bytes_max`. That
+Tests also find that no level ends a cycle over its limit by more than `config_shed_bytes_max`. That
 is tighter than what is proved.
 
 ### Lending the work out
@@ -618,11 +618,11 @@ pub fn Store.mark_published(mut s: Store, root: Root)
 pub fn Store.hold_published(s: Store) -> Option<RootHold>
 
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
-pub fn Store.snapshot(s: Store) -> Snapshot
+pub fn Store.snapshot(s: Store) -> Snapshot fails { TooBusy }
 pub fn Store.reader(s: Store) -> Reader
-pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed }
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed, TooBusy }
 pub fn Reader.release(move r: Reader)
-pub fn Snapshot.share(s: Snapshot) -> Snapshot
+pub fn Snapshot.share(s: Snapshot) -> Snapshot fails { SnapshotTooOld, TooBusy }
 pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     fails { SnapshotTooOld }
 pub fn Snapshot.scan(s: Snapshot, from: Vec<u8>, to: Vec<u8>) -> Scan
@@ -1183,7 +1183,7 @@ try them in order. The first two leave the protocol alone:
    memtable, a 16 MiB level 1 and 1 MiB tables, it is 1,088 MiB, or about 4 seconds by the same
    estimate. The memtable cannot be smaller than the largest record, 4 MiB. Smaller cycles also
    write a manifest more often and may need another level.
-2. **A tighter budget.** `level_work_max` adds 6 to the growth factor. The proof also goes through
+2. **A tighter budget.** `config_level_work_max` adds 6 to the growth factor. The proof also goes through
    with 5, which would lower the preset's budget by 7%, but not with 4.
 3. **A checkpoint that ends a cycle without finishing its compaction.** It could write the memtable
    into one more flush table, and leave the cycle's budget and compaction as they were. Reads would
@@ -1220,7 +1220,7 @@ The third column no longer waits for production. Most of it is being built now, 
 | Merging in any grouping gives the same reads | random tests with an order-sensitive operator | same, plus `operators_obey` on generated inputs for every operator in use | as above |
 | A transaction reads its own writes, and how records are grouped into transactions does not change a root | random tests against a sorted map, against a store without transactions, and against RocksDB; 13 planted bugs, all caught | same, on a recorded log of Restate's | logs of 6,000 records, up to 60 in a transaction, with nested save points |
 | Snapshots never change, and never change a root | random tests, a simulation of readers beside writers on a faulty disk, and a search for one order of all calls that explains what threads saw | same | snapshots held for the whole run; 40,000 simulated runs, and 14 planted bugs, all caught; 20 histories of three threads |
-| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the record's and the backlog by proofs in Lean of a model, `proof/budget.lean`, whose results `proof/run.sh` compares with the code's; the record's is asserted too; all by random tests | the same | the proof takes from the code that tables are no larger than `table_bytes_max`, that merging adds no bytes, and that a job stops within two entries of where it was told to. Tests: six key orders, with none, some or many checkpoints; random configurations with small records |
+| Compaction work per cycle and per record is bounded, and so is the backlog | the cycle's bound by construction, asserted; the record's and the backlog by proofs in Lean of a model, `proof/budget.lean`, whose results `proof/run.sh` compares with the code's; the record's is asserted too; all by random tests | the same | the proof takes from the code that tables are no larger than `config_table_bytes_max`, that merging adds no bytes, and that a job stops within two entries of where it was told to. Tests: six key orders, with none, some or many checkpoints; random configurations with small records |
 | Corruption is always reported | every byte of a small store damaged in turn; random changes under a valid hash | same, on real files | one store |
 | Old formats stay readable | a kept store and export in `disk/golden/`, which open with a pinned root and reads, and which the code still writes byte for byte | same for every format version that is in use | one small store of the current format; a store of any other format is refused and left alone |
 
@@ -1300,7 +1300,7 @@ of these ends as a command that passes or fails, and a failure can be replayed.
 | A simulator with one seed | **Done:** `disk/tests/simulation_tests.blood`, and `trial/simulate.sh` for many seeds. Two stores, the threads that work on what they lend out, their snapshots, scans and exports, and faults and power losses, take turns in an order that the seed decides. Turns change around each call to the disk and around the lock of a store, inside of it too, and only a thread that asks for a lock which is taken waits for it. A change of files without the lock, a deadlock, and threads that never end stop the run with its seed. `disk/tests/every_order_tests.blood` takes one publish of a store beside its helper, and tries every order with up to two forced changes of turn, without a fault and with a failure of each sync. Each snapshot sees exactly the records that were applied when it was taken, both stores reach the roots of an undisturbed one, and the seed alone replays a failure. | rare orders of events that tests with real threads miss |
 | Fuzzing | **Done:** what decodes bytes, which is manifests, tables with their filters, compressed blocks, names of roots, and batches from Rust, in `trial/fuzz.sh`; and any calls through the C interface, with operators that panic, in `trial/boundary.sh`. Two stores with different local settings, compaction schedules and faults get the same log in the simulator, and reach equal roots and the same reads as a sorted map. | bad input, and local settings that leak into a root |
 | Replay of `dm-log-writes` | **Done:** `trial/replay.sh`, by hand on a machine on which we are root. The store opens from what the disk held at each flush, on ext4, XFS and Btrfs. This is step 5 of [FAULTS.md](FAULTS.md#what-a-lost-disk-holds). | file systems that differ, which LazyFS cannot show |
-| A proof in Lean of the compaction budget | **Done:** `proof/run.sh`. For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `level_work_max` and levels whose size changes. So does the work of a single record. Limits, goals, chosen tables and what is due are compared between the code and the proof's model on 12,000 random cases. | the one bound that rests on random tests |
+| A proof in Lean of the compaction budget | **Done:** `proof/run.sh`. For every configuration that `validate` accepts, the backlog stays bounded. This covers the constant in `config_level_work_max` and levels whose size changes. So does the work of a single record. Limits, goals, chosen tables and what is due are compared between the code and the proof's model on 12,000 random cases. | the one bound that rests on random tests |
 
 **Do changes keep it so?**
 

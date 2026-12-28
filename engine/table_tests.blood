@@ -47,7 +47,7 @@ priv fn build_table(entries: [Entry], block_bytes_target: u64) -> BuiltTable {
 
 /// What the index says about every block.
 pub fn blocks_of(table: Table) -> Vec<BlockInfo> {
-    [table.place(i).block.clone() for i in 0..table.block_count()]
+    [table_place(table, i).block.clone() for i in 0..table_block_count(table)]
 }
 
 /// A block of these entries, as it is in memory.
@@ -65,13 +65,13 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             let target = 32 + r.below(400)
             let built = build_table(entries, target)
             table_write(built.table.info.id, built.bytes)?
-            let table = Table.open(built.table.info)?
+            let table = table_open(built.table.info)?
             let blocks = blocks_of(table)
             let at: u64 = 0
             for i in 0..blocks.len() {
                 let content = built.bytes[blocks[i].start..blocks[i].end]
                 let block = Block.unpack(content.to_vec())?
-                assert table.place(i).read()?.bytes == block.bytes
+                assert block_place_read(table_place(table, i))?.bytes == block.bytes
                 let held = block_entries(block)
                 // Only the last may be small, and one entry is all that a block goes over by.
                 let restarts = (held.len() + 15) / 16 // Rounds up.
@@ -82,8 +82,8 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
                     assert entry.key == entries[at].key
                     assert entry.body == entries[at].body
                     assert entry.kind == entries[at].kind
-                    assert table.block_for(entry.key) == i
-                    assert filter_may_have(table.filter(), filter_hash(entry.key))
+                    assert table_block_for(table, entry.key) == i
+                    assert filter_may_have(table_filter(table), filter_hash(entry.key))
                     at += 1
                 }
                 // A shorter bound would not tell the two blocks apart.
@@ -97,7 +97,7 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
             assert at == entries.len()
             // The tables in memory are the same, whether they were just built or read back.
             assert blocks == blocks_of(built.table)
-            assert std.bytes.eq(table.filter(), built.table.filter())
+            assert std.bytes.eq(table_filter(table), table_filter(built.table))
             // The same entries in blocks of another size are another table.
             if blocks.len() > 1 {
                 assert build_table(entries, 1 << 20).table.info.id != table.info.id
@@ -143,7 +143,9 @@ test "a reader finds its place in a run from any key" (seed: u64) {
             let state = ReadHandle.new(empty_manifest(), tables, 0)
             defer ReadHandle.release(move state)
             for key in keys {
-                let reader = RunReader.starting_at(run, key)
+                let from = level_run_seek(level_run_of(run), key)
+                let reader = RunReader.new([info.id for info in run[from..run.len()]])
+                reader.from = key.clone()
                 for e in entries {
                     if e.key < key { continue }
                     reader.load(state)?
@@ -252,7 +254,7 @@ test "a restart needs nothing before it" {
 
 priv struct IndexLine { priv end: u64, priv lower: Vec<u8> }
 
-/// Whether `Table.of_tail` accepts an index with these lines, under a name that matches it.
+/// Whether `table_of_tail` accepts an index with these lines, under a name that matches it.
 priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
     is_tail_accepted(lines, file_bytes, 1)
 }
@@ -275,7 +277,7 @@ priv fn is_tail_accepted(lines: Vec<IndexLine>, file_bytes: u64, keys: u64) -> b
         id: ContentId.of(tail), file_bytes: file_bytes + tail.len(), tail_bytes: tail.len(),
         ..whole.info
     }
-    try { let _ = Table.of_tail(tail, info)?; true } catch {
+    try { let _ = table_of_tail(tail, info)?; true } catch {
         Corrupt.BadFormat => false
         Corrupt.BadHash | Corrupt.Missing => false
     }
@@ -364,17 +366,17 @@ test "a tail is refused if the manifest gives it another length" {
     let built = build_table([Entry { key: [1], kind: .Value, body: [2] }], 100)
     let info = built.table.info.clone()
     let tail = built.bytes[built.bytes.len() - info.tail_bytes..built.bytes.len()]
-    assert blocks_of(Table.of_tail(tail, info)?) == blocks_of(built.table)
+    assert blocks_of(table_of_tail(tail, info)?) == blocks_of(built.table)
     // Nor may it say that the table is empty.
     let empty = TableInfo { entries: 0, ..info.clone() }
-    assert try { let _ = Table.of_tail(tail, empty)?; false } catch {
+    assert try { let _ = table_of_tail(tail, empty)?; false } catch {
         Corrupt.BadFormat => true
         Corrupt.BadHash | Corrupt.Missing => false
     }
     // The blocks would still fill the file up to the tail.
     info.tail_bytes += 1
     info.file_bytes += 1
-    assert try { let _ = Table.of_tail(tail, info)?; false } catch {
+    assert try { let _ = table_of_tail(tail, info)?; false } catch {
         Corrupt.BadFormat => true
         Corrupt.BadHash | Corrupt.Missing => false
     }
@@ -396,8 +398,8 @@ test "a block is stored compressed if that saves an eighth, and no less" {
         let bytes_len = std.bytes.load_u32_le(stored, end).to_u64()
         let unpacked = Block.unpack(stored.clone())?
         let packed: Vec<u8> = []
-        let c = Compressor.new()
-        c.add(unpacked.bytes, mut packed)
+        let c = compressor_new()
+        compressor_add(mut c, unpacked.bytes, mut packed)
         let limit = bytes_len - bytes_len / 8 // Rounds up.
         assert (end < bytes_len) == (packed.len() <= limit)
         if packed.len() == limit { has_exact = true }

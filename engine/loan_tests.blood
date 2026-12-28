@@ -77,11 +77,11 @@ test "lending the work out never changes a root or what is read" (seed: u64) {
                 apply(mut s, lsn, batch)?
                 apply(mut lending, lsn, batch)?
                 assert lending.root_defined() == s.root_defined()
-                assert lending.tables_visible().ids() == s.tables_visible().ids()
+                assert tables_visible(lending).ids() == tables_visible(s).ids()
                 by_records += lending.work().record
                 let key = key_of(r.below(60))
                 assert lending.get(key)? == s.get(key)?
-                for id in lending.tables_visible().ids() { assert lending.is_held(id) }
+                for id in tables_visible(lending).ids() { assert lending.is_held(id) }
             }
             h.advance(mut lending, std.u64.MAX)?
             // That may have been a flush, after which there is compaction to lend out.
@@ -141,7 +141,7 @@ test "a loan is wanted back exactly where its results become visible" (seed: u64
         defer Helper.close(move h, mut s)
         let (flushes, firsts): (u64, u64) = (0, 0)
         for (lsn, batch) in log_of(seed, .Uniform, 1500) {
-            assert !s.is_lent()
+            assert !store_is_lent(s)
             h.borrow(mut s)
             let edge: Option<Progress> = match s.phase {
                 .FlushLent { .. } => { flushes += 1; .Some(PROGRESS_FLUSH) }
@@ -149,10 +149,10 @@ test "a loan is wanted back exactly where its results become visible" (seed: u64
                 _ => .None
             }
             if edge is .Some(at) {
-                assert !s.needs_loan(Progress(at - 1), false)
-                assert s.needs_loan(at, false)
+                assert !store_needs_loan(s, Progress(at - 1), false)
+                assert store_needs_loan(s, at, false)
             }
-            if s.is_lent() { assert s.needs_loan(0, true) }
+            if store_is_lent(s) { assert store_needs_loan(s, 0, true) }
             h.advance(mut s, std.u64.MAX)?
             while s.is_waiting(batch) { h.borrow(mut s); h.advance(mut s, std.u64.MAX)? }
             publish(mut s)
@@ -177,7 +177,7 @@ test "giving back a loan before any record runs keeps the store healthy" (seed: 
         let r = Random { state: seed }
         let (flushes, firsts, seconds): (u64, u64, u64) = (0, 0, 0)
         for (lsn, batch) in log {
-            if !s.is_lent() && r.below(3) == 0 {
+            if !store_is_lent(s) && r.below(3) == 0 {
                 if s.lend(r.below(2) == 0) is .Some(loan) {
                     match s.phase {
                         .FlushLent { .. } => { flushes += 1 }
@@ -202,7 +202,7 @@ test "giving back a loan before any record runs keeps the store healthy" (seed: 
             apply(mut ref_store, lsn, batch)?
             apply(mut s, lsn, batch)?
             assert s.root_defined() == ref_store.root_defined()
-            assert s.tables_visible().ids() == ref_store.tables_visible().ids()
+            assert tables_visible(s).ids() == tables_visible(ref_store).ids()
         }
         assert flushes > 0
         assert firsts > 0
@@ -228,8 +228,9 @@ test "falling back to inline compaction after a large flush-crossing record work
             let h = Helper.new()
             defer Helper.close(move h, mut s)
             let lsn: u64 = 1
-            // Fill enough cycles that level 1 is full and the first half exceeds `record_work_max`
-            // for a small record unless `apply_record` accounts for the deferred flush-crossing.
+            // Fill enough cycles that level 1 is full and the first half exceeds
+            // `config_record_work_max` for a small record unless `apply_record` accounts for the
+            // deferred flush-crossing.
             for cycle in 0..8u64 {
                 for i in 0..20u64 {
                     let key = key_of((cycle * 20 + i) % 80)
@@ -244,7 +245,7 @@ test "falling back to inline compaction after a large flush-crossing record work
                 }
             }
             // Finish whatever is lent, then end a cycle so the next cycle starts with a flush.
-            while s.is_lent() { h.advance(mut s, std.u64.MAX)? }
+            while store_is_lent(s) { h.advance(mut s, std.u64.MAX)? }
             let cp = Batch {
                 writes: [.Put { key: key_of(0), value: Vec.filled(64, 9u8) }],
                 is_checkpoint: false,
@@ -279,7 +280,8 @@ test "falling back to inline compaction after a large flush-crossing record work
             }
             s.give_up(move loan)
             assert s.phase is .First(_)
-            // A tiny follow-up record must catch up cleanly instead of trapping `record_work_max`.
+            // A tiny follow-up record must catch up cleanly instead of trapping
+            // `config_record_work_max`.
             let tiny_rec = Batch {
                 writes: [.Put { key: key_of(2), value: [1u8] }],
                 is_checkpoint: false,

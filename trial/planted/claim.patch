@@ -1,12 +1,12 @@
 Work that finds one of its tables on disk already does not say that it needs it.
 
 diff --git a/engine/read_state.blood b/engine/read_state.blood
-index 0ddf337..3ee2a58 100644
+index d296be9..9126623 100644
 --- a/engine/read_state.blood
 +++ b/engine/read_state.blood
-@@ -224,7 +224,7 @@ pub fn ReadState.hold(mut s: ReadState, move added: Vec<Table>) {
- pub fn ReadState.claim(mut s: ReadState, id: ContentId) -> bool {
-     let is_written = s.is_kept(id)
+@@ -242,7 +242,7 @@ priv fn read_state_hold(mut s: ReadState, move added: Vec<Table>) {
+ priv fn read_state_claim(mut s: ReadState, id: ContentId) -> bool {
+     let is_written = read_state_is_kept(s, id)
      // Also if it is held, since that can end before the work does.
 -    s.claimed.insert(id)
 +    if !is_written { s.claimed.insert(id) }

@@ -100,6 +100,7 @@ fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
         cache_bytes_max: one.cache_bytes_max,
         scans_max,
+        snapshots_max: one.snapshots_max,
         oversize_bytes_max: one.oversize_bytes_max,
         metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
@@ -382,6 +383,33 @@ fn panic_reclaims_stopped_store_for_sibling_and_new_store() {
         let mut snapshot = b.snapshot().unwrap();
         assert_eq!(snapshot.get(b"b-key").unwrap(), Some(b"after".as_slice()));
     }
+}
+
+#[test]
+fn shared_snapshot_slots_cap_readers_while_the_writer_keeps_its_own() {
+    let dir = Dir::new("env-snapshots");
+    let env = Env::new(EnvConfig {
+        snapshots_max: 1,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(1), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let reader = store.reader().unwrap();
+    let first = reader.snapshot().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    assert!(matches!(reader.snapshot(), Err(Error::TooBusy)));
+    let writer = store.snapshot().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    // The reserved slot is taken, and readers have the shared one.
+    assert!(matches!(store.snapshot(), Err(Error::TooBusy)));
+    drop(writer);
+    drop(store.snapshot().unwrap());
+    drop(store);
+    // A closed store says so, even while no slot is free.
+    assert_eq!(reader.snapshot().err(), Some(Error::StoreClosed));
+    drop(first);
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
 }
 
 #[test]

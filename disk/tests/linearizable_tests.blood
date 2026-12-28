@@ -141,6 +141,7 @@ priv fn look_often(
                 calls.push(verify.Call.completed(client, begun, tick(clock), 0, .Refused))
                 return calls
             }
+            xf.TooBusy {} => assert false // There are fewer clients than snapshots.
         }
         let returned = tick(clock)
         defer Snapshot.release(move s)
@@ -174,7 +175,10 @@ priv fn read_or_wrong(s: Snapshot) -> u64 needs { std.sys.Fs, xf.Operators } {
 /// The LSN of the first snapshot after `lsn`, which must not be the last that the store applies.
 priv fn later_lsn(reader: Reader, lsn: u64) -> u64 {
     loop {
-        let later = reader.snapshot() catch { xf.StoreClosed {} => return SERVED_LSN }
+        let later = reader.snapshot() catch {
+            xf.StoreClosed {} => return SERVED_LSN
+            xf.TooBusy {} => continue
+        }
         defer Snapshot.release(move later)
         if later.lsn().raw > lsn { return later.lsn().raw }
     }

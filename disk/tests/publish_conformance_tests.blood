@@ -33,7 +33,7 @@ priv fn range_to(highest: xf.Lsn) -> LogRange {
 priv fn root_files(s: Store) -> Vec<(str, Vec<u8>)>
     needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError }
 {
-    let ids = s.engine.tables_visible().ids()
+    let ids = s.engine.manifest_published().tables.ids()
     assert ids.len() == 1
     let table = table_path(STORE_PATH, ids[0])
     let manifest = std.path.join(STORE_PATH, MANIFEST_NAME)

@@ -48,7 +48,9 @@ priv fn search(l: EntryList, keys: Vec<Vec<u8>>) -> u64 {
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 350_000)
-priv fn compress(mut c: Compressor, input: [u8], mut out: Vec<u8>) { c.add(input, mut out) }
+priv fn compress(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
+    compressor_add(mut c, input, mut out)
+}
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 200_000)
 priv fn decompress_into(packed: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
@@ -127,9 +129,9 @@ test "blocks are compressed and read again without allocating, once there is roo
         input.push_bytes(key)
         input.push_bytes([7u8; 30])
     }
-    let c = Compressor.new()
+    let c = compressor_new()
     let packed: Vec<u8> = []
-    c.add(input, mut packed)
+    compressor_add(mut c, input, mut packed)
     assert packed.len() < input.len()
     let again: Vec<u8> = Vec.with_capacity_u8(packed.len())
     compress(mut c, input, mut again)
@@ -160,8 +162,8 @@ test "a scan lends the pairs of a table without allocating for each" {
         apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: true })?
         // The table is visible once the next record has made it.
         apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: false })?
-        assert s.tables_visible().files().len() > 0
-        let snapshot = s.snapshot()
+        assert tables_visible(s).files().len() > 0
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(key_of(0), key_of(2000))?
         defer Scan.close(move scan)

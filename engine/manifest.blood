@@ -128,7 +128,8 @@ priv fn level_run_key_last(r: LevelRun, row: TableRow) -> [u8] {
     r.keys[start..start + row.last_len]
 }
 
-priv fn level_run_id(_r: LevelRun, row: TableRow) -> ContentId { row.id }
+/// The names of the run's tables, in order.
+priv fn level_run_ids(r: LevelRun) -> Vec<ContentId> { [row.id for row in r.rows] }
 
 /// The sum of `Entry.bytes_len` over every table.
 priv fn level_run_entry_bytes(r: LevelRun) -> u64 {
@@ -163,16 +164,6 @@ pub fn TableSet.level(s: TableSet, level: u8) -> Vec<TableInfo> requires level >
 }
 
 /// The index of the first table that ends at or after `key`.
-priv fn run_seek(run: [TableInfo], key: [u8]) -> u64 {
-    loop (low: u64 = 0, high: u64 = run.len()) {
-        if low == high { break low }
-        let middle = low + (high - low) / 2 // Rounds down, so `middle < high`.
-        if is_key_before(run[middle].key_last, key) { continue(middle + 1, high) }
-        continue(low, middle)
-    }
-}
-
-/// The same for a `LevelRun`.
 priv fn level_run_seek(run: LevelRun, key: [u8]) -> u64 {
     loop (low: u64 = 0, high: u64 = level_run_len(run)) {
         if low == high { break low }
@@ -186,13 +177,8 @@ priv fn level_run_seek(run: LevelRun, key: [u8]) -> u64 {
 
 /// The names of all tables.
 pub fn TableSet.ids(s: TableSet) -> Vec<ContentId> {
-    let out: Vec<ContentId> = []
-    for i in 0..level_run_len(s.flush) {
-        out.push(level_run_id(s.flush, level_run_row(s.flush, i)))
-    }
-    for level in s.levels {
-        for i in 0..level_run_len(level) { out.push(level_run_id(level, level_run_row(level, i))) }
-    }
+    let out = level_run_ids(s.flush)
+    for level in s.levels { for id in level_run_ids(level) { out.push(id) } }
     out
 }
 
@@ -212,23 +198,54 @@ pub fn TableSet.files(s: TableSet) -> Vec<TableInfo> {
     out
 }
 
+/// Whether the flush or one of the first `levels` levels has table `id`, whose first key is
+/// `first`. Tables with one name have the same keys, so there is one place to look in each run.
+priv fn is_file_above(s: TableSet, levels: u64, id: ContentId, first: [u8]) -> bool {
+    if level_run_has(s.flush, id, first) { return true }
+    for i in 0..levels { if level_run_has(s.levels[i], id, first) { return true } }
+    false
+}
+
+priv fn level_run_has(run: LevelRun, id: ContentId, first: [u8]) -> bool {
+    let at = level_run_seek(run, first)
+    at < level_run_len(run) && level_run_row(run, at).id == id
+}
+
+/// Whether a table before table `i` of the run has the same name.
+priv fn is_named_before(run: LevelRun, i: u64) -> bool {
+    for before in 0..i { if run.rows[before].id == run.rows[i].id { return true } }
+    false
+}
+
 /// The least that a store counts for the metadata of these tables once it has read them. That is
-/// 8 bytes less for each block than `read_state_metadata_bytes`, because the manifest does not say
-/// how many blocks a table has.
+/// 8 bytes less for each block than `ReadState.metadata_bytes`, because the manifest does not say
+/// how many blocks a table has. Like that, it counts each file once, and every run.
 priv fn table_set_metadata_min(s: TableSet) -> u64 {
-    let bytes = level_run_memory_bytes(s.flush)
-    for level in s.levels { bytes += level_run_memory_bytes(level) }
     // Saturates, because a damaged manifest can claim anything.
-    for t in s.files() {
-        bytes = bytes.saturating_add(t.tail_bytes).saturating_add(t.key_first.len())
-            .saturating_add(t.key_last.len())
+    let bytes = level_run_memory_bytes(s.flush)
+    for i in 0..s.flush.rows.len() {
+        // A flush has few tables, so this takes few steps, and it allocates nothing.
+        if is_named_before(s.flush, i) { continue }
+        bytes = bytes.saturating_add(table_metadata_min(s.flush.rows[i]))
+    }
+    for i in 0..s.levels.len() {
+        let run = s.levels[i]
+        bytes = bytes.saturating_add(level_run_memory_bytes(run))
+        for row in run.rows {
+            if is_file_above(s, i, row.id, level_run_key_first(run, row)) { continue }
+            bytes = bytes.saturating_add(table_metadata_min(row))
+        }
     }
     bytes
 }
 
-/// The configuration that this set is compacted with: see `Config.grown_for`.
-pub fn TableSet.grown(s: TableSet, c: Config) -> Config {
-    c.grown_for(level_run_entry_bytes(s.levels[c.levels.to_u64() - 1]))
+priv fn table_metadata_min(row: TableRow) -> u64 {
+    row.tail_bytes.saturating_add(row.first_len + row.last_len)
+}
+
+/// The configuration that this set is compacted with: see `config_grown_for`.
+priv fn table_set_grown(s: TableSet, c: Config) -> Config {
+    config_grown_for(c, level_run_entry_bytes(s.levels[c.levels.to_u64() - 1]))
 }
 
 /// The bytes of all entries in the tables, as `Entry.bytes_len` counts them.
@@ -240,7 +257,7 @@ priv fn tables_bytes(tables: [TableInfo]) -> u64 {
 
 /// Whether every run of tables is sorted and free of overlaps, no table is empty or too large, and
 /// the deepest level holds only values.
-pub fn TableSet.is_valid(s: TableSet, c: Config) -> bool {
+priv fn table_set_is_valid(s: TableSet, c: Config) -> bool {
     if s.levels.len() != c.levels.to_u64() || !is_run_valid(s.flush, c) { return false }
     for level in s.levels { if !is_run_valid(level, c) { return false } }
     let deepest = s.levels[s.levels.len() - 1]
@@ -254,7 +271,7 @@ pub fn TableSet.is_valid(s: TableSet, c: Config) -> bool {
 priv fn is_run_valid(run: LevelRun, c: Config) -> bool {
     for i in 0..level_run_len(run) {
         let t = level_run_row(run, i)
-        if t.entry_bytes == 0 || t.entry_bytes > c.table_bytes_max() { return false }
+        if t.entry_bytes == 0 || t.entry_bytes > config_table_bytes_max(c) { return false }
         // Every entry takes at least its header, which also keeps the sum below from overflowing.
         if t.entries == 0 || t.entries > t.entry_bytes / ENTRY_HEADER_BYTES { return false }
         if t.deletes > t.entries || t.operands > t.entries - t.deletes { return false }
@@ -272,8 +289,8 @@ priv fn is_run_valid(run: LevelRun, c: Config) -> bool {
 
 /// Whether the set could stand at the end of a cycle: it is valid, and the job that merges the
 /// flush into level 1 fits its budget.
-pub fn TableSet.is_valid_root(s: TableSet, c: Config) -> bool {
-    s.is_valid(c)
+priv fn table_set_is_valid_root(s: TableSet, c: Config) -> bool {
+    table_set_is_valid(s, c)
         && level_run_entry_bytes(s.flush) <= c.memtable_bytes_max + c.record_bytes_max
         && level_run_entry_bytes(s.levels[0]) <= c.level_1_bytes_max
 }
@@ -411,35 +428,31 @@ pub fn Manifest.encode(m: Manifest) -> Vec<u8> {
     manifest_bytes(m.config, m.operators_id, m.lsn, m.cycle, m.tables)
 }
 
-priv fn read_table(mut r: ByteReader) -> TableInfo fails { Corrupt } {
-    let id = r.content_id()?
-    let entry_bytes = r.u64()?
-    let entries = r.u64()?
-    let deletes = r.u64()?
-    let operands = r.u64()?
-    let file_bytes = r.u64()?
-    let tail_bytes = r.u64()?
-    let first_len = r.u64()?
-    let key_first = r.bytes(first_len)?
-    let last_len = r.u64()?
-    let key_last = r.bytes(last_len)?
-    TableInfo {
-        id,
-        entry_bytes,
-        entries,
-        deletes,
-        operands,
-        file_bytes,
-        tail_bytes,
-        key_first,
-        key_last,
+/// Adds the next row of a manifest to `run`: what `push_row` wrote.
+priv fn read_row(mut r: ByteReader, mut run: LevelRun) fails { Corrupt } {
+    let row = TableRow {
+        id: r.content_id()?,
+        entry_bytes: r.u64()?,
+        entries: r.u64()?,
+        deletes: r.u64()?,
+        operands: r.u64()?,
+        file_bytes: r.u64()?,
+        tail_bytes: r.u64()?,
+        keys_at: 0,
+        first_len: 0,
+        last_len: 0,
     }
+    let first_len = r.u64()?
+    let first = r.bytes(first_len)?
+    let last_len = r.u64()?
+    let last = r.bytes(last_len)?
+    level_run_push_row(mut run, row, first, last)
 }
 
 priv fn read_run(mut r: ByteReader) -> LevelRun fails { Corrupt } {
     let count = r.u64()?
     let run = level_run_new()
-    for _ in 0..count { run.push(read_table(mut r)?) }
+    for _ in 0..count { read_row(mut r, mut run)? }
     run
 }
 
@@ -467,6 +480,6 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
     for _ in 0..config.levels { levels.push(read_run(mut r)?) }
     if !r.is_done() { fail Corrupt.BadFormat }
     let tables = TableSet { flush, levels }
-    if !tables.is_valid_root(config) { fail Corrupt.BadFormat }
+    if !table_set_is_valid_root(tables, config) { fail Corrupt.BadFormat }
     Manifest { config, operators_id, lsn, cycle, tables }
 }

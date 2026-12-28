@@ -7,8 +7,8 @@
 ///
 /// An entry is its LSN (8 bytes), the length of its key (4), four times the length of its body plus
 /// its kind (4), the size of all versions of the key so far (4), the key and the body. The first
-/// `KEY_TOGETHER_MAX` bytes of the key are in one slab with all before them. What follows goes on
-/// in the next slab where one is full, so that an entry can be larger than a slab.
+/// `MEM_KEY_TOGETHER_MAX` bytes of the key are in one slab with all before them. What follows goes
+/// on in the next slab where one is full, so that an entry can be larger than a slab.
 ///
 /// The versions of a key can be all over the memory, and nearly every record may add one to the
 /// same key. So nothing goes through all of them: a search finds the last one that counts, and that
@@ -37,26 +37,14 @@ pub struct Memtable {
     priv bytes: u64,
 }
 
-priv const HEADER_BYTES: u64 = 20
-/// Nearly all keys are shorter, and then compared in one piece. It is also the most that the end of
-/// a slab loses.
-priv const KEY_TOGETHER_MAX: u64 = 4096
-
 priv const WORD_BYTES: u64 = 4
-priv const NODE_BYTES: u64 = 256
 /// The words of a leaf.
 priv const LEAF_BEFORE: u64 = 1
 priv const LEAF_AFTER: u64 = 2
 priv const LEAF_ENTRIES: u64 = 3
-priv const LEAF_MAX: u64 = 61
 /// The words of an inner node.
 priv const INNER_CHILD: u64 = 1
 priv const INNER_PAIRS: u64 = 2
-priv const PAIRS_MAX: u64 = 31
-/// Every inner node has at least 15 pairs, and every leaf 30 entries, except for the last of each
-/// level. So this is enough for more entries than positions have room for. It is the length of a
-/// path too.
-priv const HEIGHT_MAX: u64 = 8
 /// There is no such node.
 priv const NONE: u32 = 4_294_967_295
 
@@ -104,11 +92,11 @@ pub fn Memtable.memory_bytes(m: Memtable) -> u64 {
 priv fn memtable_slabs_wanted(m: Memtable, count: u64, bytes: u64) -> u64 {
     if count == 0 { return 0 }
     // An entry can split its leaf and every node above that, and add a root.
-    let split = count * (HEIGHT_MAX + 1)
+    let split = count * (MEM_HEIGHT_MAX + 1)
     let entries = m.bytes / ENTRY_HEADER_BYTES + count // Rounds down: none counts for less.
-    let nodes = memtable_nodes_max(entries).saturating_sub(m.nodes.end / NODE_BYTES)
+    let nodes = memtable_nodes_max(entries).saturating_sub(m.nodes.end / MEM_NODE_BYTES)
     slab_bytes_wanted(m.entries, memtable_stored_max(count, bytes, SLAB_BYTES))
-        + slab_bytes_wanted(m.nodes, std.num.min(split, nodes) * NODE_BYTES)
+        + slab_bytes_wanted(m.nodes, std.num.min(split, nodes) * MEM_NODE_BYTES)
 }
 
 /// Gives its memory back, once nobody reads it any more.
@@ -119,12 +107,12 @@ pub fn Memtable.release(move m: Memtable, mut pool: SlabPool) {
 
 @inline(always)
 priv fn Memtable.word(m: Memtable, node: u32, i: u64) -> u32 {
-    let at = node.to_u64() * NODE_BYTES
+    let at = node.to_u64() * MEM_NODE_BYTES
     std.bytes.load_u32_le(m.nodes.slab(at), at % SLAB_BYTES + i * WORD_BYTES)
 }
 
 priv fn Memtable.set_word(mut m: Memtable, node: u32, i: u64, value: u32) {
-    m.nodes.set_u32(node.to_u64() * NODE_BYTES + i * WORD_BYTES, value)
+    m.nodes.set_u32(node.to_u64() * MEM_NODE_BYTES + i * WORD_BYTES, value)
 }
 
 /// How many entries a leaf has, or pairs an inner node.
@@ -133,9 +121,9 @@ priv fn Memtable.count(m: Memtable, node: u32) -> u64 { m.word(node, 0).to_u64()
 
 /// A node that has nothing yet. Its other words hold anything.
 priv fn Memtable.add_node(mut m: Memtable, mut pool: SlabPool) -> u32 {
-    let at = m.nodes.add_room(mut pool, NODE_BYTES)
-    assert at % NODE_BYTES == 0
-    let node = (at / NODE_BYTES).to_u32() // Exact.
+    let at = m.nodes.add_room(mut pool, MEM_NODE_BYTES)
+    assert at % MEM_NODE_BYTES == 0
+    let node = (at / MEM_NODE_BYTES).to_u32() // Exact.
     m.set_word(node, 0, 0)
     node
 }
@@ -155,7 +143,7 @@ priv fn Memtable.held(m: Memtable, position: u32) -> Held {
     Held {
         lsn: Lsn { raw: std.bytes.load_u64_le(slab, at) },
         kind,
-        key_at: position.to_u64() + HEADER_BYTES,
+        key_at: position.to_u64() + MEM_HEADER_BYTES,
         key_len: std.bytes.load_u32_le(slab, at + 8).to_u64(),
         body_len: body / 4, // Rounds down: the remainder is the kind.
         bytes_so_far: std.bytes.load_u32_le(slab, at + 16).to_u64(),
@@ -166,7 +154,9 @@ priv fn Memtable.held(m: Memtable, position: u32) -> Held {
 priv fn memtable_held(m: Memtable, position: u32) -> Held { m.held(position) }
 
 /// Where the entry starts. It stays there for as long as the memtable has it.
-priv fn held_position(e: Held) -> u32 { (e.key_at - HEADER_BYTES).to_u32() } // Fits: it was one.
+priv fn held_position(e: Held) -> u32 {
+    (e.key_at - MEM_HEADER_BYTES).to_u32() // Fits: it was one.
+}
 
 /// Before the LSN of every entry, and after it.
 priv const LSN_FIRST: Lsn = Lsn { raw: 0 }
@@ -178,8 +168,8 @@ priv fn Memtable.is_up_to(m: Memtable, position: u32, key: [u8], lsn: Lsn) -> bo
     let slab = m.entries.slab(position.to_u64())
     let at = position.to_u64() % SLAB_BYTES
     let len = std.bytes.load_u32_le(slab, at + 8).to_u64()
-    let order = if len <= KEY_TOGETHER_MAX {
-        key_cmp(slab[at + HEADER_BYTES..at + HEADER_BYTES + len], key)
+    let order = if len <= MEM_KEY_TOGETHER_MAX {
+        key_cmp(slab[at + MEM_HEADER_BYTES..at + MEM_HEADER_BYTES + len], key)
     } else {
         memtable_key_order(m, m.held(position), key)
     }
@@ -230,7 +220,7 @@ priv fn Memtable.seek_in(
     step: u64,
     is_up_to: |u32| -> bool,
 ) -> u64 {
-    let at = node.to_u64() * NODE_BYTES
+    let at = node.to_u64() * MEM_NODE_BYTES
     let slab = m.nodes.slab(at)
     let start = at % SLAB_BYTES + first * WORD_BYTES
     loop (low: u64 = 0, high: u64 = m.count(node)) {
@@ -354,7 +344,7 @@ pub fn Memtable.write(
         }
     }
     let position = m.push_entry(mut pool, lsn, key, kind, body, bytes)
-    if m.count(leaf) < LEAF_MAX {
+    if m.count(leaf) < MEM_LEAF_MAX {
         m.insert(leaf, LEAF_ENTRIES + slot, 1)
         m.set_word(leaf, LEAF_ENTRIES + slot, position)
         return
@@ -378,8 +368,8 @@ priv fn Memtable.push_entry(
         .Delete => 1
         .Operand => 2
     }
-    m.entries.keep_together(HEADER_BYTES + std.num.min(key.len(), KEY_TOGETHER_MAX))
-    let at = m.entries.add_room(mut pool, HEADER_BYTES)
+    m.entries.keep_together(MEM_HEADER_BYTES + std.num.min(key.len(), MEM_KEY_TOGETHER_MAX))
+    let at = m.entries.add_room(mut pool, MEM_HEADER_BYTES)
     m.entries.set_u64(at, lsn.raw)
     // Fits: a record has 2^29 bytes at most.
     m.entries.set_u32(at + 8, key.len().to_u32())
@@ -397,8 +387,8 @@ priv fn Memtable.insert(mut m: Memtable, node: u32, at: u64, words: u64) {
     let first = if words == 1 { LEAF_ENTRIES } else { INNER_PAIRS }
     let end = first + count * words
     assert at <= end
-    assert (end + words) * WORD_BYTES <= NODE_BYTES
-    let start = node.to_u64() * NODE_BYTES
+    assert (end + words) * WORD_BYTES <= MEM_NODE_BYTES
+    let start = node.to_u64() * MEM_NODE_BYTES
     let to = start + (at + words) * WORD_BYTES
     m.nodes.copy_within(to, start + at * WORD_BYTES, (end - at) * WORD_BYTES)
     m.set_word(node, 0, (count + 1).to_u32()) // Fits: at most 61.
@@ -413,7 +403,7 @@ priv fn Memtable.split_leaf(
     position: u32,
 ) -> u32 {
     let count = m.count(left)
-    assert count == LEAF_MAX
+    assert count == MEM_LEAF_MAX
     let after = m.word(left, LEAF_AFTER)
     // Keys that only rise fill every leaf.
     let is_last = slot == count && after == NONE
@@ -452,7 +442,7 @@ priv fn Memtable.add_child(
         level -= 1
         let Step { node, child: at } = path[level]
         let count = m.count(node)
-        if count < PAIRS_MAX {
+        if count < MEM_PAIRS_MAX {
             m.insert_pair(node, at, position, child)
             return
         }
@@ -479,7 +469,7 @@ priv fn Memtable.add_child(
     m.insert_pair(root, 0, position, child)
     m.root = root
     m.height += 1
-    assert m.height <= HEIGHT_MAX
+    assert m.height <= MEM_HEIGHT_MAX
 }
 
 /// Adds a pair to an inner node that has room, before the pair `at`.

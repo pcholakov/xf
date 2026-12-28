@@ -48,14 +48,13 @@ Pure data structures with no state-machine logic and no I/O services.
 | 0 | `engine/bytes.blood` | `ContentId` (BLAKE3), `Corrupt`, `ByteReader`, key ordering, varints |
 | 0 | `engine/config.blood` | `Config`, `LocalOptions`, `Lsn`, `Progress` (`<= 65,536`), work-budget math |
 | 0 | `engine/filter.blood` | Split-block Bloom filter (`filter_hash`, `filter_add`, `filter_may_have`) |
-| 0 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: reused 1 MiB slabs for memtables |
 | 0 | `engine/metadata.blood` | `MetadataBudget`: how table indexes and the block cache share memory |
-| 1 | `engine/buf.blood` | `FixedBuf`, and how many slabs the memtables of a store can need |
 | 1 | `engine/compress.blood` | Deterministic LZ4 `Compressor` and strict `decompress` |
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
+| 1 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: reused 1 MiB slabs for memtables, and how many those of a store can need |
 | 2 | `engine/block.blood` | Prefix-compressed 16 KiB `Block`, `BlockBuilder`, `BlockPosition` |
-| 1 | `engine/env_book.blood` | `EnvBook` and `StoreId`: what each store in an `Env` has, as numbers only |
-| 2 | `engine/env_config.blood` | `EnvConfig`, `EnvStats`, and the errors `MemoryFull` and `TooBusy` |
+| 2 | `engine/env_book.blood` | `EnvBook` and `StoreId`: what each store in an `Env` has, as numbers only |
+| 2 | `engine/env_config.blood` | `EnvConfig`, `EnvStats`, and the errors `MemoryFull`, `TooBusy` and `StoreClosed` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
 | 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
 | 3 | `engine/memtable.blood` | `Memtable`: one cycle's writes, sorted by a B+ tree in slabs |
@@ -70,7 +69,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 |---:|---|---|
 | 4 | `engine/memtable_read.blood` | Reads of a `Memtable`: one key, scans in chunks both ways, and the slices of a flush |
 | 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `Root`, `TableSet`, level validation and growth |
-| 4 | `engine/table_files.blood` | `TableFiles` service, `Table.open`, `BlockPlace.read`, `table_write` |
+| 4 | `engine/table_files.blood` | `TableFiles` service, `table_open`, `table_file`, `block_place_read` |
 | 4 | `engine/cache_shards.blood` | The block cache that stores share: up to 64 `BlockCache`s, each with its own lock |
 | 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
 | 5 | `engine/read_state.blood` | `ReadState`: what reads need from one store (memtables, tables, snapshot pins) |
@@ -91,6 +90,7 @@ The deterministic state machine that turns log records into roots.
 | 9 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
 | 10 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
 | 11 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
+| 11 | `engine/open.blood` | `Store.create`, `Store.open` and their `_in` forms: how a store gets its room, tables and first work |
 
 ### Band D — Durability, Recovery, and Exports (`disk/`, layers 11–16)
 
@@ -124,7 +124,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 
 1. A Blood caller calls `disk/store.blood::Store.apply` (foreign callers enter through `embed/store.blood::c_apply`, which `rust/src/ffi.rs` wraps).
 2. `disk/store.blood` runs `engine/store.blood::Store.apply_record` under `SharedTables` (so table writes go through `DiskTurn`).
-3. Inside `engine/store.blood`, writes enter the active `Memtable` via `ReadHandle.write`, which first takes the slabs that it lacks from `Env`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
+3. Inside `engine/store.blood`, writes enter the active `Memtable` via `read_handle_write`, which first takes the slabs that it lacks from `Env`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
 4. During the next cycle, `Flush` builds the flush table in `[0, 1/16)` of progress, defining the new `Root`. Then `Job` runs odd-half compaction in `[1/16, 1/2)` and even-half compaction in `[1/2, 1]`.
 5. `disk/directory.blood::publish_root` syncs the new tables, syncs the directory, writes and syncs `manifest.new`, renames it over `manifest`, and syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 
@@ -138,7 +138,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 ### Zero-copy read path
 
 1. Any thread takes a `Snapshot` from a `Reader` (`engine/snapshot.blood`), pinning a `ReadPoint` in `ReadState`.
-2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`BlockPlace.read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
+2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`block_place_read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
 3. For foreign callers, `embed/store.blood` writes the resolved value (or a packed batch of `(key, value)` pairs for `Scan`) into a buffer owned by the handle and calls `xf_host_lend(ptr, len)`. The Rust binding ties that slice's lifetime to `&mut self` on `Snapshot` or `Scan`, avoiding copies and allocations.
 
 ### Live export and import path

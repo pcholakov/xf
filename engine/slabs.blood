@@ -1,4 +1,5 @@
-/// Memory for memtables, in pieces of one size that are used again.
+/// Memory for memtables, in pieces of one size that are used again, and how many of them the
+/// memtables of one store can need.
 namespace xf
 
 /// The size of a slab.
@@ -38,9 +39,9 @@ priv fn slab_hand_over(mut slab: OwnedSlab, owner: u64) {
 /// last, so whoever takes one writes each byte before reading it.
 pub struct SlabPool {
     priv free: Vec<OwnedSlab>,
-    /// How many slabs came from the system because none was free. The store fills its pool from
-    /// `Env` before it writes, so for a store this stays zero.
-    priv grown: u64,
+    /// Whether `take` may ask the system for a slab when none is free. A store fills its pool from
+    /// `Env` before it writes, so that each slab was counted, and its pool never grows.
+    priv is_growable: bool,
     /// How many slabs the last memtable had that came back, and the one before it. As many as the
     /// larger one had are kept for the next. With only the last one, a small memtable, as after an
     /// early checkpoint, would give the memory away that a full one needs right after.
@@ -48,19 +49,24 @@ pub struct SlabPool {
     priv before_last: u64,
 }
 
-/// A pool without slabs.
-pub fn SlabPool.new() -> SlabPool { slab_pool_for(0) }
-
-/// A pool without slabs, but with room to list `count` of them.
-priv fn slab_pool_for(count: u64) -> SlabPool {
-    SlabPool { free: Vec.with_capacity<OwnedSlab>(count), grown: 0, last: 0, before_last: 0 }
+/// A pool without slabs, but with room to list `count` of them. It gives out only slabs that
+/// somebody put there, so whoever writes more than was reserved for it traps at that write.
+priv fn slab_pool_reserved(count: u64) -> SlabPool {
+    SlabPool {
+        free: Vec.with_capacity<OwnedSlab>(count), is_growable: false, last: 0, before_last: 0,
+    }
 }
 
-/// A slab, from the system if none is free.
+/// A pool that gets each slab it lacks from the system, for memtables that no store reserved for.
+priv fn slab_pool_growable() -> SlabPool {
+    SlabPool { free: [], is_growable: true, last: 0, before_last: 0 }
+}
+
+/// A free slab: see `is_growable` for when there is none.
 priv fn SlabPool.take(mut p: SlabPool) -> OwnedSlab {
     p.free.pop() catch {
         std.NotFound => {
-            p.grown += 1
+            assert p.is_growable
             slab_new(0)
         }
     }
@@ -191,4 +197,66 @@ pub fn SlabBytes.copy_within(mut b: SlabBytes, to: u64, from: u64, count: u64) {
     assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.
     let slab = to / SLAB_BYTES // Rounds down.
     b.slabs[slab].bytes.copy_within(to % SLAB_BYTES, from % SLAB_BYTES, count)
+}
+
+/// What a memtable stores before an entry's key and body: LSN, key length, body-kind, and the
+/// bytes of all versions of its key so far.
+priv const MEM_HEADER_BYTES: u64 = 20
+/// The most key bytes kept in one piece beside an entry's header. Nearly all keys are shorter, and
+/// then compared in one piece. It is also the most that the end of a slab loses before one entry.
+priv const MEM_KEY_TOGETHER_MAX: u64 = 4096
+/// The size of one node of the B+ tree in memtable.blood.
+priv const MEM_NODE_BYTES: u64 = 256
+/// The most entries in a leaf, and the most pairs of a position and a child in an inner node.
+priv const MEM_LEAF_MAX: u64 = 61
+priv const MEM_PAIRS_MAX: u64 = 31
+/// Every leaf has at least this many entries, except the last.
+priv const MEM_LEAF_MIN: u64 = MEM_LEAF_MAX / 2 // Rounds down, as a split does.
+/// Every inner node has at least this many children, except the root and maybe the last. That is
+/// one more than its pairs.
+priv const MEM_INNER_MIN: u64 = MEM_PAIRS_MAX / 2 + 1 // Rounds down.
+/// The bound on the height of the tree, which is also the length of a path. It is enough for more
+/// entries than positions have room for.
+priv const MEM_HEIGHT_MAX: u64 = 8
+
+priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
+
+/// The most bytes of slabs that `entries` entries can take whose cycle has counted `bytes`.
+priv fn memtable_stored_max(entries: u64, bytes: u64, slab_bytes: u64) -> u64 {
+    // An entry's stored header is 20 bytes, its key and body are the same, so its slots take
+    // `bytes` plus 11 more for each entry than the cycle counted.
+    let raw_entries = bytes + (MEM_HEADER_BYTES - ENTRY_HEADER_BYTES) * entries
+    // `keep_together` skips at most one header and key prefix before an entry, once per slab.
+    let slack = MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
+    let skips = raw_entries / (slab_bytes - slack) + 1
+    raw_entries + skips * slack
+}
+
+/// The most nodes that a tree of `entries` entries can have.
+priv fn memtable_nodes_max(entries: u64) -> u64 {
+    // Leaves have at least 30 entries; inner nodes have at least 16 children. Summing the
+    // levels at 16 children a node gives at most 1/15 of a node per leaf, plus ceilings and root.
+    let leaves = ceil_div(entries, MEM_LEAF_MIN)
+    leaves + ceil_div(leaves, MEM_INNER_MIN - 1) + MEM_HEIGHT_MAX
+}
+
+/// Whole slabs that one memtable can take when its cycle has counted `bytes`.
+priv fn memtable_slabs_for(bytes: u64, slab_bytes: u64) -> u64 {
+    if bytes == 0 { return 0 }
+    // Every entry counts at least the 9-byte header, so there are at most this many entries.
+    let entries = bytes / ENTRY_HEADER_BYTES
+    let entry_slabs = ceil_div(memtable_stored_max(entries, bytes, slab_bytes), slab_bytes)
+    if entries == 0 { return entry_slabs }
+    entry_slabs + ceil_div(memtable_nodes_max(entries) * MEM_NODE_BYTES, slab_bytes)
+}
+
+/// Whole `slab_bytes` slabs reserved for one store's active and flushing memtables: one full
+/// previous memtable (which may overshoot by a record), plus the next cycle's part before the
+/// previous one is released at 1/16, which also may overshoot by a record.
+priv fn memtable_slabs_reserved(c: Config, slab_bytes: u64) -> u64 {
+    assert slab_bytes > MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
+    assert slab_bytes % MEM_NODE_BYTES == 0
+    let previous = c.memtable_bytes_max + c.record_bytes_max
+    let next = ceil_div(c.memtable_bytes_max, 16) + c.record_bytes_max
+    memtable_slabs_for(previous, slab_bytes) + memtable_slabs_for(next, slab_bytes)
 }

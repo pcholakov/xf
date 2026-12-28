@@ -43,8 +43,9 @@ pub enum Error {
     /// shared cache, or published a root that was waiting. Other replicas may have taken the
     /// record, so never skip or replace it: apply the same one again.
     MemoryFull,
-    /// Every shared reader scan slot in the [`Env`](crate::Env) is in use. Retry later; the
-    /// writer's reserved scan slot is unaffected.
+    /// Readers have as many scans or snapshots open as the [`Env`](crate::Env) allows. Retry once
+    /// one of them is dropped. The one scan and the one snapshot that each store reserves for its
+    /// writer are unaffected.
     TooBusy,
     /// The snapshot kept more than [`LocalOptions`](crate::LocalOptions) allows, or its store is
     /// closed.
@@ -112,7 +113,7 @@ impl fmt::Display for Error {
             Error::OutOfOrder => "the LSN is not above the last one",
             Error::RecordTooLarge => "the record is too large",
             Error::MemoryFull => "the shared environment has too little memory",
-            Error::TooBusy => "every shared reader scan slot is in use",
+            Error::TooBusy => "readers hold as many scans or snapshots as the environment allows",
             Error::SnapshotTooOld => "the snapshot has expired",
             Error::StoreClosed => "the store is closed",
             Error::Outdated => "the store has applied records since the transaction began",

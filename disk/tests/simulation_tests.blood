@@ -768,7 +768,13 @@ priv fn look_once(
 ) -> bool
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
-    let s = reader.snapshot() catch { xf.StoreClosed {} => return false }
+    let s = reader.snapshot() catch {
+        xf.StoreClosed {} => return false
+        xf.TooBusy {} => {
+            blame(board, "a snapshot was refused")
+            return false
+        }
+    }
     defer Snapshot.release(move s)
     let lsn = s.lsn()
     std.sync.Shared.with_mutex(board) { mut b =>
@@ -821,6 +827,7 @@ priv fn look_once(
 priv fn meet_expiry(reader: Reader, store: u64, board: std.sync.Shared<std.sync.Mutex<Board>>) {
     let is_open = try { Snapshot.release(move reader.snapshot()?); true } catch {
         xf.StoreClosed {} => false
+        xf.TooBusy {} => true
     }
     std.sync.Shared.with_mutex(board) { mut b =>
         b.count.expired += 1
@@ -961,7 +968,7 @@ priv fn check_exports(
         try {
             let copy = Store.import(EXPORTS_PATH, root, path, log, xf.local())?
             defer Store.close(move copy)
-            let s = copy.snapshot()
+            let s = copy.snapshot()?
             defer Snapshot.release(move s)
             let scan = s.scan([], [255, 255, 255, 255, 255])?
             defer Scan.close(move scan)
@@ -973,7 +980,7 @@ priv fn check_exports(
         } catch {
             std.sys.IoError { .. } => blame(board, "an import failed")
             xf.SnapshotTooOld {} => blame(board, "a snapshot of an import expired")
-            xf.TooBusy {} => blame(board, "an import scan was refused")
+            xf.TooBusy {} => blame(board, "a read of an import was refused")
             xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => {
                 meet_damage(board, "import")
             }

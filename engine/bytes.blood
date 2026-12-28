@@ -21,7 +21,7 @@ priv fn content_id_at(bytes: [u8], at: u64) -> ContentId {
 pub enum Corrupt { BadHash, BadFormat, Missing }
 
 /// The order of two keys. `Vec<u8>` has the same order, but compares one byte at a time.
-pub fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }
+priv fn key_cmp(a: [u8], b: [u8]) -> std.Ordering { std.bytes.cmp(a, b) }
 
 /// Whether `a` sorts before `b`. Equal keys do not.
 priv fn is_key_before(a: [u8], b: [u8]) -> bool { key_cmp(a, b) is .Less }
@@ -51,6 +51,10 @@ priv fn work_buf_make_room(mut buf: Vec<u8>, bytes: u64) {
     let room = std.num.max(std.num.min(2 * bytes, WORK_BUF_KEPT_BYTES), bytes)
     buf = Vec.with_capacity_u8(room)
 }
+
+/// The most bytes that go into a memtable, or that are copied out of one, under one lock, since
+/// others wait for it meanwhile. An entry is never divided, so the last one can go beyond this.
+priv const LOCK_SLICE_BYTES: u64 = 262_144
 
 /// The most bytes `push_varint` writes.
 priv const VARINT_BYTES_MAX: u64 = 5

@@ -30,28 +30,28 @@ test "nothing gets larger than `compressed_bytes_max` says" (seed: u64) {
     for bytes in [0u64, 1, 14, 15, 16, 269, 270, 271, 5000, 70_000] {
         let input: Vec<u8> = [r.below(256).to_u8() for _ in 0..bytes] // Fits: below 256.
         let out: Vec<u8> = []
-        let compressor = Compressor.new()
-        compressor.add(input, mut out)
+        let compressor = compressor_new()
+        compressor_add(mut compressor, input, mut out)
         assert out.len() <= compressed_bytes_max(bytes)
         let mixed = some_input(mut r, bytes + 1)
         out.clear()
-        compressor.add(mixed, mut out)
+        compressor_add(mut compressor, mixed, mut out)
         assert out.len() <= compressed_bytes_max(mixed.len())
     }
 }
 
 test "what is compressed comes back, and depends on nothing but the input" (seed: u64) {
     let r = Random { state: seed }
-    let used = Compressor.new()
+    let used = compressor_new()
     for i in 0..300u64 {
         // One is longer than the distance that a match can have.
         let input = some_input(mut r, if i == 0 { 200_000 } else { 1 + 8 * i })
         let packed: Vec<u8> = []
-        used.add(input, mut packed)
+        compressor_add(mut used, input, mut packed)
         assert decompressed(packed, input.len())? == input
         let again: Vec<u8> = []
-        let fresh = Compressor.new()
-        fresh.add(input, mut again)
+        let fresh = compressor_new()
+        compressor_add(mut fresh, input, mut again)
         assert again == packed
         // A length that is wrong shows.
         for bytes in [input.len() + 1, input.len().saturating_sub(1)] {
@@ -66,11 +66,11 @@ test "what is compressed comes back, and depends on nothing but the input" (seed
 
 test "damaged bytes are refused or give the length asked for" (seed: u64) {
     let r = Random { state: seed }
-    let c = Compressor.new()
+    let c = compressor_new()
     for _ in 0..2000 {
         let packed: Vec<u8> = []
         let input = some_input(mut r, 300)
-        c.add(input, mut packed)
+        compressor_add(mut c, input, mut packed)
         for _ in 0..1 + r.below(3) {
             let at = r.below(packed.len())
             packed[at] = r.below(256).to_u8() // Fits: below 256.
@@ -86,8 +86,8 @@ test "damaged bytes are refused or give the length asked for" (seed: u64) {
 
 test "repeats take little room" {
     let packed: Vec<u8> = []
-    let c = Compressor.new()
-    c.add(Vec.zeroed_u8(16_384), mut packed)
+    let c = compressor_new()
+    compressor_add(mut c, Vec.zeroed_u8(16_384), mut packed)
     assert packed.len() < 80
 }
 
@@ -99,8 +99,8 @@ test "a repeat is found as far away as the format allows, and no further" {
         for _ in 0..distance { input.push(r.below(256).to_u8()) } // Fits: below 256.
         for i in 0..1000u64 { input.push(input[i]) }
         let packed: Vec<u8> = []
-        let c = Compressor.new()
-        c.add(input, mut packed)
+        let c = compressor_new()
+        compressor_add(mut c, input, mut packed)
         assert decompressed(packed, input.len())? == input
         assert (packed.len() < distance + 900) == (distance <= 65_535)
     }
@@ -131,8 +131,8 @@ test "the last place where a match can begin is used, and none after it" {
     for bytes in 12..20u64 {
         let input: Vec<u8> = [(i % 4).to_u8() for i in 0..bytes] // Fits: below 4.
         let packed: Vec<u8> = []
-        let c = Compressor.new()
-        c.add(input, mut packed)
+        let c = compressor_new()
+        compressor_add(mut c, input, mut packed)
         assert decompressed(packed, bytes)? == input
         assert (packed.len() < bytes) == (bytes > 16)
     }

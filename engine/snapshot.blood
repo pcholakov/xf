@@ -11,12 +11,18 @@ pub linear struct Snapshot {
     priv pin: u64,
     /// Whether this snapshot came from a store's writer, so its scan may use the reserved slot.
     priv is_writer: bool,
+    /// What `Snapshot.release` gives back.
+    priv slot: Slot,
 }
 
 /// Pins the state after the last applied record.
-pub fn Snapshot.new(state: ReadHandle) -> Snapshot {
-    let .Some((pin, lsn)) = state.pin() else { assert false } // A store has it, so it is open.
-    Snapshot { lsn, state: state.share(), pin, is_writer: true }
+priv fn snapshot_new(state: ReadHandle, is_writer: bool) -> Snapshot
+    fails { StoreClosed, TooBusy }
+{
+    let slot = read_handle_take_slot(state, .Snapshot, is_writer)?
+    errdefer read_handle_return_slot(state, .Snapshot, slot)
+    let .Some((pin, lsn)) = read_handle_pin(state) else { fail StoreClosed {} }
+    Snapshot { lsn, state: state.share(), pin, is_writer, slot }
 }
 
 /// Takes snapshots of a store from any thread, while another one applies records.
@@ -24,14 +30,10 @@ pub fn Snapshot.new(state: ReadHandle) -> Snapshot {
 /// It can outlive the store, but only to find that it is closed.
 pub linear struct Reader { priv state: ReadHandle }
 
-/// The store of a reader is closed. It stays so.
-@derive(Copy)
-pub struct StoreClosed {}
-
-/// The store after the last applied record. That may be a newer one by the time this returns.
-pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed } {
-    let .Some((pin, lsn)) = r.state.pin() else { fail StoreClosed {} }
-    Snapshot { lsn, state: r.state.share(), pin, is_writer: false }
+/// The store after the last applied record. That may be a newer one by the time this returns. Fails
+/// with `TooBusy` when readers hold `EnvConfig.snapshots_max` already.
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed, TooBusy } {
+    snapshot_new(r.state, false)?
 }
 
 /// Gives the reader back. Its snapshots stay.
@@ -40,26 +42,44 @@ pub fn Reader.release(move r: Reader) {
     ReadHandle.release(move state)
 }
 
-/// Another handle on the same view, for another thread. Each one must be released.
-pub fn Snapshot.share(s: Snapshot) -> Snapshot {
+/// Another handle on the same view, for another thread. Each one must be released, and counts as a
+/// snapshot of its own: see `Reader.snapshot`.
+pub fn Snapshot.share(s: Snapshot) -> Snapshot fails { SnapshotTooOld, TooBusy } {
     let pin = s.pin
-    s.state.with { mut state => state.pin_again(pin) }
-    Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: false }
+    let slot = take_slot_of(s.state, pin, .Snapshot, false)?
+    errdefer read_handle_return_slot(s.state, .Snapshot, slot)
+    let is_held = s.state.with { mut state => read_state_pin_again(mut state, pin) }
+    if !is_held { fail SnapshotTooOld {} }
+    Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: false, slot }
 }
 
-/// Gives the snapshot back. Its scans keep a share of their own.
+/// Gives the snapshot back. Its scans keep a hold of their own.
 pub fn Snapshot.release(move s: Snapshot) {
-    let Snapshot { state, pin, .. } = move s
+    let Snapshot { state, pin, slot, .. } = move s
     read_handle_unpin(state, pin)
+    read_handle_return_slot(state, .Snapshot, slot)
     ReadHandle.release(move state)
 }
 
 /// Says why a read failed. The files of an expired snapshot may be gone or half written again, so
 /// only one that is still served can find damage.
-priv fn Snapshot.check_age(s: Snapshot) fails { SnapshotTooOld } {
-    let pin = s.pin
-    let point = s.state.with { mut state => state.pinned(pin) }
+priv fn check_age(state: ReadHandle, pin: u64) fails { SnapshotTooOld } {
+    let point = state.with { mut s => read_state_pinned(s, pin) }
     if point is .None { fail SnapshotTooOld {} }
+}
+
+/// Takes a slot for something that is to share `pin`. If that has expired, says so, and not that
+/// there is no slot.
+priv fn take_slot_of(state: ReadHandle, pin: u64, kind: SlotKind, is_writer: bool) -> Slot
+    fails { SnapshotTooOld, TooBusy }
+{
+    read_handle_take_slot(state, kind, is_writer) catch {
+        StoreClosed {} => fail SnapshotTooOld {}
+        TooBusy {} => {
+            check_age(state, pin)?
+            fail TooBusy {}
+        }
+    }
 }
 
 /// The value of `key`.
@@ -71,8 +91,8 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     // Whether it goes on after this lock, and then whether that takes the older memtable.
     let held: Option<bool> = .None
     s.state.with { mut state =>
-        if state.pinned(pin) is .Some(point) {
-            let lookup = state.find(point, key)
+        if read_state_pinned(state, pin) is .Some(point) {
+            let lookup = read_state_find(state, point, key)
             if lookup_is_cut(lookup) {
                 let _ = read_state_pin_memtables(mut state, pin)
                 held = .Some(has_older(point))
@@ -82,9 +102,9 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     }
     defer { if held is .Some(holds_older) { read_handle_unpin_scan(s.state, pin, holds_older) } }
     let .Some(lookup) = move found else { fail SnapshotTooOld {} }
-    Lookup.finish(move lookup, s.state, key, .Some(pin)) catch {
+    lookup_finish(move lookup, s.state, key, .Some(pin)) catch {
         e => {
-            s.check_age()?
+            check_age(s.state, pin)?
             fail e
         }
     }
@@ -99,15 +119,17 @@ priv struct MemtableReader {
     priv rest: Option<ChunkPoint>,
 }
 
-/// Goes through a range of keys in order, or in the opposite one. It holds its own share of the
-/// snapshot, one block for each run of tables, and one batch of each memtable.
+/// Goes through a range of keys in order, or in the opposite one. It holds on to what the snapshot
+/// does, to one block for each run of tables, and to one batch of each memtable.
 pub linear struct Scan {
-    /// `read_state_pin_scan` counted this share, so only `Scan.close` may give it back.
-    priv snapshot: Snapshot,
+    priv state: ReadHandle,
+    /// The pin of the snapshot. `read_state_pin_scan` counted the scan as one more holder, so only
+    /// `Scan.close` may give that up.
+    priv pin: u64,
     /// Whether it reads the memtable of the cycle before the snapshot's, and so keeps it.
     priv holds_older: bool,
     /// The scan slot that this scan took, which `Scan.close` gives back.
-    priv slot: ScanSlot,
+    priv slot: Slot,
     priv direction: Direction,
     /// Newest first. They are newer than `runs`.
     priv memtables: Vec<MemtableReader>,
@@ -155,23 +177,12 @@ priv fn Snapshot.scan_towards(
 ) -> Scan
     fails { SnapshotTooOld, TooBusy }
 {
-    let slot = match read_handle_take_scan_slot(s.state, s.is_writer) {
-        .Writer => ScanSlot.Writer
-        .Reader => ScanSlot.Reader
-        .Closed => fail SnapshotTooOld {}
-        .Full => {
-            s.check_age()?
-            fail TooBusy {}
-        }
-    }
-    errdefer read_handle_return_scan_slot(s.state, slot)
     let pin = s.pin
+    let slot = take_slot_of(s.state, pin, .Scan, s.is_writer)?
+    errdefer read_handle_return_slot(s.state, .Scan, slot)
     let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = .None
     s.state.with { mut state => { found = read_state_pin_scan(mut state, pin, from, to) } }
     let .Some((point, runs)) = move found else { fail SnapshotTooOld {} }
-    if slot is .Writer {
-        assert s.is_writer
-    }
     let memtables: Vec<MemtableReader> = []
     for age in 0..point.cycle - point.cycle_oldest + 1 {
         memtables.push(MemtableReader {
@@ -183,7 +194,8 @@ priv fn Snapshot.scan_towards(
     let readers: Vec<RunReader> = []
     for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
-        snapshot: Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: s.is_writer },
+        state: s.state.share(),
+        pin,
         holds_older: has_older(point),
         slot,
         direction,
@@ -195,13 +207,11 @@ priv fn Snapshot.scan_towards(
     }
 }
 
-
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
-    let Scan { snapshot, holds_older, slot, .. } = move s
-    let Snapshot { state, pin, .. } = move snapshot
+    let Scan { state, pin, holds_older, slot, .. } = move s
     read_handle_unpin_scan(state, pin, holds_older)
-    read_handle_return_scan_slot(state, slot)
+    read_handle_return_slot(state, .Scan, slot)
     ReadHandle.release(move state)
 }
 
@@ -224,7 +234,7 @@ pub fn Scan.next(mut s: Scan, bytes_max: u64) -> Vec<(Vec<u8>, Vec<u8>)>
 pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
-    s.snapshot.check_age()?
+    check_age(s.state, s.pin)?
     let pairs: u64 = 0
     let bytes: u64 = 0
     while pairs == 0 || bytes < bytes_max {
@@ -232,7 +242,7 @@ pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
             e => {
                 // What was read so far is right. The next call meets the failure again.
                 if pairs > 0 { return pairs }
-                s.snapshot.check_age()?
+                check_age(s.state, s.pin)?
                 fail e
             }
         }
@@ -265,17 +275,17 @@ pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
 priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
     needs { Operators } fails { SnapshotTooOld }
 {
-    let slice_max = std.num.min(bytes_max, READ_SLICE_BYTES)
+    let slice_max = std.num.min(bytes_max, LOCK_SLICE_BYTES)
     // Bounded: each pass moves `rest` on.
     while s.memtables[index].batch.len() == 0 {
         let rest = s.memtables[index].rest
         if rest is .None { return }
-        let pin = s.snapshot.pin
+        let pin = s.pin
         let cycle = s.memtables[index].cycle
         let batch = std.mem.replace(mut s.memtables[index].batch, EntryList.new())
         let end: Option<ChunkEnd> = .None
-        s.snapshot.state.with { mut state =>
-            if state.pinned(pin) is .Some(point) {
+        s.state.with { mut state =>
+            if read_state_pinned(state, pin) is .Some(point) {
                 let .Some(m) = state.memtables.get_view(cycle) else { assert false }
                 let (from, to) = (s.from.view_of(), s.to.view_of())
                 end = .Some(match s.direction {
@@ -294,7 +304,7 @@ priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
         if cut is .Some(from) {
             let whole = EntryList.new()
             let .Some(newer) = entry_list_combine(batch, 0, true, mut whole) else { assert false }
-            let entry = lookup_add_older(s.snapshot.state, .Some(pin), cycle, from, move newer)?
+            let entry = lookup_add_older(s.state, .Some(pin), cycle, from, move newer)?
             whole.push(entry.key, entry.kind, entry.body)
             batch = whole
         } else {
@@ -317,7 +327,7 @@ pub fn Scan.expect(mut s: Scan)
 {
     let found: Result<(), Corrupt> = try s.expect_blocks(1)
     // It may have failed because the snapshot has expired, or not have noticed.
-    s.snapshot.check_age()?
+    check_age(s.state, s.pin)?
     if found is .Err(e) { fail e }
     s.is_expected = true
 }
@@ -333,14 +343,14 @@ priv fn Scan.needs_block(s: Scan) -> bool {
 priv fn Scan.expect_blocks(mut s: Scan, missing_min: u64) needs { TableFiles } fails { Corrupt } {
     let next: Vec<BlockBytes> = []
     let runs = std.mem.take(mut s.runs)
-    let found: Result<(), Corrupt> = s.snapshot.state.with { mut state =>
+    let found: Result<(), Corrupt> = s.state.with { mut state =>
         try {
             for i in 0..runs.len() { runs[i].next_blocks(state, EXPECTED_BLOCKS, mut next)? }
         }
     }
     s.runs = runs
     if found is .Err(e) { fail e }
-    s.snapshot.state.expect(next, missing_min)
+    read_handle_expect(s.state, next, missing_min)
 }
 
 /// Reads what is missing to know the next entry of every source.
@@ -353,7 +363,7 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
         // `expect` has looked up these blocks already. One block alone is read just as soon without
         // asking.
         if !s.is_expected { s.expect_blocks(2)? }
-        for i in 0..s.runs.len() { s.runs[i].load(s.snapshot.state)? }
+        for i in 0..s.runs.len() { s.runs[i].load(s.state)? }
     }
     s.is_expected = false
 }

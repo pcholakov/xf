@@ -90,7 +90,7 @@ pub const TARGET_DAMAGED: i32 = -21
 pub const EXPORT_UNDERWAY: i32 = -22
 /// As `StoreRefused.MemoryFull`; exported with the environment calls in `env.blood`.
 priv const MEMORY_FULL_STATUS: i32 = -23
-/// Every shared reader scan slot is in use; retry, the writer's slot is unaffected.
+/// Readers have as many scans or snapshots open as the environment allows; retry later.
 @export("XF_TOO_BUSY")
 pub const TOO_BUSY: i32 = -24
 
@@ -559,7 +559,7 @@ pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
 @export("xf_snapshot")
 pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>
-        let taken = held.snapshot()
+        let taken = held.snapshot() catch { xf.TooBusy {} => return TOO_BUSY }
         lsn = taken.lsn().raw
         box_snapshot(move taken, mut snapshot)
     }
@@ -610,10 +610,9 @@ pub fn c_reader_release(reader: u64) -> i32 {
 @export("xf_reader_snapshot")
 pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
     with_box<xf.disk.Reader>(reader, READER) { held =>
-        let result = try held.snapshot()
-        let taken = match move result {
-            .Ok(s) => move s
-            .Err(_) => return STORE_CLOSED
+        let taken = held.snapshot() catch {
+            xf.StoreClosed {} => return STORE_CLOSED
+            xf.TooBusy {} => return TOO_BUSY
         }
         lsn = taken.lsn().raw
         box_snapshot(move taken, mut snapshot)

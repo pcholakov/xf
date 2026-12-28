@@ -581,11 +581,11 @@ fn env_numbers_have_the_length_that_the_store_expects() {
     };
     let fits = env_for_store(Config::default(), options).unwrap();
     let env = env_new(fits).unwrap();
-    for len in [0, 9, 10, 12] {
-        let mut stats = [7u64; 12];
+    for len in [0, 10, 11, 13] {
+        let mut stats = [7u64; 13];
         // SAFETY: the pointer covers `len` numbers.
         let status = unsafe { xf_env_stats(env, stats.as_mut_ptr(), len) };
-        assert_eq!((status, stats), (INVALID, [7; 12]));
+        assert_eq!((status, stats), (INVALID, [7; 13]));
     }
     assert_eq!(env_stats(env).unwrap().oversize_bytes_in_use, 0);
     // For a store that has no turn, or that nobody knows, this does nothing.
@@ -606,12 +606,12 @@ fn env_numbers_have_the_length_that_the_store_expects() {
         c.level_growth,
         c.levels,
     ];
-    for len in [0, 6, 8] {
-        let mut out = [7u64; 8];
+    for len in [0, 7, 9] {
+        let mut out = [7u64; 9];
         // SAFETY: the pointers cover the numbers that go with them.
         let status =
             unsafe { xf_env_for_store(config.as_ptr(), config.len(), 0, 0, out.as_mut_ptr(), len) };
-        assert_eq!((status, out), (INVALID, [7; 8]));
+        assert_eq!((status, out), (INVALID, [7; 9]));
     }
 }
 

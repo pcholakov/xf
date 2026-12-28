@@ -102,7 +102,7 @@ pub fn assert_same_reads(s: Store, m: Reference)
         let key = key_of(n)
         assert s.get(key)? == m.values.get_cloned(key)
     }
-    let snapshot = s.snapshot()
+    let snapshot = s.snapshot()?
     defer Snapshot.release(move snapshot)
     let r = Random { state: s.applied().raw }
     assert holds(snapshot, m.values, mut r)?
@@ -139,7 +139,7 @@ test "reads match a sorted map, once the deepest level has tables" {
         defer Store.close(move s)
         let log = log_of(1, .Uniform, 600)
         for (lsn, batch) in log { apply(mut s, lsn, batch)? }
-        assert level_run_len(s.tables_visible().levels[1]) > 0
+        assert level_run_len(tables_visible(s).levels[1]) > 0
         assert_same_reads(s, reference_of(log))?
     }
 }
@@ -162,7 +162,7 @@ test "reads see the last cycle's writes while they are turned into tables" {
         for i in 0..2 * c.cycle_records_max + 1 {
             if i == 2 * c.cycle_records_max {
                 before = m.values.clone()
-                old.push_linear(s.snapshot())
+                old.push_linear(s.snapshot()?)
             }
             // The last records of a cycle and the first of the next write the same keys.
             let operand: Vec<u8> = [(i % 200).to_u8()] // Fits: below 200.
@@ -214,7 +214,7 @@ priv fn release_holds(move all: Vec<RootHold>) {
 /// Returns the root at each LSN where one was defined, and how many times it crashed.
 priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u64)
     needs { TableFiles, std.test.Asserts, Operators }
-    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt, NotFound }
+    fails { ConfigError, ApplyError, TooBusy, std.sys.IoError, Corrupt, NotFound }
 {
     let s = Store.create(tiny(), local())?
     defer Store.close(move s)
@@ -241,7 +241,7 @@ priv fn disturbed_roots(mut r: Random, log: Vec<(Lsn, Batch)>) -> (Vec<Root>, u6
         } else if event < 25 {
             publish(mut s)
         } else if event < 30 {
-            held.push_linear(s.snapshot())
+            held.push_linear(s.snapshot()?)
         } else if event < 33 {
             if held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
         } else if event == 33 && crashes < 25 {
@@ -284,6 +284,19 @@ test "crashes, early work, readers and holds never change a root" (seed: u64) {
     }
 }
 
+test "a hold keeps its tables until its store is closed" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        let .Some(hold) = s.hold_published() else { assert false }
+        let was_kept = hold.is_kept()
+        Store.close(move s)
+        let is_kept = hold.is_kept()
+        RootHold.release(move hold)
+        assert was_kept
+        assert !is_kept
+    }
+}
+
 test "idle time can take all compaction off a checkpoint" (seed: u64) {
     provide { MemoryTables, Tail } {
         let log = log_of(seed, .Uniform, 1500)
@@ -294,29 +307,30 @@ test "idle time can take all compaction off a checkpoint" (seed: u64) {
         let r = Random { state: seed }
         let work_most: u64 = 0
         for (lsn, batch) in log {
-            let visible = idle.tables_visible().ids()
-            idle.compact_ahead(r.below(tiny().cycle_work_max()))?
+            let visible = tables_visible(idle).ids()
+            idle.compact_ahead(r.below(config_cycle_work_max(tiny())))?
             // Must keep the tables that only the second half needs.
             publish(mut idle)
             idle.compact_ahead(std.u64.MAX)?
-            assert idle.tables_visible().ids() == visible
+            assert tables_visible(idle).ids() == visible
             // Compaction cannot start before the last memtable is in tables.
             let is_flushing = idle.phase is .Flush(_)
             apply(mut s, lsn, batch)?
             apply(mut idle, lsn, batch)?
             assert is_flushing || idle.work().record == 0
             assert idle.root_defined() == s.root_defined()
-            assert idle.tables_visible().ids() == s.tables_visible().ids()
+            assert tables_visible(idle).ids() == tables_visible(s).ids()
             work_most = std.num.max(work_most, s.work().cycle_last)
         }
-        assert work_most > tiny().flush_work_max()
+        assert work_most > config_flush_work_max(tiny())
         assert idle.work().total >= s.work().total
     }
 }
 
 /// Hands a share of `snapshot` to whichever thread takes it.
 priv fn hand_over(to: std.sync.Channel<Snapshot>, snapshot: Snapshot) -> bool {
-    match to.try_send(snapshot.share()) {
+    let shared = snapshot.share() catch { SnapshotTooOld {} | TooBusy {} => return false }
+    match to.try_send(move shared) {
         .Ok(_) => true
         .Err(std.sync.SendError.Full { item }) => {
             Snapshot.release(move item)
@@ -364,7 +378,7 @@ test "snapshots keep their contents while other threads read them" (seed: u64) {
         let at: u64 = 0
         while at < log.len() {
             {
-                let snapshot = s.snapshot()
+                let snapshot = s.snapshot()?
                 defer Snapshot.release(move snapshot)
                 for _ in 0..2 { assert hand_over(handles, snapshot) }
             }
@@ -401,16 +415,16 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
     let needed: Set<ContentId> = Set.new()
     for id in read_handle_manifest_of(s.state, s.published).tables.ids() { needed.insert(id) }
     for id in read_handle_manifest_of(s.state, s.defined).tables.ids() { needed.insert(id) }
-    for id in s.tables_visible().ids() { needed.insert(id) }
-    for id in s.ids_halfway() { needed.insert(id) }
+    for id in tables_visible(s).ids() { needed.insert(id) }
+    for id in ids_halfway(s) { needed.insert(id) }
     s.state.with { mut state =>
         let files: u64 = 0
         let memory: u64 = 0
-        for id in state.table_ids() {
+        for id in state.tables.keys_view().to_vec() {
             if needed.contains(id) { continue }
             if state.tables.get_view(id) is .Some(table) {
                 files += table.info.file_bytes
-                memory += table.info.tail_bytes + 8 * table.block_count()
+                memory += table.info.tail_bytes + 8 * table_block_count(table)
                 memory += table.info.key_first.len() + table.info.key_last.len()
             }
         }
@@ -459,8 +473,8 @@ test "the oldest snapshots expire once they keep too much, and no others" (seed:
             let cycle = s.cycle
             apply(mut s, record.0, record.1)?
             if r.below(20) == 0 {
-                held.push_linear(s.snapshot())
-                kept.push_linear(unlimited.snapshot())
+                held.push_linear(s.snapshot()?)
+                kept.push_linear(unlimited.snapshot()?)
             }
             if s.cycle == cycle { continue }
             let (disk, memory) = kept_bytes(s)
@@ -481,7 +495,7 @@ test "a snapshot that may keep nothing lasts until the store moves on" {
         defer Store.close(move s)
         let batch = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
         apply(mut s, Lsn { raw: 1 }, batch)?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(key_of(0), key_of(9))?
         defer Scan.close(move scan)
@@ -517,7 +531,7 @@ test "a snapshot may keep exactly as much as the limits allow" {
             let s = Store.create(tiny(), options)?
             defer Store.close(move s)
             apply(mut s, Lsn { raw: 1 }, write)?
-            let snapshot = s.snapshot()
+            let snapshot = s.snapshot()?
             defer Snapshot.release(move snapshot)
             apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: true })?
             publish(mut s)
@@ -529,7 +543,7 @@ test "a snapshot may keep exactly as much as the limits allow" {
 /// Whether a snapshot expires with this limit once its tables are replaced, and what it keeps.
 priv fn replace_kept_tables(limit: u64) -> (bool, u64)
     needs { TableFiles, Operators, std.test.Asserts }
-    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+    fails { ConfigError, ApplyError, TooBusy, std.sys.IoError, Corrupt }
 {
     let options = LocalOptions { snapshot_memory_bytes_max: limit, ..local() }
     let s = Store.create(tiny(), options)?
@@ -544,8 +558,8 @@ priv fn replace_kept_tables(limit: u64) -> (bool, u64)
         apply(mut s, Lsn { raw: i }, Batch { writes, is_checkpoint: true })?
         publish(mut s)
         if i > 1 { continue }
-        held.push_linear(s.snapshot())
-        named = s.tables_visible().all().len()
+        held.push_linear(s.snapshot()?)
+        named = tables_visible(s).all().len()
     }
     let (files, memory) = kept_bytes(s)
     assert (files > 0) == !is_too_old(held.items[0])?
@@ -574,7 +588,7 @@ test "memtables that snapshots kept are freed a part at a time" {
                 let write: Write = .Put { key: key_of(i / 4), value: [1] }
                 apply(mut s, Lsn { raw: lsn }, Batch { writes: [write], is_checkpoint: i == 19 })?
             }
-            held.push_linear(s.snapshot())
+            held.push_linear(s.snapshot()?)
         }
         while held.len_linear() > 0 { Snapshot.release(move held.pop_linear()?) }
         publish(mut s)
@@ -614,9 +628,9 @@ test "the pool goes by the newest memtables when several come back at once" {
             let write: Write = .Put { key: key_of(cycle), value }
             apply(mut s, Lsn { raw: lsn }, Batch { writes: [write], is_checkpoint: false })?
             if cycle > 1 {
-                held.push_linear(s.snapshot())
+                held.push_linear(s.snapshot()?)
             } else {
-                first.push_linear(s.snapshot())
+                first.push_linear(s.snapshot()?)
             }
             if cycle == 5 {
                 // Dropping one of the others now puts the large one in its place in the map.
@@ -647,7 +661,7 @@ test "closing the store ends its snapshots, which then keep nothing" {
             }
             apply(mut s, Lsn { raw: i }, batch) catch { _ => assert false }
         }
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot() catch { TooBusy {} => assert false }
         defer Snapshot.release(move snapshot)
         let reader = s.reader()
         defer Reader.release(move reader)
@@ -655,9 +669,10 @@ test "closing the store ends its snapshots, which then keep nothing" {
         assert is_too_old(snapshot)?
         assert try { Snapshot.release(move reader.snapshot()?); false } catch {
             StoreClosed {} => true
+            TooBusy {} => false
         }
         assert snapshot.state.with { mut state => state.memtables.len() } == 0
-        assert snapshot.state.with { mut state => state.table_ids().len() } == 0
+        assert snapshot.state.with { mut state => state.tables.keys_view().to_vec().len() } == 0
     }
 }
 
@@ -708,8 +723,8 @@ test "compaction reads each input once, even a block that many parts need" {
         let last: Write = .Put { key: key_of(40), value: large_value(50_000) }
         apply(mut s, Lsn { raw: 3 }, Batch { writes: [last], is_checkpoint: true })?
         let inputs: u64 = 0
-        for info in s.tables_visible().all() { inputs += info.file_bytes }
-        assert s.tables_visible().level(1).len() > 20
+        for info in tables_visible(s).all() { inputs += info.file_bytes }
+        assert tables_visible(s).level(1).len() > 20
 
         let count = std.sync.Shared.new_mutex<u64>(0)
         defer std.sync.Shared.release_mutex(move count)
@@ -749,7 +764,7 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
         let s = Store.create(tiny(), options)?
         defer Store.close(move s)
         for record in log_of(r.next(), .Uniform, 300) { apply(mut s, record.0, record.1)? }
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let nothing = Asked { expected: [], read: [] }
         let shared = std.sync.Shared.new_mutex(nothing.clone())
@@ -832,8 +847,8 @@ test "a scan takes the lock that apply needs for a block, not for a pair" {
             for i in first..first + 100 { writes.push(.Put { key: key_of(i), value: [1] }) }
             apply(mut s, Lsn { raw: record }, Batch { writes, is_checkpoint: record == 1 })?
         }
-        assert s.tables_visible().all().len() == 1
-        let snapshot = s.snapshot()
+        assert tables_visible(s).all().len() == 1
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
         defer Scan.close(move scan)
@@ -884,11 +899,11 @@ test "a read that loses its file to expiry says that the snapshot is too old" {
         defer Store.close(move s)
         let write = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true }
         apply(mut s, Lsn { raw: 1 }, write)?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         provide { ExpiringTables(s.state.shared) } { assert is_too_old(snapshot)? }
 
-        let another = s.snapshot()
+        let another = s.snapshot()?
         defer Snapshot.release(move another)
         let scan = another.scan(key_of(0), key_of(9))?
         defer Scan.close(move scan)
@@ -929,7 +944,7 @@ test "no operator runs while the lock that apply needs is held" {
             }
             let value = s.get(key_of(1))?
             assert value is .Some(_)
-            let snapshot = s.snapshot()
+            let snapshot = s.snapshot()?
             defer Snapshot.release(move snapshot)
             assert snapshot.get(key_of(1))? == value
             let scan = snapshot.scan(key_of(0), key_of(9))?
@@ -969,12 +984,12 @@ test "a flush is spread over its records, and what is visible changes at exact o
             for i in 1..65 {
                 let at = cycle * 64 + i
                 let write: Write = .Put { key: key_of(at * 619 % KEY_SPACE), value: [1] }
-                let visible = s.tables_visible().ids()
+                let visible = tables_visible(s).ids()
                 s.apply(Lsn { raw: at }, Batch { writes: [write], is_checkpoint: false })?
                 if cycle == 0 { continue }
                 let end_last = Lsn { raw: cycle * 64 }
                 assert (s.root_defined().lsn == end_last) == (i >= 4)
-                assert (level_run_len(s.tables_visible().flush) > 0) == (i >= 4 && i < 32)
+                assert (level_run_len(tables_visible(s).flush) > 0) == (i >= 4 && i < 32)
                 // Every record writes as much.
                 let entry = received / cycle / 64
                 let flushed = s.work().record_flush
@@ -989,7 +1004,7 @@ test "a flush is spread over its records, and what is visible changes at exact o
                     // What the first half wrote and the second read is gone at once.
                     let needed = Set.new()
                     for id in s.manifest_published().tables.ids() { needed.insert(id) }
-                    for id in s.tables_visible().ids() { needed.insert(id) }
+                    for id in tables_visible(s).ids() { needed.insert(id) }
                     assert s.held().len() == needed.len()
                     for id in visible { if !needed.contains(id) { dropped += 1 } }
                 }
@@ -1008,7 +1023,7 @@ test "a store that lends nothing never falls behind with the first half" (seed: 
         let checked: u64 = 0
         for (lsn, batch) in log_of(seed, .Uniform, 1200) {
             publish(mut s)
-            let progress = s.progress_after(batch.bytes())
+            let progress = store_progress_after(s, batch.writes.len(), batch.bytes())
             apply(mut s, lsn, batch)?
             // A checkpoint has gone on to the next cycle.
             if !batch.is_checkpoint && s.phase is .First(job) {

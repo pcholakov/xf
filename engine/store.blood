@@ -57,8 +57,11 @@ pub linear struct Store {
     priv applied: Lsn,
     priv cycle: u64,
     priv cycle_records: u64,
-    /// Bytes that the cycle's records have written, counting writes that a later one replaced.
+    /// Bytes that the cycle's records have written, counting writes that a later one replaced. Its
+    /// flush has this much work.
     priv cycle_bytes: u64,
+    /// What those writes count towards the end of the cycle: see `cycle_cost`.
+    priv cycle_cost: u64,
     /// The tables reads use now. Readers have a copy.
     priv visible: TableSet,
     priv state: ReadHandle,
@@ -98,140 +101,38 @@ priv enum Phase {
 /// Compaction runs this many times as fast as it must, so that a checkpoint finds less left to do.
 priv const LEAD: u64 = 2
 
-/// Opens the tables of a store, and lets it into `env`: see `ReadHandle.open` for `is_private`.
-///
-/// It reserves its memtables last. Before that, an assertion can stop this, and nobody would know
-/// which store to reclaim. Then only the room for its tables is lost, until `env` goes.
-priv fn Store.start(
-    env: Env,
-    is_private: bool,
-    move manifest: Manifest,
-    options: LocalOptions,
-) -> Store
-    needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
-{
-    // An `Env` of its own lacks room only for what a damaged manifest claims, so it does not ask.
-    let expected = if is_private { 0 } else { table_set_metadata_min(manifest.tables) }
-    let store = env_begin_open(env, manifest.config, expected)?
-    errdefer env.reclaim(store)
-    let tables = read_tables_in(env, store, manifest.tables, expected)?
-    let state = ReadHandle.open(env, is_private, manifest, tables)
-    errdefer ReadHandle.release(move state)
-    let Manifest { config, operators_id, lsn, cycle, tables: visible } = move manifest
-    let set = read_handle_current_set(state)
-    let published = root_meta_new(config, operators_id, lsn, cycle, set, visible)
-    let defined = published.clone()
-    let divided = FlushShares.read(config, visible, state)?
-    let parts = plan(config, .First, visible, divided.shares)
-    let job = Job.new(move parts, work_buffers_new(config))
-    let planned = visible.grown(config)
-    assert job.work <= planned.cycle_work_max()
-    read_handle_admit(state, store, config)?
-    Store {
-        config,
-        options,
-        applied: lsn,
-        cycle: cycle + 1,
-        cycle_records: 0,
-        cycle_bytes: 0,
-        visible,
-        state,
-        phase: .First(job),
-        is_lending: false,
-        defined,
-        published,
-        work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
-        traffic: Traffic { received: 0, written: 0 },
-        lead_from: 0,
-        planned,
-    }
-}
-
-/// An empty store with an `Env` of its own, which has room for exactly this one.
-pub fn Store.create(
-    config: Config,
-    options: LocalOptions,
-) -> Store
-    needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
-{
-    config.validate()?
-    let env = Env.new(EnvConfig.for_store(config, options))?
-    defer Env.release(move env)
-    Store.start(env, true, manifest_empty(config), options) catch {
-        MemoryFull {} => assert false
-        e => fail e
-    }
-}
-
-/// An empty store that shares the memory of `env`, which decides about the cache instead of
-/// `options`. Fails with `MemoryFull` if `env` has no room for it: see `Env.has_room`.
-pub fn Store.create_in(
-    env: Env,
-    config: Config,
-    options: LocalOptions,
-) -> Store
-    needs { TableFiles, Operators } fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
-{
-    config.validate()?
-    Store.start(env, false, manifest_empty(config), options)?
-}
-
-/// The store as of a root that was published before. Checks the index of every table, but a block
-/// only when it is read. The caller replays the records after the manifest's LSN. The store has an
-/// `Env` of its own.
-pub fn Store.open(
-    move manifest: Manifest,
-    options: LocalOptions,
-) -> Store
-    needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
-{
-    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
-    let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch {
-        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => assert false
-    }
-    defer Env.release(move env)
-    Store.start(env, true, move manifest, options) catch {
-        MemoryFull {} => assert false
-        e => fail e
-    }
-}
-
-/// The same as `open`, in the memory of `env`: see `create_in`.
-pub fn Store.open_in(
-    env: Env,
-    move manifest: Manifest,
-    options: LocalOptions,
-) -> Store
-    needs { TableFiles, Operators } fails { WrongOperators, MemoryFull, std.sys.IoError, Corrupt }
-{
-    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
-    Store.start(env, false, move manifest, options)?
-}
-
 /// The name of the store within its `Env`. If a call traps, the host passes it to `Env.reclaim`, so
 /// ask for it before that.
 pub fn Store.id(s: Store) -> StoreId { read_handle_store(s.state) }
 
 /// Gives everything back. Snapshots that are still held expire, and so does a `RootHold`.
 pub fn Store.close(move s: Store) {
-    assert !s.is_lent() // The loan would find that everything is gone.
+    assert !store_is_lent(s) // The loan would find that everything is gone.
     let Store { state, .. } = move s
-    state.clear()
+    read_handle_clear(state)
     ReadHandle.release(move state)
 }
 
-/// How far the cycle is after one more record that writes `bytes`, in steps of `PROGRESS_FULL`.
-/// Depends only on the cycle's records.
-pub fn Store.progress_after(s: Store, bytes: u64) -> Progress {
-    s.config.progress_at(s.cycle_bytes + bytes, s.cycle_records + 1)
+/// What a record with this many `entries` counts towards the end of a cycle, in the unit of
+/// `memtable_bytes_max`. `bytes` is the sum of their `Entry.bytes_len`.
+///
+/// In this version of the format that is `bytes`. It decides where cycles end, and so every root:
+/// change it only together with `MANIFEST_MAGIC`. All else that counts bytes of entries, such as
+/// `record_bytes_max` and the work of a flush, does not go by this.
+priv fn cycle_cost(_entries: u64, bytes: u64) -> u64 { bytes }
+
+/// How far the cycle is after one more record, in steps of `PROGRESS_FULL`. The record has this
+/// many `entries` with `bytes` together. Depends only on the cycle's records.
+priv fn store_progress_after(s: Store, entries: u64, bytes: u64) -> Progress {
+    progress_at(s.config, s.cycle_cost + cycle_cost(entries, bytes), s.cycle_records + 1)
 }
 
-/// How far a cycle is whose `records` have written `bytes`.
-priv fn Config.progress_at(c: Config, bytes: u64, records: u64) -> Progress {
+/// How far a cycle is whose `records` cost this much.
+priv fn progress_at(c: Config, cost: u64, records: u64) -> Progress {
     // Both divisions round down.
-    let by_bytes = bytes * PROGRESS_FULL / c.memtable_bytes_max
+    let by_cost = cost * PROGRESS_FULL / c.memtable_bytes_max
     let by_records = records * PROGRESS_FULL / c.cycle_records_max
-    Progress(std.num.min(std.num.max(by_bytes, by_records), PROGRESS_FULL))
+    Progress(std.num.min(std.num.max(by_cost, by_records), PROGRESS_FULL))
 }
 
 /// Applies the record at `lsn`, then does its share of the work.
@@ -258,25 +159,26 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     assert !(s.phase is .Taken)
     assert Operators.id() == s.defined.operators_id
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
-    let bytes = record.bytes()
+    let (entries, bytes) = (record.entries.len(), record.bytes())
     let is_checkpoint = record.is_checkpoint
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
     if read_handle_has_excess(s.state) {
-        drop_unused_of(mut s, true)
+        drop_unused_of(mut s)
         if read_handle_has_excess(s.state) { fail ApplyError.MemoryFull }
     }
-    let from = s.config.progress_at(s.cycle_bytes, s.cycle_records)
-    let progress = s.progress_after(bytes)
+    let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
+    let progress = store_progress_after(s, entries, bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
-    assert !s.needs_loan(progress, is_ending) // The caller asked `is_waiting`.
+    assert !store_needs_loan(s, progress, is_ending) // The caller asked `is_waiting`.
     s.work.record = 0
     s.work.record_flush = 0
     // At most one root waits. That bounds memory, disk use and replay.
     if is_ending { s.finish_flush()? }
     if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
-    s.state.write(lsn, record.entries)
+    read_handle_write(s.state, lsn, record.entries)
     record.entries.clear()
     s.cycle_bytes += bytes
+    s.cycle_cost += cycle_cost(entries, bytes)
     s.traffic.received += bytes
     s.applied = lsn
     s.cycle_records += 1
@@ -285,9 +187,9 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     }
     if is_ending { s.end_cycle()? } else { s.work_for(progress)? }
     let steps = if is_ending { PROGRESS_FULL - from } else { progress - from }
-    assert s.work.record <= s.planned.record_work_max(steps)
+    assert s.work.record <= config_record_work_max(s.planned, steps)
     if is_checkpoint { s.finish_flush()? }
-    if read_handle_is_pressed(s.state) { drop_unused_of(mut s, false) }
+    if read_handle_is_pressed(s.state) { drop_unused_of(mut s) }
 }
 
 /// Does the share of the work that falls to a record which takes the cycle to `progress`, but does
@@ -309,9 +211,9 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
         // does not come, the next record does the share of both.
         if s.is_lending && progress < PROGRESS_HALF { return }
     }
-    let total_max = s.work.total + s.config.record_ahead_max()
+    let total_max = s.work.total + config_record_ahead_max(s.config)
     if progress >= PROGRESS_HALF { s.show_first()? }
-    if s.is_lent() { return }
+    if store_is_lent(s) { return }
     let ahead = if s.is_lending { 1 } else { LEAD }
     let far = s.lead_from + (progress - s.lead_from) * ahead
     let lead = Progress(std.num.min(far, PROGRESS_FULL))
@@ -319,7 +221,7 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
-pub fn Store.needs_loan(s: Store, progress: Progress, is_ending: bool) -> bool {
+priv fn store_needs_loan(s: Store, progress: Progress, is_ending: bool) -> bool {
     match s.phase {
         .FlushLent { .. } => is_ending || progress >= PROGRESS_FLUSH
         .FirstLent { .. } => is_ending || progress >= PROGRESS_HALF
@@ -329,7 +231,7 @@ pub fn Store.needs_loan(s: Store, progress: Progress, is_ending: bool) -> bool {
 }
 
 /// Whether a `Loan` has the work.
-pub fn Store.is_lent(s: Store) -> bool {
+priv fn store_is_lent(s: Store) -> bool {
     s.phase is .FlushLent { .. } | .FirstLent { .. } | .SecondLent { .. }
 }
 
@@ -359,7 +261,7 @@ priv fn compact_until(mut s: Store, progress: Progress, lead: Progress, total_ma
             s.phase = .First(job)
             return
         }
-        s.start_second(move job)
+        store_start_second(mut s, move job)
     }
     let .Second { job, halfway } = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     s.advance_due(mut job, .Second, progress, lead, total_max)?
@@ -394,19 +296,19 @@ priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
 }
 
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
-pub fn Store.start_second(mut s: Store, move first: Job) {
+priv fn store_start_second(mut s: Store, move first: Job) {
     s.traffic.written += tables_bytes(first.outputs())
     let (added, changed, buffers) = first.install(mut s.visible)
     s.visible.flush = level_run_new() // The first half has merged it into level 1.
-    assert s.visible.is_valid(s.config)
+    assert table_set_is_valid(s.visible, s.config)
     // The second half reads these tables.
-    s.state.with { mut state => state.hold(std.mem.take(mut added)) }
+    s.state.with { mut state => read_state_hold(mut state, std.mem.take(mut added)) }
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, changed | 1) }
     read_handle_note_metadata(s.state)
     let job = Job.new(plan(s.config, .Second, s.visible, []), move buffers)
-    let planned = s.visible.grown(s.config)
+    let planned = table_set_grown(s.visible, s.config)
     if s.planned.level_growth < planned.level_growth { s.planned = planned }
-    assert job.work <= s.planned.cycle_work_max()
+    assert job.work <= config_cycle_work_max(s.planned)
     s.phase = .Second { job, halfway: .Some(set) }
 }
 
@@ -417,7 +319,7 @@ priv fn Store.show_first(mut s: Store)
     if s.phase is .First(_) {
         let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
         s.advance(mut job, job.work)?
-        s.start_second(move job)
+        store_start_second(mut s, move job)
     }
     match std.mem.replace(mut s.phase, Phase.Taken) {
         .Second { job, halfway } => {
@@ -448,7 +350,7 @@ priv fn Store.show_second(mut s: Store) -> WorkBuffers
     s.advance(mut job, job.work)?
     s.traffic.written += tables_bytes(job.outputs())
     let (added, changed, buffers) = job.install(mut s.visible)
-    assert s.visible.is_valid(s.config)
+    assert table_set_is_valid(s.visible, s.config)
     s.state.with { mut state =>
         let set = read_state_intern_set(mut state, s.visible, changed)
         read_state_show_set(mut state, set, std.mem.take(mut added))
@@ -467,14 +369,15 @@ priv fn Store.end_cycle(mut s: Store)
     let level_1 = s.visible.levels[0]
     let flush = Flush.new(level_1, s.applied, s.cycle, s.cycle_bytes, move buffers)
     s.phase = .Flush(flush)
-    s.state.with { mut state => state.next_cycle() }
+    s.state.with { mut state => read_state_next_cycle(mut state) }
     s.cycle += 1
     s.cycle_bytes = 0
+    s.cycle_cost = 0
     s.cycle_records = 0
     s.lead_from = Progress(0)
     s.work.cycle_last = s.work.cycle
     s.work.cycle = 0
-    drop_unused_of(mut s, false)
+    drop_unused_of(mut s)
 }
 
 /// Writes the last cycle's memtable until `work_wanted` of it is done. Does nothing unless there is
@@ -507,37 +410,30 @@ priv fn Store.finish_flush(mut s: Store)
     }
     s.visible.flush = level_run_of(infos)
     // Opening the root would refuse it otherwise. See DESIGN.md "Sizing" for when this happens.
-    assert s.visible.is_valid_root(s.config)
+    assert table_set_is_valid_root(s.visible, s.config)
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, 1) }
     s.defined = root_meta_new(s.config, Operators.id(), lsn, cycle, set.clone(), s.visible)
     s.state.with { mut state => read_state_show_flush_set(mut state, set, std.mem.take(mut added)) }
-    drop_unused_of(mut s, false)
+    drop_unused_of(mut s)
     let job = Job.new(plan(s.config, .First, s.visible, shares), move buffers)
-    s.planned = s.visible.grown(s.config)
-    assert job.work <= s.planned.cycle_work_max()
+    s.planned = table_set_grown(s.visible, s.config)
+    assert job.work <= config_cycle_work_max(s.planned)
     s.phase = .First(job)
 }
 
 /// Expires snapshots that keep too much, then drops every table and memtable that nothing needs.
-/// For `must_fit` see `env_press_metadata`.
-priv fn drop_unused_of(mut s: Store, must_fit: bool) {
+priv fn drop_unused_of(mut s: Store) {
     let root_sets: Vec<RunSet> = [s.published.tables.clone(), s.defined.tables.clone()]
-    if s.halfway_set() is .Some(set) { root_sets.push(set) }
-    read_handle_drop_unused(s.state, s.options, root_sets, must_fit)
+    if halfway_set(s) is .Some(set) { root_sets.push(set) }
+    read_handle_drop_unused(s.state, s.options, root_sets)
 }
 
-priv fn Store.halfway_set(s: Store) -> Option<RunSet> {
+priv fn halfway_set(s: Store) -> Option<RunSet> {
     match s.phase {
         .Second { halfway: .Some(set), .. } => .Some(set.clone()),
         .SecondLent { halfway: .Some(set), .. } => .Some(set.clone()),
         _ => .None,
     }
-}
-
-/// The tables that will be visible once the first half's output is, if that is still to come.
-pub fn Store.ids_halfway(s: Store) -> Vec<ContentId> {
-    let .Some(set) = s.halfway_set() else { return [] }
-    s.state.with { mut state => read_state_run_set_ids(state, set) }
 }
 
 /// The defined root's manifest, if still unpublished. Its tables' files are written.
@@ -551,21 +447,21 @@ pub fn Store.unpublished(s: Store) -> Option<Manifest> {
 pub fn Store.mark_published(mut s: Store, root: Root) {
     assert root == s.defined.root
     s.published = s.defined.clone()
-    drop_unused_of(mut s, false)
+    drop_unused_of(mut s)
 }
 
 /// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all
 /// others may be deleted, but see `is_held`.
 pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
-    s.state.with { mut state => { out = state.kept_ids() } }
+    s.state.with { mut state => { out = read_state_kept_ids(state) } }
     out
 }
 
 /// Whether `held` has table `id` now. A loan on another thread can add it at any time, just before
-/// it writes the file: see `ReadState.claim`.
+/// it writes the file: see `read_state_claim`.
 pub fn Store.is_held(s: Store, id: ContentId) -> bool {
-    s.state.with { mut state => state.is_kept(id) }
+    s.state.with { mut state => read_state_is_kept(state, id) }
 }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
@@ -586,7 +482,7 @@ pub fn Store.manifest_published(s: Store) -> Manifest {
 /// Keeps the tables of the published root until the hold is released, so that they can be copied.
 /// `None` if another hold is not released yet.
 pub fn Store.hold_published(s: Store) -> Option<RootHold> {
-    RootHold.new(s.state, read_handle_manifest_of(s.state, s.published))
+    root_hold_new(s.state, read_handle_manifest_of(s.state, s.published))
 }
 
 /// What the store was created with.
@@ -601,11 +497,16 @@ pub fn Store.work(s: Store) -> Work { s.work }
 /// The bytes received and written since the store was opened.
 pub fn Store.traffic(s: Store) -> Traffic { s.traffic }
 
-/// The tables reads use now.
-pub fn Store.tables_visible(s: Store) -> TableSet { read_handle_table_set_current(s.state) }
-
 /// The store after the last applied record. Release it when done.
-pub fn Store.snapshot(s: Store) -> Snapshot { Snapshot.new(s.state) }
+///
+/// One at a time takes the slot that is reserved for the store. More of them share those of
+/// `EnvConfig.snapshots_max` with all readers, and fail with `TooBusy` when these are in use.
+pub fn Store.snapshot(s: Store) -> Snapshot fails { TooBusy } {
+    snapshot_new(s.state, true) catch {
+        StoreClosed {} => assert false // It is here, so it is open.
+        TooBusy {} => fail TooBusy {}
+    }
+}
 
 /// Takes snapshots on other threads. Release it when done.
 pub fn Store.reader(s: Store) -> Reader { Reader { state: s.state.share() } }
@@ -615,8 +516,8 @@ pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let lookup = Lookup { versions: [], blocks: [] }
-    s.state.with { mut state => { lookup = state.find(state.now(), key) } }
-    Lookup.finish(move lookup, s.state, key, .None) catch {
+    s.state.with { mut state => { lookup = read_state_find(state, read_state_now(state), key) } }
+    lookup_finish(move lookup, s.state, key, .None) catch {
         SnapshotTooOld {} => assert false // There is no pin that could expire.
         e => fail e
     }

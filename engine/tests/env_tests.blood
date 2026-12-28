@@ -17,6 +17,7 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
         snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
         cache_bytes_max,
         scans_max: DEFAULT_SCANS_MAX,
+        snapshots_max: DEFAULT_SNAPSHOTS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault,
@@ -26,8 +27,13 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
 /// Lets a store in whose tables take `metadata_bytes`, as `Store.start` does.
 priv fn let_in(env: Env, config: Config, metadata_bytes: u64) -> StoreId fails { MemoryFull } {
     let store = env_begin_open(env, config, metadata_bytes)?
-    env_admit(env, store, config, metadata_bytes)?
+    env_admit(env, store, memtable_slabs_reserved(config, SLAB_BYTES), metadata_bytes)?
     store
+}
+
+/// Reports what only snapshots of a store keep, which has no tables. Returns the watermark.
+priv fn note_snapshots(env: Env, store: StoreId, slabs: u64, relief: u64) -> u64 {
+    env_report(env, store, StoreReport { slabs, relief, metadata_bytes: 0 }, []).watermark
 }
 
 /// An env for `stores` stores with `tiny()` and `scans_max` shared reader scan slots.
@@ -38,6 +44,7 @@ priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
         scans_max,
+        snapshots_max: DEFAULT_SNAPSHOTS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
@@ -222,7 +229,7 @@ test "an env has all its memory back when its stores are closed" (seed: u64) {
         for round in 0..3 {
             let a = Tenant.create(env, seed + round)?
             errdefer Tenant.close(move a)
-            let snapshot = a.store.snapshot()
+            let snapshot = a.store.snapshot()?
             errdefer Snapshot.release(move snapshot)
             let b = Tenant.create(env, seed + round + 1)?
             errdefer Tenant.close(move b)
@@ -364,14 +371,13 @@ test "a slab is zeroed as far as any memtable wrote, not only the last" {
     defer Env.release(move env)
     let a = let_in(env, tiny(), 0)?
     let b = let_in(env, tiny(), 0)?
-    let pool = slab_pool_for(1)
+    let pool = slab_pool_reserved(1)
     env_take_slabs(env, a, 1, mut pool.free)
     for bytes in [300_000u64, 10] {
         let entries = SlabBytes.new()
         entries.push(mut pool, filled_u8(bytes))
         pool.give_back(move entries, SlabBytes.new())
     }
-    assert pool.grown == 0
     assert pool.free[0].bytes[299_999] == 0xAA
     env_return_slabs(env, a, std.mem.take(mut pool.free))
     let slabs: Vec<OwnedSlab> = []
@@ -457,17 +463,17 @@ test "the oldest memtable that snapshots keep goes first, or that of a store tha
     defer Env.release(move env)
     let a = let_in(env, tiny(), 0)?
     let b = let_in(env, tiny(), 0)?
-    assert env_note_snapshots(env, a, 2, 5) == 0
+    assert note_snapshots(env, a, 2, 5) == 0
     assert env_watermark(env) == 0
     // Too much, and what `a` has is older.
-    assert env_note_snapshots(env, b, 2, 6) == 6
+    assert note_snapshots(env, b, 2, 6) == 6
     // It has not gone, so now it is the turn of `b`.
-    assert env_note_snapshots(env, b, 2, 6) == 7
-    assert env_note_snapshots(env, b, 0, 0) == 0
-    assert env_note_snapshots(env, b, 2, 9) == 10
+    assert note_snapshots(env, b, 2, 6) == 7
+    assert note_snapshots(env, b, 0, 0) == 0
+    assert note_snapshots(env, b, 2, 9) == 10
     // Once `a` goes on, its own have to go, and no newer ones.
-    assert env_note_snapshots(env, a, 2, 5) == 10
-    assert env_note_snapshots(env, a, 0, 0) == 0
+    assert note_snapshots(env, a, 2, 5) == 10
+    assert note_snapshots(env, a, 0, 0) == 0
     assert env_watermark(env) == 10
     assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
 }
@@ -481,9 +487,9 @@ test "blocks that a scan reads stay for the next one, in any store" {
         defer Store.close(move a)
         let b = Store.open_in(env, manifest, local())?
         defer Store.close(move b)
-        let of_a = a.snapshot()
+        let of_a = a.snapshot()?
         defer Snapshot.release(move of_a)
-        let of_b = b.snapshot()
+        let of_b = b.snapshot()?
         defer Snapshot.release(move of_b)
         let r = Random { state: 3 }
         let first = scanned(of_a, key_of(0), key_of(KEY_SPACE), mut r)?
@@ -535,7 +541,7 @@ test "the oldest snapshots of all stores go when they keep too much together" {
         defer Vec.drain_with(move snapshots) { move s => Snapshot.release(move s) }
         for _ in 0..5 {
             for i in 0..2 {
-                snapshots.push(stores[i].snapshot())
+                snapshots.push(stores[i].snapshot()?)
                 end_cycle(mut stores[i], TO_FLUSH)?
                 // One memtable more than the budget, until the store that has the oldest goes on.
                 assert env.stats().snapshot_slab_bytes <= 8 * SLAB_BYTES
@@ -558,7 +564,7 @@ test "a snapshot has to go only for a memtable that nothing else needs" {
         defer Store.close(move s)
         end_cycle(mut s, TO_FLUSH)?
         let stamp = env_clock(env)
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         s.state.with { mut state =>
             assert own_slabs(state) == 2
@@ -580,7 +586,7 @@ test "a snapshot of a cycle without writes keeps no memory" {
     provide { MemoryTables, Tail } {
         let s = Store.create(tiny(), local())?
         defer Store.close(move s)
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         apply(mut s, Lsn { raw: 1 }, Batch { writes: [], is_checkpoint: true })?
         end_cycle(mut s, TO_FLUSH)?
@@ -592,7 +598,7 @@ test "a snapshot of a cycle without writes keeps no memory" {
         let env = env_of_store(s)
         defer Env.release(move env)
         let stamp = env_clock(env)
-        let next = s.snapshot()
+        let next = s.snapshot()?
         defer Snapshot.release(move next)
         end_cycle(mut s, TO_FLUSH)?
         s.state.with { mut state =>
@@ -626,11 +632,11 @@ test "a store never takes the lock of another, whose snapshots go once it goes o
         defer Store.close(move busy)
         end_cycle(mut quiet, 2)?
         end_cycle(mut busy, 2)?
-        let oldest = quiet.snapshot()
+        let oldest = quiet.snapshot()?
         defer Snapshot.release(move oldest)
         // Only just newer, so a watermark that takes the first must leave the second.
-        assert env_note_snapshots(env, quiet.id(), 0, 0) == 0
-        let newer = busy.snapshot()
+        assert note_snapshots(env, quiet.id(), 0, 0) == 0
+        let newer = busy.snapshot()?
         defer Snapshot.release(move newer)
         end_cycle(mut quiet, TO_FLUSH)?
         assert end_cycle_beside(mut busy, quiet)
@@ -653,11 +659,11 @@ test "while a store has no records, the snapshots of others go in place of its o
         defer Store.close(move busy)
         end_cycle(mut quiet, 2)?
         end_cycle(mut busy, 2)?
-        let oldest = quiet.snapshot()
+        let oldest = quiet.snapshot()?
         defer Snapshot.release(move oldest)
         end_cycle(mut quiet, TO_FLUSH)?
         for _ in 0..4 {
-            let newer = busy.snapshot()
+            let newer = busy.snapshot()?
             defer Snapshot.release(move newer)
             for _ in 0..2 { assert end_cycle_beside(mut busy, quiet) }
             assert is_too_old(newer)?
@@ -706,8 +712,11 @@ test "an env refuses limits that it cannot keep" {
     assert refusal(EnvConfig { snapshot_slab_bytes_max: limit, ..good }) is .None
     assert refusal(EnvConfig { cache_bytes_max: limit, ..good }) is .None
     assert refusal(EnvConfig { scans_max: 0, ..good }) is .None
-    assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT, ..good }) is .None
-    assert refusal(EnvConfig { scans_max: ENV_SCANS_LIMIT + 1, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { scans_max: ENV_SLOTS_LIMIT, ..good }) is .None
+    assert refusal(EnvConfig { scans_max: ENV_SLOTS_LIMIT + 1, ..good }) is .Some(.TooLarge)
+    assert refusal(EnvConfig { snapshots_max: 0, ..good }) is .None
+    assert refusal(EnvConfig { snapshots_max: ENV_SLOTS_LIMIT, ..good }) is .None
+    assert refusal(EnvConfig { snapshots_max: ENV_SLOTS_LIMIT + 1, ..good }) is .Some(.TooLarge)
     assert refusal(EnvConfig { oversize_bytes_max: 0, ..good }) is .Some(.TooSmall)
     let step = OVERSIZE_STEP_BYTES
     assert refusal(EnvConfig { oversize_bytes_max: step - 1, ..good }) is .Some(.TooSmall)
@@ -742,13 +751,13 @@ priv fn run_beside_others(env: Env, seed: u64) -> bool needs { TableFiles, Opera
         defer Vec.drain_with(move held) { move s => Snapshot.release(move s) }
         while t.at < t.log.len() {
             if !t.go_on(1 + r.below(30))? { is_right = false }
-            held.push(t.store.snapshot())
+            held.push(t.store.snapshot()?)
             if held.len() > 6 { Snapshot.release(held.remove(0)?) }
         }
         is_right
     } catch {
         ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
-        MemoryFull {} | std.NotFound => false
+        MemoryFull {} | TooBusy {} | std.NotFound => false
         ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
         ApplyError.MemoryFull => false
         std.sys.IoError { .. } => false
@@ -794,7 +803,7 @@ priv fn read_beside(
                 std.tasks.Cancelled {} => false
             }
             std.sync.Shared.with_mutex(state) { mut s =>
-                is_seen = is_awake && s.now().lsn.raw == 0
+                is_seen = is_awake && read_state_now(s).lsn.raw == 0
             }
         }
     }
@@ -829,11 +838,11 @@ test "a store that waits for its env keeps no reader waiting" {
 priv fn use_all_of(env: Env, mut out: Vec<OwnedSlab>) -> u64 {
     let store = let_in(env, tiny(), 0) catch { MemoryFull {} => return 0 }
     env_take_slabs(env, store, 2, mut out)
-    let _ = env_note_snapshots(env, store, 1, 1)
-    assert env_take_scan_slot(env, store, true) is .Writer
-    assert env_take_scan_slot(env, store, false) is .Reader
-    env_return_scan_slot(env, store, .Reader)
-    env_return_scan_slot(env, store, .Writer)
+    let _ = note_snapshots(env, store, 1, 1)
+    assert env_take_slot(env, store, .Scan, true) is .Taken(.Writer)
+    assert env_take_slot(env, store, .Scan, false) is .Taken(.Reader)
+    env_return_slot(env, store, .Scan, .Reader)
+    env_return_slot(env, store, .Scan, .Writer)
     env_return_slabs(env, store, std.mem.take(mut out))
     let stores_open = env.stats().stores_open
     env.reclaim(store)
@@ -895,6 +904,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
         snapshot_slab_bytes_max: 0,
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
+        snapshots_max: DEFAULT_SNAPSHOTS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
@@ -1003,7 +1013,7 @@ test "an env of its own keeps nothing once the store is closed, whoever holds a 
         defer Env.release(move env)
         let reader = s.reader()
         defer Reader.release(move reader)
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot() catch { TooBusy {} => assert false }
         defer Snapshot.release(move snapshot)
         {
             defer Store.close(move s)
@@ -1058,16 +1068,16 @@ test "a store lets go of a memtable whose snapshot was released, before others m
         end_cycle(mut quiet, 2)?
         end_cycle(mut busy, 2)?
         {
-            let oldest = quiet.snapshot()
+            let oldest = quiet.snapshot()?
             defer Snapshot.release(move oldest)
             end_cycle(mut quiet, TO_FLUSH)?
         }
         // Keeps nothing that the store does not need itself, so it hides nothing either.
-        let later = quiet.snapshot()
+        let later = quiet.snapshot()?
         defer Snapshot.release(move later)
         // The store has not heard that it is gone, and only its next record can free the memtable.
         assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
-        let newer = busy.snapshot()
+        let newer = busy.snapshot()?
         defer Snapshot.release(move newer)
         assert end_cycle_beside(mut busy, quiet)
         assert env.stats().snapshot_slab_bytes == 4 * SLAB_BYTES
@@ -1089,7 +1099,7 @@ test "a store sweeps a released snapshot's memtable even when the watermark did 
         end_cycle(mut quiet, 2)?
         end_cycle(mut busy, 2)?
         {
-            let oldest = quiet.snapshot()
+            let oldest = quiet.snapshot()?
             defer Snapshot.release(move oldest)
             end_cycle(mut quiet, TO_FLUSH)?
         }
@@ -1098,7 +1108,7 @@ test "a store sweeps a released snapshot's memtable even when the watermark did 
         // One ordinary write sweeps the unpinned memtable even though `watermark` is still 0.
         write_one(mut quiet, false)?
         assert env.stats().snapshot_slab_bytes == 0
-        let newer = busy.snapshot()
+        let newer = busy.snapshot()?
         defer Snapshot.release(move newer)
         assert end_cycle_beside(mut busy, quiet)
         assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
@@ -1158,9 +1168,9 @@ test "a writer scan uses its reserved slot when the shared pool is empty" {
             SnapshotTooOld {} => false
         }
         assert refused
-        let writer = s.snapshot()
+        let writer = s.snapshot()?
         defer Snapshot.release(move writer)
-        let shared = Snapshot.share(writer)
+        let shared = Snapshot.share(writer)?
         defer Snapshot.release(move shared)
         // The writer's reserved slot is free, and the shared snapshot still must not take it.
         assert scan_is_busy(shared)
@@ -1198,7 +1208,7 @@ test "the shared reader scan pool caps scans while the writer keeps its slot" {
         defer Snapshot.release(move snap_b)
         let snap_c = reader.snapshot()?
         defer Snapshot.release(move snap_c)
-        let writer = s.snapshot()
+        let writer = s.snapshot()?
         defer Snapshot.release(move writer)
         {
             let a = snap_a.scan(key_of(0), key_of(KEY_SPACE))?
@@ -1230,7 +1240,7 @@ test "a writer's second scan takes a shared slot when one is free" {
         defer Reader.release(move reader)
         let snapshot = reader.snapshot()?
         defer Snapshot.release(move snapshot)
-        let writer = s.snapshot()
+        let writer = s.snapshot()?
         defer Snapshot.release(move writer)
         let reserved = writer.scan(key_of(0), key_of(KEY_SPACE))?
         defer Scan.close(move reserved)
@@ -1293,7 +1303,8 @@ test "a closed snapshot scan is too old even with no shared scan slots" {
         let env = env_of_scans(1, 0)
         defer Env.release(move env)
         let s = Store.create_in(env, tiny(), local())?
-        let snapshot = s.snapshot()
+        errdefer Store.close(move s)
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         Store.close(move s)
         let is_old = try {
@@ -1416,23 +1427,19 @@ test "an expired snapshot is too old when a full pool faces scan_back" {
     }
 }
 
-test "an unadmitted store cannot open an uncounted scan" {
-    let env = env_of_scans(1, 0)
+test "a store that is not let in yet gives no snapshot, which nobody would count" {
+    let env = env_of_scans(1, 1)
     defer Env.release(move env)
-    let handle = ReadHandle.open(env, true, empty_manifest(), Map.new())
-    let snapshot = Snapshot.new(handle)
-    ReadHandle.release(move handle)
-    defer Snapshot.release(move snapshot)
-    let is_old = try {
-        let scan = snapshot.scan(key_of(0), key_of(9))?
-        Scan.close(move scan)
+    let handle = read_handle_open(env, true, empty_manifest(), Map.new())
+    defer ReadHandle.release(move handle)
+    let is_closed = try {
+        Snapshot.release(snapshot_new(handle, true)?)
         false
     } catch {
-        SnapshotTooOld {} => true
+        StoreClosed {} => true
         TooBusy {} => false
     }
-    assert is_old
-    assert env.stats().scans_open == 0
+    assert is_closed
 }
 
 test "reclaiming a store frees its scan slots for others" {
@@ -1440,23 +1447,23 @@ test "reclaiming a store frees its scan slots for others" {
     defer Env.release(move env)
     let a = let_in(env, tiny(), 0)?
     let b = let_in(env, tiny(), 0)?
-    assert env_take_scan_slot(env, a, true) is .Writer
-    assert env_take_scan_slot(env, a, false) is .Reader
-    assert env_take_scan_slot(env, b, false) is .Reader
+    assert env_take_slot(env, a, .Scan, true) is .Taken(.Writer)
+    assert env_take_slot(env, a, .Scan, false) is .Taken(.Reader)
+    assert env_take_slot(env, b, .Scan, false) is .Taken(.Reader)
     assert env.stats().scans_open == 2
-    assert env_take_scan_slot(env, b, false) is .Full
+    assert env_take_slot(env, b, .Scan, false) is .Full
     env.reclaim(a)
     assert env.stats().scans_open == 1
-    assert env_take_scan_slot(env, b, false) is .Reader
+    assert env_take_slot(env, b, .Scan, false) is .Taken(.Reader)
     assert env.stats().scans_open == 2
-    env_return_scan_slot(env, a, .Reader)
-    env_return_scan_slot(env, a, .Writer)
+    env_return_slot(env, a, .Scan, .Reader)
+    env_return_slot(env, a, .Scan, .Writer)
     assert env.stats().scans_open == 2
-    env_return_scan_slot(env, b, .Reader)
-    env_return_scan_slot(env, b, .Reader)
+    env_return_slot(env, b, .Scan, .Reader)
+    env_return_slot(env, b, .Scan, .Reader)
     assert env.stats().scans_open == 0
     env.reclaim(b)
-    assert env_take_scan_slot(env, b, false) is .Closed
+    assert env_take_slot(env, b, .Scan, false) is .Closed
 }
 
 /// As many entries as a record can have for its bytes: one empty key, and all keys of one byte.
@@ -1481,12 +1488,10 @@ test "an env for one store has just enough for the smallest entries" {
         let peak: u64 = 0
         // Three cycles, and the part of a fourth in which it needs the most.
         for lsn in 1..(3 * c.memtable_bytes_max + c.memtable_bytes_max / 8) / record {
-            // Traps if a slab does not come from `env`: see `ReadHandle.write`.
+            // Traps if a slab does not come from `env`: see `SlabPool.take`.
             apply(mut s, Lsn { raw: lsn }, Batch { writes: tiny_writes(), is_checkpoint: false })?
             peak = std.num.max(peak, env.stats().active_memtable_bytes)
         }
-        let grown = s.state.with { mut state => state.slabs.grown }
-        assert grown == 0
         let reserved = env.stats().reserved_memtable_bytes
         assert peak <= reserved
         assert peak + 2 * SLAB_BYTES >= reserved
@@ -1510,7 +1515,6 @@ test "a tiny store reaches its full slab reservation across a cycle boundary" {
             })?
             peak = std.num.max(peak, env.stats().active_memtable_bytes)
         }
-        assert s.state.with { mut state => state.slabs.grown } == 0
         assert peak == env.stats().reserved_memtable_bytes
     }
 }
@@ -1522,6 +1526,7 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
         snapshot_slab_bytes_max: ENV_FREE_SLABS_MAX * SLAB_BYTES,
         cache_bytes_max: 0,
         scans_max: DEFAULT_SCANS_MAX,
+        snapshots_max: DEFAULT_SNAPSHOTS_MAX,
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,

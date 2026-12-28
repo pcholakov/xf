@@ -606,10 +606,10 @@ test "the tables of a snapshot keep their files until its last share is released
         let kept = s.engine.held().items()
         assert kept.len() > 0
         {
-            let snapshot = s.snapshot()
+            let snapshot = s.snapshot()?
             defer Snapshot.release(move snapshot)
             {
-                let shared = snapshot.share()
+                let shared = snapshot.share()?
                 defer Snapshot.release(move shared)
                 let scan = shared.scan(xf.key_of(0), xf.key_of(9))?
                 defer Scan.close(move scan)
@@ -644,7 +644,7 @@ test "a scan that is expected asks the disk before it is read" {
         overwrite(mut s, [1, 2])?
         let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
         defer std.sync.Shared.release_mutex(move count)
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(xf.key_of(0), xf.key_of(9))?
         defer Scan.close(move scan)
@@ -684,7 +684,7 @@ test "a scan goes on after a failed read, and skips nothing" (seed: u64) {
         let s = Store.create(STORE_PATH, c.log, xf.tiny(), options)?
         defer Store.close(move s)
         replay(mut s, mut c, r)?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let sound: Vec<(Vec<u8>, Vec<u8>)> = []
         for nth in 0..200u64 {
@@ -720,7 +720,7 @@ test "a read in memory gives what the others give, or says that it needs a file"
         let s = Store.create(STORE_PATH, c.log, xf.tiny(), options)?
         defer Store.close(move s)
         replay(mut s, mut c, r)?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let first: Vec<(Vec<u8>, Vec<u8>)> = []
         let blocked: u64 = 0
@@ -765,7 +765,7 @@ test "a scan of an empty range reads no table" {
             .Put { key: xf.key_of(9), value: [9] },
         ]
         s.apply(xf.Lsn { raw: 1 }, xf.Batch { writes, is_checkpoint: true })?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         Nemesis.inject(.ReadFails, 1)
         for to in [xf.key_of(3), xf.key_of(5)] {
@@ -785,7 +785,7 @@ test "the files of an expired snapshot go, and it says that it is too old" {
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
         defer Store.close(move s)
         overwrite(mut s, [1, 2])?
-        let snapshot = s.snapshot()
+        let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         let kept = s.engine.held().items()
         overwrite(mut s, [3, 4, 5, 6, 7])?

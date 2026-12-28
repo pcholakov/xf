@@ -3,16 +3,18 @@
 /// root.
 namespace xf
 
-/// What the tables and lists of a store take, counted from what the store says of each.
-priv fn metadata_of(s: Store) -> u64 {
-    let bytes: u64 = 0
+/// What the tables and lists of a store take, counted one by one. The store must have the same sum.
+priv fn metadata_of(s: Store) -> u64 needs { std.test.Asserts } {
+    let (bytes, counted): (u64, u64) = (0, 0)
     s.state.with { mut state =>
+        counted = state.metadata_bytes
         state.tables.for_each { _, t =>
-            bytes += t.info.tail_bytes + 8 * t.block_count()
+            bytes += t.info.tail_bytes + 8 * table_block_count(t)
             bytes += t.info.key_first.len() + t.info.key_last.len()
         }
         state.runs.for_each { _, run => { bytes += level_run_memory_bytes(run) } }
     }
+    assert counted == bytes
     bytes
 }
 
@@ -57,7 +59,7 @@ test "an env counts all tables that its stores and snapshots hold, and forgets t
         let most: u64 = 0
         for step in 0..2 * TENANT_RECORDS {
             assert tenants[step % 2].go_on(1)?
-            if r.below(30) == 0 { snapshots.push(tenants[r.below(2)].store.snapshot()) }
+            if r.below(30) == 0 { snapshots.push(tenants[r.below(2)].store.snapshot()?) }
             if snapshots.len() > 5 {
                 Snapshot.release(snapshots.remove(r.below(snapshots.len()))?)
             }
@@ -224,13 +226,15 @@ test "two stores that open at the same time never refuse each other" {
     // The first is small. The second one then takes more than four fifths.
     let a = env_begin_open(env, tiny(), 5)?
     let b = env_begin_open(env, tiny(), 90)?
-    env_admit(env, a, tiny(), 10)?
+    env_admit(env, a, tiny_slabs(), 10)?
     // One byte too much, and then nothing is left of it.
-    let is_refused = try { env_admit(env, b, tiny(), 91)?; false } catch { MemoryFull {} => true }
+    let is_refused = try { env_admit(env, b, tiny_slabs(), 91)?; false } catch {
+        MemoryFull {} => true
+    }
     assert is_refused
     assert env.stats().metadata_bytes == 10
     assert env.stats().stores_open == 1
-    env_admit(env, env_begin_open(env, tiny(), 85)?, tiny(), 90)?
+    env_admit(env, env_begin_open(env, tiny(), 85)?, tiny_slabs(), 90)?
     assert env.stats().metadata_bytes == 100
 }
 
@@ -260,6 +264,43 @@ test "the keys that a table keeps count too" (seed: u64) {
         assert env.stats().metadata_bytes == least + 8
         assert table_set_metadata_min(manifest.tables) == least
     }
+}
+
+test "what a manifest says its tables take counts a file once, and allocates nothing" (seed: u64) {
+    let manifest = provide { MemoryTables, Tail } { manifest_of(log_of(seed, .Uniform, 1000))? }
+    let set = manifest.tables
+    // The same writes that came again: the flush has every other table of a level too.
+    let largest: Vec<TableInfo> = []
+    for level in set.levels {
+        if level_run_len(level) > largest.len() { largest = level_run_tables(level) }
+    }
+    set.flush = level_run_of([largest[i].clone() for i in 0..largest.len() if i % 2 == 0])
+    assert level_run_len(set.flush) > 0
+    assert set.files().len() < set.all().len()
+    let wanted = level_run_memory_bytes(set.flush)
+    for level in set.levels { wanted += level_run_memory_bytes(level) }
+    for t in set.files() { wanted += t.tail_bytes + t.key_first.len() + t.key_last.len() }
+    let before = std.perf.heap_allocs()
+    let least = table_set_metadata_min(set)
+    assert std.perf.heap_allocs() == before
+    assert least == wanted
+}
+
+test "two tables of a flush with one name count as one file" {
+    let (first, second) = (run_table(1), run_table(4))
+    second.id = first.id
+    let manifest = provide { Tail } { manifest_empty(tiny()) }
+    manifest.tables.flush = level_run_of([first.clone(), second])
+    // No check of a manifest forbids it.
+    let bytes = manifest.encode()
+    let set = Manifest.decode(bytes, ContentId.of(bytes))?.tables
+    assert level_run_len(set.flush) == 2
+    assert set.files().len() == 1
+    let file = first.tail_bytes + first.key_first.len() + first.key_last.len()
+    let before = std.perf.heap_allocs()
+    let least = table_set_metadata_min(set)
+    assert std.perf.heap_allocs() == before
+    assert least == level_run_memory_bytes(set.flush) + file
 }
 
 test "a manifest that claims absurd sizes is refused, with or without a budget" {
@@ -362,13 +403,11 @@ test "the cache lends to tables what they lack, and has it back when they go" {
 
 /// Sets the goal of the cache as another thread does that has yet to resize it.
 priv fn begin_resize(env: Env, cache_bytes_max: u64, metadata_bytes_max: u64) {
-    env.shared.with { parts =>
-        std.sync.Shared.with_mutex(parts.book) { mut book =>
-            book.metadata.cache_bytes_max = cache_bytes_max
-            book.metadata.bytes_max = metadata_bytes_max
-        }
+    let is_changed = env_set_goal(env) { mut book =>
+        book.metadata.cache_bytes_max = cache_bytes_max
+        book.metadata.bytes_max = metadata_bytes_max
     }
-    assert env_set_goal(env)
+    assert is_changed
     // That is all, so the cache still has what it had.
     assert cache_of(env).1 > 0
 }
@@ -403,7 +442,7 @@ test "the cache has its memory back once a store is reclaimed, or lets go of a s
         assert t.go_on(150)?
         let held = Vec.new_linear<Snapshot>()
         defer Vec.drain_with(move held) { move s => Snapshot.release(move s) }
-        held.push(t.store.snapshot())
+        held.push(t.store.snapshot()?)
         assert t.go_on(100)?
         env.resize_metadata(1)
         let lent = cache_of(env).0
@@ -425,13 +464,13 @@ test "the oldest snapshot that keeps tables expires once the cache has nothing l
         let t = Tenant.create(env, 0)?
         defer Tenant.close(move t)
         // The oldest of all, but it keeps no tables.
-        let empty = t.store.snapshot()
+        let empty = t.store.snapshot()?
         defer Snapshot.release(move empty)
         assert t.go_on(150)?
-        let old = t.store.snapshot()
+        let old = t.store.snapshot()?
         defer Snapshot.release(move old)
         assert t.go_on(100)?
-        let newer = t.store.snapshot()
+        let newer = t.store.snapshot()?
         defer Snapshot.release(move newer)
         assert t.go_on(100)?
         let before = env.stats().metadata_bytes
@@ -456,7 +495,7 @@ priv fn live_of_two(a: Snapshot, b: Snapshot) -> (bool, bool)
     (!is_too_old(a)?, !is_too_old(b)?)
 }
 
-test "at the end of a cycle, only the store with the oldest snapshot lets go of it" {
+test "a store lets go of its own snapshots, and leaves those of others to them" {
     provide { MemoryTables, Tail } {
         let env = env_of(2, 1000, 0)
         defer Env.release(move env)
@@ -466,22 +505,20 @@ test "at the end of a cycle, only the store with the oldest snapshot lets go of 
         defer Tenant.close(move b)
         assert a.go_on(150)?
         assert b.go_on(150)?
-        let oldest = a.store.snapshot()
+        let oldest = a.store.snapshot()?
         defer Snapshot.release(move oldest)
         assert a.go_on(100)?
-        let newer = b.store.snapshot()
+        let newer = b.store.snapshot()?
         defer Snapshot.release(move newer)
         assert b.go_on(100)?
         env.resize_metadata(env.stats().metadata_bytes - 1)
-        // Its cycle ends, and the snapshot of the other store is older.
-        drop_unused_of(mut b.store, false)
-        assert live_of_two(oldest, newer)? == (true, true)
-        // The other one sees that at its next record. It needs no lock of the first.
-        assert a.go_on(1)?
-        assert live_of_two(oldest, newer)? == (false, true)
+        // That of the other store is older, but this one waits for nobody.
+        drop_unused_of(mut b.store)
+        assert live_of_two(oldest, newer)? == (true, false)
         assert env_metadata_excess(env) == 0
-        assert b.go_on(1)?
-        assert live_of_two(oldest, newer)? == (false, true)
+        // That was enough.
+        assert a.go_on(1)?
+        assert live_of_two(oldest, newer)? == (true, false)
     }
 }
 
@@ -495,10 +532,10 @@ test "a store lets go of its own snapshots before it refuses a record" {
         defer Tenant.close(move b)
         assert a.go_on(150)?
         assert b.go_on(150)?
-        let oldest = a.store.snapshot()
+        let oldest = a.store.snapshot()?
         defer Snapshot.release(move oldest)
         assert a.go_on(100)?
-        let newer = b.store.snapshot()
+        let newer = b.store.snapshot()?
         defer Snapshot.release(move newer)
         assert b.go_on(100)?
         // Too little for the tables that both must have.
@@ -529,7 +566,7 @@ test "a refused record leaves the store as it was, and all that only reads goes 
         assert t.store.applied() == applied
         assert t.store.root_defined() == root
         assert count_keys(t.store)? == keys
-        let s = t.store.snapshot()
+        let s = t.store.snapshot()?
         defer Snapshot.release(move s)
         assert !is_too_old(s)?
         t.store.mark_published(root)
@@ -573,7 +610,7 @@ test "stores that are refused again and again end with the roots that each has a
         while tenants[0].at < TENANT_RECORDS || tenants[1].at < TENANT_RECORDS {
             let i = r.below(2)
             if tenants[i].at == TENANT_RECORDS { continue }
-            if r.below(20) == 0 { snapshots.push(tenants[i].store.snapshot()) }
+            if r.below(20) == 0 { snapshots.push(tenants[i].store.snapshot()?) }
             if r.below(10) == 0 { env.resize_metadata(1 + r.below(12_000)) }
             let at = tenants[i].at
             let is_right = tenants[i].go_on(1) catch {
@@ -597,9 +634,10 @@ test "stores that are refused again and again end with the roots that each has a
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn note_all(env: Env, store: StoreId, bytes: u64) -> u64 {
     env_note_metadata(env, store, bytes)
-    let first = env_press_metadata(env, store, 7, false)
-    let second = env_press_metadata(env, store, 0, true)
-    first + second + env_metadata_excess(env)
+    let report = StoreReport { slabs: 0, relief: 0, metadata_bytes: bytes }
+    let answer = env_report(env, store, report, [])
+    assert answer.metadata_excess == env_metadata_excess(env)
+    answer.watermark + answer.metadata_excess
 }
 
 test "counting the metadata of tables allocates nothing" {
@@ -608,8 +646,8 @@ test "counting the metadata of tables allocates nothing" {
     let store = let_in(env, tiny(), 5)?
     env.resize_metadata(100)
     assert note_all(env, store, 100) == 0
-    // The snapshots up to 7 have to go, and 50 is the excess.
-    assert note_all(env, store, 150) == 8 + 50
+    // 50 is the excess.
+    assert note_all(env, store, 150) == 50
     env.reclaim(store)
     assert env.stats().metadata_bytes == 0
     // Nobody knows the store any more.

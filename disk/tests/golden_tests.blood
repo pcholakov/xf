@@ -89,7 +89,7 @@ priv fn reads_text(s: Store) -> str
 {
     let root = s.root_defined()
     let out = "root ${root.lsn.raw} ${hex_text(root.id.raw)}\n"
-    let snapshot = s.snapshot()
+    let snapshot = s.snapshot()?
     defer Snapshot.release(move snapshot)
     let scan = snapshot.scan([], [255, 255, 255, 255])?
     defer Scan.close(move scan)
@@ -136,7 +136,7 @@ priv fn write_golden(path: str, log: Vec<(xf.Lsn, xf.Batch)>) -> str
     s.publish()?
     assert s.lsn_durable() == s.applied()
     // Enough for tables in the flush and in two levels, with every kind of entry.
-    let set = s.engine.tables_visible()
+    let set = s.engine.manifest_published().tables
     let levels = set.level(1).len() + set.level(2).len() + set.level(3).len() +
         set.level(4).len()
     assert set.all().len() > levels

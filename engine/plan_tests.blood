@@ -77,7 +77,7 @@ test "a table overlaps exactly those that share a key with it" (seed: u64) {
 test "small neighbours move together, and pay once for what they overlap" (seed: u64) {
     let r = Random { state: seed }
     let c = tiny()
-    let enough = c.table_bytes_max() - c.table_bytes_max() / 2
+    let enough = config_table_bytes_max(c) - config_table_bytes_max(c) / 2
     for _ in 0..200 {
         let sources = some_run(mut r)
         for i in 0..sources.len() { sources[i].entry_bytes = 1 + r.below(enough + 50) }
@@ -119,17 +119,17 @@ priv fn chosen_of(c: Config, count: u64, bytes: u64, goal: u64, cost: u64) -> Ve
 test "a level sheds tables only above its limits, and never more than its budget" {
     let c = tiny()
     // The least that moves alone.
-    let enough = c.table_bytes_max() / 2
-    let most = c.level_tables_max(2)
+    let enough = config_table_bytes_max(c) / 2
+    let most = config_level_tables_max(c, 2)
     let plenty = enough * (most + 1)
     assert chosen_of(c, most, enough, plenty, 0) == []
     // One too many. All are as good, so the one with the lowest key goes.
     assert chosen_of(c, most + 1, enough, plenty, 0) == [0]
     // Too many bytes, and a budget for exactly one table, or for almost one.
-    assert chosen_of(c, 2, enough, 0, c.level_work_max() - enough) == [0]
-    assert chosen_of(c, 2, enough, 0, c.level_work_max() - enough + 1) == []
+    assert chosen_of(c, 2, enough, 0, config_level_work_max(c) - enough) == [0]
+    assert chosen_of(c, 2, enough, 0, config_level_work_max(c) - enough + 1) == []
     // Two small tables cost no more than one.
-    assert chosen_of(c, 4, enough / 2, 0, c.level_work_max() - enough) == [0, 1]
+    assert chosen_of(c, 4, enough / 2, 0, config_level_work_max(c) - enough) == [0, 1]
 }
 
 test "a table moves unread, unless that would leave deletes or operands at the bottom" {

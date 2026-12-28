@@ -51,7 +51,7 @@ pub fn BlockBuilder.new() -> BlockBuilder {
         entries: 0,
         is_new: true,
         key_last: [],
-        compressor: Compressor.new(),
+        compressor: compressor_new(),
         packed: [],
         unpacked: [],
         bytes_kept_max: WORK_BUF_KEPT_BYTES,
@@ -124,7 +124,7 @@ pub fn BlockBuilder.end_block(mut b: BlockBuilder) -> [u8] {
     b.bytes.push_u32_le(b.restarts.len().to_u32()) // Fits: at most one for each byte.
     let start = b.start
     let bytes_len = b.bytes_len()
-    b.compressor.add(b.bytes[start..b.bytes.len()], mut b.packed)
+    compressor_add(mut b.compressor, b.bytes[start..b.bytes.len()], mut b.packed)
     if b.packed.len() <= bytes_len - bytes_len / 8 {
         b.check_packed()
         b.bytes.truncate(start)

@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use crate::{Config, Error, LocalOptions, ffi};
 
-/// The budgets and limits of an [`Env`]. Sizes are in bytes; `scans_max` counts scans.
+/// The budgets and limits of an [`Env`]. Sizes are in bytes; `scans_max` and
+/// `snapshots_max` are numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvConfig {
     /// The size of one memtable slab.
@@ -21,6 +22,10 @@ pub struct EnvConfig {
     /// The most reader scans that may run at once across all stores. Each store also reserves one
     /// scan slot for its writer, which this does not count. Zero refuses every reader scan.
     pub scans_max: u64,
+    /// The most snapshots that readers may hold at once across all stores. Each store also reserves
+    /// one snapshot for its writer, which this does not count. Zero refuses every snapshot of a
+    /// reader. A snapshot that is too old counts until it is dropped.
+    pub snapshots_max: u64,
     /// The memory for flushes and compactions to work with blocks and entries of more than 1 MiB,
     /// for all stores together. Those that find too little left wait for each other in turn, and a
     /// step that needs more than all of it runs alone. At least 1 MiB.
@@ -29,9 +34,10 @@ pub struct EnvConfig {
     /// cache gives way. They grow with the data on disk: by some 20 MiB for each GiB of entries of
     /// 130 bytes, and more for smaller ones.
     ///
-    /// When the cache has nothing left to give, the oldest snapshots that keep old tables expire,
-    /// and then [`Store::apply`](crate::Store::apply) fails with [`Error::MemoryFull`] until there
-    /// is room. A store must fit without the cache to be let in. At least 1.
+    /// When the cache has nothing left to give, each store expires its own oldest snapshots that
+    /// keep old tables, and then [`Store::apply`](crate::Store::apply) fails with
+    /// [`Error::MemoryFull`] until there is room. A store must fit without the cache to be let in.
+    /// At least 1.
     pub metadata_bytes_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
@@ -70,6 +76,8 @@ pub struct EnvStats {
     pub cache_bytes_max: u64,
     /// The shared reader scan slots in use now. Reserved writer scan slots are not counted.
     pub scans_open: u64,
+    /// The shared snapshot slots in use now. Reserved writer snapshot slots are not counted.
+    pub snapshots_open: u64,
     /// The part of [`EnvConfig::oversize_bytes_max`] in use now.
     pub oversize_bytes_in_use: u64,
     /// What the indexes and filters of tables take now, for all tables that a store or one of its

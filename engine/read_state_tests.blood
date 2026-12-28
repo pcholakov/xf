@@ -4,7 +4,8 @@ namespace xf
 /// Everything that `s` lets a reader find for the entries of `record`, now.
 priv fn visible(s: ReadState, record: EntryList) -> u64 {
     let found: u64 = 0
-    for i in 0..record.len() { found += s.find(s.now(), record.key(i)).versions.len() }
+    let point = read_state_now(s)
+    for i in 0..record.len() { found += read_state_find(s, point, record.key(i)).versions.len() }
     found
 }
 
@@ -13,13 +14,14 @@ test "readers see a record that takes several locks only when all of it is there
     let h = ReadHandle.new(manifest, Map.new(), 0)
     let record = EntryList.new()
     let body: Vec<u8> = []
-    body.resize_u8(WRITE_SLICE_BYTES / 3, 1)
+    body.resize_u8(LOCK_SLICE_BYTES / 3, 1)
     for n in 0..10 { record.push(key_of(n), .Value, body) }
     let seen: Vec<u64> = []
     h.with { mut s =>
+        s.slabs = slab_pool_growable() // Nobody gives it any.
         let next: Option<u64> = .Some(0)
         while next is .Some(first) {
-            next = s.write(Lsn { raw: 1 }, record, first)
+            next = read_state_write(mut s, Lsn { raw: 1 }, record, first)
             seen.push(visible(s, record))
         }
     }
@@ -61,7 +63,9 @@ test "level runs keep the format and binary search of their tables" {
     }
     for n in [0u64, 1, 3, 4, 15, 40] {
         let key = key_of(n)
-        assert level_run_seek(run, key) == run_seek(tables, key)
+        let before: u64 = 0
+        for t in tables { if t.key_last < key { before += 1 } }
+        assert level_run_seek(run, key) == before
     }
     let set = TableSet {
         flush: run,
@@ -91,21 +95,10 @@ test "unchanged levels reuse their run id across cycles" (seed: u64) {
                 let set = read_state_now_set(state)
                 for depth in 0..set.count.to_u64() + 1 { runs.push(run_set_at(set, depth)) }
             }
-            let visible = s.tables_visible()
+            let visible = tables_visible(s)
             let ids: Vec<Vec<ContentId>> = []
-            let flush_ids: Vec<ContentId> = []
-            for i in 0..level_run_len(visible.flush) {
-                flush_ids.push(level_run_id(visible.flush, level_run_row(visible.flush, i)))
-            }
-            ids.push(flush_ids)
-            for level in 0..visible.levels.len() {
-                let level_ids: Vec<ContentId> = []
-                let run = visible.levels[level]
-                for i in 0..level_run_len(run) {
-                    level_ids.push(level_run_id(run, level_run_row(run, i)))
-                }
-                ids.push(level_ids)
-            }
+            ids.push(level_run_ids(visible.flush))
+            for level in visible.levels { ids.push(level_run_ids(level)) }
             if previous_ids.len() > 0 {
                 for depth in 0..ids.len() {
                     if ids[depth] == previous_ids[depth] {
@@ -144,7 +137,7 @@ test "drop_unused sweeps run ids that no set or root names" {
         }
         let roots: Vec<RunSet> = []
         if old_root is .Some(set) { roots.push(set) }
-        let _ = s.drop_unused(local_brief(), roots, 0)
+        let _ = read_state_drop_unused(mut s, local_brief(), roots, 0)
         sets_left = s.sets.len()
         has_oldest = s.runs.contains(ids[0])
         has_dead = s.runs.contains(ids[3])

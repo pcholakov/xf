@@ -122,7 +122,7 @@ test "a snapshot keeps no memtable of an earlier cycle once that is in tables" (
         let r = Random { state: seed }
         for _ in 0..3 {
             let last = go_to_flush(mut c)?
-            let snapshot = c.store.snapshot()
+            let snapshot = c.store.snapshot()?
             defer Snapshot.release(move snapshot)
             let values = c.model.values.clone()
             assert holds(snapshot, values, mut r)?
@@ -145,7 +145,7 @@ test "a checkpoint takes the older memtable from a snapshot too" (seed: u64) {
         defer checked_close(move c)
         let r = Random { state: seed }
         let last = go_to_flush(mut c)?
-        let snapshot = c.store.snapshot()
+        let snapshot = c.store.snapshot()?
         defer Snapshot.release(move snapshot)
         let values = c.model.values.clone()
         c.log[c.at].1.is_checkpoint = true
@@ -166,7 +166,7 @@ test "open scans keep an older memtable until the last of them is closed" (seed:
         defer checked_close(move c)
         let r = Random { state: seed }
         let last = go_to_flush(mut c)?
-        let snapshot = c.store.snapshot()
+        let snapshot = c.store.snapshot()?
         defer Snapshot.release(move snapshot)
         let all = c.model.values.entries_cloned()
         let values = c.model.values.clone()
@@ -215,7 +215,7 @@ test "a scan that outlives its snapshot keeps an older memtable alone" (seed: u6
         let last = go_to_flush(mut c)?
         {
             let scan = {
-                let snapshot = c.store.snapshot()
+                let snapshot = c.store.snapshot()?
                 defer Snapshot.release(move snapshot)
                 snapshot.scan(key_of(0), key_of(KEY_SPACE))?
             }
@@ -244,7 +244,7 @@ test "a snapshot from the middle of a cycle never sees the rest of it" (seed: u6
         go_past_flush(mut c)?
         let own = c.store.cycle
         {
-            let snapshot = c.store.snapshot()
+            let snapshot = c.store.snapshot()?
             defer Snapshot.release(move snapshot)
             let values = c.model.values.clone()
             go_on_with_change(mut c)?
@@ -279,7 +279,7 @@ test "a memtable that only an open scan needs counts against both limits" (seed:
             let c = checked_new(env, options, seed)?
             defer checked_close(move c)
             let last = go_to_flush(mut c)?
-            let snapshot = c.store.snapshot()
+            let snapshot = c.store.snapshot()?
             defer Snapshot.release(move snapshot)
             let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
             defer Scan.close(move scan)
@@ -304,13 +304,13 @@ test "the oldest snapshot goes first after a newer one lets go of the same memta
         defer checked_close(move b)
         go_on(mut a)?
         go_on(mut b)?
-        let oldest = a.store.snapshot()
+        let oldest = a.store.snapshot()?
         defer Snapshot.release(move oldest)
         let last = go_to_flush(mut a)?
-        let middle = b.store.snapshot()
+        let middle = b.store.snapshot()?
         defer Snapshot.release(move middle)
         let _ = go_to_flush(mut b)?
-        let newest = a.store.snapshot()
+        let newest = a.store.snapshot()?
         defer Snapshot.release(move newest)
         {
             let scan = newest.scan(key_of(0), key_of(KEY_SPACE))?

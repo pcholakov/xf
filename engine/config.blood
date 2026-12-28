@@ -5,14 +5,14 @@ namespace xf
 pub struct Lsn { pub raw: u64 }
 
 /// The progress of a cycle is counted in this many steps.
-pub const PROGRESS_FULL: u64 = 65_536
+priv const PROGRESS_FULL: u64 = 65_536
 /// Where the first half of a cycle ends and the second begins.
-pub const PROGRESS_HALF: u64 = { assert 32_768 < PROGRESS_FULL; 32_768 }
+priv const PROGRESS_HALF: u64 = { assert 32_768 < PROGRESS_FULL; 32_768 }
 /// By then, the memtable of the cycle before must be in tables.
-pub const PROGRESS_FLUSH: u64 = { assert 4096 < PROGRESS_HALF; 4096 }
+priv const PROGRESS_FLUSH: u64 = { assert 4096 < PROGRESS_HALF; 4096 }
 
 /// How far a cycle is.
-pub type Progress = u64 where self <= PROGRESS_FULL
+priv type Progress = u64 where self <= PROGRESS_FULL
 
 /// Bytes counted for each entry beyond its key and body. Tables store most entries in fewer.
 pub const ENTRY_HEADER_BYTES: u64 = 9
@@ -118,13 +118,13 @@ pub fn Config.validate(c: Config) fails { ConfigError } {
     if c.cycle_records_max > 4_294_967_296 { fail ConfigError.TooLarge }
     // The deepest level has no limit, so its share of the growth does not count.
     for level in 1..c.levels {
-        if c.level_bytes_max(level) > LEVEL_BYTES_LIMIT { fail ConfigError.TooLarge }
+        if config_level_bytes_max(c, level) > LEVEL_BYTES_LIMIT { fail ConfigError.TooLarge }
     }
 }
 
 /// The most bytes `level` holds at the end of a cycle. Level 1 is the newest. The deepest level has
-/// no limit. What this returns for it is what the store is planned for: see `Config.grown_for`.
-pub fn Config.level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
+/// no limit. What this returns for it is what the store is planned for: see `config_grown_for`.
+priv fn config_level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
     let limit = c.level_1_bytes_max
     for _ in 1..level { limit = limit * c.level_growth }
     limit
@@ -136,7 +136,7 @@ pub fn Config.level_bytes_max(c: Config, level: u8) -> u64 requires level >= 1 {
 /// It is `c` itself while the levels have room for that much. After that, the growth factor is the
 /// smallest one that gives them room. So each level stays in proportion to the next, and what a job
 /// may read still suffices for what a level has to shed, whatever the keys are.
-pub fn Config.grown_for(c: Config, bytes: u64) -> Config {
+priv fn config_grown_for(c: Config, bytes: u64) -> Config {
     if c.has_room(c.level_growth, bytes) { return c }
     let grown = c
     // Bisects: `low` is too small, and `high` is not.
@@ -158,55 +158,56 @@ priv fn Config.has_room(c: Config, growth: u64, bytes: u64) -> bool {
 }
 
 /// The most tables `level` holds at the end of a cycle, so that small tables cannot pile up.
-pub fn Config.level_tables_max(c: Config, level: u8) -> u64 {
+priv fn config_level_tables_max(c: Config, level: u8) -> u64 {
     // Rounds up.
-    (2 * c.level_bytes_max(level) + c.table_bytes_target - 1) / c.table_bytes_target
+    (2 * config_level_bytes_max(c, level) + c.table_bytes_target - 1) / c.table_bytes_target
 }
 
 /// The largest table compaction writes.
-pub fn Config.table_bytes_max(c: Config) -> u64 {
+priv fn config_table_bytes_max(c: Config) -> u64 {
     c.table_bytes_target + c.table_bytes_target / 2 + c.record_bytes_max
 }
 
 /// The most bytes a level may receive in one cycle, and must therefore be able to shed: a memtable,
 /// plus the tables by which choosing whole tables can overshoot.
-pub fn Config.shed_bytes_max(c: Config) -> u64 {
-    c.memtable_bytes_max + c.record_bytes_max + 2 * c.table_bytes_max()
+priv fn config_shed_bytes_max(c: Config) -> u64 {
+    c.memtable_bytes_max + c.record_bytes_max + 2 * config_table_bytes_max(c)
 }
 
 /// The most input bytes one job may read when it moves data out of a level.
 ///
 /// Every byte shed may rewrite `level_growth` bytes below it, and more where table edges do not
 /// line up.
-pub fn Config.level_work_max(c: Config) -> u64 {
-    c.shed_bytes_max().saturating_mul(c.level_growth + 6)
+priv fn config_level_work_max(c: Config) -> u64 {
+    config_shed_bytes_max(c).saturating_mul(c.level_growth + 6)
 }
 
 /// The most input bytes the job that merges a flush into level 1 may read.
-pub fn Config.flush_work_max(c: Config) -> u64 {
+priv fn config_flush_work_max(c: Config) -> u64 {
     c.memtable_bytes_max + c.record_bytes_max + c.level_1_bytes_max
 }
 
 /// The compaction budget: no cycle reads more input than this, whatever the keys are. For a store
-/// that has outgrown its levels, take that of `Config.grown_for`.
-pub fn Config.cycle_work_max(c: Config) -> u64 {
-    c.flush_work_max().saturating_add((c.levels.to_u64() - 1).saturating_mul(c.level_work_max()))
+/// that has outgrown its levels, take that of `config_grown_for`.
+priv fn config_cycle_work_max(c: Config) -> u64 {
+    let levels = c.levels.to_u64() - 1
+    config_flush_work_max(c).saturating_add(levels.saturating_mul(config_level_work_max(c)))
 }
 
 /// The most input bytes one record may merge before they are due, except that it finishes the
 /// entries it has begun.
-pub fn Config.record_ahead_max(c: Config) -> u64 { c.table_bytes_target / 8 }
+priv fn config_record_ahead_max(c: Config) -> u64 { c.table_bytes_target / 8 }
 
 /// The most input bytes that compaction reads for a record which takes the cycle `steps` further. A
 /// checkpoint goes to the cycle's end. For a store that has outgrown its levels, take that of
-/// `Config.grown_for`.
+/// `config_grown_for`.
 ///
 /// `proof/` shows it. The first half has the least time for its work, since it starts once the last
 /// memtable is in tables, and either half can have most of the budget.
-pub fn Config.record_work_max(c: Config, steps: u64) -> u64 requires steps <= PROGRESS_FULL {
+priv fn config_record_work_max(c: Config, steps: u64) -> u64 requires steps <= PROGRESS_FULL {
     // Rounds up.
-    let for_each = c.cycle_work_max() / (PROGRESS_HALF - PROGRESS_FLUSH) + 1
+    let for_each = config_cycle_work_max(c) / (PROGRESS_HALF - PROGRESS_FLUSH) + 1
     let due = for_each.saturating_mul(steps)
     // A merge that has begun is finished, with an entry from each side.
-    std.num.max(due, c.record_ahead_max()).saturating_add(2 * c.record_bytes_max)
+    std.num.max(due, config_record_ahead_max(c)).saturating_add(2 * c.record_bytes_max)
 }

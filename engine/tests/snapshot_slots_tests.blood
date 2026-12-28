@@ -1,0 +1,201 @@
+/// How many snapshots may be held at once: readers of all stores share a number of them, and each
+/// store has one more for its writer.
+namespace xf
+
+/// An env for `stores` stores with `tiny()`, whose readers may hold `snapshots_max` snapshots and
+/// one scan.
+priv fn env_of_snapshots(stores: u64, snapshots_max: u64) -> Env {
+    let one = EnvConfig.for_store(tiny(), local())
+    Env.new(EnvConfig {
+        memtable_bytes_max: stores * one.memtable_bytes_max, scans_max: 1, snapshots_max, ..one
+    }) catch { _ => assert false }
+}
+
+/// What came of asking for a snapshot.
+@derive(Copy, Eq, Show)
+priv enum SlotAnswer { Given, TooOld, Closed, Busy }
+
+/// Takes a snapshot and gives it back at once.
+priv fn ask_store(s: Store) -> SlotAnswer {
+    try { Snapshot.release(s.snapshot()?); .Given } catch { TooBusy {} => .Busy }
+}
+
+priv fn ask_reader(r: Reader) -> SlotAnswer {
+    try { Snapshot.release(r.snapshot()?); .Given } catch {
+        StoreClosed {} => .Closed
+        TooBusy {} => .Busy
+    }
+}
+
+priv fn ask_share(s: Snapshot) -> SlotAnswer {
+    try { Snapshot.release(s.share()?); .Given } catch {
+        SnapshotTooOld {} => .TooOld
+        TooBusy {} => .Busy
+    }
+}
+
+test "readers share the snapshots of an env, and each writer has one of its own" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(2, 2)
+        defer Env.release(move env)
+        let a = Store.create_in(env, tiny(), local())?
+        defer Store.close(move a)
+        let b = Store.create_in(env, tiny(), local())?
+        defer Store.close(move b)
+        let reader = b.reader()
+        defer Reader.release(move reader)
+        {
+            let first = reader.snapshot()?
+            defer Snapshot.release(move first)
+            let second = first.share()?
+            defer Snapshot.release(move second)
+            assert env.stats().snapshots_open == 2
+            assert ask_reader(reader) == .Busy
+            assert ask_share(first) == .Busy
+            // Both writers still get one, but no second one.
+            let of_a = a.snapshot()?
+            defer Snapshot.release(move of_a)
+            let of_b = b.snapshot()?
+            defer Snapshot.release(move of_b)
+            assert env.stats().snapshots_open == 2
+            assert ask_store(a) == .Busy
+            // Nor may a share of the writer's one take the slot of another store.
+            assert ask_share(of_a) == .Busy
+        }
+        assert env.stats().snapshots_open == 0
+        assert ask_reader(reader) == .Given
+        let of_a = a.snapshot()?
+        defer Snapshot.release(move of_a)
+        // The second one of a writer is one of those that all share.
+        let more = a.snapshot()?
+        defer Snapshot.release(move more)
+        assert env.stats().snapshots_open == 1
+    }
+}
+
+test "an env without snapshots for readers still gives each writer one" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 0)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        assert ask_reader(reader) == .Busy
+        for _ in 0..2 { assert ask_store(s) == .Given }
+        assert env.stats().snapshots_open == 0
+    }
+}
+
+test "a scan holds no snapshot slot, also after its snapshot is released" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let scans = Vec.new_linear<Scan>()
+        defer Vec.drain_with(move scans) { move scan => Scan.close(move scan) }
+        {
+            let snapshot = reader.snapshot()?
+            defer Snapshot.release(move snapshot)
+            scans.push(snapshot.scan(key_of(0), key_of(9))?)
+            assert env.stats().snapshots_open == 1
+        }
+        assert env.stats().snapshots_open == 0
+        assert scans[0].next(1000)?.len() == 0
+        assert ask_reader(reader) == .Given
+    }
+}
+
+/// Applies three records to `key_of(1)`, with a checkpoint, so that `local_brief` expires what was
+/// taken before.
+priv fn expire(mut s: Store) needs { TableFiles, Operators }
+    fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    for _ in 0..3 {
+        let lsn = Lsn { raw: s.applied().raw + 1 }
+        apply(mut s, lsn, Batch {
+            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: lsn.raw % 3 == 0,
+        })?
+    }
+}
+
+test "a share of an expired snapshot is too old, and not busy, whether or not all are taken" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 2)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local_brief())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, Batch {
+            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
+        })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let old = reader.snapshot()?
+        defer Snapshot.release(move old)
+        expire(mut s)?
+        assert is_too_old(old)?
+        assert ask_share(old) == .TooOld
+        // It gave back what it took to find that out.
+        assert env.stats().snapshots_open == 1
+        let fresh = reader.snapshot()?
+        defer Snapshot.release(move fresh)
+        assert ask_share(fresh) == .Busy
+        assert ask_share(old) == .TooOld
+        assert env.stats().snapshots_open == 2
+    }
+}
+
+test "a closed store is closed to readers, and not busy, and leaves its slots to others" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(2, 1)
+        defer Env.release(move env)
+        let other = Store.create_in(env, tiny(), local())?
+        defer Store.close(move other)
+        let others = other.reader()
+        defer Reader.release(move others)
+        let readers = Vec.new_linear<Reader>()
+        defer Vec.drain_with(move readers) { move reader => Reader.release(move reader) }
+        let held = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move held) { move snapshot => Snapshot.release(move snapshot) }
+        {
+            let s = Store.create_in(env, tiny(), local())?
+            defer Store.close(move s)
+            readers.push(s.reader())
+            held.push(readers[0].snapshot()?)
+            held.push(s.snapshot()?)
+            assert ask_reader(others) == .Busy
+        }
+        assert env.stats().snapshots_open == 0
+        let taken = others.snapshot()?
+        defer Snapshot.release(move taken)
+        // None is left, and yet that is not why these fail.
+        assert ask_reader(readers[0]) == .Closed
+        for snapshot in held { assert ask_share(snapshot) == .TooOld }
+        assert env.stats().snapshots_open == 1
+    }
+}
+
+test "a store that was reclaimed gives back nothing that another one has now" {
+    let env = env_of_snapshots(2, 2)
+    defer Env.release(move env)
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
+    assert env_take_slot(env, a, .Snapshot, true) is .Taken(.Writer)
+    assert env_take_slot(env, a, .Snapshot, false) is .Taken(.Reader)
+    assert env_take_slot(env, b, .Snapshot, false) is .Taken(.Reader)
+    assert env_take_slot(env, b, .Snapshot, false) is .Full
+    // Scans are counted on their own.
+    assert env_take_slot(env, b, .Scan, false) is .Taken(.Reader)
+    env.reclaim(a)
+    assert env.stats().snapshots_open == 1
+    env_return_slot(env, a, .Snapshot, .Reader)
+    env_return_slot(env, a, .Snapshot, .Writer)
+    assert env.stats().snapshots_open == 1
+    assert env_take_slot(env, a, .Snapshot, false) is .Closed
+    env_return_slot(env, b, .Snapshot, .Reader)
+    assert env.stats().snapshots_open == 0
+    assert env.stats().scans_open == 1
+}

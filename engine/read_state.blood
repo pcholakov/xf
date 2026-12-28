@@ -8,7 +8,7 @@ namespace xf
 
 /// Which state of the store a read sees.
 @derive(Copy)
-pub struct ReadPoint {
+priv struct ReadPoint {
     pub lsn: Lsn,
     /// The cycle whose memtable holds the newest writes.
     pub cycle: u64,
@@ -41,7 +41,7 @@ priv fn Pin.oldest_cycle(p: Pin) -> u64 {
 
 /// What reads need from the store: memtables, sets of tables and their indexes, and who uses which.
 /// `ReadHandle` puts it behind a lock.
-pub struct ReadState {
+priv struct ReadState {
     /// The point after the last applied record.
     priv now: ReadPoint,
     /// By cycle: those that `now` or a pin needs.
@@ -54,6 +54,11 @@ pub struct ReadState {
     /// The immutable runs that the sets name. Run id zero is always the empty run.
     priv runs: Map<u64, LevelRun>,
     priv run_next: u64,
+    /// What the tables that are held take, and the lists that name them: `table_memory_bytes` of
+    /// each, and every run once. Whatever adds or drops one keeps this right, so that asking takes
+    /// the lock for no longer with many tables. That leaves out tables that a flush or a
+    /// compaction has not handed over yet, the writer's copy of the lists, and what `Map` needs.
+    priv metadata_bytes: u64,
     /// The visible sets, and older ones that a pin needs. Numbered in the order they appeared.
     priv sets: Map<u64, RunSet>,
     priv tables: Map<ContentId, Table>,
@@ -76,10 +81,11 @@ priv fn read_state_of(manifest: Manifest, move tables: Map<ContentId, Table>) ->
     let state = ReadState {
         now: ReadPoint { lsn: manifest.lsn, cycle, cycle_oldest: cycle, set: 0 },
         memtables: Map.new(),
-        slabs: slab_pool_for(slabs_max),
+        slabs: slab_pool_reserved(slabs_max),
         slabs_max,
         runs: Map.new(),
-        run_next: 0,
+        run_next: 1,
+        metadata_bytes: 0,
         sets: Map.new(),
         tables,
         pins: Map.new(),
@@ -90,37 +96,43 @@ priv fn read_state_of(manifest: Manifest, move tables: Map<ContentId, Table>) ->
     }
     state.memtables.insert(cycle, Memtable.new())
     state.runs.insert(0, level_run_new())
-    state.run_next = 1
+    let held: u64 = 0
+    state.tables.for_each { _, table => { held += table_memory_bytes(table) } }
+    state.metadata_bytes = held
     let set = run_set_new(manifest.tables.levels.len().to_u8()) // Fits: at most 8 levels.
-    if !level_run_empty(manifest.tables.flush) {
-        state.runs.insert(state.run_next, manifest.tables.flush.clone())
-        set = run_set_with(set, 0, state.run_next)
-        state.run_next += 1
-    }
+    set = run_set_with(set, 0, read_state_take_run(mut state, manifest.tables.flush))
     for i in 0..manifest.tables.levels.len() {
-        if level_run_empty(manifest.tables.levels[i]) { continue }
-        state.runs.insert(state.run_next, manifest.tables.levels[i].clone())
-        set = run_set_with(set, i + 1, state.run_next)
-        state.run_next += 1
+        let id = read_state_take_run(mut state, manifest.tables.levels[i])
+        set = run_set_with(set, i + 1, id)
     }
     state.sets.insert(0, set)
     state
 }
 
-/// See `ReadHandle.place`.
-pub fn ReadState.place(s: ReadState, table: ContentId, block: u64) -> Option<BlockPlace> {
+/// Adds `run` under a new run id, unless it is empty. Returns the id.
+priv fn read_state_take_run(mut s: ReadState, run: LevelRun) -> u64 {
+    if level_run_empty(run) { return 0 }
+    let id = s.run_next
+    s.run_next += 1
+    s.metadata_bytes += level_run_memory_bytes(run)
+    s.runs.insert(id, level_run_clone(run))
+    id
+}
+
+/// See `read_handle_place`.
+priv fn read_state_place(s: ReadState, table: ContentId, block: u64) -> Option<BlockPlace> {
     let .Some(t) = s.tables.get_view(table) else { return .None }
-    .Some(t.place(block))
+    .Some(table_place(t, block))
 }
 
 /// Where to start in a table, and how many blocks it has.
 @derive(Copy)
-pub struct TableStart { pub block: u64, pub blocks: u64 }
+priv struct TableStart { pub block: u64, pub blocks: u64 }
 
 /// The first block that may hold `key` or one after it. `None` if the table is not held.
-pub fn ReadState.table_seek(s: ReadState, id: ContentId, key: [u8]) -> Option<TableStart> {
+priv fn read_state_table_seek(s: ReadState, id: ContentId, key: [u8]) -> Option<TableStart> {
     let .Some(t) = s.tables.get_view(id) else { return .None }
-    .Some(TableStart { block: t.block_for(key), blocks: t.block_count() })
+    .Some(TableStart { block: table_block_for(t, key), blocks: table_block_count(t) })
 }
 
 /// What `read_state_clear` leaves for the caller to give back.
@@ -130,27 +142,24 @@ priv struct Cleared { priv memtables: Map<u64, Memtable>, priv slabs: SlabPool }
 priv fn read_state_clear(mut s: ReadState) -> Cleared {
     s.runs = Map.new()
     s.run_next = 0
+    s.metadata_bytes = 0
     s.sets = Map.new()
     s.tables = Map.new()
     s.pins = Map.new()
-    s.release_root()
+    read_state_release_root(mut s)
     s.claimed = Set.new()
     Cleared {
         memtables: std.mem.replace(mut s.memtables, Map.new()),
-        slabs: std.mem.replace(mut s.slabs, SlabPool.new()),
+        slabs: std.mem.replace(mut s.slabs, slab_pool_reserved(0)),
     }
 }
-
-/// The most bytes of a record that go into the memtable at once, since readers wait meanwhile. A
-/// larger write goes in whole.
-priv const WRITE_SLICE_BYTES: u64 = 262_144
 
 /// Where the writes from `first` on end that go in under one lock.
 priv fn slice_end(entries: EntryList, first: u64) -> u64 {
     let end = entries.len()
-    if entries.bytes_between(first, end) <= WRITE_SLICE_BYTES { return end }
+    if entries.bytes_between(first, end) <= LOCK_SLICE_BYTES { return end }
     let next = first
-    while next < end && entries.bytes_between(first, next) < WRITE_SLICE_BYTES { next += 1 }
+    while next < end && entries.bytes_between(first, next) < LOCK_SLICE_BYTES { next += 1 }
     next
 }
 
@@ -192,12 +201,17 @@ priv fn read_state_excess(mut s: ReadState) -> Vec<OwnedSlab> {
     slab_pool_trim(mut s.slabs, s.slabs_max - own)
 }
 
-/// Adds some writes, from `first` on: not much more than `WRITE_SLICE_BYTES`. Returns the first one
+/// Adds some writes, from `first` on: not much more than `LOCK_SLICE_BYTES`. Returns the first one
 /// that is left, or `None` if the record is complete. Reads see them all at once, after the last.
-pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u64) -> Option<u64> {
+priv fn read_state_write(
+    mut s: ReadState,
+    lsn: Lsn,
+    entries: EntryList,
+    first: u64,
+) -> Option<u64> {
     assert lsn > s.now.lsn
     let end = slice_end(entries, first)
-    let slabs = std.mem.replace(mut s.slabs, SlabPool.new())
+    let slabs = std.mem.replace(mut s.slabs, slab_pool_reserved(0))
     let is_there = s.memtables.modify(s.now.cycle) { mut m =>
         for i in first..end {
             m.write(mut slabs, lsn, entries.key(i), entries.kind(i), entries.body(i))
@@ -211,18 +225,22 @@ pub fn ReadState.write(mut s: ReadState, lsn: Lsn, entries: EntryList, first: u6
 }
 
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
-pub fn ReadState.hold(mut s: ReadState, move added: Vec<Table>) {
+priv fn read_state_hold(mut s: ReadState, move added: Vec<Table>) {
     for table in move added {
-        let _ = s.claimed.remove(table.info.id)
-        s.tables.insert(table.info.id, table)
+        let id = table.info.id
+        let _ = s.claimed.remove(id)
+        // Two pieces of work can write the same table. The new one takes the place of the other.
+        if s.tables.remove(id) is .Some(same) { s.metadata_bytes -= table_memory_bytes(same) }
+        s.metadata_bytes += table_memory_bytes(table)
+        s.tables.insert(id, table)
     }
 }
 
 /// Makes sure that the file of table `id` stays, from now until the work that needs it is done.
 /// Returns whether there is such a file already. If not, the caller writes it, and nobody may
 /// delete files between this and the moment when it has its name.
-pub fn ReadState.claim(mut s: ReadState, id: ContentId) -> bool {
-    let is_written = s.is_kept(id)
+priv fn read_state_claim(mut s: ReadState, id: ContentId) -> bool {
+    let is_written = read_state_is_kept(s, id)
     // Also if it is held, since that can end before the work does.
     s.claimed.insert(id)
     is_written
@@ -230,7 +248,7 @@ pub fn ReadState.claim(mut s: ReadState, id: ContentId) -> bool {
 
 /// Starts the next cycle with an empty memtable. Reads still need the last one's, until
 /// `show_flush`. The one before that must be in tables.
-pub fn ReadState.next_cycle(mut s: ReadState) {
+priv fn read_state_next_cycle(mut s: ReadState) {
     assert s.now.cycle_oldest == s.now.cycle
     s.now.cycle += 1
     s.memtables.insert(s.now.cycle, Memtable.new())
@@ -261,7 +279,7 @@ priv fn Needed.add_run_tables(mut n: Needed, s: ReadState, set: RunSet) {
         let id = run_set_at(set, depth)
         if id == 0 { continue }
         let .Some(run) = s.runs.get_view(id) else { assert false }
-        for i in 0..level_run_len(run) { n.tables.insert(level_run_id(run, level_run_row(run, i))) }
+        for i in 0..level_run_len(run) { n.tables.insert(level_run_row(run, i).id) }
     }
 }
 
@@ -271,7 +289,7 @@ priv struct KeptOnly {
     priv disk_bytes: u64,
     priv memory_bytes: u64,
     /// The part of `memory_bytes` for tables, and the lists of tables, that nothing else needs. As
-    /// `read_state_metadata_bytes` counts them.
+    /// `ReadState.metadata_bytes` counts them.
     priv metadata_bytes: u64,
 }
 
@@ -293,14 +311,14 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly 
         if !needed.runs.contains(id) { out.metadata_bytes += level_run_memory_bytes(run) }
         for i in 0..level_run_len(run) {
             let row = level_run_row(run, i)
-            if !seen.insert(level_run_id(run, row)) { continue }
+            if !seen.insert(row.id) { continue }
             out.memory_bytes += SET_TABLE_BYTES
-            if needed.tables.contains(level_run_id(run, row)) { continue }
-            out.tables.push(level_run_id(run, row))
+            if needed.tables.contains(row.id) { continue }
+            out.tables.push(row.id)
             out.disk_bytes += row.file_bytes
-            if s.tables.get_view(level_run_id(run, row)) is .Some(table) {
-                out.memory_bytes += table.memory_bytes()
-                out.metadata_bytes += table.memory_bytes()
+            if s.tables.get_view(row.id) is .Some(table) {
+                out.memory_bytes += table_memory_bytes(table)
+                out.metadata_bytes += table_memory_bytes(table)
             }
         }
     }
@@ -313,7 +331,7 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly 
 ///
 /// Returns the stamp up to which snapshots have to expire before the next tables can go, or 0 if
 /// the snapshots that are left keep none.
-pub fn ReadState.drop_unused(
+priv fn read_state_drop_unused(
     mut s: ReadState,
     options: LocalOptions,
     root_sets: Vec<RunSet>,
@@ -387,21 +405,13 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
         if !needed.sets.contains(number) { let _ = s.sets.remove(number) }
     }
     for id in s.tables.keys_view().to_vec() {
-        if !needed.tables.contains(id) { let _ = s.tables.remove(id) }
+        if needed.tables.contains(id) { continue }
+        if s.tables.remove(id) is .Some(gone) { s.metadata_bytes -= table_memory_bytes(gone) }
     }
     for id in s.runs.keys_view().to_vec() {
-        if !needed.runs.contains(id) { let _ = s.runs.remove(id) }
+        if needed.runs.contains(id) { continue }
+        if s.runs.remove(id) is .Some(gone) { s.metadata_bytes -= level_run_memory_bytes(gone) }
     }
-}
-
-/// What the tables that are held take, and the lists that name them: `Table.memory_bytes` of each,
-/// and every run once. That leaves out tables that a flush or a compaction has not handed over yet,
-/// the writer's copy of the lists, and what `Map` needs.
-priv fn read_state_metadata_bytes(s: ReadState) -> u64 {
-    let bytes: u64 = 0
-    s.tables.for_each { _, table => { bytes += table.memory_bytes() } }
-    s.runs.for_each { _, run => { bytes += level_run_memory_bytes(run) } }
-    bytes
 }
 
 /// The slabs in memtables that only pins need. The oldest of those memtables goes once all pins
@@ -460,11 +470,9 @@ priv fn read_state_pin(mut s: ReadState, stamp: u64) -> u64 {
     id
 }
 
-/// Counts one more holder of a pin. Does nothing if it has expired.
-pub fn ReadState.pin_again(mut s: ReadState, id: u64) {
-    if s.pins.remove(id) is .Some(pin) {
-        s.pins.insert(id, Pin { holders: pin.holders + 1, ..pin })
-    }
+/// Counts one more holder of a pin. Returns false if it has expired.
+priv fn read_state_pin_again(mut s: ReadState, id: u64) -> bool {
+    s.pins.modify(id) { mut pin => { pin.holders += 1 } }
 }
 
 /// Counts a read that takes several locks as one more holder of a pin. Returns the point that it
@@ -478,7 +486,7 @@ priv fn read_state_pin_memtables(mut s: ReadState, id: u64) -> Option<ReadPoint>
 }
 
 /// Counts a scan of `from..to` as one more holder of a pin. Returns the point that it reads, and
-/// the tables: see `runs_between`. `None` if the pin has expired.
+/// the tables: see `read_state_runs_between`. `None` if the pin has expired.
 ///
 /// All this takes one lock. A flush in between could drop a memtable that the scan is to read.
 priv fn read_state_pin_scan(
@@ -488,7 +496,7 @@ priv fn read_state_pin_scan(
     to: Vec<u8>,
 ) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
     let .Some(point) = read_state_pin_memtables(mut s, id) else { return .None }
-    .Some((point, s.runs_between(point, from, to)))
+    .Some((point, read_state_runs_between(s, point, from, to)))
 }
 
 /// Gives up one holder's claim: that of a scan which reads the older memtable, if `holds_older`.
@@ -510,14 +518,14 @@ priv fn read_state_unpin_old(mut s: ReadState, id: u64, holds_older: bool) -> bo
 }
 
 /// The point that a pin holds on to, or `None` if it has expired.
-pub fn ReadState.pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
+priv fn read_state_pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
     let .Some(pin) = s.pins.get_view(id) else { return .None }
     .Some(pin.point)
 }
 
-/// Keeps `tables`, which are held now, until `release_root`. Returns whether it could: only one
-/// root can be on hold.
-pub fn ReadState.hold_root(mut s: ReadState, move tables: Vec<ContentId>) -> bool {
+/// Keeps `tables`, which are held now, until `read_state_release_root`. Returns whether it could:
+/// only one root can be on hold.
+priv fn read_state_hold_root(mut s: ReadState, move tables: Vec<ContentId>) -> bool {
     if s.root_held is .Some(_) { return false }
     for id in tables { assert s.tables.contains(id) }
     s.root_held = .Some(tables)
@@ -525,14 +533,14 @@ pub fn ReadState.hold_root(mut s: ReadState, move tables: Vec<ContentId>) -> boo
 }
 
 /// What only the hold needed goes with the next `drop_unused`. Does nothing if there is none.
-pub fn ReadState.release_root(mut s: ReadState) { s.root_held = .None }
+priv fn read_state_release_root(mut s: ReadState) { s.root_held = .None }
 
 /// Whether a `RootHold` keeps the tables of a root.
-pub fn ReadState.is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
+priv fn read_state_is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) }
 
 /// For each run of a point, newest first, the tables that may have keys in `from..to`. Nothing if
 /// that range is empty.
-pub fn ReadState.runs_between(
+priv fn read_state_runs_between(
     s: ReadState,
     point: ReadPoint,
     from: Vec<u8>,
@@ -550,7 +558,7 @@ pub fn ReadState.runs_between(
             for at in level_run_seek(run, from)..level_run_len(run) {
                 let row = level_run_row(run, at)
                 if !is_key_before(level_run_key_first(run, row), to) { break }
-                some.push(level_run_id(run, row))
+                some.push(row.id)
             }
         }
         out.push(some)
@@ -572,23 +580,20 @@ priv fn read_state_flush_slice(
 }
 
 /// The point after the last applied record.
-pub fn ReadState.now(s: ReadState) -> ReadPoint { s.now }
+priv fn read_state_now(s: ReadState) -> ReadPoint { s.now }
 
-/// Whether `ReadHandle.clear` has let go of everything.
-pub fn ReadState.is_cleared(s: ReadState) -> bool { !s.sets.contains(s.now.set) }
+/// Whether `read_handle_clear` has let go of everything.
+priv fn read_state_is_cleared(s: ReadState) -> bool { !s.sets.contains(s.now.set) }
 
 /// Whether the file of table `id` must stay.
-pub fn ReadState.is_kept(s: ReadState, id: ContentId) -> bool {
+priv fn read_state_is_kept(s: ReadState, id: ContentId) -> bool {
     s.tables.contains(id) || s.claimed.contains(id)
 }
 
 /// The names of all tables whose files must stay.
-pub fn ReadState.kept_ids(s: ReadState) -> Set<ContentId> {
+priv fn read_state_kept_ids(s: ReadState) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
     s.claimed.for_each { id => { let _ = out.insert(id) } }
     for id in s.tables.keys_view().to_vec() { out.insert(id) }
     out
 }
-
-/// The names of all tables held.
-pub fn ReadState.table_ids(s: ReadState) -> Vec<ContentId> { s.tables.keys_view().to_vec() }

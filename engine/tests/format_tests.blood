@@ -16,7 +16,7 @@ priv fn small_root() -> Manifest
     defer Store.close(move s)
     apply_log(mut s, log_of(1, .Uniform, 130))
     publish(mut s)
-    let set = s.tables_visible()
+    let set = tables_visible(s)
     assert set.level(1).len() > 0
     s.manifest_published()
 }
@@ -42,8 +42,8 @@ test "the root of a fixed log is pinned" {
 /// Reads every table of a root, block by block.
 pub fn read_root(m: Manifest) needs { TableFiles } fails { std.sys.IoError, Corrupt } {
     for info in m.tables.all() {
-        let table = Table.open(info)?
-        for i in 0..table.block_count() { let _ = table.place(i).read()? }
+        let table = table_open(info)?
+        for i in 0..table_block_count(table) { let _ = block_place_read(table_place(table, i))? }
     }
 }
 
@@ -95,7 +95,7 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
     let tail_start = bytes.len() - info.tail_bytes
     // Each index entry starts with its block's hash. None is read if the damage is in the tail.
     let blocks: Vec<BlockInfo> = []
-    let parsed: Option<Table> = try Table.of_tail(bytes[tail_start..bytes.len()], info)
+    let parsed: Option<Table> = try table_of_tail(bytes[tail_start..bytes.len()], info)
     if parsed is .Some(table) { blocks = blocks_of(table) }
     if at < tail_start && blocks.len() > 0 {
         let entry_at = tail_start
@@ -142,10 +142,10 @@ test "nonsense with a valid name is refused" (seed: u64) {
                 let damaged = info.clone()
                 damage_table(mut r, mut file, mut damaged)
                 table_write(damaged.id, file)?
-                let opened: Option<Table> = try Table.open(damaged)
+                let opened: Option<Table> = try table_open(damaged)
             let .Some(table) = opened else { continue }
-                for i in 0..table.block_count() {
-                    let read: Option<Block> = try table.place(i).read()
+                for i in 0..table_block_count(table) {
+                    let read: Option<Block> = try block_place_read(table_place(table, i))
                     let .Some(block) = read else { continue }
                     let at = block.seek([])
                     // Bounded: moves forward by at least three bytes.
@@ -172,7 +172,7 @@ test "a manifest that breaks a limit is refused" {
             t.deletes = 0
             t.operands = 0
             match broken {
-                0 => { t.entry_bytes = c.table_bytes_max() + 1 }
+                0 => { t.entry_bytes = config_table_bytes_max(c) + 1 }
                 1 => { t.deletes = 1 }
                 2 => { t.operands = 1 }
                 3 => { t.entries = t.entry_bytes }
@@ -187,7 +187,7 @@ test "a manifest that breaks a limit is refused" {
         let edge = sound.clone()
         edge.tables.flush = level_run_new()
         let flush_max = c.memtable_bytes_max + c.record_bytes_max
-        let most = c.table_bytes_max()
+        let most = config_table_bytes_max(c)
         for bytes in [most, most, flush_max - 2 * most] {
             let key = key_of(level_run_len(edge.tables.flush))
             edge.tables.flush.push(TableInfo {
@@ -208,7 +208,7 @@ test "a manifest that breaks a limit is refused" {
         assert is_manifest_refused(edge)
         let full = sound.clone()
         let t = level_run_info(full.tables.levels[0], 0)
-        t.entry_bytes = c.table_bytes_max()
+        t.entry_bytes = config_table_bytes_max(c)
         full.tables.levels[0] = level_run_new()
         for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
             t.key_first = key_of(i)

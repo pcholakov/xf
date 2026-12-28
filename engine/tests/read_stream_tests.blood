@@ -56,7 +56,7 @@ priv fn long_log() -> Vec<(Lsn, Batch)> {
             writes.push(.Merge { key: key_of(KEY_WIDE), operand: hot_body(mut r, 500) })
         }
         if i == 50 || i == 120 || i == 121 {
-            let operand = hot_body(mut r, READ_SLICE_BYTES + 40_000 + i)
+            let operand = hot_body(mut r, LOCK_SLICE_BYTES + 40_000 + i)
             writes.push(.Merge { key: key_of(KEY_LARGE), operand })
         }
         if i == 70 {
@@ -126,7 +126,7 @@ priv fn check_long_reads(l: Long)
     needs { TableFiles, Operators, std.test.Asserts }
     fails { SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt }
 {
-    let snapshot = l.store.snapshot()
+    let snapshot = l.store.snapshot()?
     defer Snapshot.release(move snapshot)
     for n in KEYS_LONG {
         let wanted = l.model.values.get_cloned(key_of(n))
@@ -215,7 +215,7 @@ test "a scan lets go of the memory that one large entry took" {
         }
         let write: Write = .Merge { key: key_of(2), operand: [1] }
         long_apply(mut l, Batch { writes: [write], is_checkpoint: false })?
-        let snapshot = l.store.snapshot()
+        let snapshot = l.store.snapshot()?
         defer Snapshot.release(move snapshot)
         let scan = snapshot.scan(key_of(0), key_of(9))?
         defer Scan.close(move scan)
@@ -235,7 +235,7 @@ test "a scan keeps no copy of a large key that it has returned" {
         let keys: Vec<Vec<u8>> = [[0], large, [2], [3]]
         let writes: Vec<Write> = [.Put { key: key.clone(), value: [7] } for key in keys]
         long_apply(mut l, Batch { writes, is_checkpoint: false })?
-        let snapshot = l.store.snapshot()
+        let snapshot = l.store.snapshot()?
         defer Snapshot.release(move snapshot)
         for is_back in [false, true] {
             let scan = if is_back {
@@ -289,7 +289,7 @@ priv layer ExpiringAppend(state: std.sync.Shared<std.sync.Mutex<ReadState>>): Op
     fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
         std.sync.Shared.with_mutex(state) { mut s =>
             s.pins = Map.new()
-            let _ = s.drop_unused(local_brief(), [], 0)
+            let _ = read_state_drop_unused(mut s, local_brief(), [], 0)
         }
         joined(older, newer)
     }
@@ -303,7 +303,7 @@ test "a snapshot that expires between two slices is too old" {
         long_fill(mut l, LONG_RECORDS)?
         assert is_flushing(l.store)
         for how in LONG_READS {
-            let snapshot = l.store.snapshot()
+            let snapshot = l.store.snapshot()?
             defer Snapshot.release(move snapshot)
             let is_old = try {
                 provide { ExpiringAppend(l.store.state.shared) } {
@@ -375,7 +375,8 @@ priv enum Meanwhile { SplitLeaves, EndFlush }
 /// Starts a read of `KEY_BARE` on another thread, and does `meanwhile` between its first lock and
 /// its second. Returns whether it read what the store held before.
 priv fn is_read_across(mut l: Long, how: LongRead, meanwhile: Meanwhile) -> bool
-    needs { TableFiles, Operators, std.tasks.Tasks } fails { ApplyError, std.sys.IoError, Corrupt }
+    needs { TableFiles, Operators, std.tasks.Tasks }
+    fails { ApplyError, TooBusy, std.sys.IoError, Corrupt }
 {
     let handles: std.sync.Channel<Snapshot> = std.sync.Channel.new(1)
     defer std.sync.Channel.close_drain(move handles) { move x => Snapshot.release(move x) }
@@ -387,7 +388,7 @@ priv fn is_read_across(mut l: Long, how: LongRead, meanwhile: Meanwhile) -> bool
     defer std.sync.Shared.release(move stop)
     let wanted = l.model.values.get_cloned(key_of(KEY_BARE))
     {
-        let snapshot = l.store.snapshot()
+        let snapshot = l.store.snapshot()?
         defer Snapshot.release(move snapshot)
         assert hand_over(handles, snapshot)
     }
@@ -445,7 +446,7 @@ priv fn end_flush(mut l: Long)
 priv fn nodes_of(s: Store, cycle: u64) -> u64 {
     s.state.with { mut state =>
         let .Some(m) = state.memtables.get_view(cycle) else { assert false }
-        m.nodes.end / NODE_BYTES // Exact.
+        m.nodes.end / MEM_NODE_BYTES // Exact.
     }
 }
 
@@ -489,7 +490,7 @@ test "long keys read the same on other threads while records are applied" {
         let handles: std.sync.Channel<Snapshot> = std.sync.Channel.new(2)
         defer std.sync.Channel.close_drain(move handles) { move x => Snapshot.release(move x) }
         {
-            let snapshot = l.store.snapshot()
+            let snapshot = l.store.snapshot()?
             defer Snapshot.release(move snapshot)
             for _ in 0..2 { assert hand_over(handles, snapshot) }
         }
@@ -514,7 +515,7 @@ test "a scan that wants a lot at once still copies little under each lock" {
         value.resize_u8(3000, 5)
         let writes: Vec<Write> = [.Put { key: key_of(i), value: value.clone() } for i in 0..1000u64]
         long_apply(mut l, Batch { writes, is_checkpoint: false })?
-        let snapshot = l.store.snapshot()
+        let snapshot = l.store.snapshot()?
         defer Snapshot.release(move snapshot)
         // The header, key and body of one entry.
         let each = ENTRY_HEADER_BYTES + key_of(0).len() + value.len()
@@ -527,12 +528,12 @@ test "a scan that wants a lot at once still copies little under each lock" {
             }
             defer Scan.close(move scan)
             // Ends within a copied batch, whose buffer then still shows how much was copied.
-            let wanted = 3 * READ_SLICE_BYTES - 10 * each
+            let wanted = 3 * LOCK_SLICE_BYTES - 10 * each
             assert scan.next(wanted)?.len() >= wanted / each
             let batch = scan.memtables[0].batch
             assert batch.len() > 0
             // One lock ends at the first entry that fills a slice.
-            assert batch.first + batch.len() <= READ_SLICE_BYTES / each + 1
+            assert batch.first + batch.len() <= LOCK_SLICE_BYTES / each + 1
         }
     }
 }

@@ -14,19 +14,19 @@ priv const DISTANCE_MAX: u64 = 65_535
 priv const TABLE_BITS: u32 = 12
 
 /// Compresses one input after another.
-pub struct Compressor {
+priv struct Compressor {
     /// Where four bytes with this hash were seen last, plus one. Zero if nowhere.
     priv seen: Vec<u32>,
 }
 
 /// A compressor. All of them make the same bytes.
-pub fn Compressor.new() -> Compressor { Compressor { seen: Vec.filled(1u64 << TABLE_BITS, 0u32) } }
+priv fn compressor_new() -> Compressor { Compressor { seen: Vec.filled(1u64 << TABLE_BITS, 0u32) } }
 
 @overflow(wrap)
 priv fn hash_of(four: u32) -> u64 { ((four * 0x9e37_79b1) >> (32 - TABLE_BITS)).to_u64() }
 
 /// Adds `input`, compressed, to the end of `out`.
-pub fn Compressor.add(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
+priv fn compressor_add(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
     assert input.len() <= 0x7fff_ffff
     for slot in mut c.seen { slot = 0 }
     let literals: u64 = 0 // Where those start that are not written yet.
@@ -57,7 +57,7 @@ pub fn Compressor.add(mut c: Compressor, input: [u8], mut out: Vec<u8>) {
     push_sequence(mut out, input[literals..input.len()], .None)
 }
 
-/// The most that `Compressor.add` makes of `bytes`. A match never takes more than it saves, and
+/// The most that `compressor_add` makes of `bytes`. A match never takes more than it saves, and
 /// literals take a byte for each 255 of them, and a few more.
 priv fn compressed_bytes_max(bytes: u64) -> u64 { bytes + bytes / 255 + 16 } // Rounds down.
 
@@ -99,7 +99,7 @@ priv fn length_at(input: [u8], mut at: u64, token: u64) -> u64 fails { Corrupt }
     fail Corrupt.BadFormat
 }
 
-/// Undoes `Compressor.add`, into `out`, which must be empty. The result must have `bytes` bytes.
+/// Undoes `compressor_add`, into `out`, which must be empty. The result must have `bytes` bytes.
 /// `input` may be anything.
 priv fn decompress(input: [u8], bytes: u64, mut out: Vec<u8>) fails { Corrupt } {
     assert out.len() == 0

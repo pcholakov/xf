@@ -33,7 +33,7 @@ priv fn stall_key(mut r: Random, keys: Keys, i: u64) -> u64 {
 /// The most compaction that falls due while a cycle advances by `share` steps. The first half has
 /// the least time for its work, since it starts once the last memtable is in tables.
 priv fn due_max(c: Config, share: u64) -> u64 {
-    share * c.cycle_work_max() / (PROGRESS_HALF - PROGRESS_FLUSH)
+    share * config_cycle_work_max(c) / (PROGRESS_HALF - PROGRESS_FLUSH)
 }
 
 /// `checkpoint_one_in` of zero sends no checkpoint records.
@@ -74,8 +74,8 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         apply(mut s, Lsn { raw: i + 1 }, batch) catch { _ => assert false }
         // Most of these stores outgrow their levels. What one is planned with changes slowly, and
         // the set from which the cycle began can have been the larger one.
-        let set = s.tables_visible()
-        let now = set.grown(c)
+        let set = tables_visible(s)
+        let now = table_set_grown(set, c)
         let growth = now.level_growth
         now.level_growth = std.num.max(growth, growth_before)
 
@@ -86,7 +86,8 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
             let share = std.num.max(by_bytes, by_records) + 1
             // Each half may overshoot by the two entries it merges last.
             let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
-            let allowed = std.num.max(due_max(now, share), c.record_ahead_max()) + 4 * entry_max
+            let ahead = config_record_ahead_max(c)
+            let allowed = std.num.max(due_max(now, share), ahead) + 4 * entry_max
             assert s.work().record <= allowed
             // The writes to one key are taken together.
             let flush_bytes = c.memtable_bytes_max + c.record_bytes_max
@@ -98,19 +99,19 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
         last = s.root_defined()
         growth_before = growth
         worst.cycles += 1
-        assert s.work().cycle_last <= now.cycle_work_max()
-        let used = s.work().cycle_last * 1000 / now.cycle_work_max()
+        assert s.work().cycle_last <= config_cycle_work_max(now)
+        let used = s.work().cycle_last * 1000 / config_cycle_work_max(now)
         worst.cycle_work = std.num.max(worst.cycle_work, used)
         for level in 1..c.levels + 1 {
             let bytes_held = tables_bytes(set.level(level))
             if bytes_held > 0 { worst.depth = std.num.max(worst.depth, level.to_u64()) }
-            let limit = now.level_bytes_max(level)
+            let limit = config_level_bytes_max(now, level)
             if level < c.levels && bytes_held > limit {
                 worst.excess = std.num.max(worst.excess, bytes_held - limit)
             }
         }
         // Even levels receive data in the second half and shed it in the next first half.
-        assert worst.excess <= c.shed_bytes_max()
+        assert worst.excess <= config_shed_bytes_max(c)
     }
     worst.written = s.traffic().written
     worst.received = s.traffic().received
@@ -159,19 +160,20 @@ test "a store that outgrows its levels goes on, with work that grows as slowly a
                 apply(mut s, Lsn { raw: i + 1 }, Batch { writes: [write], is_checkpoint: false })?
                 if s.root_defined() == last { continue }
                 last = s.root_defined()
-                let set = s.tables_visible()
-                let now = set.grown(c)
+                let set = tables_visible(s)
+                let now = table_set_grown(set, c)
                 // The set from which the cycle began can have been the larger one.
                 let growth = now.level_growth
                 now.level_growth = std.num.max(growth, growth_before)
                 growth_before = growth
-                assert s.work().cycle_last <= now.cycle_work_max()
+                assert s.work().cycle_last <= config_cycle_work_max(now)
                 for level in 1..levels {
-                    let limit = now.level_bytes_max(level) + now.shed_bytes_max()
+                    let limit = config_level_bytes_max(now, level) + config_shed_bytes_max(now)
                     assert tables_bytes(set.level(level)) <= limit
                 }
             }
-            assert tables_bytes(s.tables_visible().level(levels)) > 5 * c.level_bytes_max(levels)
+            let held = tables_bytes(tables_visible(s).level(levels))
+            assert held > 5 * config_level_bytes_max(c, levels)
             let again = Store.open(s.manifest_published(), local())?
             defer Store.close(move again)
             assert again.root_defined() == s.root_published()
@@ -203,10 +205,10 @@ test "a level sheds what it receives although records are far larger than tables
             let key = if i < 15_000 { (1 << 20) + i } else { i }
             let write: Write = .Put { key: key_of(key), value: [1, 2, 3, 4, 5, 6, 7, 8] }
             apply(mut s, Lsn { raw: i + 1 }, Batch { writes: [write], is_checkpoint: false })?
-            let set = s.tables_visible()
-            let now = set.grown(c)
+            let set = tables_visible(s)
+            let now = table_set_grown(set, c)
             let held = tables_bytes(set.level(2))
-            assert held <= now.level_bytes_max(2) + now.shed_bytes_max()
+            assert held <= config_level_bytes_max(now, 2) + config_shed_bytes_max(now)
         }
     }
 }
@@ -247,9 +249,9 @@ test "a record that follows a large one works ahead no more than allowed" {
             let share = 64 * 16 * PROGRESS_FULL / c.memtable_bytes_max
             let due = due_max(c, share)
             // Each half may overshoot by the two entries it merges last.
-            assert s.work().record <= std.num.max(due, c.record_ahead_max()) + 4 * 16
+            assert s.work().record <= std.num.max(due, config_record_ahead_max(c)) + 4 * 16
             most = std.num.max(most, s.work().record)
         }
-        assert most >= c.record_ahead_max()
+        assert most >= config_record_ahead_max(c)
     }
 }

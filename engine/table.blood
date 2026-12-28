@@ -42,7 +42,7 @@ pub struct TableInfo {
 
 /// What the index says about a block.
 @derive(Eq)
-pub struct BlockInfo {
+priv struct BlockInfo {
     pub id: ContentId,
     pub start: u64,
     pub end: u64,
@@ -55,7 +55,7 @@ pub struct BlockInfo {
 ///
 /// It is one buffer, as it is in the file, and not one for each block: many small ones that live
 /// as long as the table would leave holes all over the memory of the process.
-pub struct Table {
+priv struct Table {
     pub info: TableInfo,
     priv tail: Vec<u8>,
     /// Where the index entry of each block starts in `tail`.
@@ -63,10 +63,10 @@ pub struct Table {
 }
 
 /// Everything needed to read one block.
-pub struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
+priv struct BlockPlace { pub table: ContentId, pub block: BlockInfo }
 
 /// Which bytes of a table's file hold a block.
-pub struct BlockBytes {
+priv struct BlockBytes {
     pub table: ContentId,
     pub block: ContentId,
     pub start: u64,
@@ -218,7 +218,7 @@ priv fn table_builder_reset(mut t: TableBuilder) {
 /// trusted to say where each block is and what it hashes to. There is at least one block, they fill
 /// the file up to the tail, and their lower bounds increase, so they can be searched by bisection.
 /// The filter is not empty.
-pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
+priv fn table_of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     if ContentId.of(tail) != info.id { fail Corrupt.BadHash }
     if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
     if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
@@ -253,18 +253,18 @@ pub fn Table.of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
 }
 
 /// How many blocks the table has: at least one.
-pub fn Table.block_count(t: Table) -> u64 { t.entries_at.len() }
+priv fn table_block_count(t: Table) -> u64 { t.entries_at.len() }
 
 /// What the table takes: its tail, where the entry of each block starts in it, and its two keys.
-pub fn Table.memory_bytes(t: Table) -> u64 {
+priv fn table_memory_bytes(t: Table) -> u64 {
     t.tail.len() + table_offset_bytes(t) + t.info.key_first.len() + t.info.key_last.len()
 }
 
-/// The part of `Table.memory_bytes` that only the table itself says, and no manifest.
+/// The part of `table_memory_bytes` that only the table itself says, and no manifest.
 priv fn table_offset_bytes(t: Table) -> u64 { 8 * t.entries_at.len() }
 
 /// Where block number `block` is.
-pub fn Table.place(t: Table, block: u64) -> BlockPlace {
+priv fn table_place(t: Table, block: u64) -> BlockPlace {
     BlockPlace {
         table: t.info.id,
         block: BlockInfo {
@@ -288,15 +288,15 @@ priv fn Table.lower(t: Table, block: u64) -> [u8] {
 }
 
 /// Tells which keys the table does not have: see filter.blood.
-pub fn Table.filter(t: Table) -> [u8] {
+priv fn table_filter(t: Table) -> [u8] {
     let end = t.tail.len() - FOOTER_BYTES
     t.tail[std.bytes.load_u64_le(t.tail, end)..end]
 }
 
 /// The one block that may hold `key`: the last whose lower bound is at or before it.
-pub fn Table.block_for(t: Table, key: [u8]) -> u64 {
+priv fn table_block_for(t: Table, key: [u8]) -> u64 {
     // The first block's bound is empty, so it is at or before any key.
-    loop (low: u64 = 0, high: u64 = t.block_count()) {
+    loop (low: u64 = 0, high: u64 = table_block_count(t)) {
         if high - low == 1 { break low }
         let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
         if !is_key_before(key, t.lower(middle)) { continue(middle, high) }

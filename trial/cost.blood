@@ -115,7 +115,9 @@ pub fn cost(dir: str, what: str, count: u64)
         }
         defer xf.disk.Store.close(move store)
         cost_fill(mut store)?
-        let snapshot = store.snapshot()
+        let snapshot = store.snapshot() catch {
+            xf.TooBusy {} => fail Failure { what: "every snapshot slot was busy" }
+        }
         defer xf.disk.Snapshot.release(move snapshot)
         let start = std.perf.now_ns()
         let allocations = std.perf.heap_allocs()

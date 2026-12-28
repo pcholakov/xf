@@ -112,7 +112,7 @@ Odd and even halves keep each level from acting as both source and target in the
 
 ### Pacing and lending work to a helper thread
 
-Records advance a cycle's `Progress` from `0` to `65,536`. Without a helper thread, the store does its share of flushing or compaction after each record. It works ahead by a 2× lead (`LEAD = 2`, capped at `record_ahead_max` per record), leaving less work for an unexpected checkpoint. A checkpoint record finishes the cycle's remaining compaction synchronously. That cost grows with the cycle: it reached 10–11 seconds in the 24-hour soak at 78 GiB per replica. Callers must account for that cost when choosing checkpoint frequency.
+Records advance a cycle's `Progress` from `0` to `65,536`. Without a helper thread, the store does its share of flushing or compaction after each record. It works ahead by a 2× lead (`LEAD = 2`, capped at `config_record_ahead_max` per record), leaving less work for an unexpected checkpoint. A checkpoint record finishes the cycle's remaining compaction synchronously. That cost grows with the cycle: it reached 10–11 seconds in the 24-hour soak at 78 GiB per replica. Callers must account for that cost when choosing checkpoint frequency.
 
 To move flush or compaction work from the apply thread, a caller can lend the current flush or compaction half to a helper thread via `Store.lend` / `Loan.advance` / `Store.take_back` (`Store::start_helper` in Rust). Because each output becomes visible only at its fixed cycle progress (`PROGRESS_FLUSH`, `PROGRESS_HALF`, or cycle end), lending work **never changes a root hash**. If the helper falls behind, `Store.is_waiting` reports when a caller must wait, spreading pauses across the remaining cycle instead of stalling one record at the boundary.
 
@@ -122,17 +122,17 @@ To move flush or compaction work from the apply thread, a caller can lend the cu
 
 `engine/plan.blood` selects tables to move down when a level exceeds its limit or its dynamic share of the deepest populated level. The dynamic share prevents deletion markers (tombstones) from accumulating in upper levels:
 
-1. Group adjacent tables until each group (except possibly the last) holds at least half of `table_bytes_max`.
-2. Repeatedly pick the group with the lowest overlap-to-size ratio in the level below. Break ties by lowest key. Stop when the level meets its goal or the next group would exceed `level_work_max`.
-3. If the store outgrows its configured capacity, `Config.grown_for` raises the effective growth factor to the smallest value that fits the deepest level. It scales intermediate limits and budgets proportionally.
+1. Group adjacent tables until each group (except possibly the last) holds at least half of `config_table_bytes_max`.
+2. Repeatedly pick the group with the lowest overlap-to-size ratio in the level below. Break ties by lowest key. Stop when the level meets its goal or the next group would exceed `config_level_work_max`.
+3. If the store outgrows its configured capacity, `config_grown_for` raises the effective growth factor to the smallest value that fits the deepest level. It scales intermediate limits and budgets proportionally.
 
-**Why grouping matters.** An early version of `plan.blood` scored individual tables. While proving the bound in Lean 4, we found a counterexample (`a4cd7a3`): many tiny tables in level $k$ can all overlap the same full-sized table in level $k+1$. The planner charged each small table for the entire large table below. This exhausted `level_work_max` while removing almost nothing. Grouping small neighbors to at least `table_bytes_max / 2` bounds boundary-sharing overhead across the whole level to at most `2 * level_bytes` (`Budget.groupsFrom_overlap` in `proof/budget.lean`).
+**Why grouping matters.** An early version of `plan.blood` scored individual tables. While proving the bound in Lean 4, we found a counterexample (`a4cd7a3`): many tiny tables in level $k$ can all overlap the same full-sized table in level $k+1$. The planner charged each small table for the entire large table below. This exhausted `config_level_work_max` while removing almost nothing. Grouping small neighbors to at least `table_bytes_max / 2` bounds boundary-sharing overhead across the whole level to at most `2 * level_bytes` (`Budget.groupsFrom_overlap` in `proof/budget.lean`).
 
 `proof/budget.lean` is ~1,000 lines. `gate/run.sh` checks it whenever `plan.blood`, `config.blood`, or the budget rules in `store.blood` change. It proves the following for every configuration accepted by `Config.validate` and any key distribution:
 
 - While a store does not shrink, levels $1 \dots n$ end every cycle within the sum of their limits plus one flush per two levels.
 - When a store shrinks after its growth factor has increased, levels stay within a bound derived from the peak growth factor and drain back to their targets.
-- **Per-record work bound (`801254e`):** For non-checkpoint records, compaction reads are bounded by the work due with that record, or its allowed work-ahead if larger, plus two entries (`Config.record_work_max`). `apply` checks this bound at runtime, including on cycle-ending non-checkpoint records.
+- **Per-record work bound (`801254e`):** For non-checkpoint records, compaction reads are bounded by the work due with that record, or its allowed work-ahead if larger, plus two entries (`config_record_work_max`). `apply` checks this bound at runtime, including on cycle-ending non-checkpoint records.
 
 Because Lean verifies a mathematical model rather than Blood bytecode, `proof/run.sh` cross-checks the Lean model's limits, goals, due work, and chosen table groups against `engine/plan.blood` and `engine/config.blood` on 12,000 random test cases.
 
@@ -191,7 +191,7 @@ The six methods check different failure modes:
 | Tier | Mechanism | What it covers |
 |---|---|---|
 | 1. Compile-time + static gate | Blood effects (`caps: []`), `linear` types & `DiskPermit` scoping (`0a0b9a8`), `enum Phase`, `const` asserts, acyclic module dependencies (`gate/layers.tsv`) | Restrictions on engine effects, unreleased linear resources, permit access, illegal phase transitions, and cyclic dependencies |
-| 2. Deductive proof | Lean 4 (`proof/budget.lean`) + 12,000-case conformance | Model: compaction backlog stability and the per-record work bound (`Config.record_work_max`) for all valid configurations. Implementation: agreement on the tested cases. |
+| 2. Deductive proof | Lean 4 (`proof/budget.lean`) + 12,000-case conformance | Model: compaction backlog stability and the per-record work bound (`config_record_work_max`) for all valid configurations. Implementation: agreement on the tested cases. |
 | 3. Bounded models + conformance | `pkg/verify` (`publish_order`, `export_order`, `log_contract`, `root_lifecycle`, `adoption`) + code replay | Protocol state machines (223–11,111 states) and agreement between code and model within the checked bounds |
 | 4. Deterministic simulation | Seeded single-thread turn scheduler (`Turns.Lock`, `Turns.Disk`, `Nemesis` with `fsync` amnesia, too many open files (`EMFILE`), a read-only filesystem (`EROFS`), interrupted calls (`EINTR`), short reads/writes, random `readdir` order, zeroed/swapped/truncated files, and hung syncs) + bounded exhaustive `every_order_tests` | 60,000+ multi-thread fault/crash/export seeds; linearizable reader histories; in-memory reads during hung `fsync` |
 | 5. Mutation, fuzzing + runtime budgets | 1,034+ mutants across every `engine/` and `disk/` file (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 C-boundary seeds under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite gaps, untrusted input decoding, hot-path regressions, FFI safety |

@@ -6,6 +6,27 @@ priv fn sharded_cache_resize(c: ShardedBlockCache, bytes_max: u64) {
     sharded_cache_follow(c, std.sync.Atomic.new(bytes_max))
 }
 
+/// Changes the budget as `ShardedBlockCache` does.
+priv fn resize_cache(mut c: BlockCache, bytes_max: u64) {
+    let spare = blockcache_new(if blockcache_needs_tables(c, bytes_max) { bytes_max } else { 0 })
+    blockcache_resize(mut c, bytes_max, mut spare)
+    blockcache_release(move spare)
+}
+
+priv fn add_to_cache(mut c: BlockCache, id: ContentId, move block: Block) {
+    let shared = std.sync.Shared.new(move block)
+    blockcache_add(mut c, id, shared)
+    std.sync.Shared.release(move shared)
+}
+
+/// Uses a block, and returns whether the cache has it.
+priv fn use_cached(mut c: BlockCache, id: ContentId) -> bool {
+    let found = blockcache_find(mut c, id)
+    let is_held = found is .Some(_)
+    cached_release(move found)
+    is_held
+}
+
 priv fn block_of(n: u64) -> Vec<u8> {
     let r = Random { state: n }
     let bytes: Vec<u8> = []
@@ -27,20 +48,20 @@ priv fn gone_has(c: BlockCache, id: ContentId, gen: u64) -> bool {
 
 /// Every invariant of the internal tables and rings.
 priv fn check_invariants(c: BlockCache) needs { std.test.Asserts } {
-    assert c.bytes() <= c.data_bytes_max
+    assert blockcache_bytes(c) <= c.data_bytes_max
     assert c.blocks.count <= c.entries_max
     if c.bytes_max >= 65_536 {
-        assert c.bytes() + blockcache_metadata_bytes(c) <= c.bytes_max
+        assert blockcache_bytes(c) + blockcache_metadata_bytes(c) <= c.bytes_max
     }
     let held: u64 = 0
     let live: u64 = 0
-    for i in 0..c.blocks.slots.len() {
-        if c.blocks.slots[i].state is .Full {
-            held += c.blocks.slots[i].block.bytes_len() + CACHE_BLOCK_OVERHEAD
+    for i in 0..c.blocks.slots.len_linear() {
+        if c.blocks.slots[i].block is .Some(block) {
+            held += cached_size(block)
             live += 1
         }
     }
-    assert c.bytes() == held
+    assert blockcache_bytes(c) == held
     assert c.blocks.count == live
     assert c.new.count + c.proven.count == live
     assert c.gone.count <= 2 * live
@@ -58,19 +79,22 @@ priv fn check_invariants(c: BlockCache) needs { std.test.Asserts } {
 test "the cache returns what was added, and never outgrows its budget" (seed: u64) {
     let r = Random { state: seed }
     for budget in [0u64, 1000, 10_000] {
-        let c = BlockCache.new(budget)
+        let c = blockcache_new(budget)
+        defer blockcache_release(move c)
         let found: u64 = 0
         for _ in 0..3000 {
             // Low numbers come up more often.
             let block = block_of(r.below(1 + r.below(200)))
             let id = ContentId.of(block)
-            if c.find(id) is .Some(held) {
-                assert held.bytes == block
+            if blockcache_find(mut c, id) is .Some(held) {
+                let is_same = held.with { b => b.bytes == block }
+                std.sync.Shared.release(move held)
+                assert is_same
                 found += 1
             } else {
-                c.add(id, unchecked(block))
+                add_to_cache(mut c, id, unchecked(block))
             }
-            assert c.bytes() <= budget
+            assert blockcache_bytes(c) <= budget
             check_invariants(c)
         }
         assert (found > 0) == (budget > 0)
@@ -78,13 +102,18 @@ test "the cache returns what was added, and never outgrows its budget" (seed: u6
 }
 
 test "blocks in regular use stay while a scan passes through" {
-    let c = BlockCache.new(20 * (300 + CACHE_BLOCK_OVERHEAD))
+    let c = blockcache_new(20 * (300 + CACHE_BLOCK_OVERHEAD))
+    defer blockcache_release(move c)
     let hits: u64 = 0
     for n in 0..1000u64 {
         // Ten blocks in turn, each followed by one that is never used again.
         for block in [block_of(n % 10), block_of(1000 + n)] {
             let id = ContentId.of(block)
-            if c.find(id) is .Some(_) { hits += 1 } else { c.add(id, unchecked(block)) }
+            if use_cached(mut c, id) {
+                hits += 1
+            } else {
+                add_to_cache(mut c, id, unchecked(block))
+            }
         }
         check_invariants(c)
     }
@@ -97,13 +126,14 @@ priv fn use_block(mut c: BlockCache, n: u8) -> bool {
     let block = Vec.zeroed_u8(100)
     block[0] = n
     let id = ContentId.of(block)
-    if c.find(id) is .Some(_) { return true }
-    c.add(id, unchecked(block))
+    if use_cached(mut c, id) { return true }
+    add_to_cache(mut c, id, unchecked(block))
     false
 }
 
 test "a block earns its place by use, and keeps it while it is used" {
-    let c = BlockCache.new(10 * (100 + CACHE_BLOCK_OVERHEAD))
+    let c = blockcache_new(10 * (100 + CACHE_BLOCK_OVERHEAD))
+    defer blockcache_release(move c)
     // Used again while new, so all of these move to the long queue.
     for n in 0..10u8 {
         assert !use_block(mut c, n)
@@ -123,23 +153,24 @@ test "a block earns its place by use, and keeps it while it is used" {
 
 test "a cache can shrink to half, to zero, and grow back" {
     let budget = 20 * (100 + CACHE_BLOCK_OVERHEAD)
-    let c = BlockCache.new(budget)
+    let c = blockcache_new(budget)
+    defer blockcache_release(move c)
     for n in 0..20u8 {
         let block = Vec.filled(100, n)
         let id = ContentId.of(block)
-        c.add(id, unchecked(block))
+        add_to_cache(mut c, id, unchecked(block))
         check_invariants(c)
     }
-    assert c.bytes() == budget
+    assert blockcache_bytes(c) == budget
     assert c.blocks.count == 20
-    blockcache_resize(mut c, budget / 2)
-    assert c.bytes() <= budget / 2
+    resize_cache(mut c, budget / 2)
+    assert blockcache_bytes(c) <= budget / 2
     assert c.blocks.count <= 10
     check_invariants(c)
-    blockcache_resize(mut c, 0)
-    assert c.bytes() == 0
+    resize_cache(mut c, 0)
+    assert blockcache_bytes(c) == 0
     assert c.blocks.count == 0
-    assert c.blocks.slots.len() == 0
+    assert c.blocks.slots.len_linear() == 0
     assert c.gone_names.slots.len() == 0
     assert c.new.count == 0
     assert c.new.slots.len() == 0
@@ -148,39 +179,40 @@ test "a cache can shrink to half, to zero, and grow back" {
     assert c.gone.count == 0
     assert c.gone.slots.len() == 0
     check_invariants(c)
-    blockcache_resize(mut c, budget)
+    resize_cache(mut c, budget)
     for n in 0..20u8 {
         let block = Vec.filled(100, n)
         let id = ContentId.of(block)
-        c.add(id, unchecked(block))
+        add_to_cache(mut c, id, unchecked(block))
         check_invariants(c)
     }
-    assert c.bytes() == budget
+    assert blockcache_bytes(c) == budget
     assert c.blocks.count == 20
 }
 
 test "shrinking a cache releases its metadata and keeps working" {
-    let c = BlockCache.new(1_048_576)
-    let slots_before = c.blocks.slots.len()
+    let c = blockcache_new(1_048_576)
+    defer blockcache_release(move c)
+    let slots_before = c.blocks.slots.len_linear()
     let rings_before = c.new.slots.len()
     for n in 0..3u8 {
         let block = Vec.filled(100, n)
-        c.add(ContentId.of(block), unchecked(block))
+        add_to_cache(mut c, ContentId.of(block), unchecked(block))
     }
-    blockcache_resize(mut c, 4096)
-    assert c.blocks.slots.len() < slots_before
-    assert c.gone_names.slots.len() == c.blocks.slots.len()
+    resize_cache(mut c, 4096)
+    assert c.blocks.slots.len_linear() < slots_before
+    assert c.gone_names.slots.len() == c.blocks.slots.len_linear()
     assert c.new.slots.len() < rings_before
     assert c.new.slots.len() <= 17
     assert c.gone.slots.len() <= 34
     check_invariants(c)
     let block = Vec.filled(100, 7u8)
     let id = ContentId.of(block)
-    c.add(id, unchecked(block))
-    assert c.contains(id)
+    add_to_cache(mut c, id, unchecked(block))
+    assert blockcache_contains(c, id)
     check_invariants(c)
-    blockcache_resize(mut c, 0)
-    assert c.blocks.slots.len() == 0
+    resize_cache(mut c, 0)
+    assert c.blocks.slots.len_linear() == 0
     assert c.gone_names.slots.len() == 0
     assert c.new.slots.len() == 0
     assert c.proven.slots.len() == 0
@@ -190,69 +222,59 @@ test "shrinking a cache releases its metadata and keeps working" {
 
 test "resizing above the table capacity rehashes and keeps blocks" {
     let small = 2 * (100 + CACHE_BLOCK_OVERHEAD)
-    let c = BlockCache.new(small)
-    let capacity_before = c.blocks.slots.len()
+    let c = blockcache_new(small)
+    defer blockcache_release(move c)
+    let capacity_before = c.blocks.slots.len_linear()
     let ids: Vec<ContentId> = []
     for n in 0..2u8 {
         let block = Vec.filled(100, n)
         let id = ContentId.of(block)
         ids.push(id)
-        c.add(id, unchecked(block))
+        add_to_cache(mut c, id, unchecked(block))
     }
     check_invariants(c)
     let big = 20 * (100 + CACHE_BLOCK_OVERHEAD)
-    blockcache_resize(mut c, big)
-    assert c.blocks.slots.len() > capacity_before
-    assert c.gone_names.slots.len() == c.blocks.slots.len()
-    for id in ids { assert c.contains(id) }
+    resize_cache(mut c, big)
+    assert c.blocks.slots.len_linear() > capacity_before
+    assert c.gone_names.slots.len() == c.blocks.slots.len_linear()
+    for id in ids { assert blockcache_contains(c, id) }
     check_invariants(c)
     for n in 2..20u8 {
         let block = Vec.filled(100, n)
         let id = ContentId.of(block)
-        c.add(id, unchecked(block))
+        add_to_cache(mut c, id, unchecked(block))
         check_invariants(c)
     }
     assert c.blocks.count == 20
 }
 
-test "clearing a populated cache drops blocks and keeps working" {
-    let budget = 4 * (100 + CACHE_BLOCK_OVERHEAD)
-    let c = BlockCache.new(budget)
-    let ids: Vec<ContentId> = []
-    for n in 0..4u8 {
-        let block = Vec.filled(100, n)
-        let id = ContentId.of(block)
-        ids.push(id)
-        c.add(id, unchecked(block))
-    }
-    assert c.bytes() > 0
-    blockcache_clear(mut c)
-    assert c.bytes() == 0
-    assert c.blocks.count == 0
-    assert c.new.count == 0
-    assert c.proven.count == 0
-    assert c.gone.count == 0
-    assert c.gone_names.count == 0
-    for id in ids { assert !c.contains(id) }
+test "a cache with larger tables still knows what was used, and what left it" {
+    let c = blockcache_new(4 * (100 + CACHE_BLOCK_OVERHEAD))
+    defer blockcache_release(move c)
+    for n in [1u8, 1, 2, 2, 3, 4, 5, 6] { let _ = use_block(mut c, n) }
+    let (proven, names) = (c.proven.count, c.gone_names.count)
+    assert proven > 0
+    assert names > 0
+    let capacity_before = c.new.slots.len()
+    resize_cache(mut c, 20 * (100 + CACHE_BLOCK_OVERHEAD))
+    assert c.new.slots.len() > capacity_before
     check_invariants(c)
-    blockcache_clear(mut c)
-    assert c.bytes() == 0
-    check_invariants(c)
-    let again = Vec.filled(100, 9u8)
-    let id = ContentId.of(again)
-    c.add(id, unchecked(again))
-    assert c.contains(id)
-    assert c.find(id) is .Some(_)
+    assert (c.proven.count, c.gone_names.count) == (proven, names)
+    // One that left comes back as one that was used.
+    let oldest = c.gone.slots[c.gone.head]
+    add_to_cache(mut c, oldest.id, unchecked(Vec.zeroed_u8(100)))
+    assert (c.proven.count, c.gone_names.count) == (proven + 1, names - 1)
     check_invariants(c)
 }
 
 test "a stale ghost does not erase a newer ghost admission" {
-    let c = BlockCache.new(2 * (100 + CACHE_BLOCK_OVERHEAD))
+    let c = blockcache_new(2 * (100 + CACHE_BLOCK_OVERHEAD))
+    defer blockcache_release(move c)
     for n in [1u8, 2, 3, 1, 2, 4, 4, 3] {
         let _ = use_block(mut c, n)
         check_invariants(c)
     }
-    blockcache_resize(mut c, 100 + CACHE_BLOCK_OVERHEAD)
+    resize_cache(mut c, 100 + CACHE_BLOCK_OVERHEAD)
     assert c.blocks.count == 1
     let _ = use_block(mut c, 4)
     check_invariants(c)
@@ -263,30 +285,32 @@ test "a stale ghost does not erase a newer ghost admission" {
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 50_000_000)
-priv fn churn_blocks(mut c: BlockCache, mut blocks: Vec<Block>, ids: Vec<ContentId>) -> u64 {
-    while blocks.len() > 0 {
-        let block = blocks.pop() catch { std.NotFound => assert false }
-        let index = blocks.len()
-        c.add(ids[index], block)
-    }
-    c.bytes()
+priv fn churn_blocks(
+    mut c: BlockCache,
+    blocks: Vec<std.sync.Shared<Block>>,
+    ids: Vec<ContentId>,
+) -> u64 {
+    for i in 0..ids.len() { blockcache_add(mut c, ids[i], blocks[i]) }
+    blockcache_bytes(c)
 }
 
 test "steady-state block churn never allocates once warmed up" {
     let budget = 8 * (100 + CACHE_BLOCK_OVERHEAD)
-    let c = BlockCache.new(budget)
+    let c = blockcache_new(budget)
+    defer blockcache_release(move c)
     for n in 0..8u8 {
         let bytes = Vec.filled(100, n)
-        c.add(ContentId.of(bytes), unchecked(bytes))
+        add_to_cache(mut c, ContentId.of(bytes), unchecked(bytes))
     }
-    let blocks: Vec<Block> = []
+    let blocks = Vec.new_linear<std.sync.Shared<Block>>()
+    defer Vec.drain_with(move blocks) { move block => std.sync.Shared.release(move block) }
     let ids: Vec<ContentId> = []
     for n in 8..200u8 {
         let bytes = Vec.filled(100, n)
         ids.push(ContentId.of(bytes))
-        blocks.push(unchecked(bytes))
+        blocks.push_linear(std.sync.Shared.new(unchecked(bytes)))
     }
-    assert churn_blocks(mut c, mut blocks, ids) <= budget
+    assert churn_blocks(mut c, blocks, ids) <= budget
     check_invariants(c)
 }
 
@@ -295,40 +319,39 @@ priv fn run_ops(
     mut c: BlockCache,
     ops: Vec<u8>,
     add_ids: Vec<ContentId>,
-    mut blocks: Vec<Block>,
+    blocks: Vec<std.sync.Shared<Block>>,
     find_ids: Vec<ContentId>,
 ) -> u64 {
     let add_at: u64 = 0
     let find_at: u64 = 0
     for op in ops {
         if op == 0 {
-            let id = add_ids[add_at]
-            let block = blocks.pop() catch { std.NotFound => assert false }
-            c.add(id, block)
+            blockcache_add(mut c, add_ids[add_at], blocks[add_at])
             add_at += 1
         } else {
-            let id = find_ids[find_at]
-            let _ = c.find(id)
+            let _ = use_cached(mut c, find_ids[find_at])
             find_at += 1
         }
     }
-    c.bytes()
+    blockcache_bytes(c)
 }
 
 test "promotions and ghost hits churn without internal allocations" {
     let budget = 10 * (100 + CACHE_BLOCK_OVERHEAD)
-    let c = BlockCache.new(budget)
+    let c = blockcache_new(budget)
+    defer blockcache_release(move c)
     // Fits: n is below 11.
     let ids: Vec<ContentId> = [ContentId.of(Vec.filled(100, n.to_u8())) for n in 0..11u64]
     // Warm-up: fill the cache with ten blocks.
     for n in 0..10u64 {
         // Fits: n is below 10.
         let bytes = Vec.filled(100, n.to_u8())
-        c.add(ids[n], unchecked(bytes))
+        add_to_cache(mut c, ids[n], unchecked(bytes))
     }
     let ops: Vec<u8> = []
     let add_ids: Vec<ContentId> = []
-    let blocks: Vec<Block> = []
+    let blocks = Vec.new_linear<std.sync.Shared<Block>>()
+    defer Vec.drain_with(move blocks) { move block => std.sync.Shared.release(move block) }
     let find_ids: Vec<ContentId> = []
     // Touch the first five, add two new ids, touch again, then re-add three ghosts.
     for _ in 0..11 { ops.push(0) }
@@ -344,10 +367,9 @@ test "promotions and ghost hits churn without internal allocations" {
         // Fits: the index is below 11.
         let bytes = Vec.filled(100, (if n < 11 { n } else { n - 11 + 5 }).to_u8())
         add_ids.push(id)
-        blocks.push(unchecked(bytes))
+        blocks.push_linear(std.sync.Shared.new(unchecked(bytes)))
     }
-    blocks.reverse()
-    assert run_ops(mut c, ops, add_ids, mut blocks, find_ids) <= budget
+    assert run_ops(mut c, ops, add_ids, blocks, find_ids) <= budget
     check_invariants(c)
 }
 
@@ -369,15 +391,15 @@ test "ids sharing a shard and a probe cluster still look up and delete" {
     }
     for id in ids { assert sharded_cache_contains(c, id) }
     sharded_cache_resize(c, CACHE_SHARDS * 1000)
-    assert sharded_cache_bytes(c) <= CACHE_SHARDS * 1000
+    assert sharded_cache_stats(c).0 <= CACHE_SHARDS * 1000
     let live: u64 = 0
     for id in ids { if sharded_cache_contains(c, id) { live += 1 } }
     assert live > 0
     assert live < ids.len()
-    assert sharded_cache_bytes(c) == live * (100 + CACHE_BLOCK_OVERHEAD)
+    assert sharded_cache_stats(c).0 == live * (100 + CACHE_BLOCK_OVERHEAD)
 }
 
-test "a sharded cache routes ids, caps bytes, resizes and clears" {
+test "a sharded cache routes ids, caps bytes and resizes" {
     let budget = CACHE_SHARDS * CACHE_SHARD_BYTES_MIN
     let c = sharded_cache_new(budget)
     defer sharded_cache_release(move c)
@@ -392,83 +414,65 @@ test "a sharded cache routes ids, caps bytes, resizes and clears" {
         sharded_cache_add(c, id, unchecked(bytes))
         ids.push(id)
     }
-    assert sharded_cache_bytes(c) == CACHE_SHARDS * (100 + CACHE_BLOCK_OVERHEAD)
+    assert sharded_cache_stats(c).0 == CACHE_SHARDS * (100 + CACHE_BLOCK_OVERHEAD)
     for id in ids { assert sharded_cache_contains(c, id) }
     sharded_cache_resize(c, budget / 2)
     // Half of the shards are enough for that, and the others keep nothing.
-    assert sharded_cache_bytes(c) == CACHE_SHARDS / 2 * (100 + CACHE_BLOCK_OVERHEAD)
-    sharded_cache_clear(c)
-    assert sharded_cache_bytes(c) == 0
+    assert sharded_cache_stats(c).0 == CACHE_SHARDS / 2 * (100 + CACHE_BLOCK_OVERHEAD)
+    sharded_cache_resize(c, 0)
+    assert sharded_cache_stats(c).0 == 0
     for id in ids { assert !sharded_cache_contains(c, id) }
-    sharded_cache_clear(c)
-    assert sharded_cache_bytes(c) == 0
     sharded_cache_resize(c, budget)
     sharded_cache_add(c, ids[0], unchecked(Vec.filled(100, 7u8)))
     assert sharded_cache_contains(c, ids[0])
-    assert sharded_cache_bytes(c) == 100 + CACHE_BLOCK_OVERHEAD
+    assert sharded_cache_stats(c).0 == 100 + CACHE_BLOCK_OVERHEAD
 }
 
-test "a sharded cache lends blocks, clears them and accepts new ones" {
+test "a block that somebody reads holds no lock, and outlives its place in the cache" {
     let builder = BlockBuilder.new()
     builder.push([1u8], .Value, [7u8; 3])
     builder.push([2u8], .Value, [8u8; 2])
     let packed = builder.end_block()
     let id = ContentId.of(packed)
-    let first = Block.unpack(bytes_copy(packed))?
-    let second = Block.unpack(bytes_copy(packed))?
     let c = sharded_cache_new(64 * 4096)
     defer sharded_cache_release(move c)
-    sharded_cache_add(c, id, first)
-    let entry = sharded_cache_find_entry(c, id, [2u8])
-    let .Some(.Some(found)) = entry else { assert false }
+    sharded_cache_add(c, id, Block.unpack(bytes_copy(packed))?)
+    let .Some(held) = sharded_cache_find(c, id) else { assert false }
+    defer std.sync.Shared.release(move held)
+    // Whoever has the block may trap now: another store still gets the lock of its shard.
+    let is_free = std.sync.Shared.try_with_mutex(c.shards[0].cache) { mut _padded =>
+        true
+    }
+    assert is_free is .Some(true)
+    sharded_cache_resize(c, 0)
+    assert sharded_cache_stats(c).0 == 0
+    assert !sharded_cache_contains(c, id)
+    // It is still whole. It answers for a key that it lacks too, so nobody reads its file again.
+    let .Some(found) = held.with { block => block.find([2u8]) } else { assert false }
     assert found.key == [2u8]
     assert found.body == [8u8, 8].to_vec()
-    // The block answers for a key that it lacks, so that nobody reads its file again.
-    assert sharded_cache_find_entry(c, id, [3u8]) is .Some(.None)
-    let part = sharded_cache_find_between(c, id, [2u8], [3u8])
-    let .Some(piece) = part else { assert false }
-    assert piece.find([1u8]) is .Some(_)
-    assert piece.find([2u8]) is .Some(_)
-    sharded_cache_clear(c)
-    assert sharded_cache_bytes(c) == 0
-    assert !sharded_cache_contains(c, id)
-    assert sharded_cache_find_entry(c, id, [2u8]) is .None
-    sharded_cache_clear(c)
-    assert sharded_cache_bytes(c) == 0
-    sharded_cache_add(c, id, second)
+    assert held.with { block => block.find([3u8]) } is .None
+    sharded_cache_resize(c, 64 * 4096)
+    sharded_cache_add(c, id, Block.unpack(bytes_copy(packed))?)
     assert sharded_cache_contains(c, id)
-    assert sharded_cache_find_entry(c, id, [2u8]) is .Some(_)
-}
-
-test "a shared cache handle shares blocks and survives a release" {
-    let c = sharded_cache_new(64 * 4096)
-    let other = sharded_cache_share(c)
-    let id = ContentId.of([1u8, 2, 3])
-    sharded_cache_add(c, id, unchecked(Vec.filled(100, 1)))
-    assert sharded_cache_contains(other, id)
-    let id2 = ContentId.of([4u8])
-    sharded_cache_add(other, id2, unchecked(Vec.filled(100, 2)))
-    assert sharded_cache_contains(c, id2)
-    sharded_cache_release(move other)
-    assert sharded_cache_contains(c, id)
-    assert sharded_cache_bytes(c) == 2 * (100 + CACHE_BLOCK_OVERHEAD)
-    sharded_cache_release(move c)
 }
 
 test "entry pressure keeps a promoted hot block instead of evicting proven" {
-    let c = BlockCache.new(1_048_576)
+    let c = blockcache_new(1_048_576)
+    defer blockcache_release(move c)
     let hot = Vec.filled(100, 1u8)
     let hot_id = ContentId.of(hot)
-    c.add(hot_id, unchecked(hot))
-    assert c.find(hot_id) is .Some(_)
+    add_to_cache(mut c, hot_id, unchecked(hot))
+    assert use_cached(mut c, hot_id)
     for n in 2..200u64 {
         let raw: [u8; 32] = [0; 32]
         raw[0] = (n % 256).to_u8() // Fits: below 256.
         raw[8] = (n % 256).to_u8() // Fits: below 256.
         raw[9] = (n / 256).to_u8() // Fits: below 256.
-        c.add(ContentId { raw }, unchecked(Vec.filled(100, (n % 256).to_u8()))) // Fits: < 256.
+        let block = Vec.filled(100, (n % 256).to_u8()) // Fits: below 256.
+        add_to_cache(mut c, ContentId { raw }, unchecked(block))
     }
-    assert c.contains(hot_id)
+    assert blockcache_contains(c, hot_id)
     check_invariants(c)
 }
 
@@ -509,10 +513,11 @@ test "cache entry and data limits never rise when a budget shrinks" {
         assert e_lo <= e_hi
         assert cache_data_bytes_max(lo, e_lo) <= cache_data_bytes_max(hi, e_hi)
     }
-    let c = BlockCache.new(16_385)
-    let slots_before = c.blocks.slots.len()
-    blockcache_resize(mut c, 16_384)
-    assert c.blocks.slots.len() <= slots_before
+    let c = blockcache_new(16_385)
+    defer blockcache_release(move c)
+    let slots_before = c.blocks.slots.len_linear()
+    resize_cache(mut c, 16_384)
+    assert c.blocks.slots.len_linear() <= slots_before
     check_invariants(c)
 }
 
@@ -536,7 +541,7 @@ test "a small sharded cache uses few shards, so that it still keeps a block" {
         sharded_cache_resize(c, budget)
         sharded_cache_add(c, id, unchecked(Vec.filled(1000, 9)))
         assert sharded_cache_contains(c, id)
-        assert sharded_cache_bytes(c) <= budget
+        assert sharded_cache_stats(c).0 <= budget
     }
 }
 
@@ -550,26 +555,27 @@ priv fn fill_shards(c: ShardedBlockCache, count: u64, bytes: u64) {
 }
 
 test "a cache that shrinks counts the tables that it keeps" {
-    let c = BlockCache.new(511 * CACHE_BYTES_PER_ENTRY)
-    for n in 0..600u64 { c.add(name_of(n), unchecked(Vec.filled(8000, 1))) }
+    let c = blockcache_new(511 * CACHE_BYTES_PER_ENTRY)
+    defer blockcache_release(move c)
+    for n in 0..600u64 { add_to_cache(mut c, name_of(n), unchecked(Vec.filled(8000, 1))) }
     check_invariants(c)
     assert blockcache_metadata_bytes(c) == cache_metadata_bytes(511)
     let smaller = 256 * CACHE_BYTES_PER_ENTRY
-    blockcache_resize(mut c, smaller)
+    resize_cache(mut c, smaller)
     // Too little is saved by smaller tables, so it still has those for 511 blocks.
     assert blockcache_metadata_bytes(c) > cache_metadata_bytes(256)
-    assert c.bytes() + blockcache_metadata_bytes(c) <= smaller
+    assert blockcache_bytes(c) + blockcache_metadata_bytes(c) <= smaller
     check_invariants(c)
     for n in 600..1200u64 {
-        c.add(name_of(n), unchecked(Vec.filled(8000, 1)))
+        add_to_cache(mut c, name_of(n), unchecked(Vec.filled(8000, 1)))
     }
     check_invariants(c)
     // One less halves every table.
-    blockcache_resize(mut c, 255 * CACHE_BYTES_PER_ENTRY)
+    resize_cache(mut c, 255 * CACHE_BYTES_PER_ENTRY)
     assert blockcache_metadata_bytes(c) == cache_metadata_bytes(255)
     check_invariants(c)
     // A small budget is for blocks alone.
-    blockcache_resize(mut c, CACHE_SMALL_BUDGET_MAX)
+    resize_cache(mut c, CACHE_SMALL_BUDGET_MAX)
     assert c.data_bytes_max == CACHE_SMALL_BUDGET_MAX
     check_invariants(c)
 }
@@ -578,9 +584,9 @@ test "a cache that shrinks counts the tables that it keeps" {
 priv fn shard_sums(c: ShardedBlockCache) -> (u64, u64) needs { std.test.Asserts } {
     let (held, allowed): (u64, u64) = (0, 0)
     for i in 0..CACHE_SHARDS {
-        std.sync.Shared.with_mutex(c.shards[i]) { mut padded =>
+        std.sync.Shared.with_mutex(c.shards[i].cache) { mut padded =>
             check_invariants(padded.value)
-            held += padded.value.bytes() + blockcache_metadata_bytes(padded.value)
+            held += blockcache_bytes(padded.value) + blockcache_metadata_bytes(padded.value)
             allowed += padded.value.bytes_max
         }
     }
@@ -600,7 +606,7 @@ test "a cache that loses a byte, and with it a shard, stays within its budget" {
         assert allowed == budget
         assert held <= budget
         let (bytes, bytes_max) = sharded_cache_stats(c)
-        assert bytes == sharded_cache_bytes(c)
+        assert bytes == sharded_cache_stats(c).0
         assert bytes > 0
         assert bytes_max == budget
     }
@@ -612,10 +618,10 @@ priv fn watch_shrink(c: ShardedBlockCache, is_held: std.sync.Shared<std.sync.Sem
     needs { std.tasks.Tasks }
 {
     let has_shrunk = false
-    std.sync.Shared.with_mutex(c.shards[0]) { mut growing =>
+    std.sync.Shared.with_mutex(c.shards[0].cache) { mut growing =>
         is_held.with { held => held.release(1) }
         for _ in 0..1000 {
-            std.sync.Shared.with_mutex(c.shards[1]) { mut shrinking =>
+            std.sync.Shared.with_mutex(c.shards[1].cache) { mut shrinking =>
                 has_shrunk = shrinking.value.bytes_max == 0
             }
             if has_shrunk { break }

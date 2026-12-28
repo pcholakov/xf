@@ -453,9 +453,9 @@ pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
     provide { OpenTables(s.files.dir, s.files.held) } { s.engine.get(key)? }
 }
 
-/// The store after the last applied record. Release it when done.
-pub fn Store.snapshot(s: Store) -> Snapshot {
-    Snapshot { inner: s.engine.snapshot(), files: s.files.share() }
+/// See `xf.Store.snapshot`.
+pub fn Store.snapshot(s: Store) -> Snapshot fails { xf.TooBusy } {
+    Snapshot { inner: s.engine.snapshot()?, files: s.files.share() }
 }
 
 /// Takes snapshots on other threads. Release it when done.
@@ -467,7 +467,7 @@ pub fn Store.reader(s: Store) -> Reader {
 pub linear struct Reader { priv inner: xf.Reader, priv files: OpenFiles }
 
 /// See `xf.Reader.snapshot`.
-pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed } {
+pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed, xf.TooBusy } {
     Snapshot { inner: r.inner.snapshot()?, files: r.files.share() }
 }
 
@@ -486,9 +486,9 @@ pub linear struct Snapshot { priv inner: xf.Snapshot, priv files: OpenFiles }
 /// The last record that the snapshot sees.
 pub fn Snapshot.lsn(s: Snapshot) -> xf.Lsn { s.inner.lsn }
 
-/// Another handle on the same view, for another thread. Each one must be released.
-pub fn Snapshot.share(s: Snapshot) -> Snapshot {
-    Snapshot { inner: s.inner.share(), files: s.files.share() }
+/// See `xf.Snapshot.share`.
+pub fn Snapshot.share(s: Snapshot) -> Snapshot fails { xf.SnapshotTooOld, xf.TooBusy } {
+    Snapshot { inner: s.inner.share()?, files: s.files.share() }
 }
 
 /// Gives the snapshot back. Its scans keep a share of their own.

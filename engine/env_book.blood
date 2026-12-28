@@ -8,6 +8,23 @@ namespace xf
 @derive(Copy, Eq)
 pub struct StoreId { pub raw: u64 }
 
+/// What an `Env` gives out by number, because each one costs memory that no budget counts.
+@derive(Copy, Eq)
+priv enum SlotKind { Scan, Snapshot }
+
+/// Which slot somebody took, for giving it back: the one that each store keeps for its writer, or
+/// one of those that all readers share.
+@derive(Copy, Eq)
+priv enum Slot { Writer, Reader }
+
+/// What came of asking for a slot. `Closed` if the store is not in the `Env`.
+@derive(Copy, Eq)
+priv enum SlotTake { Taken(Slot), Closed, Full }
+
+/// The slots of one kind that a store has now.
+@derive(Copy)
+priv struct SlotUse { priv is_writer_taken: bool, priv readers: u64 }
+
 /// What a store has. Memtables count in slabs.
 priv struct StoreUse {
     priv store: StoreId,
@@ -21,16 +38,11 @@ priv struct StoreUse {
     priv relief: u64,
     /// The value of `EnvParts.samples` at its last record.
     priv sample: u64,
-    /// Reader scans of the store that use a shared scan slot now.
-    priv reader_scans: u64,
-    /// Whether the store's own writer has its reserved scan slot open, as 0 or 1.
-    priv writer_scan: u64,
+    priv scans: SlotUse,
+    priv snapshots: SlotUse,
     /// What the indexes, filters and lists of its tables take. While it still opens, that is
     /// `table_set_metadata_min` and the rest of the tables that it has read.
     priv metadata_bytes: u64,
-    /// The next of those that only snapshots need go once all snapshots expire that are not newer
-    /// than this. 0 if there are none.
-    priv metadata_relief: u64,
 }
 
 /// What the lock of an `Env` protects.
@@ -48,9 +60,10 @@ priv struct EnvBook {
 }
 
 priv fn no_use() -> StoreUse {
+    let none = SlotUse { is_writer_taken: false, readers: 0 }
     StoreUse {
         store: StoreId { raw: 0 }, reserved: 0, held: 0, snapshot: 0, relief: 0, sample: 0,
-        reader_scans: 0, writer_scan: 0, metadata_bytes: 0, metadata_relief: 0,
+        scans: none, snapshots: none, metadata_bytes: 0,
     }
 }
 
@@ -66,7 +79,8 @@ priv fn env_book_total(b: EnvBook) -> StoreUse {
         all.reserved = all.reserved.saturating_add(u.reserved)
         all.held = all.held.saturating_add(u.held)
         all.snapshot = all.snapshot.saturating_add(u.snapshot)
-        all.reader_scans = all.reader_scans.saturating_add(u.reader_scans)
+        all.scans.readers = all.scans.readers.saturating_add(u.scans.readers)
+        all.snapshots.readers = all.snapshots.readers.saturating_add(u.snapshots.readers)
         all.metadata_bytes = all.metadata_bytes.saturating_add(u.metadata_bytes)
     }
     all
@@ -168,10 +182,48 @@ priv fn env_book_relief_after(b: EnvBook, watermark: u64) -> Option<u64> {
     next
 }
 
-/// Whether another store has older snapshots that keep tables.
-priv fn env_book_has_metadata_relief_before(b: EnvBook, relief: u64) -> bool {
-    for i in 0..b.uses_len {
-        if b.uses[i].metadata_relief > 0 && b.uses[i].metadata_relief < relief { return true }
+priv fn slots_of(u: StoreUse, kind: SlotKind) -> SlotUse {
+    match kind {
+        .Scan => u.scans
+        .Snapshot => u.snapshots
     }
-    false
+}
+
+priv fn set_slots(mut u: StoreUse, kind: SlotKind, slots: SlotUse) {
+    match kind {
+        .Scan => { u.scans = slots }
+        .Snapshot => { u.snapshots = slots }
+    }
+}
+
+/// Takes the slot that the store keeps for its writer, if `is_writer` and it is free. Else takes
+/// one of the `readers_max` that all stores share.
+priv fn env_book_take_slot(
+    mut b: EnvBook,
+    store: StoreId,
+    kind: SlotKind,
+    is_writer: bool,
+    readers_max: u64,
+) -> SlotTake {
+    let .Some(i) = env_book_find(b, store) else { return .Closed }
+    let slots = slots_of(b.uses[i], kind)
+    if is_writer && !slots.is_writer_taken {
+        set_slots(mut b.uses[i], kind, SlotUse { is_writer_taken: true, ..slots })
+        return .Taken(.Writer)
+    }
+    if slots_of(env_book_total(b), kind).readers >= readers_max { return .Full }
+    let readers = slots.readers.saturating_add(1)
+    set_slots(mut b.uses[i], kind, SlotUse { readers, ..slots })
+    .Taken(.Reader)
+}
+
+/// Gives back what `env_book_take_slot` took. Those of a store that is gone went with it.
+priv fn env_book_return_slot(mut b: EnvBook, store: StoreId, kind: SlotKind, slot: Slot) {
+    let .Some(i) = env_book_find(b, store) else { return }
+    let slots = slots_of(b.uses[i], kind)
+    match slot {
+        .Writer => { slots.is_writer_taken = false }
+        .Reader => { slots.readers = slots.readers.saturating_sub(1) }
+    }
+    set_slots(mut b.uses[i], kind, slots)
 }

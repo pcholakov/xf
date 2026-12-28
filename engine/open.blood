@@ -1,0 +1,136 @@
+/// How a store opens: it makes room for its tables in an `Env`, reads them, plans its first work,
+/// and only then reserves its memtables. A new store does the same without tables.
+namespace xf
+
+/// Reads the tables of a store that opens. Counts for each what the manifest did not say, before it
+/// reads the next one. `store` is what `env_begin_open` returned for `counted` bytes.
+priv fn read_tables_in(
+    env: Env,
+    store: StoreId,
+    set: TableSet,
+    counted: u64,
+) -> Map<ContentId, Table>
+    needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
+{
+    let tables: Map<ContentId, Table> = Map.new()
+    let bytes = counted
+    for info in set.files() {
+        let table = table_open(info)?
+        assert table_block_count(table) > 0
+        bytes += table_offset_bytes(table)
+        env_admit(env, store, 0, bytes)?
+        tables.insert(info.id, table)
+    }
+    tables
+}
+
+/// Opens the tables of a store, and lets it into `env`: see `read_handle_open` for `is_private`.
+///
+/// It reserves its memtables last. Before that, an assertion can stop this, and nobody would know
+/// which store to reclaim. Then only the room for its tables is lost, until `env` goes.
+priv fn Store.start(
+    env: Env,
+    is_private: bool,
+    move manifest: Manifest,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles } fails { MemoryFull, std.sys.IoError, Corrupt }
+{
+    // An `Env` of its own lacks room only for what a damaged manifest claims, so it does not ask.
+    let expected = if is_private { 0 } else { table_set_metadata_min(manifest.tables) }
+    let store = env_begin_open(env, manifest.config, expected)?
+    errdefer env.reclaim(store)
+    let tables = read_tables_in(env, store, manifest.tables, expected)?
+    let state = read_handle_open(env, is_private, manifest, tables)
+    errdefer ReadHandle.release(move state)
+    let Manifest { config, operators_id, lsn, cycle, tables: visible } = move manifest
+    let set = read_handle_current_set(state)
+    let published = root_meta_new(config, operators_id, lsn, cycle, set, visible)
+    let defined = published.clone()
+    let divided = flush_shares_read(config, visible, state)?
+    let parts = plan(config, .First, visible, divided.shares)
+    let job = Job.new(move parts, work_buffers_new(config))
+    let planned = table_set_grown(visible, config)
+    assert job.work <= config_cycle_work_max(planned)
+    read_handle_admit(state, store, config)?
+    Store {
+        config,
+        options,
+        applied: lsn,
+        cycle: cycle + 1,
+        cycle_records: 0,
+        cycle_bytes: 0,
+        cycle_cost: 0,
+        visible,
+        state,
+        phase: .First(job),
+        is_lending: false,
+        defined,
+        published,
+        work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },
+        traffic: Traffic { received: 0, written: 0 },
+        lead_from: 0,
+        planned,
+    }
+}
+
+/// An empty store with an `Env` of its own, which has room for exactly this one.
+pub fn Store.create(
+    config: Config,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { ConfigError, std.sys.IoError, Corrupt }
+{
+    config.validate()?
+    let env = Env.new(EnvConfig.for_store(config, options))?
+    defer Env.release(move env)
+    Store.start(env, true, manifest_empty(config), options) catch {
+        MemoryFull {} => assert false
+        e => fail e
+    }
+}
+
+/// An empty store that shares the memory of `env`, which decides about the cache instead of
+/// `options`. Fails with `MemoryFull` if `env` has no room for it: see `Env.has_room`.
+pub fn Store.create_in(
+    env: Env,
+    config: Config,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
+{
+    config.validate()?
+    Store.start(env, false, manifest_empty(config), options)?
+}
+
+/// The store as of a root that was published before. Checks the index of every table, but a block
+/// only when it is read. The caller replays the records after the manifest's LSN. The store has an
+/// `Env` of its own.
+pub fn Store.open(
+    move manifest: Manifest,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { WrongOperators, std.sys.IoError, Corrupt }
+{
+    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
+    let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => assert false
+    }
+    defer Env.release(move env)
+    Store.start(env, true, move manifest, options) catch {
+        MemoryFull {} => assert false
+        e => fail e
+    }
+}
+
+/// The same as `open`, in the memory of `env`: see `create_in`.
+pub fn Store.open_in(
+    env: Env,
+    move manifest: Manifest,
+    options: LocalOptions,
+) -> Store
+    needs { TableFiles, Operators } fails { WrongOperators, MemoryFull, std.sys.IoError, Corrupt }
+{
+    if manifest.operators_id != Operators.id() { fail WrongOperators {} }
+    Store.start(env, false, move manifest, options)?
+}

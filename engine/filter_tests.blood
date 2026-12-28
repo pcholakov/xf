@@ -50,11 +50,12 @@ test "a lookup reads almost no block for a key that a store lacks" (seed: u64) {
             let batch = Batch { writes: [.Put { key, value: [1] }], is_checkpoint: false }
             apply(mut s, Lsn { raw: lsn }, batch)?
         }
-        assert s.tables_visible().all().len() > 0
+        assert tables_visible(s).all().len() > 0
         let blocks: u64 = 0
         for i in 0..KEY_SPACE / 2 {
             s.state.with { mut state =>
-                blocks += state.find(state.now(), key_of(2 * i + 1)).blocks.len()
+                let point = read_state_now(state)
+                blocks += read_state_find(state, point, key_of(2 * i + 1)).blocks.len()
             }
         }
         // About 1% for each run is expected.

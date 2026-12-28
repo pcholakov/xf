@@ -145,7 +145,10 @@ Trim your log only up to `s.lsn_durable()`, never `s.applied()`. If a record exc
 ```blood
 pub fn step_three(mut s: xf.disk.Store)
     needs { xf.disk.DiskLock, xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
-    fails { xf.disk.RecordRefused, xf.disk.Stopped, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+    fails {
+        xf.disk.RecordRefused, xf.disk.Stopped, xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError,
+        xf.Corrupt,
+    }
 {
     let batch = xf.Batch {
         writes: [
@@ -157,7 +160,7 @@ pub fn step_three(mut s: xf.disk.Store)
     }
     s.apply(xf.Lsn { raw: 1 }, batch)?
 
-    let snap = s.snapshot()
+    let snap = s.snapshot()?
     defer xf.disk.Snapshot.release(move snap)
 
     // Non-blocking read: fails with `WouldBlock` instead of touching the filesystem.

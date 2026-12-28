@@ -19,9 +19,9 @@ priv fn held_bytes_len(e: Held) -> u64 { ENTRY_HEADER_BYTES + e.key_len + e.body
 @derive(Copy)
 priv struct Versions { priv first: Cursor, priv count: u64 }
 
-/// The most that a reader copies of one key at once. A key that has more takes several locks, so
-/// that neither `apply` nor the reader's memory has to bear all its operands.
-priv const READ_SLICE_BYTES: u64 = 262_144
+/// The most versions of one key that a reader copies at once, besides `LOCK_SLICE_BYTES`. A key
+/// that has more takes several locks, so that neither `apply` nor the reader's memory has to bear
+/// all its operands.
 priv const READ_SLICE_VERSIONS: u64 = 4096
 
 /// Whether no version before this one counts.
@@ -37,7 +37,7 @@ priv fn Memtable.read_slice(m: Memtable, newest: Cursor) -> ReadSlice {
     let versions = Versions { first: newest, count: 1 }
     let is_complete = held_decides(last)
     // The versions before the slice have at least so many bytes. None if all of the key fits.
-    let before_min = last.bytes_so_far.saturating_sub(READ_SLICE_BYTES)
+    let before_min = last.bytes_so_far.saturating_sub(LOCK_SLICE_BYTES)
     // Bounded: a slice has `READ_SLICE_VERSIONS` at most.
     while !is_complete && versions.count < READ_SLICE_VERSIONS {
         let .Some(before) = memtable_before(m, versions.first) else { assert false }

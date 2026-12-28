@@ -151,7 +151,7 @@ test "the hot keys have the versions that the log promises" {
             assert (count_of_key.get(key_of(300)) ?? 0) == 1
             assert (count_of_key.get(key_of(400)) ?? 0) == 1
             assert largest == 700_000
-            assert largest > FLUSH_SLICE_BYTES
+            assert largest > LOCK_SLICE_BYTES
             assert (count_of_key.get(key_of(500)) ?? 0) == 3981
         }
     }

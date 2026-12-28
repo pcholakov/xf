@@ -112,6 +112,7 @@ unsafe extern "C" {
         snapshot_slab_bytes_max: u64,
         cache_bytes_max: u64,
         scans_max: u64,
+        snapshots_max: u64,
         oversize_bytes_max: u64,
         metadata_bytes_max: u64,
         prefault: u32,
@@ -415,6 +416,7 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
             config.snapshot_slab_bytes_max,
             config.cache_bytes_max,
             config.scans_max,
+            config.snapshots_max,
             config.oversize_bytes_max,
             config.metadata_bytes_max,
             config.prefault.into(),
@@ -449,7 +451,7 @@ pub fn env_resize_metadata(env: u64, bytes_max: u64) -> Result<(), Error> {
 }
 
 pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
-    let mut fields = [0u64; 11];
+    let mut fields = [0u64; 12];
     // SAFETY: the pointer covers the array.
     let status = unsafe { xf_env_stats(env, fields.as_mut_ptr(), fields.len()) };
     status_result(status)?;
@@ -462,9 +464,10 @@ pub fn env_stats(env: u64) -> Result<EnvStats, Error> {
         cache_bytes: fields[5],
         cache_bytes_max: fields[6],
         scans_open: fields[7],
-        oversize_bytes_in_use: fields[8],
-        metadata_bytes: fields[9],
-        metadata_bytes_max: fields[10],
+        snapshots_open: fields[8],
+        oversize_bytes_in_use: fields[9],
+        metadata_bytes: fields[10],
+        metadata_bytes_max: fields[11],
     })
 }
 
@@ -489,7 +492,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         config.level_growth,
         config.levels,
     ];
-    let mut out = [0u64; 7];
+    let mut out = [0u64; 8];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
         xf_env_for_store(
@@ -508,8 +511,9 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         snapshot_slab_bytes_max: out[2],
         cache_bytes_max: out[3],
         scans_max: out[4],
-        oversize_bytes_max: out[5],
-        metadata_bytes_max: out[6],
+        snapshots_max: out[5],
+        oversize_bytes_max: out[6],
+        metadata_bytes_max: out[7],
         prefault: false,
     })
 }

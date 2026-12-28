@@ -425,7 +425,7 @@ structure Moves (levels parity flushed : Nat) (held after moved : Nat → Nat) :
   holds : ∀ level, after (level + 1) + moved (level + 1) ≤ held (level + 1) + moved level
 
 /-- Each level that sheds gets back to its limit, or sheds what a cycle brings, as `choose_sheds`
-shows. The levels have room for what the deepest holds, as `Config.grown_for` makes sure. -/
+shows. The levels have room for what the deepest holds, as `config_grown_for` makes sure. -/
 structure Sheds (levels parity received growth : Nat) (limit held moved : Nat → Nat) : Prop where
   sheds : ∀ level, 1 ≤ level → level < levels → level % 2 = parity →
     held level ≤ limit level + moved level ∨

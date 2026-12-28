@@ -34,11 +34,11 @@ priv fn Frozen.of(records: Vec<EntryList>) -> Frozen {
     let (bytes, largest) = (0u64, 0u64)
     for i in 0..records.len() {
         let l = records[i]
-        state.write(Lsn { raw: i + 1 }, l)
+        read_handle_write(state, Lsn { raw: i + 1 }, l)
         bytes += l.bytes_between(0, l.len())
         for j in 0..l.len() { largest = std.num.max(largest, l.bytes_between(j, j + 1)) }
     }
-    state.with { mut s => s.next_cycle() }
+    state.with { mut s => read_state_next_cycle(mut s) }
     Frozen { state, lsn: Lsn { raw: records.len() }, bytes, largest }
 }
 
@@ -137,7 +137,7 @@ test "slices of a flush copy each version that counts once, and count each write
     for seed in 1..13u64 {
         let f = Frozen.of(mixed_records(seed))
         defer Frozen.close(move f)
-        for bytes_max in [0u64, 1, 70, 3000, FLUSH_SLICE_BYTES, std.u64.MAX] {
+        for bytes_max in [0u64, 1, 70, 3000, LOCK_SLICE_BYTES, std.u64.MAX] {
             // Without room to spare, the sum in the check overflows.
             check_slices(f, std.num.min(bytes_max, 1 << 40))
         }
@@ -149,7 +149,7 @@ test "slices of a flush stay small, however many versions a key has" {
     let f = Frozen.of(hot_records(3 * FLUSH_SEARCH_MAX, 100))
     defer Frozen.close(move f)
     assert f.largest < 200
-    for bytes_max in [1000u64, 50_000, FLUSH_SLICE_BYTES] { check_slices(f, bytes_max) }
+    for bytes_max in [1000u64, 50_000, LOCK_SLICE_BYTES] { check_slices(f, bytes_max) }
 }
 
 test "a memtable without entries is flushed in one slice" {
@@ -164,8 +164,8 @@ priv fn tables_wanted(f: Frozen, c: Config, level_1: LevelRun) -> (Vec<ContentId
 {
     let all = f.whole()
     all.combine_versions()
-    let shares = FlushShares.new(level_1)
-    shares.add(all)
+    let shares = flush_shares_new(level_1)
+    flush_shares_add(mut shares, all)
     let ids: Vec<ContentId> = []
     let builder = TableBuilder.new(c.block_bytes_target)
     for i in 0..all.len() {
@@ -207,7 +207,7 @@ priv fn check_flush(f: Frozen, step: u64, is_small: bool, move buffers: WorkBuff
         // A slice that was larger than that would have left no memory at all. A buffer doubles.
         if is_small {
             assert entries > 0
-            assert entries <= 2 * (FLUSH_SLICE_BYTES + f.largest)
+            assert entries <= 2 * (LOCK_SLICE_BYTES + f.largest)
         }
     }
     let (tables, divided, left) = Flush.finish(move flush)
@@ -338,7 +338,7 @@ test "work buffers keep what ordinary tables need, and let go of what one large 
         assert buffers.builder.builder.bytes.cap() > c.table_bytes_target / TABLE_PIECES
         assert buffers.builder.hashes.cap() * 8 > c.table_bytes_target / 20
         assert buffers.builder.index.cap() > 0
-        assert buffers.entries.bytes.cap() >= FLUSH_SLICE_BYTES
+        assert buffers.entries.bytes.cap() >= LOCK_SLICE_BYTES
         let kept = memory_of(buffers)
         // Two large keys, which go through all of them. Half of the second value is zeros, so that
         // its block is stored compressed, and is unpacked again for a check.
@@ -424,7 +424,7 @@ test "the budget for one store has room for its largest step" {
             i += 1
         }
         let max = EnvConfig.for_store(c, local()).oversize_bytes_max
-        assert cutter_merge_oversize(job.cutter, 2 * record + FLUSH_SLICE_BYTES, c) <= max
-        assert 3 * oversize_of(record + FLUSH_SLICE_BYTES) <= max
+        assert cutter_merge_oversize(job.cutter, 2 * record + LOCK_SLICE_BYTES, c) <= max
+        assert 3 * oversize_of(record + LOCK_SLICE_BYTES) <= max
     }
 }

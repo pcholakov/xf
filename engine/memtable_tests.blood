@@ -51,7 +51,7 @@ priv fn Written.check(w: Written, out: EntryList, keys: [Vec<u8>], lsn: Lsn)
 priv fn some_key(mut r: Random, keys: u64, can_be_long: bool) -> Vec<u8> {
     let key: Vec<u8> = []
     if can_be_long && r.below(8) == 0 {
-        let len = [KEY_TOGETHER_MAX - 2, KEY_TOGETHER_MAX, 9000, SLAB_BYTES + 5][r.below(4)]
+        let len = [MEM_KEY_TOGETHER_MAX - 2, MEM_KEY_TOGETHER_MAX, 9000, SLAB_BYTES + 5][r.below(4)]
         key.resize_u8(len, 7)
     }
     // Few enough that many keys are there more than once, and one is empty.
@@ -73,7 +73,7 @@ priv fn check_read_slice(out: EntryList, first: u64) {
     let count = out.len() - first
     assert count > 0
     assert count <= READ_SLICE_VERSIONS
-    if count > 1 { assert out.bytes_between(first, out.len()) <= READ_SLICE_BYTES }
+    if count > 1 { assert out.bytes_between(first, out.len()) <= LOCK_SLICE_BYTES }
 }
 
 /// Completes the last key of `out`, which was cut at `cut`: puts its older versions before those
@@ -193,7 +193,7 @@ priv fn check_steps(m: Memtable, w: Written, mut r: Random, keys: u64, is_long: 
 }
 
 test "a memtable reads like a list of its writes, in steps of the size that was asked for" {
-    let pool = SlabPool.new()
+    let pool = slab_pool_growable()
     for seed in 0..40u64 {
         let r = Random { state: seed + 1 }
         let is_long = seed % 4 == 0
@@ -246,13 +246,13 @@ priv fn read_both_ways(m: Memtable, from: [u8], to: [u8], mut out: EntryList, mu
 }
 
 test "the versions of a key in several pieces are found without taking memory" {
-    let pool = SlabPool.new()
+    let pool = slab_pool_growable()
     let m = Memtable.new()
     let w = Written { entries: [], lsns: [] }
     // Longer than what stays together. They differ only in length, or in the last four bytes. Some
     // of each lie across the end of a slab, and the longest does always.
     let keys: Vec<Vec<u8>> = []
-    for len in [KEY_TOGETHER_MAX + 1, 9000, 60_000, SLAB_BYTES + 5] {
+    for len in [MEM_KEY_TOGETHER_MAX + 1, 9000, 60_000, SLAB_BYTES + 5] {
         let same: Vec<u8> = []
         same.resize_u8(len, 7)
         keys.push(same.clone())
@@ -320,7 +320,7 @@ priv fn find_64_versions(m: Memtable, key: [u8]) -> Vec<Entry> {
 }
 
 test "a key with many operands is found without growing the list of them" {
-    let pool = SlabPool.new()
+    let pool = slab_pool_growable()
     let m = Memtable.new()
     for i in 0..64u64 { m.write(mut pool, Lsn { raw: i + 1 }, [1], .Operand, [2]) }
     assert find_64_versions(m, [1]).len() == 64
@@ -328,7 +328,7 @@ test "a key with many operands is found without growing the list of them" {
 }
 
 test "a memtable finds many small writes, and takes little more memory than they need" {
-    let pool = SlabPool.new()
+    let pool = slab_pool_growable()
     for is_rising in [false, true] {
         let m = Memtable.new()
         // Enough for more than one slab of nodes.
@@ -342,7 +342,7 @@ test "a memtable finds many small writes, and takes little more memory than they
             key.push_bytes([0, 0])
             m.write(mut pool, Lsn { raw: i + 1 }, key, .Value, [])
         }
-        let each = HEADER_BYTES + 6 + if is_rising { 5 } else { 10 }
+        let each = MEM_HEADER_BYTES + 6 + if is_rising { 5 } else { 10 }
         assert m.entries.end + m.nodes.end <= count * each
         assert m.memory_bytes() == 10 * SLAB_BYTES
         // Enough keys to look into every leaf.
@@ -385,7 +385,7 @@ test "a memtable finds many small writes, and takes little more memory than they
 }
 
 test "slabs are kept for the next memtable until two in a row were small" {
-    let pool = SlabPool.new()
+    let pool = slab_pool_growable()
     // The slabs of each memtable, and how many are free once the pool has given back the others.
     for (count, free) in [(5u64, 5u64), (1, 5), (6, 6), (1, 6), (2, 2), (0, 2), (0, 0)] {
         let bytes = SlabBytes.new()

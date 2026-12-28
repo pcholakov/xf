@@ -116,7 +116,7 @@ pub fn ReadHandle.new(
     options.cache_bytes_max = cache_bytes_max
     let env = Env.new(EnvConfig.for_store(manifest.config, options)) catch { _ => assert false }
     defer Env.release(move env)
-    let state = ReadHandle.open(env, true, manifest, move tables)
+    let state = read_handle_open(env, true, manifest, move tables)
     try {
         let store = env_begin_open(env, manifest.config, 0)?
         read_handle_admit(state, store, manifest.config)?
@@ -273,11 +273,27 @@ pub fn log_of(seed: u64, keys: Keys, count: u64) -> Vec<(Lsn, Batch)> {
 pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    if s.is_lent() { return }
+    if store_is_lent(s) { return }
     if s.phase is .Flush(flush) {
         // Its root is defined at a fixed record, and compaction can start only then.
         flush_until(mut s, flush.work_done.saturating_add(bytes))?
     } else {
         compact_until(mut s, 0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
     }
+}
+
+/// Keeps `bytes` as the whole file of table `id`.
+pub fn table_write(id: ContentId, bytes: [u8]) needs { TableFiles } fails { std.sys.IoError } {
+    let file = TableFiles.start()?
+    TableFiles.add(file, 0, bytes)?
+    TableFiles.finish(file, id)?
+}
+
+/// The tables that reads use now.
+priv fn tables_visible(s: Store) -> TableSet { read_handle_table_set_current(s.state) }
+
+/// The tables that will be visible once the first half's output is, if that is still to come.
+priv fn ids_halfway(s: Store) -> Vec<ContentId> {
+    let .Some(set) = halfway_set(s) else { return [] }
+    s.state.with { mut state => read_state_run_set_ids(state, set) }
 }

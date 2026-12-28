@@ -22,13 +22,6 @@ pub shareable service TableFiles {
     fn expect(id: ContentId, start: u64, end: u64)
 }
 
-/// Keeps `bytes` as the whole file of table `id`.
-pub fn table_write(id: ContentId, bytes: [u8]) needs { TableFiles } fails { std.sys.IoError } {
-    let file = TableFiles.start()?
-    TableFiles.add(file, 0, bytes)?
-    TableFiles.finish(file, id)?
-}
-
 /// Tells a damaged file from a failed read. No file is as long as a damaged manifest can claim, and
 /// a disk may call such a read invalid, so it is not even asked.
 priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
@@ -45,12 +38,12 @@ priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
 }
 
 /// The table that `info` describes. Reads and checks its tail, but no block.
-pub fn Table.open(info: TableInfo) -> Table
+priv fn table_open(info: TableInfo) -> Table
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
     let tail = read_checked(info.id, info.file_bytes - info.tail_bytes, info.file_bytes)?
-    Table.of_tail(tail, info)?
+    table_of_tail(tail, info)?
 }
 
 /// The whole file of the table that `info` describes, with every byte checked.
@@ -61,16 +54,16 @@ pub fn table_file(info: TableInfo) -> Vec<u8>
     let file = read_checked(info.id, 0, info.file_bytes)?
     if file.len() != info.file_bytes { fail Corrupt.BadFormat }
     // The blocks fill the file up to the tail, and the tail has the hash of each.
-    let table = Table.of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?
-    for i in 0..table.block_count() {
-        let block = table.place(i).block
+    let table = table_of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?
+    for i in 0..table_block_count(table) {
+        let block = table_place(table, i).block
         if ContentId.of(file[block.start..block.end]) != block.id { fail Corrupt.BadHash }
     }
     file
 }
 
 /// The block, straight from the file and checked against the index.
-pub fn BlockPlace.read(p: BlockPlace) -> Block
+priv fn block_place_read(p: BlockPlace) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     Block.unpack(block_place_read_packed(p)?)?

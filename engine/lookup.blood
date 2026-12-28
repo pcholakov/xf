@@ -18,7 +18,7 @@ priv struct Found {
 }
 
 /// Where to look for one key.
-pub struct Lookup {
+priv struct Lookup {
     /// What the memtables have, newest first.
     priv versions: Vec<Found>,
     /// For each run whose filter lets the key pass, newest first, the one block that may have it.
@@ -27,7 +27,7 @@ pub struct Lookup {
 }
 
 /// Whether some memtable has more than one slice of versions for the key. Then the memtables must
-/// stay until `Lookup.finish` returns.
+/// stay until `lookup_finish` returns.
 priv fn lookup_is_cut(l: Lookup) -> bool {
     for found in l.versions { if found.cut is .Some(_) { return true } }
     false
@@ -37,7 +37,7 @@ priv fn lookup_is_cut(l: Lookup) -> bool {
 ///
 /// This runs with the lock held, so it calls no operator: that is the host's code, and could take
 /// long. It copies one slice of each memtable at most.
-pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
+priv fn read_state_find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
     let l = Lookup { versions: [], blocks: [] }
     for age in 0..point.cycle - point.cycle_oldest + 1 {
         let cycle = point.cycle - age
@@ -60,9 +60,9 @@ pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
         if at == level_run_len(run) { continue }
         let row = level_run_row(run, at)
         if is_key_before(key, level_run_key_first(run, row)) { continue }
-        let .Some(table) = s.tables.get_view(level_run_id(run, row)) else { assert false }
-        if !filter_may_have(table.filter(), hash) { continue }
-        l.blocks.push(table.place(table.block_for(key)))
+        let .Some(table) = s.tables.get_view(row.id) else { assert false }
+        if !filter_may_have(table_filter(table), hash) { continue }
+        l.blocks.push(table_place(table, table_block_for(table, key)))
     }
     l
 }
@@ -70,7 +70,7 @@ pub fn ReadState.find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
 /// Combines what the memtables have, then reads blocks from newest to oldest until one settles the
 /// value. `pin` is what holds the point of the lookup. Without one, the caller is the thread that
 /// applies records, so nothing changes meanwhile.
-pub fn Lookup.finish(
+priv fn lookup_finish(
     move l: Lookup,
     state: ReadHandle,
     key: [u8],
@@ -96,7 +96,7 @@ pub fn Lookup.finish(
     }
     for place in blocks {
         if entry_settles(found) { break }
-        let .Some(older) = state.find_in_block(place, key)? else { continue }
+        let .Some(older) = read_handle_find_in_block(state, place, key)? else { continue }
         found = merge_older(move found, move older)
     }
     let .Some(entry) = move found else { return .None }
@@ -114,7 +114,7 @@ priv fn entry_settles(found: Option<Entry>) -> bool {
 /// to the oldest, since `combine` is associative.
 ///
 /// Records may be applied meanwhile, also to the same memtable. `pin` must hold on to it: see
-/// `Lookup.finish`.
+/// `lookup_finish`.
 priv fn lookup_add_older(
     h: ReadHandle,
     pin: Option<u64>,
@@ -131,7 +131,7 @@ priv fn lookup_add_older(
     while next is .Some(from) {
         let is_served = false
         h.with { mut s =>
-            is_served = if pin is .Some(id) { s.pinned(id) is .Some(_) } else { true }
+            is_served = if pin is .Some(id) { read_state_pinned(s, id) is .Some(_) } else { true }
             if is_served {
                 let .Some(m) = s.memtables.get_view(cycle) else { assert false }
                 next = memtable_read_older(m, from, mut slice)

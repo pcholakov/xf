@@ -4,10 +4,10 @@ namespace xf
 /// The first half merges the flush into level 1 and moves data out of even levels. The second moves
 /// data out of odd levels. No level is both a source and a target in one half.
 @derive(Eq, Show, Copy)
-pub enum Half { First, Second }
+priv enum Half { First, Second }
 
 /// One independent merge. Its output replaces its inputs in `target_level`.
-pub struct Part {
+priv struct Part {
     /// Zero for the flush.
     pub source_level: u8,
     pub target_level: u8,
@@ -30,7 +30,7 @@ pub struct Part {
 priv fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
     let parts: Vec<Part> = []
     if half is .First { plan_flush(mut parts, c, set, shares) }
-    let grown = set.grown(c)
+    let grown = table_set_grown(set, c)
     let level: u8 = if half is .First { 2 } else { 1 }
     while level < c.levels {
         plan_level(mut parts, grown, set, level)
@@ -53,7 +53,7 @@ priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>
 }
 
 /// The entries of a flush that one level 1 table owns.
-pub struct FlushShare {
+priv struct FlushShare {
     /// The table's place in its level, or zero if the level is empty.
     pub owner: u64,
     /// The sum of `Entry.bytes_len`.
@@ -64,7 +64,7 @@ pub struct FlushShare {
 
 /// Divides a flush among the tables of level 1. Each table owns the keys after its predecessor's
 /// last, up to its own last. The final one also owns everything after it.
-pub struct FlushShares {
+priv struct FlushShares {
     /// The last key of each table but the final one.
     priv edges: Vec<Vec<u8>>,
     /// The owner of the last entry added.
@@ -74,7 +74,7 @@ pub struct FlushShares {
 }
 
 /// Shares of a flush that has no entries yet, among these tables in key order.
-pub fn FlushShares.new(level_1: LevelRun) -> FlushShares {
+priv fn flush_shares_new(level_1: LevelRun) -> FlushShares {
     let edges: Vec<Vec<u8>> = []
     for i in 1..level_run_len(level_1) {
         let row = level_run_row(level_1, i - 1)
@@ -84,7 +84,7 @@ pub fn FlushShares.new(level_1: LevelRun) -> FlushShares {
 }
 
 /// Counts `entries`, whose keys must come after all those counted before.
-pub fn FlushShares.add(mut f: FlushShares, entries: EntryList) {
+priv fn flush_shares_add(mut f: FlushShares, entries: EntryList) {
     let at: u64 = 0
     while at < entries.len() {
         let key = entries.key(at)
@@ -124,11 +124,11 @@ priv fn flush_shares_count(mut f: FlushShares, first: [u8], last: [u8], bytes: u
 }
 
 /// Divides a flush that is only on disk, by reading all of it.
-pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushShares
+priv fn flush_shares_read(c: Config, set: TableSet, state: ReadHandle) -> FlushShares
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    let out = FlushShares.new(set.levels[0])
-    let flush = RunReader.new_run(set.flush)
+    let out = flush_shares_new(set.levels[0])
+    let flush = RunReader.new(level_run_ids(set.flush))
     let entries = EntryList.new()
     flush.load(state)?
     while !flush.is_end() {
@@ -136,10 +136,10 @@ pub fn FlushShares.read(c: Config, set: TableSet, state: ReadHandle) -> FlushSha
         flush.skip()
         flush.load(state)?
         if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
-        out.add(entries)
+        flush_shares_add(mut out, entries)
         entries.clear()
     }
-    out.add(entries)
+    flush_shares_add(mut out, entries)
     let bytes: u64 = 0
     for share in out.shares { bytes += share.bytes }
     if bytes != level_run_entry_bytes(set.flush) { fail Corrupt.BadFormat }
@@ -183,7 +183,7 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
         })
     }
     assert bytes == level_run_entry_bytes(set.flush)
-    assert parts_work(parts) - work_before <= c.flush_work_max()
+    assert parts_work(parts) - work_before <= config_flush_work_max(c)
 }
 
 /// The input bytes that the parts read together.
@@ -234,7 +234,7 @@ priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && 
 /// A level far above its share gets there over several cycles, each moving at most what a level may
 /// receive in one. That happens when a level below it holds its first table.
 priv fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
-    let limit = c.level_bytes_max(level)
+    let limit = config_level_bytes_max(c, level)
     let deepest = c.levels
     while deepest > level && level_run_empty(set.levels[deepest.to_u64() - 1]) { deepest -= 1 }
     if deepest == level { return limit }
@@ -242,7 +242,8 @@ priv fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
     for _ in level..deepest { share /= c.level_growth }
     let goal = std.num.max(share, c.level_1_bytes_max)
     let bytes = level_run_entry_bytes(set.levels[level.to_u64() - 1])
-    if bytes > c.shed_bytes_max() { goal = std.num.max(goal, bytes - c.shed_bytes_max()) }
+    let shed = config_shed_bytes_max(c)
+    if bytes > shed { goal = std.num.max(goal, bytes - shed) }
     std.num.min(limit, goal)
 }
 
@@ -278,7 +279,7 @@ priv fn groups_of(
             g.overlap_bytes += level_run_row(targets, t).entry_bytes
         }
         target = overlaps[i].high
-        if 2 * g.entry_bytes >= c.table_bytes_max() || i + 1 == level_run_len(sources) {
+        if 2 * g.entry_bytes >= config_table_bytes_max(c) || i + 1 == level_run_len(sources) {
             out.push(g)
             g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }
             target = 0
@@ -309,7 +310,7 @@ priv fn choose(
     // Bounded: each pass chooses one group or stops.
     for _ in 0..groups.len() {
         let is_over_bytes = bytes > goal
-        let is_over_count = count > c.level_tables_max(level)
+        let is_over_count = count > config_level_tables_max(c, level)
         if !is_over_bytes && !is_over_count { break }
         let best: Option<Group> = .None
         for g in groups {
@@ -329,7 +330,7 @@ priv fn choose(
         }
         let .Some(b) = best else { break }
         let cost = b.entry_bytes + b.overlap_bytes
-        if work + cost > c.level_work_max() { break }
+        if work + cost > config_level_work_max(c) { break }
         work += cost
         bytes -= b.entry_bytes
         count -= b.high - b.low

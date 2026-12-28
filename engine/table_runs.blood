@@ -13,15 +13,6 @@ priv fn read_handle_current_set(h: ReadHandle) -> RunSet {
     out
 }
 
-/// Adds `run` under a new run id, unless it is empty. Returns the id.
-priv fn read_state_take_run(mut s: ReadState, run: LevelRun) -> u64 {
-    if level_run_empty(run) { return 0 }
-    let id = s.run_next
-    s.run_next += 1
-    s.runs.insert(id, level_run_clone(run))
-    id
-}
-
 /// Makes a run set for `set`, sharing every unchanged depth's run with the current set.
 priv fn read_state_intern_set(mut s: ReadState, set: TableSet, changed: u64) -> RunSet {
     let base = read_state_now_set(s)
@@ -45,7 +36,7 @@ priv fn read_state_intern_set(mut s: ReadState, set: TableSet, changed: u64) -> 
 
 /// Makes `set` the visible one. `added` has the tables in it that were not held before.
 priv fn read_state_show_set(mut s: ReadState, set: RunSet, move added: Vec<Table>) {
-    s.hold(move added)
+    read_state_hold(mut s, move added)
     s.now.set += 1
     s.sets.insert(s.now.set, set.clone())
 }
@@ -99,7 +90,7 @@ priv fn read_state_run_set_ids(s: ReadState, set: RunSet) -> Vec<ContentId> {
         let id = run_set_at(set, depth)
         if id == 0 { continue }
         let .Some(run) = s.runs.get_view(id) else { assert false }
-        for i in 0..level_run_len(run) { out.push(level_run_id(run, level_run_row(run, i))) }
+        for table in level_run_ids(run) { out.push(table) }
     }
     out
 }

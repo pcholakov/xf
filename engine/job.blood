@@ -118,7 +118,7 @@ priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
     if cutter.buffers.builder.entry_bytes() == 0 { return }
     let table = cutter.end_table(state)
     let id = table.info.id
-    let is_held = state.with { mut s => s.claim(id) }
+    let is_held = state.with { mut s => read_state_claim(mut s, id) }
     if !is_held {
         let file = cutter.file_started()?
         TableFiles.add(file, cutter.file_bytes, cutter.buffers.builder.finished())?
@@ -214,7 +214,7 @@ pub fn Job.advance(
 /// Starts on another run with the same memory.
 priv fn next_run(mut r: RunReader, run: [TableInfo]) {
     let buffers = run_reader_take_buffers(mut r)
-    r = RunReader.new(run)
+    r = RunReader.new([info.id for info in run])
     run_reader_adopt(mut r, move buffers)
 }
 
@@ -350,10 +350,6 @@ pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
     out
 }
 
-/// The most bytes of a memtable that are copied at once, since readers wait meanwhile. The last
-/// entry can go beyond it.
-priv const FLUSH_SLICE_BYTES: u64 = 262_144
-
 /// Writes the memtable of a finished cycle as tables, in slices, cut the way compaction does. The
 /// next cycle merges them into level 1.
 pub struct Flush {
@@ -388,7 +384,7 @@ pub fn Flush.new(
         rest: .Some(.Start),
         pending: .None,
         cutter: Cutter.new(move buffers),
-        divided: FlushShares.new(level_1),
+        divided: flush_shares_new(level_1),
     }
 }
 
@@ -403,7 +399,7 @@ pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u6
 {
     // Bounded: each pass copies a version, or searches `FLUSH_SEARCH_MAX` of them for the first.
     while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted >= f.work) {
-        let slice = std.num.min(work_wanted.saturating_sub(f.work_done), FLUSH_SLICE_BYTES)
+        let slice = std.num.min(work_wanted.saturating_sub(f.work_done), LOCK_SLICE_BYTES)
         let entries = std.mem.replace(mut f.cutter.buffers.entries, EntryList.new())
         let (cycle, rest, bytes) = (f.cycle, f.rest, 0u64)
         state.with { mut s =>
@@ -487,7 +483,7 @@ priv fn Flush.push_pending(
 priv fn Flush.write_combined(mut f: Flush, entries: EntryList, c: Config, state: ReadHandle)
     needs { TableFiles } fails { std.sys.IoError }
 {
-    f.divided.add(entries)
+    flush_shares_add(mut f.divided, entries)
     for i in 0..entries.len() {
         f.cutter.push_alone(entries.key(i), entries.kind(i), entries.body(i), c, state)
         f.cutter.cut(std.u64.MAX, c, state)?

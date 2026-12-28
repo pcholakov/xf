@@ -213,8 +213,8 @@ test "a packed block is accepted only if its bytes, unpacked, pass the check" (
     let packed: Vec<u8> = []
     let is_compressed = t.bool()
     if is_compressed {
-        let c = Compressor.new()
-        c.add(plain, mut packed)
+        let c = compressor_new()
+        compressor_add(mut c, plain, mut packed)
     } else {
         packed.push_bytes(plain)
     }
@@ -288,7 +288,7 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         key_first: [],
         key_last: [],
     }
-    let table = Table.of_tail(tail, info) catch {
+    let table = table_of_tail(tail, info) catch {
         Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
     }
     let again: Vec<u8> = []
@@ -304,14 +304,14 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
         again.push_bytes(b.lower)
     }
     assert start == info.file_bytes - info.tail_bytes
-    again.push_bytes(table.filter())
+    again.push_bytes(table_filter(table))
     assert std.bytes.eq(again, tail[0..tail.len() - FOOTER_BYTES])
-    assert table.filter().len() == filter_bytes(info.entries)
-    let _ = filter_may_have(table.filter(), t.uint_span(0, std.u64.MAX))
+    assert table_filter(table).len() == filter_bytes(info.entries)
+    let _ = filter_may_have(table_filter(table), t.uint_span(0, std.u64.MAX))
     let probe = t.bytes(4)
     let expected: u64 = 0
     for i in 0..blocks.len() { if blocks[i].lower <= probe { expected = i } }
-    assert table.block_for(probe) == expected
+    assert table_block_for(table, probe) == expected
 }
 
 /// Any number, but often one near a limit.
@@ -357,19 +357,19 @@ test "every limit of a valid configuration can be worked out" (seed: u64, mut t:
     let c = drawn_config(mut t)
     if !is_config_valid(c) { return }
     let bytes = drawn_number(mut t, 1_000_000)
-    let grown = c.grown_for(bytes)
+    let grown = config_grown_for(c, bytes)
     assert grown.level_growth >= c.level_growth
     assert has_room_with(c, grown.level_growth, bytes)
     // No smaller factor would do.
     assert grown.level_growth == c.level_growth || !has_room_with(c, grown.level_growth - 1, bytes)
     for level in 1..c.levels + 1 {
-        let limit = c.level_bytes_max(level)
+        let limit = config_level_bytes_max(c, level)
         assert limit >= c.level_1_bytes_max
-        assert c.level_tables_max(level) >= limit / c.table_bytes_target
+        assert config_level_tables_max(c, level) >= limit / c.table_bytes_target
     }
-    assert grown.cycle_work_max() >= c.cycle_work_max()
-    assert c.flush_work_max() <= c.cycle_work_max()
-    assert c.record_ahead_max() < c.cycle_work_max()
+    assert config_cycle_work_max(grown) >= config_cycle_work_max(c)
+    assert config_flush_work_max(c) <= config_cycle_work_max(c)
+    assert config_record_ahead_max(c) < config_cycle_work_max(c)
 }
 
 /// Tables in order, with sizes of any kind.
@@ -422,5 +422,5 @@ test "a manifest is accepted only as it would be written, and can be planned" (
     set.flush = level_run_new()
     let first = parts_work(plan(m.config, .First, set, []))
     let second = parts_work(plan(m.config, .Second, set, []))
-    assert first + second <= set.grown(m.config).cycle_work_max()
+    assert first + second <= config_cycle_work_max(table_set_grown(set, m.config))
 }

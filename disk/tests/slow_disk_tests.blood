@@ -154,7 +154,7 @@ priv fn read_beside(
     defer Reader.release(move reader)
     let r = xf.Random { state: 1 }
     while !is_over(stall) {
-        let s = reader.snapshot() catch { xf.StoreClosed {} => return }
+        let s = reader.snapshot() catch { xf.StoreClosed {} | xf.TooBusy {} => return }
         defer Snapshot.release(move s)
         let key = random_key(t, mut r)
         let is_right = try { s.get_in_memory(key)? == t.get(key, s.lsn()) } catch {

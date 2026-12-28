@@ -71,7 +71,7 @@ priv fn Loan.report(l: Loan) {
 pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
     if s.phase is .First(first) && first.is_done() {
         let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
-        s.start_second(move job)
+        store_start_second(mut s, move job)
     }
     match std.mem.replace(mut s.phase, Phase.Taken) {
         .Flush(flush) => {
@@ -130,7 +130,7 @@ pub fn Store.take_back(mut s: Store, move l: Loan) {
 /// Takes back work that is not finished. If it did not fail and no record ran while it was out,
 /// the store goes on with it; otherwise it can only be read and closed.
 pub fn Store.give_up(mut s: Store, move l: Loan) {
-    assert s.is_lent()
+    assert store_is_lent(s)
     let is_done = l.is_done()
     let Loan { state, task, work_before, applied_before, was_lending, .. } = move l
     ReadHandle.release(move state)
@@ -163,18 +163,18 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
 /// If the thread that has the loan is too slow, someone has to wait for it. This spreads that over
 /// the records, so that not all of it comes before the one that needs the loan back.
 pub fn Store.is_waiting(s: Store, batch: Batch) -> bool {
-    s.is_waiting_for(batch.bytes(), batch.is_checkpoint)
+    s.is_waiting_for(batch.writes.len(), batch.bytes(), batch.is_checkpoint)
 }
 
 /// The same for a record that `Record.push` made.
 pub fn Store.is_record_waiting(s: Store, record: Record) -> bool {
-    s.is_waiting_for(record.bytes(), record.is_checkpoint)
+    s.is_waiting_for(record.entries.len(), record.bytes(), record.is_checkpoint)
 }
 
-priv fn Store.is_waiting_for(s: Store, bytes: u64, is_checkpoint: bool) -> bool {
-    let progress = s.progress_after(bytes)
-    if s.needs_loan(progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
-    if !s.is_lent() { return false }
+priv fn Store.is_waiting_for(s: Store, entries: u64, bytes: u64, is_checkpoint: bool) -> bool {
+    let progress = store_progress_after(s, entries, bytes)
+    if store_needs_loan(s, progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
+    if !store_is_lent(s) { return false }
     let due = s.lent_due(progress)
     let done = std.u64.MAX
     s.state.with { mut state => { done = state.lent_done } }
