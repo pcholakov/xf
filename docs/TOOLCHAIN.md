@@ -164,7 +164,8 @@ links to other sites, and does not read what `compare` printed.
 
 `gate/mutate.sh` plants small bugs in the modules that hold data, one at a time, and runs all tests
 on each. It turns `<` into `<=`, `==` into `!=` and `&&` into `||`, drops `+ 1`, `- 1` and `!`, and
-deletes calls and assertions. A bug that no test notices needs a test, or a line in
+deletes calls. The runner does not delete assertions: removing a check alone introduces no fault
+in the code it checks. A bug that no test notices needs a test or a line in
 [`gate/survivors.tsv`](../gate/survivors.tsv) that says why it cannot matter.
 
 All of them take about three hours, so it is not part of the gate. Run it after a change to one of

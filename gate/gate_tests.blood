@@ -440,7 +440,10 @@ test "mutants change bounds, conditions and calls, and nothing else" {
     ]
     assert mutated("    for a in b { sync(a)? }") == ["for a in b {}"]
     assert mutated("    sync(a)?") == ["-"]
-    assert mutated("    assert a < b") == ["-"]
+    assert mutated("    assert a < b") == []
+    assert mutated("    assert a.b(c)") == []
+    assert mutated("    assert(a())") == []
+    assert mutated("    for a in b { assert c(a) }") == []
     for body in ["    let a = b(c)", "    return b(c)", "    a(b,", "    x + 16", "    // a(b)"] {
         assert mutated(body) == []
     }

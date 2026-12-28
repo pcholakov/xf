@@ -35,9 +35,9 @@ priv const SWAPS: [(str, str); 10] = [
 ]
 
 /// Starts of lines that are not a call whose result nobody uses.
-priv const NOT_CALLS: [str; 16] = [
+priv const NOT_CALLS: [str; 18] = [
     "let ", "return", "fail ", "if ", "for ", "while ", "match ", "defer ", "errdefer ", "provide ",
-    "}", "loop ", ".", "fn ", "pub ", "priv ",
+    "}", "loop ", ".", "fn ", "pub ", "priv ", "assert ", "assert(",
 ]
 
 /// The files that hold data, or decide where it goes.
@@ -82,9 +82,7 @@ pub fn mutants_of(s: Source) -> Vec<Mutant> {
 /// What a line can become.
 priv fn changes_of(line: Line) -> Vec<str> {
     let out: Vec<str> = []
-    if is_call(line.code) || line.code.starts_with("assert ") && is_balanced(line.code) {
-        out.push("")
-    }
+    if is_call(line.code) { out.push("") }
     // An assertion that is a little too strict or too loose says nothing about the tests.
     if is_assertion(line.code) { return out }
     let text = line.text.trim()
