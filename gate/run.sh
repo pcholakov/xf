@@ -22,12 +22,40 @@ set -euo pipefail
 
 cd "$(dirname "$(realpath "$0")")/.."
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
 status=0
+rust_pid=
+blood_pid=
+
+cleanup() {
+    local pid
+    trap '' INT TERM
+    for pid in "$blood_pid" "$rust_pid"; do
+        [ -n "$pid" ] || continue
+        kill -- "-$pid" 2> /dev/null || true
+    done
+    for pid in "$blood_pid" "$rust_pid"; do
+        [ -n "$pid" ] || continue
+        wait "$pid" 2> /dev/null || true
+    done
+    rm -rf "$scratch"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
     echo "gate: $1 failed" >&2
     status=1
+}
+
+timed() {
+    local stage=$1 start=$SECONDS result
+    shift
+    "$@"
+    result=$?
+    echo "gate: $stage took $((SECONDS - start))s" >&2
+    return "$result"
 }
 
 build() {
@@ -69,7 +97,7 @@ planted() {
 
 quick() {
     blood check || { fail "blood check"; exit 1; }
-    planted
+    timed "planted faults" planted
     list_uses
     "$scratch/gate" structure "$scratch/map" "$scratch/uses" "$scratch/all" || fail structure
     "$scratch/gate" links "$scratch/all" || fail links
@@ -138,7 +166,29 @@ message() {
         fail message
 }
 
-rust() {
+test_blood() {
+    # Other builds on this machine can make some cases take longer than 30 seconds.
+    if BLOOD_TEST_TIMEOUT_MS=120000 blood test --slowest 5 . > "$scratch/tests"; then
+        awk '/^(ok )?listed=/ { show = 1 } show' "$scratch/tests"
+    else
+        cat "$scratch/tests"
+        fail "blood test"
+    fi
+}
+
+# Each Cargo profile that runs build.rs must finish using Blood before the test suite takes
+# the store lock. Clippy uses a workspace wrapper and can build its own copy of the library.
+rust_prepare() {
+    (cd trial/soak && cargo check --quiet --all-targets) &&
+        (
+            cd rust &&
+                cargo test --quiet --release --no-run &&
+                cargo check --quiet --all-targets &&
+                cargo clippy --quiet --all-targets -- -D warnings
+        )
+}
+
+rust_run() {
     # `compare` needs RocksDB, which takes minutes to build, so its lints are left to its builds.
     (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
     (
@@ -165,7 +215,7 @@ examples() {
         name=$(basename "$path" .rs) args=()
         # It measures single calls, so it has to be told which.
         [ "$name" != cost ] || args=("$scratch/cost" table 100)
-        (cd rust && timeout 60 cargo run --quiet --release --example "$name" -- \
+        (cd rust && timeout --foreground 60 cargo run --quiet --release --example "$name" -- \
             ${args[@]+"${args[@]}"}) \
             > "$scratch/example" 2>&1 || { cat "$scratch/example"; fail "example $name"; }
     done
@@ -210,18 +260,50 @@ fi
 
 case ${1:-all} in
     all)
-        build
-        quick
-        allocs
-        commits origin/main..HEAD
-        # The default of 30 seconds for a case is too little when other builds use the machine.
-        BLOOD_TEST_TIMEOUT_MS=120000 blood test . > "$scratch/tests" ||
-            { cat "$scratch/tests"; fail "blood test"; }
-        tail -n 1 "$scratch/tests"
-        dependent
-        prove
-        rust
-        ledger
+        timed build build
+        timed quick quick
+        timed allocs allocs
+        timed commits commits origin/main..HEAD
+        if timed "rust prepare" rust_prepare; then
+            # Give the worker its own process group. Only the gate keeps the push lock.
+            set -m
+            (
+                exec 9>&-
+                status=0
+                timed rust rust_run
+                exit "$status"
+            ) > "$scratch/rust.out" 2>&1 &
+            rust_pid=$!
+            set +m
+        else
+            fail "rust prepare"
+        fi
+        # A wait is interruptible even when a signal is sent only to the gate.
+        set -m
+        (
+            exec 9>&-
+            status=0
+            timed "blood test" test_blood
+            exit "$status"
+        ) &
+        blood_pid=$!
+        set +m
+        wait "$blood_pid" || status=1
+        blood_pid=
+        if [ -n "$rust_pid" ]; then
+            rust_result=0
+            wait "$rust_pid" || rust_result=$?
+            rust_pid=
+            if [ "$rust_result" -eq 0 ]; then
+                tail -n 1 "$scratch/rust.out" >&2
+            else
+                cat "$scratch/rust.out" >&2
+                fail rust
+            fi
+        fi
+        timed dependent dependent
+        timed proof prove
+        timed ledger ledger
         ;;
     quick) build; quick ;;
     allocs) build; allocs ;;
