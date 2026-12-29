@@ -386,6 +386,40 @@ pub fn c_snapshot_release(snapshot: u64) -> i32 {
     }
 }
 
+/// Makes another handle on the same snapshot point, and writes its number to `out`.
+///
+/// The new handle takes a shared reader snapshot slot. A null `out` is `INVALID`; a failed
+/// call leaves `*out` unchanged.
+@export("xf_snapshot_share")
+pub fn c_snapshot_share(snapshot: u64, out: Option<std.ffi.MutPtr<u64>>) -> i32 {
+    let .Some(dest) = out else { return INVALID }
+    let ticket = match std.hot.try_box_ticket<HostSnapshot>(snapshot, SNAPSHOT) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, held) = std.hot.box_open<HostSnapshot>(move ticket)
+    let made: Result<xf.disk.Snapshot, i32> = try {
+        .Ok(held.snapshot.share()?)
+    } catch {
+        xf.SnapshotTooOld {} => .Err(SNAPSHOT_TOO_OLD)
+        xf.TooBusy {} => .Err(TOO_BUSY)
+    }
+    std.hot.box_restore(move lease, move held)
+    let shared = match made {
+        .Ok(shared) => move shared
+        .Err(status) => return status
+    }
+    let boxed: u64 = 0
+    let status = box_snapshot(move shared, mut boxed)
+    if status == OK {
+        assert boxed != 0
+        assert boxed != snapshot
+        provide { std.Unsafe } { dest.write(boxed) }
+    }
+    status
+}
+
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
 priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     len = bytes.len()

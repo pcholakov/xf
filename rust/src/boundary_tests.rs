@@ -34,6 +34,49 @@ fn too_busy_status_maps_to_its_error() {
     assert_eq!(status_result(TOO_BUSY), Err(Error::TooBusy));
 }
 
+#[test]
+fn snapshot_share_refuses_null_output_and_invalid_handles() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-share-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let (store, _lock, _) = create(
+        0,
+        &shared,
+        &dir.join("s"),
+        LogRange::default(),
+        Config::default(),
+        LocalOptions::default(),
+    )
+    .unwrap();
+    let (snap, _lsn) = snapshot(&shared, store).unwrap();
+    let mut out = 777u64;
+    // A null output is refused even for a live snapshot, and writes nothing.
+    // SAFETY: the null output needs no writable memory.
+    let result = call(&shared, || unsafe {
+        xf_snapshot_share(snap, std::ptr::null_mut())
+    });
+    assert_eq!(result, Err(Error::Unexpected(INVALID)));
+    assert_eq!(out, 777);
+    // An unknown handle is refused too, and leaves its output alone.
+    // SAFETY: the pointer goes to `out`, which nothing else refers to.
+    let result = call(&shared, || unsafe { xf_snapshot_share(u64::MAX, &mut out) });
+    assert_eq!(result, Err(Error::Unexpected(INVALID)));
+    assert_eq!(out, 777);
+    // The refused calls left the snapshot usable.
+    // SAFETY: the pointer goes to `out`, which nothing else refers to.
+    let result = call(&shared, || unsafe { xf_snapshot_share(snap, &mut out) });
+    assert_eq!(result, Ok(OK));
+    assert_ne!(out, 0);
+    snapshot_release(&shared, snap);
+    snapshot_release(&shared, out);
+    assert!(close(&shared, store));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 

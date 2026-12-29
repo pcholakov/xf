@@ -118,6 +118,7 @@ unsafe extern "C" {
     fn xf_reader_release(reader: u64) -> i32;
     fn xf_reader_snapshot(reader: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
+    fn xf_snapshot_share(snapshot: u64, out: *mut u64) -> i32;
     fn xf_snapshot_get(
         snapshot: u64,
         context: u64,
@@ -844,6 +845,13 @@ pub fn snapshot(shared: &Shared, store: u64) -> Result<(u64, u64), Error> {
     // SAFETY: the pointers go to separate variables.
     call(shared, || unsafe { xf_snapshot(store, &mut raw, &mut lsn) })?;
     Ok((raw, lsn))
+}
+
+pub fn snapshot_share(shared: &Shared, snapshot: u64) -> Result<u64, Error> {
+    let mut raw = 0;
+    // SAFETY: the pointer goes to `raw`.
+    call(shared, || unsafe { xf_snapshot_share(snapshot, &mut raw) })?;
+    Ok(raw)
 }
 
 pub fn reader(shared: &Shared, store: u64) -> Result<u64, Error> {

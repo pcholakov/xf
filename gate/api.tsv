@@ -9,4 +9,3 @@ xf.Store.manifest_published	Public view of the manifest that a store last publis
 xf.Store.work	Public view of compaction work for an engine caller.
 xf.TableBuilder.finish	Public way to finish a table that a caller builds.
 xf.operators_obey	Public operator-law checker documented in docs/BLOOD_TUTORIAL.md.
-xf.disk.Snapshot.share	Public snapshot handle operation documented in docs/DESIGN.md.

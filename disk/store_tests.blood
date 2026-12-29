@@ -779,7 +779,54 @@ test "a scan of an empty range reads no table" {
     }
 }
 
-test "the files of an expired snapshot go, and it says that it is too old" {
+test "a snapshot share keeps the view, takes a shared slot, and expires with the store" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let one = xf.EnvConfig.for_store(xf.tiny(), xf.local())
+        let env = xf.Env.new(xf.EnvConfig { snapshots_max: 1, ..one }) catch {
+            _ => assert false
+        }
+        defer xf.Env.release(move env)
+        let live = Vec.new_linear<Store>()
+        defer Vec.drain_with(move live) { move s => Store.close(move s) }
+        live.push_linear(Store.create_in(
+            .Some(env.share()), STORE_PATH, Caller.new().log, xf.tiny(), xf.local(),
+        )?)
+        overwrite(mut live[0], [1, 2])?
+        let snapshot = live[0].snapshot()?
+        defer Snapshot.release(move snapshot)
+        assert xf.Env.stats(env).snapshots_open == 0
+        let shared = snapshot.share()?
+        defer Snapshot.release(move shared)
+        assert xf.Env.stats(env).snapshots_open == 1
+        overwrite(mut live[0], [3, 4])?
+        assert snapshot.get(xf.key_of(1))? == .Some([2])
+        assert shared.get(xf.key_of(1))? == .Some([2])
+        let is_busy = try {
+            let extra = snapshot.share()?
+            Snapshot.release(move extra)
+            false
+        } catch {
+            xf.TooBusy {} => true
+            e => fail e
+        }
+        assert is_busy
+        assert xf.Env.stats(env).snapshots_open == 1
+        let owned = live.pop_linear() catch { _ => assert false }
+        Store.close(move owned)
+        assert xf.Env.stats(env).snapshots_open == 0
+        let is_too_old = try {
+            let extra = shared.share()?
+            Snapshot.release(move extra)
+            false
+        } catch {
+            xf.SnapshotTooOld {} => true
+            e => fail e
+        }
+        assert is_too_old
+    }
+}
+
+test "a share of an expired snapshot is too old" {
     provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let options = xf.local_brief()
         let s = Store.create(STORE_PATH, Caller.new().log, xf.tiny(), options)?
@@ -795,6 +842,15 @@ test "the files of an expired snapshot go, and it says that it is too old" {
             e => fail e
         }
         assert is_too_old
+        let share_too_old = try {
+            let extra = snapshot.share()?
+            Snapshot.release(move extra)
+            false
+        } catch {
+            xf.SnapshotTooOld {} => true
+            e => fail e
+        }
+        assert share_too_old
     }
 }
 

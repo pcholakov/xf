@@ -162,7 +162,7 @@ pub struct Store {
 
 /// The state after one record. Reads the same however far the store has gone on.
 pub struct Snapshot {
-    raw: u64,
+    raw: Mutex<u64>,
     lsn: u64,
     shared: Arc<Shared>,
 }
@@ -412,7 +412,7 @@ impl Reader {
 impl Snapshot {
     fn new((raw, lsn): (u64, u64), shared: &Arc<Shared>) -> Snapshot {
         Snapshot {
-            raw,
+            raw: Mutex::new(raw),
             lsn,
             shared: shared.clone(),
         }
@@ -421,6 +421,25 @@ impl Snapshot {
     /// The last record that the snapshot sees.
     pub fn lsn(&self) -> u64 {
         self.lsn
+    }
+
+    /// Makes another handle on the same point in time. Each one has its own C handle and lent
+    /// buffer, so two threads can read the clones at the same time with no lock in Rust. Concurrent
+    /// calls to this method on one snapshot take turns, rather than failing with `XF_BUSY`.
+    ///
+    /// The new handle counts as another reader snapshot slot against [`EnvConfig::snapshots_max`].
+    /// It never inherits a writer's reserved slot, even when this snapshot came from
+    /// [`Store::snapshot`]. It fails with [`Error::TooBusy`] when every shared slot is in use,
+    /// [`Error::SnapshotTooOld`] when this snapshot has expired or its store is closed, and
+    /// [`Error::TooMany`] when the process has no handle left for it.
+    pub fn try_clone(&self) -> Result<Snapshot, Error> {
+        let raw = self.raw.lock().unwrap_or_else(PoisonError::into_inner);
+        let copy = ffi::snapshot_share(&self.shared, *raw)?;
+        Ok(Snapshot {
+            raw: Mutex::new(copy),
+            lsn: self.lsn,
+            shared: self.shared.clone(),
+        })
     }
 
     /// The value of `key`, if there is one. It may read files.
@@ -445,7 +464,8 @@ impl Snapshot {
     }
 
     fn get_with(&mut self, key: &[u8], wait: Wait) -> Result<Option<&[u8]>, Error> {
-        let lent = ffi::snapshot_get(&self.shared, self.raw, key, wait)?;
+        let raw = *self.raw.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let lent = ffi::snapshot_get(&self.shared, raw, key, wait)?;
         // SAFETY: only `ffi::snapshot_get` and `ffi::snapshot_release` for this snapshot take the
         // bytes back. Both need `&mut self`, which the result borrows from.
         Ok(lent.map(|value| unsafe { value.bytes() }))
@@ -470,8 +490,9 @@ impl Snapshot {
     }
 
     fn scan_towards(&mut self, from: &[u8], to: &[u8], is_backward: bool) -> Result<Scan, Error> {
-        let raw = ffi::scan(&self.shared, self.raw, from, to, is_backward)?;
-        Ok(Scan::new(raw, self.shared.clone()))
+        let raw = *self.raw.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let scan = ffi::scan(&self.shared, raw, from, to, is_backward)?;
+        Ok(Scan::new(scan, self.shared.clone()))
     }
 }
 
@@ -506,7 +527,8 @@ impl Drop for HostReader {
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        ffi::snapshot_release(&self.shared, self.raw);
+        let raw = *self.raw.get_mut().unwrap_or_else(PoisonError::into_inner);
+        ffi::snapshot_release(&self.shared, raw);
     }
 }
 

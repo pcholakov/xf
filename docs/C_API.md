@@ -86,7 +86,7 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 - **Environment:** `xf_env_new`, `xf_env_share`, `xf_env_release`, `xf_env_resize_cache`, `xf_env_resize_metadata`, `xf_env_stats`, `xf_env_reclaim`, `xf_env_release_oversize`, `xf_env_for_store`
 - **Lifecycle:** `xf_defaults`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
-- **Reads:** `xf_snapshot`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
+- **Reads:** `xf_snapshot`, `xf_snapshot_share`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
 
 ### Environment calls
@@ -107,6 +107,10 @@ Two calls that lease one `env` handle at the same moment still collide, and the 
 Either way, make two more handles at the start, each with a mutex of its own: one only for `xf_env_release_oversize`, and one only for `xf_env_reclaim`. These calls must work even when the process can have no more handles (`XF_TOO_MANY`). They also need to be apart, because `xf_env_reclaim` can wait for a resize, and other stores wait for `xf_env_release_oversize`.
 
 `xf_create`, `xf_open` and `xf_import` need room for the store's handle, and find out only at the end. If one returns `XF_TOO_MANY`, what it made on disk stays, so another `xf_create` in that place returns `XF_EXISTS`: use `xf_open`. A pre-call probe (such as `xf_env_share`) checks for room but reserves no slot; another thread can still take the last handle before the store is boxed, leaving the directory on disk to be opened with `xf_open`.
+
+### Snapshots
+
+`xf_snapshot_share(snapshot, out)` makes another handle on the same snapshot point and writes its number to `*out`. The new handle takes one of the shared reader snapshot slots; it never takes a writer's reserved slot. Calls on the two handles may run concurrently, and each handle keeps its own lent buffer. A null `out` returns `XF_INVALID`. On any failure, `*out` is unchanged. It returns `XF_SNAPSHOT_TOO_OLD` if the snapshot has expired or its store is closed, `XF_TOO_BUSY` if every shared snapshot slot is in use, and `XF_TOO_MANY` if the handle table is full; in the last case the new snapshot is released.
 
 ---
 

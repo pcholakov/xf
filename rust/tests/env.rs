@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -409,6 +409,204 @@ fn shared_snapshot_slots_cap_readers_while_the_writer_keeps_its_own() {
     assert_eq!(reader.snapshot().err(), Some(Error::StoreClosed));
     drop(first);
     assert_eq!(env.stats().unwrap().snapshots_open, 0);
+}
+
+#[test]
+fn cloned_snapshots_read_the_same_point_while_the_store_writes() {
+    let dir = Dir::new("snapshot-clone-read");
+    let env = tight_env(1, OPTIONS).unwrap();
+    let path = dir.0.join("a");
+    let mut store =
+        Store::create_in(&env, &path, log_to(200), CONFIG, OPTIONS, TriggerOps).unwrap();
+    apply_range(&mut store, 1, 50).unwrap();
+    let first = store.snapshot().unwrap();
+    let second = first.try_clone().unwrap();
+    assert_eq!(first.lsn(), second.lsn());
+    let expected_key = b"key-001";
+    let expected_value = vec![1u8; 80];
+    let barrier = Barrier::new(3);
+    thread::scope(|scope| {
+        let readers: Vec<_> = [first, second]
+            .into_iter()
+            .map(|mut snapshot| {
+                let (barrier, expected_value) = (&barrier, &expected_value);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..500 {
+                        assert_eq!(
+                            snapshot.get(expected_key).unwrap(),
+                            Some(expected_value.as_slice())
+                        );
+                    }
+                })
+            })
+            .collect();
+        barrier.wait();
+        apply_range(&mut store, 51, 200).unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn concurrent_clones_of_one_snapshot_all_succeed_and_keep_the_point() {
+    const THREADS: usize = 8;
+    const CLONES_EACH: usize = 500;
+    let dir = Dir::new("snapshot-clone-concurrent");
+    let env = Env::new(EnvConfig {
+        snapshots_max: (THREADS * 2) as u64,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(2), CONFIG, OPTIONS, TriggerOps).unwrap();
+    write_value(&mut store, 1, b"key", b"before").unwrap();
+    let source = store.snapshot().unwrap();
+    write_value(&mut store, 2, b"key", b"after").unwrap();
+    let barrier = Barrier::new(THREADS + 1);
+    thread::scope(|scope| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (source, barrier) = (&source, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..CLONES_EACH {
+                        let mut clone = source.try_clone().unwrap();
+                        assert_eq!(clone.get(b"key").unwrap(), Some(b"before".as_slice()));
+                    }
+                    CLONES_EACH
+                })
+            })
+            .collect();
+        barrier.wait();
+        let total: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert_eq!(total, THREADS * CLONES_EACH);
+    });
+}
+
+#[test]
+fn cloning_a_writer_snapshot_uses_the_shared_snapshot_pool() {
+    let dir = Dir::new("snapshot-clone-writer");
+    let env = Env::new(EnvConfig {
+        snapshots_max: 1,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(1), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let writer = store.snapshot().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+    let first = writer.try_clone().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    assert_eq!(first.lsn(), writer.lsn());
+    // The writer's reserved slot is still the writer's, and the shared pool is full.
+    assert!(matches!(store.snapshot(), Err(Error::TooBusy)));
+    assert_eq!(writer.try_clone().err(), Some(Error::TooBusy));
+    drop(first);
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+    drop(store);
+    drop(writer);
+
+    // Zero shared slots refuses every clone, and the writer's own slot still works.
+    let env0 = Env::new(EnvConfig {
+        snapshots_max: 0,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path0 = dir.0.join("b");
+    let mut store0 =
+        Store::create_in(&env0, &path0, log_to(1), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let writer0 = store0.snapshot().unwrap();
+    assert_eq!(writer0.try_clone().err(), Some(Error::TooBusy));
+    assert_eq!(env0.stats().unwrap().snapshots_open, 0);
+    drop(writer0);
+    let writer0 = store0.snapshot().unwrap();
+    assert_eq!(env0.stats().unwrap().snapshots_open, 0);
+    drop(writer0);
+}
+
+#[test]
+fn dropping_a_clone_returns_its_slot_and_leaves_the_other_readable() {
+    let dir = Dir::new("snapshot-clone-drop");
+    let env = Env::new(EnvConfig {
+        snapshots_max: 2,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(2), CONFIG, OPTIONS, TriggerOps).unwrap();
+    write_value(&mut store, 1, b"key", b"value").unwrap();
+    let mut original = store.snapshot().unwrap();
+    let mut first = original.try_clone().unwrap();
+    let mut second = original.try_clone().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 2);
+    assert_eq!(original.get(b"key").unwrap(), Some(b"value".as_slice()));
+    assert_eq!(first.get(b"key").unwrap(), Some(b"value".as_slice()));
+    assert_eq!(second.get(b"key").unwrap(), Some(b"value".as_slice()));
+    drop(first);
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    assert_eq!(second.get(b"key").unwrap(), Some(b"value".as_slice()));
+    assert_eq!(original.get(b"key").unwrap(), Some(b"value".as_slice()));
+    drop(second);
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+    assert_eq!(original.get(b"key").unwrap(), Some(b"value".as_slice()));
+    let third = original.try_clone().unwrap();
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    drop(third);
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+}
+
+#[test]
+fn cloning_a_snapshot_of_an_expired_or_closed_store_is_too_old() {
+    let brief = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        cache_bytes_max: 0,
+        open_files_max: 0,
+    };
+    let dir = Dir::new("snapshot-clone-too-old");
+    let mut store = Store::create(
+        &dir.0.join("expired"),
+        log_to(10),
+        CONFIG,
+        brief,
+        TriggerOps,
+    )
+    .unwrap();
+    write_value(&mut store, 1, b"key", b"old").unwrap();
+    let expired = store.snapshot().unwrap();
+    write_value(&mut store, 2, b"key", b"middle").unwrap();
+    store
+        .apply(
+            3,
+            &[Write::Put {
+                key: b"key",
+                value: b"new",
+            }],
+            true,
+        )
+        .unwrap();
+    write_value(&mut store, 4, b"key", b"newer").unwrap();
+    store.publish().unwrap();
+    assert_eq!(expired.try_clone().err(), Some(Error::SnapshotTooOld));
+    drop(expired);
+    drop(store);
+
+    let env = tight_env(1, OPTIONS).unwrap();
+    let mut closed_store = Store::create_in(
+        &env,
+        &dir.0.join("closed"),
+        log_to(1),
+        CONFIG,
+        OPTIONS,
+        TriggerOps,
+    )
+    .unwrap();
+    write_value(&mut closed_store, 1, b"key", b"value").unwrap();
+    let closed = closed_store.snapshot().unwrap();
+    drop(closed_store);
+    assert_eq!(closed.try_clone().err(), Some(Error::SnapshotTooOld));
 }
 
 #[test]
