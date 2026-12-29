@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>xf — Deterministic embedded key-value store</title>
-<meta name="description" content="An embedded, ordered key-value store for distributed databases that already have a log. Byte-identical replicas, proved compaction bounds, and crash tests on real Linux filesystems." />
+<meta name="description" content="An embedded, ordered key-value store for distributed databases that already have a log. Byte-identical replicas, proved compaction bounds, shared memory budgets for many stores, and crash tests on real Linux filesystems." />
 <style>
   :root {
     --bg: #0b0e14;
@@ -161,7 +161,8 @@
       <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
       distributed databases and replicated systems that already have a log. It puts correctness and
       predictable work first: replicas build the same files and the same root hash, compaction stays
-      on a fixed schedule, and recovery replays your log. This is an experiment; formats and
+      on a fixed schedule, and recovery replays your log. Many stores on one node can share one set
+      of memory budgets. This is an experiment; formats and
       interfaces still change.
     </p>
     <div class="cta">
@@ -203,6 +204,47 @@
       <h3>Crash &amp; <code>fsync</code>-Failure Stepper →</h3>
       <p>Step through the Linux page cache and disk during a publish. Inject <code>EIO</code>, <code>SIGKILL</code>, or power loss, or plant a Rule 1–3 bug to see how recovery loses data.</p>
     </a>
+  </section>
+
+  <section class="card" style="margin-bottom: 24px;" id="memory">
+    <h2>Bounded memory for many stores</h2>
+    <p style="margin-bottom: 10px;">
+      A node with a store per partition or actor may hold 24 to 100 of them or more, and limits set per store multiply.
+      Stores that share an <code>Env</code> share its budgets instead. When a budget fills, <code>xf</code> shrinks the cache,
+      expires old snapshots, makes a large step wait, or returns a typed error. It never changes a root hash.
+      <code>Env</code> is on <code>main</code> and came after <code>v0.0.1</code>.
+    </p>
+    <div class="grid-3">
+      <div class="feat">
+        <strong>Memtables reserved at open</strong>
+        <p>Memtables use fixed 1 MiB slabs. A store reserves 139 MiB by default when it opens, or is refused, so <code>apply</code> never waits for a slab. The next format version is planned to need about 42 MiB.</p>
+      </div>
+      <div class="feat">
+        <strong>One block cache</strong>
+        <p>All stores share an S3-FIFO cache in up to 64 shards. Blocks are keyed by BLAKE3 hash and parsed outside the shard lock.</p>
+      </div>
+      <div class="feat">
+        <strong>Limits on readers</strong>
+        <p>Readers share pools of scan and snapshot slots, and a slab budget for old memtables. Each writer has its own reserved slots, so readers cannot starve <code>apply</code>.</p>
+      </div>
+      <div class="feat">
+        <strong>Large steps take turns</strong>
+        <p>Flushes and compactions reuse their buffers. Those that need buffers over 1 MiB share one budget, first in, first out. A waiting step holds no store lock.</p>
+      </div>
+      <div class="feat">
+        <strong>Table metadata is counted</strong>
+        <p>Indexes and filters grow with the data. Past their budget they borrow from the cache, then expire snapshots, then <code>apply</code> returns a retryable <code>MemoryFull</code>. The store never stops for this.</p>
+      </div>
+      <div class="feat">
+        <strong>Failures stay in one store</strong>
+        <p><code>Env</code> tracks what each store holds. After a trap, the host calls <code>release_oversize</code> at once. When every call on that store has ended, <code>reclaim</code> returns the rest to healthy stores. After a trap during open, table metadata stays charged until the <code>Env</code> goes.</p>
+      </div>
+    </div>
+    <p style="font-size: 13px; margin-top: 12px;">
+      <strong>Limits:</strong> The budgets bound the engine memory that <code>Env</code> counts, not process RSS. <code>xf</code> still allocates after startup.
+      Work buffers (about 5 MiB per store), read results, and allocator overhead are not counted:
+      see <a href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md#8-uncounted-items-and-known-limits">what the budgets leave out</a>.
+    </p>
   </section>
 
   <section class="card" style="margin-bottom: 24px;">
@@ -325,8 +367,43 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores use more process memory (6.2 vs. 3.1 GiB) and disk space (26 vs. 20 GiB), leaving less room in the 24 GiB page cache. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated: <code>v0.0.1</code> pins Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory) and adds a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated: <code>v0.0.1</code> pins Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory) and adds a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
     </p>
+
+    <!-- TODO: fill after full compare/ run (1 store and 24 stores; v0.0.1, main with Env, RocksDB).
+         compare/src/group.rs must first open its 24 stores in one Env with Store::create_in.
+         Replace each TBD below, and set the colors as in the tiles above. -->
+    <div class="chart-wrap" style="margin-top: 14px;">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+        <strong style="font-size:13px;">With shared memory budgets (<code>Env</code>)</strong>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--amber);">not measured yet</span>
+      </div>
+      <div class="grid-4" style="margin-bottom: 0;">
+        <div class="metric">
+          <div class="k">1 Store Settled (NVMe / EBS)</div>
+          <div class="v" style="color: var(--muted);">TBD</div>
+          <div class="d">v0.0.1: TBD · RocksDB: TBD</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores (NVMe / EBS)</div>
+          <div class="v" style="color: var(--muted);">TBD</div>
+          <div class="d">v0.0.1: TBD · RocksDB split: TBD</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores Latency (p99 / p99.9)</div>
+          <div class="v" style="color: var(--muted);">TBD</div>
+          <div class="d">v0.0.1: TBD · RocksDB split: TBD</div>
+        </div>
+        <div class="metric">
+          <div class="k">Peak RSS (1 / 24 Stores)</div>
+          <div class="v" style="color: var(--muted);">TBD</div>
+          <div class="d">v0.0.1: TBD · RocksDB split: TBD</div>
+        </div>
+      </div>
+      <div class="chart-note">
+        The full <code>compare/</code> runs are still to come. Two smaller measurements exist: cloning a set of 75,000 tables takes 3 allocations instead of 150,002 (0.37 ms instead of 3.8 ms, microbenchmark, <a href="https://github.com/pcholakov/xf/commit/a9d2fc0"><code>a9d2fc0</code></a>), and a soak run of about 47,000 records makes 44% fewer allocations since compaction reuses its buffers (<a href="https://github.com/pcholakov/xf/commit/a04db2d"><code>a04db2d</code></a>).
+      </div>
+    </div>
   </section>
 
   <section class="card">
@@ -334,7 +411,7 @@
     <div class="links-list">
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">
         <strong>Paper</strong>
-        <span>Design, determinism, Lean 4 proof, fault tests, automated gates, and RocksDB benchmarks.</span>
+        <span>Design, determinism, Lean 4 proof, memory budgets, fault tests, automated gates, and RocksDB benchmarks.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">
         <strong>Blood Tutorial</strong>
@@ -359,6 +436,10 @@
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/ARCHITECTURE.md">
         <strong>Architecture</strong>
         <span>Package boundaries, 20 dependency layers, and write, read, loan, and export paths.</span>
+      </a>
+      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md">
+        <strong>Bounded Memory</strong>
+        <span>What each <code>Env</code> budget covers, what happens when it fills, and what it leaves out.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/STYLE.md">
         <strong>Style</strong>

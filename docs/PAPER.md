@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.1` · Benchmarks of engine `09c47fe`, run by `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`.*
+*`v0.0.1` · Benchmarks of engine `09c47fe`, run by `4f5ecfe` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93` · The shared memory budgets of Section 5 are on `main` and came after `v0.0.1`.*
 
 ## 1. Design Objectives and Thesis
 
@@ -16,12 +16,13 @@ A replicated state machine under Raft, Paxos, or Viewstamped Replication already
 
 **`xf` makes table layout and cycle boundaries deterministic.** It takes ordered log records with strictly increasing LSNs and writes immutable tables whose filenames derive from their contents. The implementation uses [Blood](https://github.com/anomalyco/blood), with a C interface (`embed/`) and a Rust binding (`rust/`).
 
-The store has four properties:
+The store has five properties:
 
-- **Byte-identical replicas.** Two stores with the same configuration and operator implementations that apply the same records build identical tables and root hashes. This holds regardless of thread scheduling, batching, local readers, cache size, helper threads, or crash points.
+- **Byte-identical replicas.** Two stores with the same configuration and operator implementations that apply the same records build identical tables and root hashes. This holds regardless of thread scheduling, batching, local readers, cache size, memory budgets, helper threads, or crash points.
 - **Compaction paced by the log.** Compaction runs in fixed slices on a schedule set by the log, paying each cycle's work on time instead of accumulating debt. If a helper thread or disk falls behind, `Store.is_waiting` signals the caller to pace incoming records. A machine-checked Lean 4 proof bounds the compaction backlog for every valid configuration and any key distribution.
 - **Content-addressed roots.** A root is the store state described by a manifest. The manifest lists its tables, LSN, configuration, and format and operator versions. The root hash is the BLAKE3 hash of that manifest. Every table's filename is the BLAKE3 hash of its tail (index, Bloom filter, footer), and the index stores a hash of every block. These hashes support end-to-end corruption detection, O(1) replica comparison, and incremental exports.
 - **One log.** `xf` keeps no separate WAL. The caller's log is the only log: `apply` can return before a record reaches disk, `lsn_durable` reports what survives a crash, and the caller replays every record after `lsn_durable` on restart.
+- **One set of memory budgets for many stores.** Stores on one node can share an `Env`. It budgets their memtables, snapshots, block cache, table metadata, and large compaction steps together (Section 5). These budgets bound the engine memory that `Env` counts, not the size of the process.
 
 ### Where `xf` fits—and where it doesn't
 
@@ -39,7 +40,7 @@ The caller must accept six constraints:
 - **No local `flush()` or `checkpoint()`.** Ending a cycle on one node would give it a different root from its replicas. Checkpoints are log records.
 - **Deterministic, non-expanding merge operators.** Operators must be associative. A merge result must contain no more bytes than its inputs together.
 - **Fixed-version protocol.** Changes to stored bytes must take effect at an agreed LSN in the log, not at process restart. This includes changes to configuration limits, operator versions, and compression format.
-- **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts. In the single-store runs in Section 8, initial bulk fill takes 122 s versus 66 s on NVMe, and 174 s versus 71 s on EBS.
+- **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts. In the single-store runs in Section 9, initial bulk fill takes 122 s versus 66 s on NVMe, and 174 s versus 71 s on EBS.
 - **Pre-alpha compiler in the trusted computing base (TCB).** Blood (`0.0.23`) is pre-alpha. The store can rebuild if the caller retains sufficient log history or a usable export. Recovery still relies on Blood.
 
 ---
@@ -60,7 +61,7 @@ Blood checks service requirements at compile time. `engine/` needs only `TableFi
 Inside `engine/`, three design choices keep local state from changing stored bytes:
 
 1. **Budgets count logical entry bytes, never compressed file bytes.** Each entry counts as `9 + key.len + body.len` bytes (`ENTRY_HEADER_BYTES`). Changes to compression or local caching cannot shift cycle boundaries.
-2. **Snapshots retain old tables instead of storing old versions inside tables.** Keeping old versions inside SSTables (as RocksDB does) lets local reader timing change compaction output. In `xf`, snapshots hold references in `ReadState` (`engine/read_state.blood`). Local memory and disk caps (`LocalOptions`) bound that retention. Old snapshots expire with `SnapshotTooOld` rather than alter table contents.
+2. **Snapshots retain old tables instead of storing old versions inside tables.** Keeping old versions inside SSTables (as RocksDB does) lets local reader timing change compaction output. In `xf`, snapshots hold references in `ReadState` (`engine/read_state.blood`). Local memory and disk caps (`LocalOptions`) and the budgets of a shared `Env` (Section 5) limit that retention. Old snapshots expire with `SnapshotTooOld` rather than alter table contents.
 3. **Deterministic encoding.** `TableBuilder`, `BlockBuilder`, and the LZ4 compressor (`engine/compress.blood`) live inside `engine/` with no external C compression library. The encoder produces deterministic bytes. The decoder checks block structure and output length. It also rejects a non-zero match-length nibble in the final token (`9ded860`).
 
 ### Why Blood
@@ -167,11 +168,74 @@ flowchart LR
 | Snapshots pin existing tables (`LocalOptions` bounds) | Keep old versions inside SSTables (as RocksDB does) | Local reader timing would change compaction output and break replica convergence |
 | Content-named tables (`<blake3>.table`) | Sequential file numbers | Content hashes support end-to-end verification, O(1) replica comparison, and incremental exports |
 | Apply `keep` filter only at the bottom level | Filter at every level | Dropping a value in an upper level could expose an older version underneath |
+| Under memory pressure, shrink the cache, expire snapshots, or refuse a record | End a cycle early when all stores together hold too much | Neighboring stores differ between replicas, so equal logs would no longer give equal roots |
 | Whole-store manifest file | Append-only manifest changelog | One small file to hash, publish atomically, copy on export, and compare across replicas |
 
 ---
 
-## 5. Crash Consistency, `fsync` Failures, and Verification
+## 5. Bounded Memory for Many Stores
+
+A node that runs one store per partition or actor may hold 24 to 100 stores or more. Memory limits set per store then multiply. In the 24-store NVMe runs of Section 9, each store had its own block cache. `xf` reached 6.2 GiB of process memory, and RocksDB with a database per partition reached 3.1 GiB.
+
+An `Env` gives its stores one set of budgets to share. The host creates one and opens stores in it with `Store.create_in`, `Store.open_in`, or `Store.import_in`. It may also use several, for example to keep bulk metadata apart from replicated partitions. A store opened without one gets a private `Env`. Each store also keeps its own snapshot limits (`LocalOptions`).
+
+**The budgets bound accounted engine memory. They are not a limit on process RSS, and `xf` still allocates after startup.**
+
+| Budget in `EnvConfig` | What it covers | When it runs out |
+|---|---|---|
+| `memtable_bytes_max` | Active and flushing memtables, in fixed 1 MiB slabs. Each store reserves its share when it opens. | `open` fails with `MemoryFull`. An open store holds its reservation, so `apply` never waits for a slab. |
+| `snapshot_slab_bytes_max` | Memtables that only snapshots still need | The oldest snapshots across stores expire with `SnapshotTooOld`. A store without records cannot respond, so those of other stores go in their place. |
+| `cache_bytes_max` | One S3-FIFO block cache for all stores, in up to 64 shards | The cache evicts blocks. |
+| `scans_max`, `snapshots_max` | Scans and snapshots that readers hold open | The reader gets a retryable `TooBusy`. Each writer has one reserved slot of each kind, so readers cannot starve `apply`. The one-store preset allows 32 scans and 1,024 snapshots. One store holds at most `snapshots_max + scans_max + 2` pins on its state. |
+| `oversize_bytes_max` | Flush and compaction buffers larger than 1 MiB | Steps wait in arrival order. A waiting step holds no store lock and no other turn, so steps cannot deadlock. A step larger than the whole budget runs alone. |
+| `metadata_bytes_max` | Table indexes, Bloom filters, footers, boundary keys, and table lists | Relief in the order below, then `apply` returns a retryable `MemoryFull`. |
+
+**Memtable reservations.** With `Config.default()`, a store reserves 139 MiB: room for one full memtable, for the first 1/16 of the next cycle, and for a record of maximum size in each. For 24 stores that is 3.3 GiB. This is the most their memtables may take, not what they always hold: stores take slabs as they need them, unless the host sets `prefault`. The next format version is planned to count the memory of each entry when it decides where a cycle ends. We calculate that this cuts the reservation to about 42 MiB per store, or 1.0 GiB for 24.
+
+**Frozen memtables go early.** The flush of a frozen memtable finishes by the first 1/16 of the next cycle, or sooner if a checkpoint ends that cycle early. Snapshots taken since the cycle boundary then move to the flushed table and stop holding the memtable. Scans already open keep it until they close. So does a `Snapshot.get` that needs several locks to read a long key, until it returns.
+
+**The cache is shared by content.** Blocks are keyed by their BLAKE3 hash, so sharing cannot change a read or a root. A lookup holds its shard's lock only to find the block. It parses and searches the block after releasing the lock.
+
+**Work buffers and hot keys.** Each store reuses one set of buffers for flushes and compactions. It grows at first use and holds about 5.0 MiB after an ordinary flush with the default configuration. The store trims a buffer that grew past its limit, 1 MiB for most, once the large block or table is done. A key may have tens of thousands of merge operands, so flushes and reads copy its versions in slices of at most 256 KiB and one entry.
+
+### Table metadata grows with the data
+
+The size of indexes and filters depends on the data, so a store cannot reserve it at open. `Env` keeps a running count for each store and relieves pressure in four steps:
+
+1. **Stop admitting stores.** Once open stores use four fifths of the budget, no further store may join them.
+2. **Borrow from the cache.** Metadata beyond its budget takes the difference from the shared block cache. The cache gets it back when the metadata shrinks.
+3. **Expire snapshots.** Each store expires its own oldest snapshots that keep replaced tables.
+4. **Refuse the record.** `apply` returns `MemoryFull` and does not apply the record. Tables held by any store can cause this in every store of the `Env`. Reads continue, and applying the same record later gives the same root.
+
+Retrying alone may not succeed: table metadata has to be freed, or the budget raised. A store frees metadata when it cleans up during `apply`, or during `publish` if a root is waiting. Closing or reclaiming a store frees its part too. Releasing a snapshot is not enough until the store that owns it does one of these. Otherwise the operator must raise `metadata_bytes_max` or `cache_bytes_max` far enough (`Env.resize_metadata`, `Env.resize_cache`).
+
+Metadata pressure never stops a store. The host must set this budget: the preset for a single store leaves it at 64 TiB, because the configuration does not say how much data the store will hold.
+
+### One store's failure stays its own
+
+`Env` records which store holds each reservation, slot, and turn. `Store.close` returns them. After a trap, the host returns them in two steps:
+
+1. **At once,** the thread that trapped calls `Env.release_oversize`. This ends the store's large step, so other stores stop waiting for it. Other threads may still be in calls on the trapped store.
+2. **Once every call on that store has ended,** including calls that were waiting, the host calls `Env.reclaim`. This returns the rest, and healthy stores can use that budget.
+
+A trap while a store is being created or opened is different. The host has no store id to reclaim yet, so in a shared `Env` the metadata counted so far and the store's place in the list stay taken until the `Env` goes.
+
+The trapped store's slabs and table indexes are not reused: the process frees them with the last handle, or never if the host lost one. When a slab passes from one store to another, `Env` zeroes the bytes that were written.
+
+### What the budgets leave out
+
+Work buffers, read results, scan batches, new tables not yet handed over, allocator overhead, and fragmentation are outside every budget. Snapshots of a store without records can hold a snapshot budget past its limit until that store's next record. [STATIC_MEMORY.md](STATIC_MEMORY.md#8-uncounted-items-and-known-limits) lists every exclusion and known limit.
+
+### Allocation work so far
+
+These are microbenchmark and soak measurements, not `compare/` runs. Section 9 marks where those belong.
+
+- **Copying a table set:** cloning a set of 75,000 tables took 0.37 ms and 3 allocations, down from 3.8 ms and 150,002 (`trial tableset`, `a9d2fc0`).
+- **Reusing compaction buffers:** about 47,000 soak records made 25.7 million allocations, down from 45.6 million (−44%). `trial/soak/compare.sh` measured this for `a04db2d` against the commit before it. All 67,516 roots that it compared matched, including those of its separate small-store cases.
+
+---
+
+## 6. Crash Consistency, `fsync` Failures, and Verification
 
 ### The storage contract (`docs/FAULTS.md`)
 
@@ -216,7 +280,7 @@ We test the suites by planting bugs. `faulty_disk_tests` catches 24 of 24 storag
 
 ---
 
-## 6. Automated Gates, Review, and Prior Art
+## 7. Automated Gates, Review, and Prior Art
 
 `xf` draws on TigerBeetle's deterministic LSM compaction and TigerStyle, and FoundationDB's single-thread deterministic simulation. Jepsen informs the fault injection; Aeron informs the hardware-aware design and allocation discipline. The store also draws on Rebello et al.'s `fsync`-failure rules, S3-FIFO caching, and Parquet split-block Bloom filters. Ousterhout's principles guide the design. [CREDITS.md](../CREDITS.md) records these sources.
 
@@ -230,7 +294,7 @@ After hook installation, Git runs [`gate/run.sh`](../gate/README.md) before ever
 |---|---|---|
 | Acyclic module dependencies | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 20 layers of `engine/`, `disk/`, and `embed/`, plus source files missing from their package's `README.md` |
 | Public API size and file length | `gate/surface.tsv` | Exceeding the cap on total public items or longest non-test file; raising a cap needs a `Checks:` line, and maintainers lower caps by hand when they simplify code |
-| Assertion density | `gate/density.tsv` | Letting the density of assertions active in release builds fall below the floor per 100 non-trivial functions (`engine` ≥ 40, `disk` ≥ 39, `embed` ≥ 12) or packing multiple conditions into one `assert` |
+| Assertion density | `gate/density.tsv` | Letting the density of assertions active in release builds fall below the floor per 100 non-trivial functions (`engine` ≥ 51, `disk` ≥ 41, `embed` ≥ 9) or packing multiple conditions into one `assert` |
 | Allocation & step budgets | `gate/allocating.tsv`, `@budget` | Introducing a new allocating function in `engine/` or breaking zero-allocation / zero-copy / step budgets on hot-path functions |
 | Structural & safety rules | `gate/rules.blood`, `gate/run.sh` | Functions over 70 executable lines (tests included), recursion of any cycle length (`blood show --callers`), unchecked narrowing casts, missing visibility declarations, or creating a `DiskPermit` outside `disk/directory.blood` |
 | Anti-weakening commit check | `gate/commit.blood` | Removing or relaxing an assertion, lowering a test count/threshold, or adding a mutation survivor without an explicit `Checks:` explanation in the commit message |
@@ -241,23 +305,23 @@ After hook installation, Git runs [`gate/run.sh`](../gate/README.md) before ever
 
 Reviewers using models that did not write the code challenge architecture changes, FFI boundaries, and simplifications. Humans oversee the design. Review findings can lead to new tests or stricter gate rules.
 
-The gates check only specified rules. Lean proves properties of a mathematical model; conformance tests compare selected cases with the implementation. Fast simulations still need checks against real Linux filesystems and external workloads. Humans must judge what to delete. Section 9 lists how to check the claims; Section 8 reports the measurements.
+The gates check only specified rules. Lean proves properties of a mathematical model; conformance tests compare selected cases with the implementation. Fast simulations still need checks against real Linux filesystems and external workloads. Humans must judge what to delete. Section 10 lists how to check the claims; Section 9 reports the measurements.
 
 ---
 
-## 7. Embedding Beyond Blood
+## 8. Embedding Beyond Blood
 
-`embed/` exposes a C application binary interface (ABI) over boxed Blood handles (`std.hot`). Operators use in-place buffers; reads lend memory without copying through `xf_host_lend`. The boundary catches Blood traps (`XF_TRAPPED`) and host operator panics without unwinding across C. A trapped handle stays unusable and allocated until process exit. The Rust binding (`rust/`) wraps the ABI in borrow-checked `Snapshot` and `Scan` handles that lend slices directly from Blood's memory. It also supports an optional helper thread. [C_API.md](C_API.md) documents handles, wire formats, lifetime rules, and measured FFI overhead (`+8` to `+25` ns on reads).
+`embed/` exposes a C application binary interface (ABI) over boxed Blood handles (`std.hot`). Operators use in-place buffers; reads lend memory without copying through `xf_host_lend`. The boundary catches Blood traps (`XF_TRAPPED`) and host operator panics without unwinding across C. A trapped handle stays unusable and allocated until process exit. In a shared `Env`, the host can still reclaim what that store reserved (Section 5). The Rust binding (`rust/`) wraps the ABI in borrow-checked `Snapshot` and `Scan` handles that lend slices directly from Blood's memory. It also supports an optional helper thread. [C_API.md](C_API.md) documents handles, wire formats, lifetime rules, and measured FFI overhead (`+8` to `+25` ns on reads).
 
 ---
 
-## 8. Evaluation
+## 9. Evaluation
 
 We replay a recorded log-backed workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`). Restate is a reference workload; this comparison implies neither adoption nor endorsement. Each log record is ~900 bytes. The store retains 200,000 completed requests (~10 KiB each, ~1.1–1.2 GiB compressed). The workload mixes point lookups, range scans, merge operators, and transactions that read their own writes.
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
-Blood `0.0.22` compiled `xf` for these runs. Release `0.0.1` pins Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Release `0.0.1` also stores its memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([STATIC_MEMORY.md](STATIC_MEMORY.md)). Its scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)).
+Blood `0.0.22` compiled `xf` for these runs. Release `0.0.1` pins Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Release `0.0.1` also stores its memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Its scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -299,8 +363,26 @@ To model a node with multiple shards, 24 stores start at staggered times and sha
 | EBS latency @ 24k rec/s total (p99 / p99.9 / max, ms) | 1.1 / 2.1 / 15 | 0.5 / 1.3 / 7.3 | **0.4 / 0.5 / 8.1** |
 
 - **NVMe:** Including deferred compaction, `xf` processes 206k rec/s versus 164k for split RocksDB and 53k for shared RocksDB. At 96k rec/s, its p99 / p99.9 / max latency is **0.6 / 1.5 / 11 ms**, versus **4.6 / 10 / 35 ms** for split RocksDB. Shared RocksDB serializes batches containing merge operands through one writer queue and falls 5 seconds behind.
-- **EBS (91k vs. 164k raw / 136k with deferred compaction):** `xf` saturates the EBS volume (93% disk busy). Two factors account for this. Under the 24 GiB total memory limit, process memory and Linux page cache compete for space. `xf`'s process RSS is 6.2 GiB versus 3.1 GiB for split RocksDB, and its LZ4-only files occupy 26 GiB versus 20 GiB for RocksDB with bottom-level Zstd. This leaves less page-cache space for `xf`'s files, spilling more reads onto gp3 EBS. Also, over 1M records per partition, RocksDB still defers deeper compaction: its write amplification is 3.3× versus `xf`'s steady-state 4.2×.
+- **EBS (91k vs. 164k raw / 136k with deferred compaction):** `xf` saturates the EBS volume (93% disk busy). Two factors account for this. Under the 24 GiB total memory limit, process memory and Linux page cache compete for space. `xf`'s process RSS peaks at 6.0 GiB versus 3.2 GiB for split RocksDB, and its LZ4-only files occupy 26 GiB versus 19.5 GiB for RocksDB with bottom-level Zstd. This leaves less page-cache space for `xf`'s files, spilling more reads onto gp3 EBS. Also, over 1M records per partition, RocksDB still defers deeper compaction: its write amplification is 3.3× versus `xf`'s steady-state 4.2×.
 - **Lockstep cycles:** When all 24 stores run in lockstep, their cycles end together. On EBS, this raises `xf` p99.9 to 88–134 ms (`55f17e2`).
+
+### Shared memory budgets: runs to come
+
+`[TBD: full 1-store / 24-store compare/ run]`
+
+The tables above measure `09c47fe`. We have not yet repeated them on `0.0.1`, or on `main` with `Env`, so we do not know how `Env` changes throughput, latency, or peak RSS. These runs will fill the table:
+
+<!-- TODO: fill after full compare/ run. compare/src/group.rs still calls Store::create, which gives
+each store a private Env. The 24-store run needs Store::create_in with one Env for all stores. -->
+
+| Metric (NVMe / EBS) | `xf` `0.0.1` | `xf` with `Env` | RocksDB (split DBs) |
+|---|---:|---:|---:|
+| 1 store: throughput (rec/s) | TBD | TBD | TBD |
+| 1 store: latency at 1,000 rec/s (p99 / p99.9, ms) | TBD | TBD | TBD |
+| 1 store: peak process RSS (MiB) | TBD | TBD | TBD |
+| 24 stores: throughput with deferred compaction (k rec/s) | TBD | TBD | TBD |
+| 24 stores: latency at 24k rec/s total (p99 / p99.9, ms) | TBD | TBD | TBD |
+| 24 stores: peak process RSS (GiB) | TBD | TBD | TBD |
 
 ### Large store (>RAM: 8–9 GiB on disk, 1 GiB cgroup RAM)
 
@@ -325,11 +407,11 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. In `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator holds 26 MiB instead of 364 MiB.
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). Release `0.0.1` is newer than both runs. Since then, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them.
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). Release `0.0.1` is newer than both runs. Since then, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover `Env`, which came after `0.0.1`.
 
 ---
 
-## 9. Claims-to-Evidence Map and Trusted Computing Base
+## 10. Claims-to-Evidence Map and Trusted Computing Base
 
 | Claim | How to check it |
 |---|---|
@@ -337,6 +419,7 @@ The first run had similar results: 48.7 million records and 13,747 equal roots (
 | Compaction backlog and per-record work stay bounded | `proof/run.sh` (`proof/budget.lean` + 12,000 conformance cases) |
 | Publish/export models satisfy their properties under up to 3 faults within the modeled bounds | `blood test engine/tests/publish_order_tests.blood`, `engine/tests/export_order_tests.blood`, `disk/tests/publish_conformance_tests.blood`, `disk/tests/export_conformance_tests.blood` |
 | Rule 2 disk exclusion holds across threads and faults | `DiskPermit` (`disk/directory.blood`, `gate/rules.blood`), `disk/tests/every_order_tests.blood` & `trial/simulate.sh` |
+| Stores that share an `Env` build the roots that each builds alone, also when short of memory and across simulated crashes | `blood test engine/tests/env_tests.blood`, `engine/tests/metadata_budget_tests.blood`, `engine/tests/oversize_store_tests.blood`, `disk/tests/env_simulation_tests.blood` |
 | Recovery passes the exercised Linux power-loss and `fsync` `EIO` cases | `sudo trial/replay.sh` (`dm-log-writes`) & `sudo trial/flakey.sh` (`dm-flakey`) |
 | Format bytes match across versions and ARM64 | `blood test disk/tests/golden_tests.blood` & `.github/workflows/gate.yml` |
 | Rust FFI boundary passes the exercised panic and fuzz cases under sanitizers | `trial/boundary.sh` (ASan + UBSan) & `cd rust && cargo test --release` |
