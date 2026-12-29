@@ -185,13 +185,15 @@ priv fn parse_surface_u64(text: str) -> u64 {
     }
 }
 
-/// Reports core packages whose public items or longest non-test file exceed `gate/surface.tsv`.
+/// Reports core packages whose public items or longest non-test file exceed `gate/surface.tsv`, and
+/// returns a warning for each non-test file that is within 2% of its line cap.
 pub fn check_surface(
     modules: Vec<Module>,
     file_lines: Map<str, u64>,
     list: str,
     mut out: Vec<Finding>,
-) {
+) -> Vec<str> {
+    let warnings: Vec<str> = []
     let caps: Map<str, SurfaceCap> = Map.new()
     let line: u64 = 0
     for row in list.lines() {
@@ -228,6 +230,12 @@ pub fn check_surface(
                 longest = count
                 longest_path = m.path.clone()
             }
+            if cap.lines > 0 && count <= cap.lines
+                && count.saturating_mul(100) >= cap.lines.saturating_mul(98)
+            {
+                let what = "warning: ${m.path} has $count lines, within 2% of the"
+                warnings.push("$what ${cap.lines}-line cap in $SURFACE_PATH")
+            }
         }
         if longest > 0 { assert file_lines.contains(longest_path) }
         if pub_items > cap.items {
@@ -239,4 +247,5 @@ pub fn check_surface(
             out.push(surface_finding(longest_path, 0, "", what))
         }
     }
+    warnings
 }

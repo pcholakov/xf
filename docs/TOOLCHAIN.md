@@ -103,6 +103,9 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | One condition in each assertion | the gate | |
 | Whoever changes a store's files has a `DiskPermit`, which only `Directory.open` and `take_turn` make | the compiler, for whoever calls a function of `disk/directory.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
 | No `loop {` or `while true` in non-test `engine/`, `disk/` and `embed/` files | the gate | |
+| No dead non-test functions in `engine/` or `disk/`, except `@export` items and API in `gate/api.tsv` | the gate (`dead-code`), from `blood map --all --json` and `blood show --callers --json` | |
+| No internal-only `pub fn` in `engine/` | the gate (`internal-pub`), from the same reports; free functions must be used outside `engine/`, while a method is flagged only when all its callers are in its own file because Blood keeps `priv` methods to one file | |
+| No allocating function or `Block.between`, `Block.find`, `Block.check` or `Block.enter` reachable from a checked shared `Env` mutex closure | the gate (`env-lock-calls`), from the call graph and the mutex closures in `engine/env.blood`, `engine/cache_shards.blood` and `engine/oversize.blood`; it follows helpers transitively and reports a `caller -> callee` pair | |
 | `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
 | A check that is removed, changed or lowered is explained | the gate | the gate |
@@ -124,10 +127,38 @@ listed in [`gate/allocating.tsv`](../gate/allocating.tsv). Remove lines as
 [STATIC_MEMORY.md](STATIC_MEMORY.md) shrinks the list.
 
 **Public surface and file size** may not grow silently. `gate/run.sh quick` fails if a core package
-exceeds its public-item or max-file-line cap in [`gate/surface.tsv`](../gate/surface.tsv). Lower the
-caps when you simplify or delete; raising a cap requires a `Checks: ` line in the commit message.
-The same goes for the limits of the [small soak](../trial/soak/README.md#the-small-soak) in
+exceeds its public-item or max-file-line cap in [`gate/surface.tsv`](../gate/surface.tsv). It also
+prints a non-fatal warning for each core non-test file within 2% of its line cap, so pruning starts
+before the next change is blocked. Lower the caps when you simplify or delete; raising a cap
+requires a `Checks: ` line in the commit message. The same goes for the limits of the [small
+soak](../trial/soak/README.md#the-small-soak) in
 [`trial/soak/limits.tsv`](../trial/soak/limits.tsv).
+
+**Dead code and internal-only public items** may not grow silently. `gate/run.sh quick` fails when
+a non-test function in `engine/` or `disk/` has no non-test caller, unless it is `@export` or listed
+with a reason in [`gate/api.tsv`](../gate/api.tsv). That list holds only external Blood library API
+that nothing in this workspace calls outside tests. The gate rejects an entry that is malformed,
+names no function in the map, is not `pub`, or already has a non-test caller. It also fails when a
+free `pub fn` in `engine/` is used only inside `engine/`, or a `pub` method only inside its own
+file; a method used by another file of the package stays `pub` because Blood keeps a `priv` method
+to its file. Test-only private helpers needed while tests move belong in
+[`gate/exceptions.tsv`](../gate/exceptions.tsv), not in the API list.
+
+**Shared `Env` locks** hold only non-trapping bookkeeping. `gate/run.sh quick` checks the blocks
+under the `EnvBook` lock (`with_book` and its wrappers), cache shard locks, and the `OversizeGate`
+book. It ignores `resize_lock` and the non-mutex `Shared` borrows such as `e.shared.with`. From
+every direct callee in a checked block it follows the call graph transitively and fails
+(`env-lock-calls`) when it reaches a function in [`gate/allocating.tsv`](../gate/allocating.tsv) or
+`Block.between`, `Block.find`, `Block.check` or `Block.enter`. A finding names the pair
+`caller -> callee`, so an exception covers only that call in that caller. Keep block searching,
+parsing and allocation outside those locks.
+
+**Large table sets** stay O(1) to report from a `ReadState`.
+[`engine/tests/scale_budget_tests.blood`](../engine/tests/scale_budget_tests.blood) holds 10,000
+synthetic tables, reports their metadata under a tight `@budget(max_steps: ...)`, and runs the
+production `read_handle_drop_unused` path under a budget while checking that `Env` receives the
+exact metadata sum. Restoring a walk over all tables or reporting zero traps the budget or fails
+the assertion.
 
 **The proof** in `proof/` is checked when `engine/plan.blood`, `engine/config.blood` or the proof
 itself changes.
@@ -142,8 +173,8 @@ is no longer needed fails the gate.
 **A commit that touches a check says why.** The gate looks for assertions and tests that are gone or
 changed, for lower numbers in tests, and for new exceptions. It wants a line in the message that
 starts with `Checks: `. Deleting a package floor from `gate/density.tsv` or adding a line to
-`gate/allocating.tsv` requires that line too. The gate compares lines, so a new name in an
-assertion counts as a change.
+`gate/allocating.tsv` or `gate/api.tsv` requires that line too. The gate compares lines, so a new
+name in an assertion counts as a change.
 
 **Bugs that were found** are listed in [`gate/bugs.tsv`](../gate/bugs.tsv): the commit that fixed
 each one, what found it, its cause, and the test that would catch it again. The gate fails if that
@@ -159,6 +190,23 @@ builds the code of the [Blood tutorial](BLOOD_TUTORIAL.md) as such a project, fr
 
 **Links** from one of our documents to a file or a heading must lead there. The gate does not follow
 links to other sites, and does not read what `compare` printed.
+
+### Ratchet up the ratchets
+
+When a review, bug or mutant finds a class of defect, the fix includes a mechanical rule or a
+budgeted test that catches that class: a rotted planted patch, test-only dead code, an
+internal-only `pub` item, O(N) work under a lock, or trappable code inside a shared lock. Each new
+gate rule gets a failing and a passing example in `gate/gate_tests.blood`; each new budget sets its
+limit about one and a half times what the code costs now, so it notices a changed algorithm rather
+than a small change.
+
+Run a holistic cross-cutting review and pruning pass before every milestone transition, whenever a
+core file stays within 2% of its `gate/surface.tsv` line cap, or after more than four engine commits
+since the last holistic review or `compare/` run. The near-cap warning and the ledger warning say
+when a trigger is close.
+
+Every new refusal or error mode says what happens on 24 equally sized replicas and what exact caller
+action clears it.
 
 ### Mutation testing
 

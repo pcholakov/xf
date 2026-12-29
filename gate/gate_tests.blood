@@ -208,6 +208,14 @@ test "adding an allocating function needs Checks" {
     assert broken_by("$message\n\nChecks: allocation is at startup.", change) == []
 }
 
+test "adding an API allowlist line needs Checks" {
+    let message = "List an API entry\n\nIt is public only."
+    let header = "diff --git a/gate/api.tsv b/gate/api.tsv\n"
+    let change = "${header}+++ b/gate/api.tsv\n@@ -1 +1 @@\n+xf.external\tPublic API.\n"
+    assert broken_by(message, change) == ["weakened"]
+    assert broken_by("$message\n\nChecks: external API.", change) == []
+}
+
 test "messages are checked" {
     assert broken_by("Keep files open\n\nOpening them took time.\n# Comment\n", "") == []
     let subjects = [
@@ -508,10 +516,20 @@ test "public surface and file length stay within caps" {
     lines.insert("disk/b.blood", 50)
     lines.insert("embed/c.blood", 40)
     let ok: Vec<Finding> = []
-    check_surface(modules, lines, "engine\t2\t100\ndisk\t1\t50\nembed\t1\t40\n", mut ok)
+    let none = check_surface(
+        modules, lines, "engine\t2\t200\ndisk\t1\t100\nembed\t1\t100\n", mut ok,
+    )
     assert ok.is_empty()
+    assert none.is_empty()
+    let warned: Vec<Finding> = []
+    let near = check_surface(
+        modules, lines, "engine\t2\t101\ndisk\t1\t100\nembed\t1\t100\n", mut warned,
+    )
+    assert warned.is_empty()
+    let expected = "warning: engine/a.blood has 100 lines, within 2% of the 101-line cap in "
+    assert near == ["${expected}gate/surface.tsv"]
     let bad: Vec<Finding> = []
-    check_surface(modules, lines, "engine\t1\t90\ndisk\t1\t50\n", mut bad)
+    let _ = check_surface(modules, lines, "engine\t1\t90\ndisk\t1\t50\n", mut bad)
     assert [ "${f.path} ${f.item}" for f in bad ] == [
         "engine ", "engine/a.blood ", "gate/surface.tsv embed",
     ]
@@ -555,4 +573,225 @@ test "raising a surface cap needs Checks, lowering it does not" {
         mut lowered,
     )
     assert lowered.is_empty()
+}
+
+/// A `blood map --all --json` list from name, kind, file and signature.
+priv fn defs_json(defs: Vec<(str, str, str, str)>) -> str {
+    let out = "["
+    for d in defs {
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"name\":\"${d.0}\",\"kind\":\"${d.1}\"")
+        out.push(",\"file\":\"${d.2}\",\"sig\":\"${d.3}\"}")
+    }
+    out.push("]")
+    out
+}
+
+/// A `blood show --callers --json` report from callee, caller, caller kind and caller file.
+priv fn edges_json(edges: Vec<(str, str, str, str)>) -> str {
+    let out = "{\"items\":["
+    let callees: Vec<str> = []
+    for e in edges {
+        if !callees.contains(e.0) { callees.push(e.0.clone()) }
+    }
+    for callee in callees {
+        if out.len() > 10 { out.push(",") }
+        out.push("{\"binding\":\"$callee\",\"callers\":[")
+        let first = true
+        for e in edges {
+            if e.0 != callee { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"binding\":\"${e.1}\",\"kind\":\"${e.2}\",\"file\":\"${e.3}\"}")
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out
+}
+
+test "the API allowlist needs a real, public, uncalled item with a reason" {
+    let map = defs_json([
+        ("xf.api", "fn", "engine/a.blood", "pub fn api()"),
+        ("xf.priv", "fn", "engine/a.blood", "priv fn priv()"),
+        ("xf.stale", "fn", "engine/a.blood", "pub fn stale()"),
+    ])
+    let callers = edges_json([
+        ("xf.stale", "xf.caller", "fn", "disk/b.blood"),
+    ])
+    let text = "# Comment.\nxf.api\tWhy.\nxf.api\tAgain.\nx\nxf.gone\tWhy.\n"
+    let more = "xf.priv\tWhy.\nxf.stale\tWhy.\n\t \n"
+    let found: Vec<Finding> = []
+    let allowed = api_of(map, callers, "${text}${more}", mut found)?
+    assert allowed.len() == 1
+    assert allowed.contains("xf.api")
+    assert [ "${f.rule} ${f.line} ${f.what}" for f in found ] == [
+        "api 3 is there already",
+        "api 4 not an item and a reason",
+        "api 5 is not a function in the workspace",
+        "api 6 is not `pub`",
+        "api 7 already has a non-test caller; remove it from gate/api.tsv",
+        "api 8 not an item and a reason",
+    ]
+}
+
+test "dead non-test code needs a caller, export or API entry" {
+    let map = defs_json([
+        ("xf.dead", "fn", "engine/a.blood", "priv fn dead()"),
+        ("xf.only_test", "fn", "engine/a.blood", "priv fn only_test()"),
+        ("xf.external", "fn", "engine/a.blood", "pub fn external()"),
+        ("xf.exported", "fn", "engine/a.blood", "pub fn exported()"),
+        ("xf.live", "fn", "engine/a.blood", "priv fn live()"),
+        ("xf.Eq_for_X", "impl", "engine/a.blood", "impl Eq for X"),
+        ("xf.disk.live", "fn", "disk/a.blood", "pub fn live()"),
+    ])
+    let callers = edges_json([
+        ("xf.only_test", "xf.some test", "test", "engine/a_tests.blood"),
+        ("xf.external", "xf.some test", "test", "engine/a_tests.blood"),
+        ("xf.live", "xf.disk.caller", "fn", "disk/b.blood"),
+        ("xf.disk.live", "xf.caller", "fn", "embed/a.blood"),
+    ])
+    let sources: Map<str, str> = Map.new()
+    sources.insert("engine/a.blood", "@export(\"x\")\npub fn exported() {}\n")
+    let allowed: Set<str> = Set.new()
+    allowed.insert("xf.external")
+    let found: Vec<Finding> = []
+    check_dead_code(map, callers, allowed, sources, mut found)?
+    assert [ f.item.clone() for f in found ] == ["xf.dead", "xf.only_test"]
+    assert [ f.rule.clone() for f in found ] == ["dead-code", "dead-code"]
+}
+
+test "internal-only pub functions and same-file methods are reported" {
+    let map = defs_json([
+        ("xf.helper", "fn", "engine/a.blood", "pub fn helper()"),
+        ("xf.api", "fn", "engine/a.blood", "pub fn api()"),
+        ("xf.used", "fn", "engine/a.blood", "pub fn used()"),
+        ("xf.Thing.own", "fn", "engine/a.blood", "pub fn Thing.own()"),
+        ("xf.Thing.cross", "fn", "engine/a.blood", "pub fn Thing.cross()"),
+        ("xf.Priv", "fn", "engine/a.blood", "priv fn Priv()"),
+        ("xf.disk.other", "fn", "disk/a.blood", "pub fn other()"),
+    ])
+    let callers = edges_json([
+        ("xf.helper", "xf.b", "fn", "engine/b.blood"),
+        ("xf.helper", "xf.some test", "test", "engine/tests/a_tests.blood"),
+        ("xf.api", "xf.some test", "test", "engine/a_tests.blood"),
+        ("xf.used", "xf.disk.caller", "fn", "disk/b.blood"),
+        ("xf.Thing.own", "xf.same", "fn", "engine/a.blood"),
+        ("xf.Thing.cross", "xf.b", "fn", "engine/b.blood"),
+    ])
+    let allowed: Set<str> = Set.new()
+    allowed.insert("xf.api")
+    let found: Vec<Finding> = []
+    check_internal_pub(map, callers, allowed, mut found)?
+    assert [ f.item.clone() for f in found ] == ["xf.helper", "xf.Thing.own"]
+    assert [ f.rule.clone() for f in found ] == ["internal-pub", "internal-pub"]
+}
+
+test "shared Env lock closures reject direct, spaced and transitive calls" {
+    let sources: Map<str, str> = Map.new()
+    sources.insert("engine/env.blood", """
+priv fn env_update(e: Env, store: StoreId, mut out: Vec<u8>) {
+    env_take_slabs(e, store, 1, mut out)
+    e.with_book { mut book => env_book_total(book) }
+}
+
+priv fn env_bad(e: Env, store: StoreId, mut out: Vec<u8>) {
+    e.with_book { mut book => {
+        env_take_slabs(e, store, 1, mut out)
+        Block.find(block, [])
+    } }
+}
+
+priv fn env_multiline(e: Env, store: StoreId, mut out: Vec<u8>) {
+    e.with_book {
+        mut book =>
+        env_take_slabs (e, store, 1, mut out)
+    }
+}
+
+priv fn env_indirect(e: Env, mut book: EnvBook) {
+    e.with_book { mut b => book_copy(book) }
+}
+
+priv fn env_generic(e: Env, mut book: EnvBook) {
+    e.with_book { mut b => book_copy<u8>(1u8) }
+}
+
+priv fn env_wrapped(e: Env, mut book: EnvBook) {
+    env_change(
+        e,
+    ) { mut book =>
+        let _ = bytes_copy([1u8])
+    }
+}
+""")
+    sources.insert("engine/cache_shards.blood", """
+priv fn shard_find(c: Cache, id: u64) {
+    c.shard.with { mut padded => blockcache_find(padded, id) }
+    c.shard.with { mut padded => {
+        Block.find(padded, [])
+    } }
+}
+
+priv fn shard_check(c: Cache, id: u64) {
+    c.shard.with {
+        mut padded =>
+        Block.check(padded)
+    }
+}
+""")
+    let callers = edges_json([
+        ("xf.env_take_slabs", "xf.env_update", "fn", "engine/env.blood"),
+        ("xf.env_take_slabs", "xf.env_bad", "fn", "engine/env.blood"),
+        ("xf.env_take_slabs", "xf.env_multiline", "fn", "engine/env.blood"),
+        ("xf.Block.find", "xf.env_bad", "fn", "engine/env.blood"),
+        ("xf.env_book_total", "xf.env_update", "fn", "engine/env.blood"),
+        ("xf.book_copy", "xf.env_indirect", "fn", "engine/env.blood"),
+        ("xf.book_copy", "xf.env_generic", "fn", "engine/env.blood"),
+        ("xf.bytes_copy", "xf.env_wrapped", "fn", "engine/env.blood"),
+        ("xf.bytes_copy", "xf.book_copy", "fn", "engine/env_book.blood"),
+        ("xf.Block.find", "xf.shard_find", "fn", "engine/cache_shards.blood"),
+        ("xf.blockcache_find", "xf.shard_find", "fn", "engine/cache_shards.blood"),
+        ("xf.Block.check", "xf.shard_check", "fn", "engine/cache_shards.blood"),
+    ])
+    let found: Vec<Finding> = []
+    check_lock_calls(callers, "xf.env_take_slabs\nxf.bytes_copy\n", sources, mut found)?
+    let got = [ "${f.rule} ${f.path} ${f.item}" for f in found ]
+    got.sort_by_key { line => line.clone() }
+    assert got == [
+        "env-lock-calls engine/cache_shards.blood xf.shard_check -> xf.Block.check",
+        "env-lock-calls engine/cache_shards.blood xf.shard_find -> xf.Block.find",
+        "env-lock-calls engine/env.blood xf.env_bad -> xf.Block.find",
+        "env-lock-calls engine/env.blood xf.env_bad -> xf.env_take_slabs",
+        "env-lock-calls engine/env.blood xf.env_generic -> xf.bytes_copy",
+        "env-lock-calls engine/env.blood xf.env_indirect -> xf.bytes_copy",
+        "env-lock-calls engine/env.blood xf.env_multiline -> xf.env_take_slabs",
+        "env-lock-calls engine/env.blood xf.env_wrapped -> xf.bytes_copy",
+    ]
+}
+
+test "shared Env mutex rule ignores Shared borrows and resize_lock" {
+    let sources: Map<str, str> = Map.new()
+    sources.insert("engine/env.blood", """
+priv fn env_shared(e: Env, mut out: Vec<u8>) {
+    e.shared.with { parts => bytes_copy(out) }
+}
+""")
+    sources.insert("engine/cache_shards.blood", """
+priv fn cache_used(c: Cache, mut out: Vec<u8>) {
+    c.used.with { used => bytes_copy(out) }
+}
+
+priv fn cache_resize(c: Cache, mut out: Vec<u8>) {
+    std.sync.Shared.with_mutex(c.resize_lock) { mut budget => bytes_copy(out) }
+}
+""")
+    let callers = edges_json([
+        ("xf.bytes_copy", "xf.env_shared", "fn", "engine/env.blood"),
+        ("xf.bytes_copy", "xf.cache_used", "fn", "engine/cache_shards.blood"),
+        ("xf.bytes_copy", "xf.cache_resize", "fn", "engine/cache_shards.blood"),
+    ])
+    let found: Vec<Finding> = []
+    check_lock_calls(callers, "xf.bytes_copy\n", sources, mut found)?
+    assert found.is_empty()
 }

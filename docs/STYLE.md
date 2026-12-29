@@ -120,6 +120,12 @@ The design note's assurance table has one row per critical quality, with these c
   note links to it, and does not restate it, so the two cannot drift apart.
 - **What cannot be proved is measured.** Latency, throughput and probabilistic qualities get a
   stated measurement method, sample sizes, and an analytical bound where one can be derived.
+- **Ratchet up the ratchets.** Whenever a review, bug or mutant finds a class of defect, add a
+  mechanical gate rule or a budgeted test that makes the class hard to reintroduce: a rotted planted
+  patch, test-only dead code, an internal-only `pub` item, super-linear work under a shared lock,
+  or trappable code inside a shared lock. A rule that allows exceptions keeps a short list with a
+  reason for each entry. A rule is not finished until a test shows what it rejects and what it
+  accepts.
 
 ### Trusted computing base
 
@@ -177,6 +183,10 @@ new abstractions or optimizations:
 - **Run scheduled deletion-only reviews.** Roughly every 20 feature commits or per milestone, run a
   review that may only propose deletions, merges, and simplifications—including pruning brittle unit
   tests already subsumed by simulation or mutation tests.
+- **Garden on triggers.** Run a holistic cross-cutting review and pruning pass before every
+  milestone transition, whenever a core file stays within 2% of its line cap, or after more than
+  four engine commits since the last holistic review or recorded benchmark run. Debt should not
+  wait for a release date.
 - **Score every performance change on four numbers before merging:** throughput (NVMe and EBS), tail
   latency (p99, p99.9, max), peak RSS, and net lines / new state added. Reject speedups whose
   complexity or tail-latency cost outweighs their steady-state gain.
@@ -513,6 +523,10 @@ Assertions turn correctness bugs into crashes, and they make every test and fuzz
   Where a failure crosses into another language, the caller checks for it on every call and aborts.
 - **Errors are typed values that callers can match on,** not strings. Each one documents whether a
   retry can succeed.
+- **Every new refusal or error mode answers two questions:** what happens on 24 equally sized
+  replicas—whether all take the same branch, which ones may differ, and why progress continues—and
+  what exact caller action clears it. A refusal whose trigger or remedy differs between replicas
+  without a stated reason is a defect.
 
 ### Memory
 

@@ -9,9 +9,14 @@ rules.
 | What `run.sh` calls | `main.blood` |
 | Rules for a file, and how it reads one | `rules.blood`, `source.blood` |
 | Rules for how files use each other, and what the compiler reports | `layers.blood`, `reports.blood` |
+| Dead code, internal-only `pub`, and shared-`Env` lock calls | `ratchets.blood` |
 | Links in the documents | `links.blood` |
 | Rules for a commit | `commit.blood` |
 | Planted bugs: `mutate.sh` | `mutants.blood` |
 | The lists of bugs and of exceptions | `bugs.blood`, `exceptions.blood` |
 
-The `.tsv` files are those lists. Each says at its top what its columns are.
+The `.tsv` files are those lists. Each says at its top what its columns are. `api.tsv` names
+external Blood library API that nothing in the workspace calls outside tests, and the gate checks
+each entry is public, exists, and is still uncalled; `exceptions.tsv` names per-place exceptions
+with reasons; `surface.tsv` and `allocating.tsv` hold the caps and the allocating functions.
+`run.sh quick` also warns when a core file is within 2% of its line cap.

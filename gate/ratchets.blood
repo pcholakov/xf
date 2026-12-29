@@ -1,0 +1,630 @@
+/// Rules that keep dead code, internal-only `pub` items and expensive work under shared `Env` locks
+/// from coming back.
+namespace xf.gate
+
+/// The Blood library API items that no non-test code in this workspace calls. Each line has the
+/// full name and the reason it is public, with a tab between them.
+pub const API_PATH: str = "gate/api.tsv"
+
+/// A function definition from `blood map --all --json`.
+priv struct Def {
+    priv name: str,
+    priv file: str,
+    priv sig: str,
+}
+
+/// One caller-to-callee edge from `blood show --callers --json`.
+priv struct Edge {
+    priv callee: str,
+    priv caller: str,
+    priv kind: str,
+    priv file: str,
+}
+
+/// A block that runs under one of the shared `Env` mutexes.
+priv struct MutexBlock {
+    priv line: u64,
+    priv text: str,
+}
+
+/// The call graph in both directions, so a mutex closure's callees can be followed transitively.
+priv struct Graph {
+    priv names: Vec<str>,
+    priv numbers: Map<str, u64>,
+    priv callees: Vec<Vec<u64>>,
+}
+
+priv fn is_test_file(path: str) -> bool {
+    path.ends_with("_tests.blood") || path.contains("/tests/")
+}
+
+priv fn defs_of(map: str) -> Vec<Def> fails { std.json.Bad } {
+    let out: Vec<Def> = []
+    let definitions = std.json.Cursor.new(map)
+    while definitions.next_elem()? is .Some(d) {
+        let kind = d.str_or("kind", "")?
+        if kind != "fn" { continue }
+        out.push(Def {
+            name: d.str_or("name", "")?,
+            file: d.str_or("file", "")?,
+            sig: d.str_or("sig", "")?,
+        })
+    }
+    out
+}
+
+priv fn edges_of(callers: str) -> Vec<Edge> fails { std.json.Bad } {
+    let out: Vec<Edge> = []
+    let items = std.json.Cursor.new(callers).field("items")?
+    while items.next_elem()? is .Some(item) {
+        let callee = item.field("binding")?.as_str()?
+        let cs = item.field("callers")?
+        while cs.next_elem()? is .Some(c) {
+            out.push(Edge {
+                callee: callee.clone(),
+                caller: c.str_or("binding", "")?,
+                kind: c.str_or("kind", "")?,
+                file: c.str_or("file", "")?,
+            })
+        }
+    }
+    out
+}
+
+priv fn api_problem(defs: Vec<Def>, edges: Vec<Edge>, item: str) -> str {
+    let is_known = false
+    let is_pub = false
+    for d in defs {
+        if d.name != item { continue }
+        is_known = true
+        is_pub = d.sig.starts_with("pub ")
+    }
+    if !is_known { return "is not a function in the workspace" }
+    if !is_pub { return "is not `pub`" }
+    for e in edges {
+        if e.callee != item { continue }
+        if e.kind == "test" || is_test_file(e.file) { continue }
+        return "already has a non-test caller; remove it from gate/api.tsv"
+    }
+    ""
+}
+
+/// Reads and checks `gate/api.tsv`: each line names a real `pub fn` with no non-test caller, and
+/// gives a reason. Returns the allowed names for the rules that follow.
+pub fn api_of(
+    map: str,
+    callers: str,
+    text: str,
+    mut out: Vec<Finding>,
+) -> Set<str> fails { std.json.Bad } {
+    let defs = defs_of(map)?
+    let edges = edges_of(callers)?
+    let allowed: Set<str> = Set.new()
+    assert !text.is_empty()
+    let line: u64 = 0
+    for row in text.lines() {
+        line += 1
+        if row.is_empty() || row.starts_with("#") { continue }
+        let parts = row.split("\t")
+        assert parts.len() >= 1
+        let item = parts[0].trim().clone()
+        let what = if parts.len() != 2 || parts[1].trim().is_empty() || item.is_empty() {
+            "not an item and a reason"
+        } else if allowed.contains(item) {
+            "is there already"
+        } else {
+            api_problem(defs, edges, item)
+        }
+        if what.is_empty() {
+            allowed.insert(item)
+            continue
+        }
+        out.push(Finding { rule: "api", path: API_PATH, line, item, what })
+    }
+    allowed
+}
+
+priv fn prefix_of(path: str) -> str {
+    if path.starts_with("disk/") { return "xf.disk." }
+    if path.starts_with("embed/") { return "xf.embed." }
+    if path.starts_with("gate/") { return "xf.gate." }
+    if path.starts_with("trial/") { return "xf.trial." }
+    "xf."
+}
+
+/// The names of the functions that have `@export` above them.
+pub fn exported_of(sources: Map<str, str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in sources.keys_view().to_vec() {
+        let text = sources.get_cloned(path) ?? ""
+        if !path.ends_with(".blood") { continue }
+        assert !path.is_empty()
+        let s = Source.of(path, text)
+        for item in s.items {
+            if item.kind != .Function || !is_exported(s, item) { continue }
+            out.insert("${prefix_of(s.path)}${item.name}")
+        }
+    }
+    out
+}
+
+priv fn is_exported(s: Source, item: Item) -> bool {
+    let at = item.start
+    let found = false
+    while at > 0 {
+        let line = s.lines[at - 1]
+        if line.code.starts_with("@") {
+            if line.code.starts_with("@export") { found = true }
+            at -= 1
+        } else if line.code.is_empty() && line.comment.starts_with("///") {
+            at -= 1
+        } else {
+            break
+        }
+    }
+    found
+}
+
+/// Reports non-test functions in `engine/` or `disk/` that have no caller outside tests and are not
+/// exported or listed in `gate/api.tsv`.
+pub fn check_dead_code(
+    map: str,
+    callers: str,
+    allowed: Set<str>,
+    sources: Map<str, str>,
+    mut out: Vec<Finding>,
+) fails { std.json.Bad } {
+    let defs = defs_of(map)?
+    let edges = edges_of(callers)?
+    let exported = exported_of(sources)
+    for d in defs {
+        if !(d.file.starts_with("engine/") || d.file.starts_with("disk/")) { continue }
+        if is_test_file(d.file) { continue }
+        if allowed.contains(d.name) || exported.contains(d.name) { continue }
+        assert !d.name.is_empty()
+        let has_caller = false
+        for e in edges {
+            if e.callee != d.name { continue }
+            if e.kind == "test" || is_test_file(e.file) { continue }
+            has_caller = true
+        }
+        if has_caller { continue }
+        let what = "has no non-test caller; delete it or list it in gate/api.tsv"
+        out.push(Finding { rule: "dead-code", path: d.file.clone(), line: 0, item: d.name, what })
+    }
+}
+
+/// Whether `name` is a method of the engine package (after its `xf.` prefix).
+priv fn is_method(name: str) -> bool {
+    let rest = name[3..name.len()].clone()
+    rest.contains(".")
+}
+
+/// Reports `pub fn` items in `engine/` that need not be public: free functions that no file outside
+/// `engine/` uses, and methods whose callers are all in their own file. Blood keeps a private
+/// method to its file, so a method used by another file of the same package must stay public.
+pub fn check_internal_pub(
+    map: str,
+    callers: str,
+    allowed: Set<str>,
+    mut out: Vec<Finding>,
+) fails { std.json.Bad } {
+    let defs = defs_of(map)?
+    let edges = edges_of(callers)?
+    for d in defs {
+        if !d.file.starts_with("engine/") || is_test_file(d.file) { continue }
+        if !d.sig.starts_with("pub ") || allowed.contains(d.name) { continue }
+        let callers_here: Vec<Edge> = []
+        for e in edges { if e.callee == d.name { callers_here.push(e.clone()) } }
+        if callers_here.is_empty() { continue }
+        assert !d.name.is_empty()
+        let is_internal = if is_method(d.name) {
+            callers_here.any { e => e.file != d.file } == false
+        } else {
+            callers_here.any { e => !e.file.starts_with("engine/") } == false
+        }
+        if !is_internal { continue }
+        let what = if is_method(d.name) {
+            "is a `pub` method called only from its own file; make it `priv`"
+        } else {
+            "is a `pub` function never used outside engine/; make it `priv` or list it in api.tsv"
+        }
+        out.push(Finding {
+            rule: "internal-pub", path: d.file.clone(), line: 0, item: d.name, what,
+        })
+    }
+}
+
+priv fn skip_spaces(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if text.len() < needle.len() { return .None }
+    let i = from
+    while i + needle.len() <= text.len() {
+        if std.text.matches_at(text, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_generics(code: str, at: u64) -> u64 {
+    let i = skip_spaces(code, at)
+    if i >= code.len() || code.byte(i) != '<' { return i }
+    let depth: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if b == '<' {
+            depth += 1
+        } else if b == '>' && depth > 0 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn source_skip_space(s: Source, line: u64, at: u64) -> (u64, u64) {
+    assert line <= s.lines.len()
+    let l = line
+    let i = at
+    while l < s.lines.len() {
+        let code = s.lines[l].code
+        while i < code.len() && (code.byte(i) == ' ' || code.byte(i) == '\t') { i += 1 }
+        if i < code.len() { break }
+        l += 1
+        i = 0
+    }
+    (l, i)
+}
+
+priv fn source_skip_generics(s: Source, line: u64, at: u64) -> (u64, u64) {
+    let (l, i) = source_skip_space(s, line, at)
+    if l >= s.lines.len() || s.lines[l].code.byte(i) != '<' { return (l, i) }
+    let depth: u64 = 0
+    while l < s.lines.len() {
+        let code = s.lines[l].code
+        while i < code.len() {
+            let b = code.byte(i)
+            if b == '<' {
+                depth += 1
+            } else if b == '>' && depth > 0 {
+                depth -= 1
+                if depth == 0 { return (l, i + 1) }
+            }
+            i += 1
+        }
+        l += 1
+        i = 0
+    }
+    (l, i)
+}
+
+/// The argument text and lines around the closing parenthesis of a call that starts at `open`.
+priv fn source_close_paren(s: Source, line: u64, open: u64) -> Option<(str, u64, u64)> {
+    assert line < s.lines.len()
+    assert open < s.lines[line].code.len()
+    let depth: u64 = 0
+    let l = line
+    let i = open
+    let args = ""
+    while l < s.lines.len() {
+        let code = s.lines[l].code
+        let chunk = if l == line { open + 1 } else { 0 }
+        while i < code.len() {
+            let b = code.byte(i)
+            if b == '(' {
+                depth += 1
+            } else if b == ')' && depth > 0 {
+                depth -= 1
+                if depth == 0 {
+                    if l == line {
+                        args.push(code[chunk..i].clone())
+                    } else {
+                        args.push(" ")
+                        args.push(code[0..i].clone())
+                    }
+                    return .Some((args, l, i))
+                }
+            }
+            i += 1
+        }
+        if l == line {
+            args.push(code[chunk..code.len()].clone())
+        } else {
+            args.push(" ")
+            args.push(code)
+        }
+        l += 1
+        i = 0
+    }
+    .None
+}
+
+/// The arguments and location of the opening brace of a call that takes a trailing closure.
+priv fn source_call_site(
+    s: Source,
+    line: u64,
+    after_name: u64,
+    needs_paren: bool,
+) -> Option<(str, u64, u64)> {
+    assert line < s.lines.len()
+    let (l, i) = source_skip_space(s, line, after_name)
+    let (gl, gi) = source_skip_generics(s, l, i)
+    let (bl, bi) = source_skip_space(s, gl, gi)
+    if !needs_paren {
+        if bl < s.lines.len() && s.lines[bl].code.byte(bi) == '{' {
+            return .Some(("", bl, bi))
+        }
+        return .None
+    }
+    if bl >= s.lines.len() || s.lines[bl].code.byte(bi) != '(' { return .None }
+    let .Some((args, cl, ci)) = source_close_paren(s, bl, bi) else { return .None }
+    let (brace_line, brace_col) = source_skip_space(s, cl, ci + 1)
+    if brace_line < s.lines.len() && s.lines[brace_line].code.byte(brace_col) == '{' {
+        return .Some((args, brace_line, brace_col))
+    }
+    .None
+}
+
+priv fn in_signature_or_if(code: str, at: u64) -> bool {
+    let before = code[0..at].clone()
+    if before.contains("fn ") && !before.contains("{") { return true }
+    let trimmed = before.trim()
+    trimmed.ends_with("if") || trimmed.ends_with("fn")
+}
+
+/// The name just before a method dot, or empty when it follows an index expression.
+priv fn receiver_name(code: str, dot: u64) -> str {
+    let start = dot
+    while start > 0 {
+        let b = code.byte(start - 1)
+        if is_name_byte(b) || b == '.' {
+            start -= 1
+        } else {
+            break
+        }
+    }
+    let full = code[start..dot].clone()
+    if full.is_empty() { return full }
+    let parts = full.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn add_mutex_block(s: Source, line: u64, brace: u64, mut out: Vec<MutexBlock>) {
+    assert line < s.lines.len()
+    assert brace < s.lines[line].code.len()
+    let .Some(text) = closure_text(s, line, brace) else { return }
+    out.push(MutexBlock { line, text })
+}
+
+/// The checked mutex blocks opened by calls to `with_book` and cache shard `.with` on one line.
+priv fn scan_book_and_shard(s: Source, line: u64, mut out: Vec<MutexBlock>) {
+    let code = s.lines[line].code
+    let at = 0
+    while find_from(code, ".with_book", at) is .Some(found) {
+        at = found + ".with_book".len()
+        let .Some((_, bl, bc)) = source_call_site(s, line, at, false) else { continue }
+        add_mutex_block(s, bl, bc, mut out)
+    }
+    at = 0
+    while find_from(code, ".with", at) is .Some(found) {
+        at = found + ".with".len()
+        if at < code.len() && is_name_byte(code.byte(at)) { continue }
+        let receiver = receiver_name(code, found)
+        if receiver == "shared" || receiver == "used" { continue }
+        let .Some((_, bl, bc)) = source_call_site(s, line, at, false) else { continue }
+        add_mutex_block(s, bl, bc, mut out)
+    }
+}
+
+/// The checked mutex blocks opened by `with_mutex`, `settle` and the `EnvBook` wrappers.
+priv fn scan_paren_wrappers(s: Source, line: u64, mut out: Vec<MutexBlock>) {
+    let code = s.lines[line].code
+    let at = 0
+    while find_from(code, "with_mutex", at) is .Some(found) {
+        at = found + "with_mutex".len()
+        let before_ok = found == 0 || !is_name_byte(code.byte(found - 1))
+        if !before_ok || in_signature_or_if(code, found) { continue }
+        let .Some((args, bl, bc)) = source_call_site(s, line, at, true) else { continue }
+        if args.contains("resize_lock") { continue }
+        add_mutex_block(s, bl, bc, mut out)
+    }
+    at = 0
+    while find_from(code, ".settle", at) is .Some(found) {
+        at = found + ".settle".len()
+        if in_signature_or_if(code, found) { continue }
+        let .Some((_, bl, bc)) = source_call_site(s, line, at, true) else { continue }
+        add_mutex_block(s, bl, bc, mut out)
+    }
+    for name in ["env_change", "env_set_goal"] {
+        at = 0
+        while find_from(code, name, at) is .Some(found) {
+            at = found + name.len()
+            let before_ok = found == 0 || !is_name_byte(code.byte(found - 1))
+            let after_ok = at >= code.len() || !is_name_byte(code.byte(at))
+            if !before_ok || !after_ok || in_signature_or_if(code, found) { continue }
+            let .Some((_, bl, bc)) = source_call_site(s, line, at, true) else { continue }
+            add_mutex_block(s, bl, bc, mut out)
+        }
+    }
+}
+
+/// The checked mutex blocks of a file, with the line that opens each one.
+priv fn mutex_blocks(s: Source) -> Vec<MutexBlock> {
+    let out: Vec<MutexBlock> = []
+    for at in 0..s.lines.len() {
+        scan_book_and_shard(s, at, mut out)
+        scan_paren_wrappers(s, at, mut out)
+    }
+    out
+}
+
+/// The text from a brace that opens a closure to the one that closes it.
+priv fn closure_text(s: Source, start: u64, open_at: u64) -> Option<str> {
+    let depth: u64 = 0
+    let at = start
+    let out = ""
+    while at < s.lines.len() {
+        let code = s.lines[at].code
+        let from = if at == start { open_at } else { 0 }
+        for i in from..code.len() {
+            let b = code.byte(i)
+            if b == '{' {
+                depth += 1
+            } else if b == '}' && depth > 0 {
+                depth -= 1
+                if depth != 0 { continue }
+                if at == start { return .Some(code[open_at..i + 1].clone()) }
+                out.push(" ")
+                out.push(code[0..i + 1])
+                return .Some(out)
+            }
+        }
+        if at == start {
+            out.push(code[open_at..code.len()].clone())
+        } else {
+            out.push(" ")
+            out.push(code)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn enclosing_fn(s: Source, line: u64) -> str {
+    let name = ""
+    for item in s.items {
+        if item.kind != .Function { continue }
+        if item.start <= line && line <= item.end { name = item.name.clone() }
+    }
+    name
+}
+
+priv fn short_name(full: str) -> str {
+    let parts = full.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether `text` invokes `name`, with any spaces between the name and `(`.
+priv fn contains_call(text: str, name: str) -> bool {
+    if name.is_empty() || text.len() <= name.len() { return false }
+    let i = 0
+    while i + name.len() <= text.len() {
+        if !std.text.matches_at(text, i, name) {
+            i += 1
+            continue
+        }
+        let before_ok = i == 0 || !is_name_byte(text.byte(i - 1))
+        let generic = skip_generics(text, i + name.len())
+        let at = skip_spaces(text, generic)
+        if before_ok && at < text.len() && text.byte(at) == '(' { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn Graph.number_of(mut g: Graph, name: str) -> u64 {
+    if g.numbers.get_cloned(name) is .Some(n) { return n }
+    let n = g.names.len()
+    g.names.push(name.clone())
+    g.callees.push([])
+    g.numbers.insert(name.clone(), n)
+    n
+}
+
+priv fn Graph.of(edges: Vec<Edge>) -> Graph {
+    let g = Graph { names: [], numbers: Map.new(), callees: [] }
+    for e in edges {
+        let callee = g.number_of(e.callee)
+        let caller = g.number_of(e.caller)
+        g.callees[caller].push(callee)
+    }
+    g
+}
+
+/// The target names that `start` can reach, including `start` itself.
+priv fn Graph.reachable_targets(g: Graph, start: str, targets: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = g.numbers.get_cloned(start)
+    if first is .Some(number) {
+        let is_seen: Vec<bool> = Vec.filled(g.names.len(), false)
+        let waiting: Vec<u64> = [number]
+        while waiting.try_pop() is .Some(n) {
+            if is_seen[n] { continue }
+            is_seen[n] = true
+            let name = g.names[n]
+            if targets.contains(name) { out.push(name.clone()) }
+            for callee in g.callees[n] { waiting.push(callee) }
+        }
+    } else if targets.contains(start) {
+        out.push(start.clone())
+    }
+    out.sort_by_key { n => n.clone() }
+    out
+}
+
+/// Reports calls to an allocating function or a block operation inside a closure passed to a shared
+/// `Env` mutex in `engine/env.blood`, `engine/cache_shards.blood` or `engine/oversize.blood`. It
+/// checks `EnvBook` (`with_book` and its wrappers), cache shard locks, and the oversize book; it
+/// skips `resize_lock` and non-mutex `Shared` borrows. A direct call is followed through the call
+/// graph so an indirect helper that allocates is caught too.
+pub fn check_lock_calls(
+    callers: str,
+    allocating_text: str,
+    sources: Map<str, str>,
+    mut out: Vec<Finding>,
+) fails { std.json.Bad } {
+    let edges = edges_of(callers)?
+    let graph = Graph.of(edges)
+    let targets: Set<str> = Set.new()
+    for row in allocating_text.lines() {
+        let name = row.trim()
+        if name.is_empty() || name.starts_with("#") { continue }
+        targets.insert(name.clone())
+    }
+    targets.insert("xf.Block.between")
+    targets.insert("xf.Block.find")
+    targets.insert("xf.Block.check")
+    targets.insert("xf.Block.enter")
+    let files: [str; 3] = [
+        "engine/env.blood", "engine/cache_shards.blood", "engine/oversize.blood",
+    ]
+    let reported: Set<str> = Set.new()
+    for path in files {
+        let .Some(text) = sources.get_cloned(path) else { continue }
+        let s = Source.of(path, text)
+        for block in mutex_blocks(s) {
+            let name = enclosing_fn(s, block.line)
+            if name.is_empty() { continue }
+            let caller = "${prefix_of(path)}${name}"
+            let direct: Vec<str> = []
+            for e in edges {
+                if e.caller != caller { continue }
+                if !contains_call(block.text, short_name(e.callee)) { continue }
+                if !direct.contains(e.callee) { direct.push(e.callee.clone()) }
+            }
+            for called in direct {
+                let reached = graph.reachable_targets(called, targets)
+                for target in reached {
+                    let key = "$caller|$target"
+                    if !reported.insert(key) { continue }
+                    let item = "$caller -> $target"
+                    let what = if called == target {
+                        "calls `$target` while holding a shared Env mutex"
+                    } else {
+                        "reaches `$target` through `$called` while holding a shared Env mutex"
+                    }
+                    out.push(Finding {
+                        rule: "env-lock-calls", path: path.clone(), line: block.line + 1, item,
+                        what,
+                    })
+                }
+            }
+        }
+    }
+}

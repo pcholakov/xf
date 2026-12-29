@@ -1,1 +1,4 @@
 # rule, path, item, reason
+dead-code	engine/slabs.blood	xf.slab_pool_growable	Used only by slab and memtable tests; move to a test helper when those tests move.
+dead-code	engine/table_runs.blood	xf.read_handle_table_set_current	Used only by engine/tests/workload_tests.blood; move that helper to the test file.
+dead-code	engine/table_runs.blood	xf.read_state_run_set_ids	Used only by engine/tests/workload_tests.blood; move that helper to the test file.

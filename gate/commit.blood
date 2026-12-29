@@ -194,6 +194,7 @@ pub fn check_weakening(c: Commit, mut out: Vec<Finding>) {
 /// Lists of what the gate or the mutation runner lets through.
 priv fn is_list_of_exceptions(path: str) -> bool {
     path == EXCEPTIONS_PATH || path == SURVIVORS_PATH || path == ALLOCATING_PATH
+        || path == API_PATH
 }
 
 /// A changed floor must still have a row for the same package.

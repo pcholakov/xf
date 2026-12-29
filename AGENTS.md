@@ -69,6 +69,18 @@ The [README](README.md#find-your-way) has a map. Keep the root of the repository
 - When you fix a bug, add the shortest test that fails without the fix, with its seed if it has one,
   to `regressions_tests.blood` of its package. Once the fix is on `main`, where a push may give it a
   new name, add a line to `gate/bugs.tsv` in a commit of its own.
+- **Ratchet up the ratchets.** When a review, bug or mutant finds a class of defect, add a
+  mechanical gate rule or a `@budget` test in the same change so the class cannot come back. This
+  covers rotted planted patches, test-only dead code, internal-only `pub` items, O(N) work under a
+  lock, and trappable code inside a shared lock. A new gate rule gets a failing example in
+  `gate/gate_tests.blood`.
+- **Garden on triggers, not only the calendar.** Run a holistic cross-cutting review and pruning
+  pass before every milestone transition, whenever a core file stays within 2% of its
+  `gate/surface.tsv` line cap (the gate warns), or after more than four engine commits since the
+  last holistic review or `compare/` run.
+- **Answer the replica and recovery questions for a new refusal.** Every new refusal or error mode
+  must say what happens on 24 equally sized replicas and what exact caller action clears it. Record
+  both with the error in the design note.
 - What people read (`README.md`, `docs/*.md`, `*/README.md`, rustdoc and any paper) follows
   [Prose clarity](docs/STYLE.md#prose-clarity). Before you land a new or heavily changed document,
   do a pass for clarity alone, and say so in the commit message.
