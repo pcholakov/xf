@@ -10,18 +10,19 @@ use std::collections::BinaryHeap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use xf::{Config, LocalOptions, LogRange, Store, Transaction};
+use xf::{Config, Env, LogRange, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::report::{Times, Usage};
 use crate::script::Kind;
-use crate::xf::{CONFIG, Gauges, MIB, after, failure};
+use crate::xf::{CONFIG, Gauges, MIB, after, failure, options};
 
 /// What the store counts for an entry beyond its key and value.
 const ENTRY_HEADER_BYTES: u64 = 9;
 /// The part of the bytes that goes to rows of the partition itself.
 const PARTITION_SHARE: f64 = 0.15;
 
+#[derive(Clone, Copy)]
 pub struct Settings {
     /// 1 keeps everything in one store.
     pub tenants: u64,
@@ -33,7 +34,33 @@ pub struct Settings {
     pub is_scaled: bool,
     /// Tables are no smaller than this, or than a memtable, however small the share.
     pub table_bytes_min: u64,
-    pub cache_bytes_max: u64,
+}
+
+/// The files that each store keeps open between reads.
+pub const OPEN_FILES_MAX: u64 = 64;
+
+impl Settings {
+    /// The limits of each store of a group, in order. That of the partition's own rows is last.
+    pub fn configs(&self) -> Vec<Config> {
+        let tenants = self.tenants;
+        let count = if tenants == 1 { 1 } else { tenants + 1 };
+        let first = self.skew as f64 / 100.0;
+        let share = |i| match i {
+            _ if tenants == 1 => 1.0,
+            _ if i == tenants => PARTITION_SHARE,
+            _ if self.skew == 0 => (1.0 - PARTITION_SHARE) / tenants as f64,
+            0 => (1.0 - PARTITION_SHARE) * first,
+            _ => (1.0 - PARTITION_SHARE) * (1.0 - first) / (tenants - 1) as f64,
+        };
+        let config = |i| {
+            if self.is_scaled {
+                config(share(i), self.table_bytes_min)
+            } else {
+                CONFIG
+            }
+        };
+        (0..count).map(config).collect()
+    }
 }
 
 struct Member {
@@ -88,33 +115,14 @@ fn config(share: f64, table_bytes_min: u64) -> Config {
 }
 
 impl Group {
-    pub fn create(dir: &Path, settings: Settings) -> Result<Group, Failure> {
+    /// Makes the stores in `env`, which has room for all of `settings.configs()`.
+    pub fn create(env: &Env, dir: &Path, settings: Settings) -> Result<Group, Failure> {
         std::fs::create_dir(dir)?;
-        let tenants = settings.tenants;
-        let count = if tenants == 1 { 1 } else { tenants + 1 };
+        let options = options(OPEN_FILES_MAX);
         let mut members = Vec::new();
-        for i in 0..count {
-            let first = settings.skew as f64 / 100.0;
-            let share = match i {
-                _ if tenants == 1 => 1.0,
-                _ if i == tenants => PARTITION_SHARE,
-                _ if settings.skew == 0 => (1.0 - PARTITION_SHARE) / tenants as f64,
-                0 => (1.0 - PARTITION_SHARE) * first,
-                _ => (1.0 - PARTITION_SHARE) * (1.0 - first) / (tenants - 1) as f64,
-            };
-            let config = if settings.is_scaled {
-                config(share, settings.table_bytes_min)
-            } else {
-                CONFIG
-            };
-            let options = LocalOptions {
-                snapshot_disk_bytes_max: 32 << 30,
-                snapshot_memory_bytes_max: 256 << 20,
-                cache_bytes_max: (settings.cache_bytes_max as f64 * share) as u64,
-                open_files_max: 64,
-            };
+        for (i, config) in settings.configs().into_iter().enumerate() {
             let path = dir.join(format!("{i}"));
-            let store = Store::create(&path, LogRange::default(), config, options, Gauges);
+            let store = Store::create_in(env, &path, LogRange::default(), config, options, Gauges);
             members.push(Member {
                 store: store.map_err(failure)?,
                 transaction: None,

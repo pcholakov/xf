@@ -10,7 +10,7 @@ diff --git a/disk/store.blood b/disk/store.blood
 +    priv kept: Vec<Vec<u8>>,
  }
 
- /// Gives back the counted share that `Store.create_in` or another `_in` form took.
+ /// Gives back the handle that an `_in` form got. The store has one of its own.
 @@ -203,7 +204,7 @@
      assert engine.applied() == engine.root_published().lsn
      let files = OpenFiles.new(directory.path, options.open_files_max)

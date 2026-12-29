@@ -15,17 +15,32 @@ priv fn named_table(n: u64) -> TableInfo {
     }
 }
 
-test "a manifest with a table twice in one level is refused" {
-    let (first, second) = (named_table(1), named_table(4))
-    second.id = first.id
+/// Whether decoding refuses these tables for their format.
+priv fn is_refused_with(tables: TableSet) -> bool {
     let manifest = provide { Tail } { manifest_empty(tiny()) }
-    manifest.tables.levels[0] = level_run_of([first.clone(), second])
+    manifest.tables = tables.clone()
     let bytes = manifest.encode()
-    let refused = try { let _ = Manifest.decode(bytes, ContentId.of(bytes))?; false } catch {
+    try { let _ = Manifest.decode(bytes, ContentId.of(bytes))?; false } catch {
         Corrupt.BadFormat => true
         Corrupt.BadHash | Corrupt.Missing => false
     }
-    assert refused
+}
+
+test "a manifest with a table twice in the flush or in one level is refused" {
+    let (first, second) = (named_table(1), named_table(4))
+    let good = level_run_of([first.clone(), second.clone()])
+    second.id = first.id
+    let bad = level_run_of([first, second])
+    let empty = TableSet.new(tiny().levels)
+    assert !is_refused_with(TableSet { flush: good.clone(), ..empty.clone() })
+    assert is_refused_with(TableSet { flush: bad.clone(), ..empty.clone() })
+    for i in 0..empty.levels.len() {
+        let set = empty.clone()
+        set.levels[i] = good.clone()
+        assert !is_refused_with(set)
+        set.levels[i] = bad.clone()
+        assert is_refused_with(set)
+    }
 }
 
 /// Decodes a manifest with one huge level under a step budget, so a quadratic scan cannot pass:

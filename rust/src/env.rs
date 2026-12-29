@@ -1,6 +1,6 @@
 //! Memory shared by several stores in one process.
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::{Config, Error, LocalOptions, ffi};
 
@@ -34,8 +34,10 @@ pub struct EnvConfig {
     ///
     /// When the cache has nothing left to give, each store expires its own oldest snapshots that
     /// keep old tables, and then [`Store::apply`](crate::Store::apply) fails with
-    /// [`Error::MemoryFull`] until there is room. A store must fit without the cache to be let in.
-    /// At least 1.
+    /// [`Error::MemoryFull`] until there is room. That is once the store that has the tables lets
+    /// go of them, or once [`Env::resize_metadata`] or [`Env::resize_cache`] raises a budget far
+    /// enough. Dropping a [`Snapshot`](crate::Snapshot) frees no table before its store cleans up,
+    /// closes or is reclaimed. A store must fit without the cache to be let in. At least 1.
     pub metadata_bytes_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
@@ -94,22 +96,36 @@ pub struct EnvStats {
 #[derive(Clone)]
 pub struct Env(Arc<HostEnv>);
 
+/// Two calls may not use one handle at the same moment. So each of these has a lock, and no call
+/// takes more than one of them.
 struct HostEnv {
-    raw: u64,
-    /// A second counted handle, used only by `reclaim` and `release_oversize` so they never
-    /// contend with ordinary calls on `raw` and never see `BUSY`.
-    cleanup: Mutex<u64>,
+    /// For all calls but the next two: see [`Env::call`].
+    raw: Mutex<Handle>,
+    /// Only for [`Env::reclaim`], which can wait for a cache resize.
+    for_reclaim: Mutex<Handle>,
+    /// Only for [`Env::release_oversize`]. Other stores wait for that one, so nothing slow may have
+    /// this lock.
+    for_oversize: Mutex<Handle>,
 }
 
-impl Drop for HostEnv {
-    fn drop(&mut self) {
-        let cleanup = *self
-            .cleanup
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        ffi::env_release(cleanup);
-        ffi::env_release(self.raw);
+/// A C handle on an environment. It counts as one of those that a process can have.
+struct Handle(u64);
+
+impl Handle {
+    /// Another handle on the same environment. Nobody else may be using this one.
+    fn share(&self) -> Result<Handle, Error> {
+        ffi::env_share(self.0).map(Handle)
     }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        ffi::env_release(self.0);
+    }
+}
+
+fn lock(handle: &Mutex<Handle>) -> MutexGuard<'_, Handle> {
+    handle.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl From<&Env> for Env {
@@ -128,7 +144,8 @@ impl Tenancy {
     pub(crate) fn release_oversize(&self) {
         // The store has a handle of its own. Without one, it is closed and has no turn.
         if let Some(env) = self.env.upgrade() {
-            Env(env).release_oversize(self.store_id);
+            // It fails only if the handle is no environment, and then nobody waits.
+            let _ = Env(env).release_oversize(self.store_id);
         }
     }
 }
@@ -136,35 +153,58 @@ impl Tenancy {
 impl Env {
     /// Makes an environment with these budgets.
     pub fn new(config: EnvConfig) -> Result<Env, Error> {
-        let raw = ffi::env_new(config)?;
-        let cleanup = match ffi::env_share(raw) {
-            Ok(cleanup) => cleanup,
-            Err(error) => {
-                ffi::env_release(raw);
-                return Err(error);
-            }
-        };
+        let raw = Handle(ffi::env_new(config)?);
+        // Made now, because there may be no room for another when they are needed.
+        let (for_reclaim, for_oversize) = (raw.share()?, raw.share()?);
         Ok(Env(Arc::new(HostEnv {
-            raw,
-            cleanup: Mutex::new(cleanup),
+            raw: Mutex::new(raw),
+            for_reclaim: Mutex::new(for_reclaim),
+            for_oversize: Mutex::new(for_oversize),
         })))
     }
 
-    /// The C handle of the shared environment.
-    pub(crate) fn raw(&self) -> u64 {
-        self.0.raw
+    /// Runs `f` with a C handle that nobody else uses, so no call fails because of another one.
+    /// The lock is held only to make that handle, so `f` can take as long as it likes.
+    fn call<R>(&self, f: impl FnOnce(u64) -> R) -> R {
+        let raw = lock(&self.0.raw);
+        match raw.share() {
+            Ok(own) => {
+                drop(raw);
+                f(own.0)
+            }
+            // The process can have no more handles. Then calls take turns.
+            Err(_) => f(raw.0),
+        }
+    }
+
+    /// The same as `call`, for an `f` that makes a store and then a handle for it.
+    ///
+    /// Acquires `raw`'s lock before probing room, so a concurrent `start` waits if another call
+    /// holds `raw` in the one-slot fallback. Without room for the store's handle, this fails
+    /// before `f` has made anything on disk. If there is room for just one, that is left for the
+    /// store, and `f` has the lock. Handles that other threads make meanwhile can still take the
+    /// room; then `f` fails with [`Error::TooMany`], and what it made on disk stays.
+    pub(crate) fn start<R>(&self, f: impl FnOnce(u64) -> Result<R, Error>) -> Result<R, Error> {
+        let raw = lock(&self.0.raw);
+        let own = raw.share()?;
+        if raw.share().is_ok() {
+            drop(raw);
+            return f(own.0);
+        }
+        drop(own);
+        f(raw.0)
     }
 
     /// Changes the block cache budget. A smaller budget is met before this returns. Blocks get less
     /// than this while the indexes and filters of tables need some of it.
     pub fn resize_cache(&self, bytes_max: u64) -> Result<(), Error> {
-        ffi::env_resize_cache(self.0.raw, bytes_max)
+        self.call(|env| ffi::env_resize_cache(env, bytes_max))
     }
 
     /// Changes [`EnvConfig::metadata_bytes_max`]. Zero counts as 1. After a store has refused a
     /// record with [`Error::MemoryFull`], a larger budget lets it take the same one.
     pub fn resize_metadata(&self, bytes_max: u64) -> Result<(), Error> {
-        ffi::env_resize_metadata(self.0.raw, bytes_max)
+        self.call(|env| ffi::env_resize_metadata(env, bytes_max))
     }
 
     /// What the environment has given out now.
@@ -172,7 +212,7 @@ impl Env {
     /// Calling this resets the observation window for [`EnvStats::quiet_memtable_bytes`]: a store
     /// counts as quiet on the next call if it has applied no record since this one.
     pub fn stats(&self) -> Result<EnvStats, Error> {
-        ffi::env_stats(self.0.raw)
+        self.call(ffi::env_stats)
     }
 
     /// What a store needs for [`Env::release_oversize`]. It does not keep the environment alive.
@@ -184,87 +224,104 @@ impl Env {
     }
 
     /// Ends the large step in which a store trapped. It keeps all else until `reclaim`.
-    fn release_oversize(&self, store_id: u64) {
-        // It fails only if the handle is no environment, and then there is nothing to free.
-        let _ = self.cleanup_release_oversize(store_id);
-    }
-
-    fn cleanup_release_oversize(&self, store_id: u64) -> Result<(), Error> {
-        let cleanup = self
-            .0
-            .cleanup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ffi::env_release_oversize(*cleanup, store_id)
+    ///
+    /// Other stores may wait for this. It waits for no other call, and needs no new handle.
+    fn release_oversize(&self, store_id: u64) -> Result<(), Error> {
+        ffi::env_release_oversize(lock(&self.0.for_oversize).0, store_id)
     }
 
     /// Gives back what a stopped store reserved. No thread may be in a call on the store.
-    pub(crate) fn reclaim(&self, store_id: u64) {
-        // During drop or unwind, a failed FFI call must never abort the process.
-        let _ = self.cleanup_reclaim(store_id);
-    }
-
-    fn cleanup_reclaim(&self, store_id: u64) -> Result<(), Error> {
-        let cleanup = self
-            .0
-            .cleanup
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ffi::env_reclaim(*cleanup, store_id)
+    ///
+    /// It needs no new handle either, so it never takes the last one from a store that starts.
+    pub(crate) fn reclaim(&self, store_id: u64) -> Result<(), Error> {
+        ffi::env_reclaim(lock(&self.0.for_reclaim).0, store_id)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::PoisonError;
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     use super::Env;
     use crate::{Config, EnvConfig, LocalOptions};
 
+    fn env() -> Env {
+        let one = EnvConfig::for_store(Config::default(), LocalOptions::default()).unwrap();
+        Env::new(one).unwrap()
+    }
+
     #[test]
-    fn cleanup_never_contends_with_ordinary_env_calls() {
-        let options = LocalOptions::default();
-        let one = EnvConfig::for_store(Config::default(), options).unwrap();
-        let env = Env::new(one).unwrap();
-        let cleanup = *env.0.cleanup.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_ne!(cleanup, env.0.raw);
+    fn no_env_call_fails_because_of_another() {
+        const WORKERS: usize = 4;
+        let env = env();
         let stop = AtomicBool::new(false);
+        let start = Barrier::new(WORKERS + 1);
         thread::scope(|scope| {
-            for worker in 0..4u32 {
-                let env = &env;
-                let stop = &stop;
-                scope.spawn(move || {
-                    let mut round = 0u64;
-                    while !stop.load(Ordering::Relaxed) {
-                        if worker.is_multiple_of(2) {
-                            let budget = if round.is_multiple_of(2) { 0 } else { 1 << 20 };
-                            let _ = env.resize_cache(budget);
-                        } else {
-                            let _ = env.stats();
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|worker| {
+                    let (env, stop, start) = (&env, &stop, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut round = 0u64;
+                        loop {
+                            let budget = (round % 2) << 20;
+                            let done = match worker {
+                                0 => env.resize_cache(budget),
+                                1 => env.resize_metadata(budget),
+                                _ => env.stats().map(drop),
+                            };
+                            // Not a panic, which would leave the other threads running.
+                            if done.is_err() || stop.load(Ordering::Relaxed) {
+                                return (round, done);
+                            }
+                            round += 1;
                         }
-                        round += 1;
-                    }
-                });
-            }
-            let mut failed = None;
+                    })
+                })
+                .collect();
+            start.wait();
+            let mut cleaned = Ok(());
             for round in 0..2000u64 {
                 let store_id = round % 3;
-                env.release_oversize(store_id);
-                env.reclaim(store_id);
-                if let Err(err) = env.cleanup_release_oversize(store_id) {
-                    failed = Some(err);
-                    break;
-                }
-                if let Err(err) = env.cleanup_reclaim(store_id) {
-                    failed = Some(err);
+                cleaned = env
+                    .release_oversize(store_id)
+                    .and_then(|()| env.reclaim(store_id));
+                if cleaned.is_err() {
                     break;
                 }
             }
             stop.store(true, Ordering::Relaxed);
-            assert_eq!(failed, None);
+            for worker in workers {
+                let (rounds, done) = worker.join().unwrap();
+                assert_eq!(done, Ok(()), "after {rounds} rounds");
+            }
+            assert_eq!(cleaned, Ok(()));
         });
         assert_eq!(env.stats().unwrap().stores_open, 0);
+    }
+
+    #[test]
+    fn a_long_call_holds_up_no_other() {
+        let env = env();
+        // If the outer call kept the lock or the shared handle, these would hang or fail.
+        env.call(|own| {
+            assert_ne!(own, env.0.raw.try_lock().expect("nobody has the lock").0);
+            assert_eq!(env.release_oversize(1), Ok(()));
+            assert_eq!(env.reclaim(1), Ok(()));
+            assert_eq!(env.resize_cache(0), Ok(()));
+            assert!(env.stats().is_ok());
+        });
+    }
+
+    #[test]
+    fn a_large_step_ends_whatever_other_calls_hold() {
+        let env = env();
+        // As when the process has no handle left, and a call and a reclaim take long.
+        let _call = super::lock(&env.0.raw);
+        assert_eq!(env.reclaim(1), Ok(()));
+        let _reclaim = super::lock(&env.0.for_reclaim);
+        assert_eq!(env.release_oversize(1), Ok(()));
     }
 }

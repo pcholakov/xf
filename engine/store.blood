@@ -22,8 +22,9 @@ pub enum ApplyError {
     RootWaiting,
     /// The tables of all stores in the `Env` need more memory than it may give, even without the
     /// cache and the snapshots that this store has now let go of. Only this machine is short of it,
-    /// so never skip the record: apply it again once there is room. Until then the store can be
-    /// read.
+    /// so never skip the record: apply it again once there is room. That is after the store that
+    /// has the tables lets go of them, or after `Env.resize_metadata` or `Env.resize_cache`. Until
+    /// then the store can be read.
     MemoryFull,
 }
 

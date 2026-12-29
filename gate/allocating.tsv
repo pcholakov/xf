@@ -5,6 +5,7 @@
 xf.Block.between
 xf.Block.enter
 xf.BlockBuilder.end_block
+xf.BlockBuilder.new
 xf.BlockBuilder.push
 xf.BlockTable.new
 xf.Cutter.finish
@@ -26,10 +27,8 @@ xf.Scan.next$clos0
 xf.SlabBytes.add_slab
 xf.SlabPool.take_back
 xf.Snapshot.scan_towards$clos0
-xf.Store.advance
 xf.Store.finish_flush
 xf.TableBuilder.end_block
-xf.TableBuilder.new
 xf.TableBuilder.push
 xf.TableSet.all
 xf.TableSet.files
@@ -39,6 +38,7 @@ xf.block_builder_add_tail
 xf.block_entries_end
 xf.bytes_copy
 xf.choose
+xf.compressor_new
 xf.decompress
 xf.drop_unused_of
 xf.env_take_slabs
@@ -52,6 +52,7 @@ xf.level_run_tables
 xf.manifest_bytes
 xf.next_run
 xf.overlaps_of
+xf.oversize_gate_new
 xf.plan_flush
 xf.plan_level
 xf.push_length
@@ -64,9 +65,9 @@ xf.read_handle_write$clos0
 xf.read_state_drop_unused
 xf.read_state_find
 xf.read_state_kept_ids
-xf.read_state_of
 xf.read_state_relieve
 xf.read_state_table_set
+xf.sharded_cache_new
 xf.slab_pool_reserved
 xf.slab_pool_trim
 xf.table_builder_end

@@ -372,8 +372,8 @@ To model a node with multiple shards, 24 stores start at staggered times and sha
 
 The tables above measure `09c47fe`. We have not yet repeated them on `0.0.1`, or on `main` with `Env`, so we do not know how `Env` changes throughput, latency, or peak RSS. These runs will fill the table:
 
-<!-- TODO: fill after full compare/ run. compare/src/group.rs still calls Store::create, which gives
-each store a private Env. The 24-store run needs Store::create_in with one Env for all stores. -->
+<!-- TODO: fill after full compare/ run. All stores of a run now share one Env: see env_for in
+compare/src/xf.rs. -->
 
 | Metric (NVMe / EBS) | `xf` `0.0.1` | `xf` with `Env` | RocksDB (split DBs) |
 |---|---:|---:|---:|

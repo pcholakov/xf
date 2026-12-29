@@ -211,23 +211,14 @@ priv fn level_run_has(run: LevelRun, id: ContentId, first: [u8]) -> bool {
     at < level_run_len(run) && level_run_row(run, at).id == id
 }
 
-/// Whether a table before table `i` of the run has the same name.
-priv fn is_named_before(run: LevelRun, i: u64) -> bool {
-    for before in 0..i { if run.rows[before].id == run.rows[i].id { return true } }
-    false
-}
-
 /// The least that a store counts for the metadata of these tables once it has read them. That is
 /// 8 bytes less for each block than `ReadState.metadata_bytes`, because the manifest does not say
 /// how many blocks a table has. Like that, it counts each file once, and every run.
 priv fn table_set_metadata_min(s: TableSet) -> u64 {
     // Saturates, because a damaged manifest can claim anything.
     let bytes = level_run_memory_bytes(s.flush)
-    for i in 0..s.flush.rows.len() {
-        // A flush has few tables, so this takes few steps, and it allocates nothing.
-        if is_named_before(s.flush, i) { continue }
-        bytes = bytes.saturating_add(table_metadata_min(s.flush.rows[i]))
-    }
+    // No run has a table twice: see `is_each_named_once`.
+    for row in s.flush.rows { bytes = bytes.saturating_add(table_metadata_min(row)) }
     for i in 0..s.levels.len() {
         let run = s.levels[i]
         bytes = bytes.saturating_add(level_run_memory_bytes(run))
@@ -456,6 +447,15 @@ priv fn read_run(mut r: ByteReader) -> LevelRun fails { Corrupt } {
     run
 }
 
+/// Whether no two tables of the run have the same name. Those of a store never do, as their keys
+/// differ. Two runs may share a table: see `TableSet.files`.
+priv fn is_each_named_once(run: LevelRun) -> bool {
+    if level_run_len(run) < 2 { return true }
+    let seen: Set<ContentId> = Set.new()
+    for row in run.rows { if !seen.insert(row.id) { return false } }
+    true
+}
+
 /// Parses a manifest and checks it against its root hash.
 pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt } {
     if ContentId.of(bytes) != id { fail Corrupt.BadHash }
@@ -481,12 +481,7 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
     if !r.is_done() { fail Corrupt.BadFormat }
     let tables = TableSet { flush, levels }
     if !table_set_is_valid_root(tables, config) { fail Corrupt.BadFormat }
-    for level in tables.levels {
-        if level_run_len(level) < 2 { continue }
-        let seen: Set<ContentId> = Set.new()
-        for row in level.rows {
-            if !seen.insert(row.id) { fail Corrupt.BadFormat }
-        }
-    }
+    if !is_each_named_once(tables.flush) { fail Corrupt.BadFormat }
+    for level in tables.levels { if !is_each_named_once(level) { fail Corrupt.BadFormat } }
     Manifest { config, operators_id, lsn, cycle, tables }
 }

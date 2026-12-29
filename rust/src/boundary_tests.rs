@@ -475,8 +475,7 @@ fn run(seed: u64) {
         open_files_max: r.below(3),
     };
     let path = dir.join("store");
-    let (store, lock, _) =
-        create(None, &shared, &path, LogRange::default(), config, options).unwrap();
+    let (store, lock, _) = create(0, &shared, &path, LogRange::default(), config, options).unwrap();
     let world = Arc::new(World {
         shared,
         numbers: Mutex::new(vec![store]),
@@ -567,7 +566,7 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
             cache_bytes_max: 0,
             open_files_max: 0,
         };
-        let refused = create(None, &shared, &path, LogRange::default(), config, options);
+        let refused = create(0, &shared, &path, LogRange::default(), config, options);
         assert_eq!(refused, Err(Error::BadConfig), "{config:?}");
     }
 }

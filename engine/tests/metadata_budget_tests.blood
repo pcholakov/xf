@@ -286,21 +286,29 @@ test "what a manifest says its tables take counts a file once, and allocates not
     assert least == wanted
 }
 
-test "two tables of a flush with one name count as one file" {
-    let (first, second) = (run_table(1), run_table(4))
-    second.id = first.id
-    let manifest = provide { Tail } { manifest_empty(tiny()) }
-    manifest.tables.flush = level_run_of([first.clone(), second])
-    // No check of a manifest forbids it.
-    let bytes = manifest.encode()
-    let set = Manifest.decode(bytes, ContentId.of(bytes))?.tables
-    assert level_run_len(set.flush) == 2
-    assert set.files().len() == 1
-    let file = first.tail_bytes + first.key_first.len() + first.key_last.len()
-    let before = std.perf.heap_allocs()
-    let least = table_set_metadata_min(set)
-    assert std.perf.heap_allocs() == before
-    assert least == level_run_memory_bytes(set.flush) + file
+test "a table that the flush and the levels share is valid, and counts as one file" {
+    let (shared, other) = (run_table(1), run_table(4))
+    // Between the flush and a level, between two levels, and among all three.
+    for (in_flush, in_first, in_second) in [
+        (true, true, false), (true, false, true), (false, true, true), (true, true, true),
+    ] {
+        let manifest = provide { Tail } { manifest_empty(tiny()) }
+        let run = level_run_of([shared.clone(), other.clone()])
+        if in_flush { manifest.tables.flush = run.clone() }
+        if in_first { manifest.tables.levels[0] = run.clone() }
+        if in_second { manifest.tables.levels[1] = run.clone() }
+        let bytes = manifest.encode()
+        let set = Manifest.decode(bytes, ContentId.of(bytes))?.tables
+        assert set.all().len() > 2
+        assert set.files().len() == 2
+        let wanted = level_run_memory_bytes(set.flush)
+        for level in set.levels { wanted += level_run_memory_bytes(level) }
+        for t in set.files() { wanted += t.tail_bytes + t.key_first.len() + t.key_last.len() }
+        let before = std.perf.heap_allocs()
+        let least = table_set_metadata_min(set)
+        assert std.perf.heap_allocs() == before
+        assert least == wanted
+    }
 }
 
 test "a manifest that claims absurd sizes is refused, with or without a budget" {

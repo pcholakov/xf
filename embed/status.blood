@@ -79,7 +79,8 @@ priv const TARGET_DAMAGED: i32 = -21
 /// An earlier export of this store is not released yet.
 @export("XF_EXPORT_UNDERWAY")
 priv const EXPORT_UNDERWAY: i32 = -22
-/// As `StoreRefused.MemoryFull`.
+/// As `StoreRefused.MemoryFull`, or from `xf_apply` as `RecordRefused.MemoryFull`. Then the record
+/// is not applied: apply the same one again once there is room.
 @export("XF_MEMORY_FULL")
 priv const MEMORY_FULL: i32 = -23
 /// Readers have as many scans or snapshots open as the environment allows; retry later.

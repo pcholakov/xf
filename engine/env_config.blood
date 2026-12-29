@@ -141,7 +141,10 @@ pub struct EnvStats {
 }
 
 /// The `Env` has too little memory left for the memtables or the tables of one more store. Trying
-/// again helps only after another store is closed or reclaimed, or after `Env.resize_metadata`.
+/// again helps after another store is closed or reclaimed. If it is the tables that do not fit,
+/// `Env.resize_metadata` helps too, and so does another store that lets go of old tables as it
+/// applies a record. Releasing a snapshot frees none before that, and `Env.resize_cache` does not
+/// help. A store that is open refuses records with `ApplyError.MemoryFull` instead.
 @derive(Copy, Eq)
 pub struct MemoryFull {}
 

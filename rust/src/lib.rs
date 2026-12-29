@@ -195,7 +195,7 @@ impl Store {
         operators: impl Operators,
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
-        let (raw, lock, _) = ffi::create(None, &shared, path, log, config, options)?;
+        let (raw, lock, _) = ffi::create(0, &shared, path, log, config, options)?;
         Store::new(raw, lock, shared, None, 0)
     }
 
@@ -215,7 +215,8 @@ impl Store {
     ) -> Result<Store, Error> {
         let env = env.into();
         let shared = Shared::new(operators);
-        let (raw, lock, store_id) = ffi::create(Some(&env), &shared, path, log, config, options)?;
+        let (raw, lock, store_id) =
+            env.start(|env| ffi::create(env, &shared, path, log, config, options))?;
         Store::new(raw, lock, shared, Some(env), store_id)
     }
 
@@ -227,7 +228,7 @@ impl Store {
         operators: impl Operators,
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
-        let (raw, lock, _) = ffi::open(None, &shared, path, log, options)?;
+        let (raw, lock, _) = ffi::open(0, &shared, path, log, options)?;
         Store::new(raw, lock, shared, None, 0)
     }
 
@@ -241,7 +242,7 @@ impl Store {
     ) -> Result<Store, Error> {
         let env = env.into();
         let shared = Shared::new(operators);
-        let (raw, lock, store_id) = ffi::open(Some(&env), &shared, path, log, options)?;
+        let (raw, lock, store_id) = env.start(|env| ffi::open(env, &shared, path, log, options))?;
         Store::new(raw, lock, shared, Some(env), store_id)
     }
 
@@ -262,7 +263,7 @@ impl Store {
         operators: impl Operators,
     ) -> Result<Store, Error> {
         let shared = Shared::new(operators);
-        let (raw, lock, _) = ffi::import(None, &shared, from, root, path, log, options)?;
+        let (raw, lock, _) = ffi::import(0, &shared, from, root, path, log, options)?;
         Store::new(raw, lock, shared, None, 0)
     }
 
@@ -279,7 +280,7 @@ impl Store {
         let env = env.into();
         let shared = Shared::new(operators);
         let (raw, lock, store_id) =
-            ffi::import(Some(&env), &shared, from, root, path, log, options)?;
+            env.start(|env| ffi::import(env, &shared, from, root, path, log, options))?;
         Store::new(raw, lock, shared, Some(env), store_id)
     }
 
@@ -490,7 +491,8 @@ impl Drop for Store {
             if let Some(env) = &self.env
                 && self.store_id != 0
             {
-                env.reclaim(self.store_id);
+                // It fails only if the handle is no environment, and then nothing is reserved.
+                let _ = env.reclaim(self.store_id);
             }
         }
     }

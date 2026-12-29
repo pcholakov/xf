@@ -721,29 +721,32 @@ fn compare(o: &Options) -> Result<(), Failure> {
         } else {
             o.memory_mib.saturating_sub(64).max(1)
         };
+        let options = xf::options(o.open_files_max);
+        let env = xf::env_for(
+            vec![(xf::CONFIG, options); o.partitions],
+            (cache * MIB * o.partitions) as u64,
+        )?;
         let store = |i| {
             let dir = o.dir.join(format!("{i}"));
-            xf::Xf::create(
-                &dir,
-                (cache * MIB) as u64,
-                o.open_files_max,
-                o.has_helper,
-                o.checkpoint,
-            )
+            xf::Xf::create(&env, &dir, options, o.has_helper, o.checkpoint)
         };
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
         run(o, engines?, &live)?
     } else if o.engine == "group" {
-        let group = |i| {
-            let settings = group::Settings {
-                tenants: o.shape.tenants,
-                skew: o.skew,
-                is_scaled: o.is_scaled,
-                table_bytes_min: o.table_kib << 10,
-                cache_bytes_max: (64 * MIB) as u64,
-            };
-            group::Group::create(&o.dir.join(format!("{i}")), settings)
+        let settings = group::Settings {
+            tenants: o.shape.tenants,
+            skew: o.skew,
+            is_scaled: o.is_scaled,
+            table_bytes_min: o.table_kib << 10,
         };
+        let options = xf::options(group::OPEN_FILES_MAX);
+        let env = xf::env_for(
+            (0..o.partitions)
+                .flat_map(|_| settings.configs())
+                .map(|config| (config, options)),
+            (64 * MIB * o.partitions) as u64,
+        )?;
+        let group = |i| group::Group::create(&env, &o.dir.join(format!("{i}")), settings);
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(group).collect();
         run(o, engines?, &live)?
     } else if o.engine == "steps" {

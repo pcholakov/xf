@@ -30,7 +30,9 @@ partitions and bulk local metadata—separate `Env`s. The configured budgets of 
 The budgets bound the accounted pools listed in section 2, not total process RSS; section 8 lists
 the uncounted memory. Every store belongs to exactly one `Env`.
 
-- `Store.create_in`, `Store.open_in` and `Store.import_in` put a store in a shared `Env`.
+- `Store.create_in`, `Store.open_in` and `Store.import_in` put a store in a shared `Env`. In
+  `disk/` they take an optional handle, which is theirs to give back, and make a private `Env`
+  without one.
 - `Store.create`, `Store.open` and `Store.import` make a private `Env` with
   `EnvConfig.for_store`, sized for that one store. Its memory goes when the store closes, even if a
   snapshot or reader handle outlives it.

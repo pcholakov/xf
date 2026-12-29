@@ -4,7 +4,9 @@ use std::mem::take;
 use std::path::Path;
 use std::time::Instant;
 
-use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction};
+use xf::{
+    Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction,
+};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::gauge;
@@ -63,21 +65,58 @@ pub fn failure(error: Error) -> Failure {
     format!("xf: {error:?}").into()
 }
 
+/// What a store may keep besides its memtables. The cache is for its `Env` to decide.
+pub fn options(open_files_max: u64) -> LocalOptions {
+    LocalOptions {
+        snapshot_disk_bytes_max: 32 << 30,
+        snapshot_memory_bytes_max: 256 << 20,
+        cache_bytes_max: 0,
+        open_files_max,
+    }
+}
+
+/// One environment for stores with these limits, with `cache_bytes_max` for all of them together.
+///
+/// Memtables, snapshots and scans get the sum of what each store would have alone, so that no store
+/// takes another's place. Large steps get what one store needs, since the workload's records are
+/// far too small for any. Table metadata has no limit of its own, as `EnvConfig::for_store` leaves
+/// it: a guess that is too low would refuse records. An `Env` takes 4,096 stores at most.
+pub fn env_for(
+    stores: impl IntoIterator<Item = (Config, LocalOptions)>,
+    cache_bytes_max: u64,
+) -> Result<Env, Failure> {
+    /// The most scans, or snapshots, that an `Env` allows.
+    const SLOTS_MAX: u64 = 1 << 16;
+    let mut all: Option<EnvConfig> = None;
+    for (config, options) in stores {
+        let one = EnvConfig::for_store(config, options).map_err(failure)?;
+        all = Some(all.map_or(one, |sum| EnvConfig {
+            memtable_bytes_max: sum.memtable_bytes_max + one.memtable_bytes_max,
+            snapshot_slab_bytes_max: sum.snapshot_slab_bytes_max + one.snapshot_slab_bytes_max,
+            scans_max: (sum.scans_max + one.scans_max).min(SLOTS_MAX),
+            snapshots_max: (sum.snapshots_max + one.snapshots_max).min(SLOTS_MAX),
+            oversize_bytes_max: sum.oversize_bytes_max.max(one.oversize_bytes_max),
+            ..sum
+        }));
+    }
+    let all = all.ok_or("an environment needs a store")?;
+    Env::new(EnvConfig {
+        cache_bytes_max,
+        ..all
+    })
+    .map_err(failure)
+}
+
 impl Xf {
+    /// Makes a store in `env`, which has room for one with `CONFIG` and these `options`.
     pub fn create(
+        env: &Env,
         dir: &Path,
-        cache_bytes_max: u64,
-        open_files_max: u64,
+        options: LocalOptions,
         has_helper: bool,
         checkpoint: u64,
     ) -> Result<Xf, Failure> {
-        let options = LocalOptions {
-            snapshot_disk_bytes_max: 32 << 30,
-            snapshot_memory_bytes_max: 256 << 20,
-            cache_bytes_max,
-            open_files_max,
-        };
-        let store = Store::create(dir, LogRange::default(), CONFIG, options, Gauges);
+        let store = Store::create_in(env, dir, LogRange::default(), CONFIG, options, Gauges);
         let mut store = store.map_err(failure)?;
         if has_helper {
             store.start_helper()?;

@@ -142,6 +142,11 @@ By default it gets the memory that the partitions would have on a node with 2 Gi
 85 MiB each, of which 36 MiB for memtables. `xf` uses `Config.default()`, with up to 64 MiB
 of memtables and 64 MiB of cache. `memory=128` gives RocksDB as much.
 
+All `xf` stores of a run share one `Env`, also with `group`. It has room for the memtables of every
+store, and 64 MiB of cache for each partition, which any store may use. Runs before `Env` was wired
+in here gave each store a cache of its own, so do not compare their memory or reads with later ones
+as if only the engine had changed.
+
 All partitions share one database, as they do in Restate unless `use_multi_db_layout` is on.
 `split=1` gives each a database of its own, with at most one flush and one compaction at a time. The databases
 share the cache, the limit on memtables, the limit on writes and the background threads. With

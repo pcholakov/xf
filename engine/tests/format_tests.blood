@@ -191,6 +191,7 @@ test "a manifest that breaks a limit is refused" {
         for bytes in [most, most, flush_max - 2 * most] {
             let key = key_of(level_run_len(edge.tables.flush))
             edge.tables.flush.push(TableInfo {
+                id: ContentId.of(key),
                 entry_bytes: bytes,
                 entries: 1,
                 deletes: 0,
@@ -211,6 +212,7 @@ test "a manifest that breaks a limit is refused" {
         t.entry_bytes = config_table_bytes_max(c)
         full.tables.levels[0] = level_run_new()
         for i in 0..c.level_1_bytes_max / t.entry_bytes + 1 {
+            t.id = ContentId.of(key_of(i))
             t.key_first = key_of(i)
             t.key_last = key_of(i)
             full.tables.levels[0].push(t)

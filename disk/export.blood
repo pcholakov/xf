@@ -267,10 +267,10 @@ priv fn finish_import(directory: Directory, engine: xf.Store, manifest: xf.Manif
     assert engine.root_published().lsn == manifest.lsn
 }
 
-/// Makes a store in `path` from the export of `root` in `env`, or with an `Env` of its own if
-/// `env` is `.None`.
-priv fn Store.import_at(
-    env: Option<xf.Env>,
+/// The same as `Store.import`, in the memory of `env`, or in an `Env` of its own if that is
+/// `.None`.
+pub fn Store.import_in(
+    move env: Option<xf.Env>,
     from: str,
     root: xf.Root,
     path: str,
@@ -279,6 +279,7 @@ priv fn Store.import_at(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
+    defer release_env_option(move env)
     let manifest = Store.import_manifest(from, root, log)?
     if env is .Some(shared) {
         if !shared.has_room(manifest.config, manifest.tables) { fail StoreRefused.MemoryFull }
@@ -327,24 +328,5 @@ pub fn Store.import(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
-    let env: Option<xf.Env> = .None
-    defer release_env_option(move env)
-    Store.import_at(env, from, root, path, log, options)?
-}
-
-/// Makes a store in `path` from the export of `root` in `env`. The other rules are those of
-/// `Store.import`.
-pub fn Store.import_in(
-    env: xf.Env,
-    from: str,
-    root: xf.Root,
-    path: str,
-    log: LogRange,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
-{
-    let shared: Option<xf.Env> = .Some(xf.Env.share(env))
-    defer release_env_option(move shared)
-    Store.import_at(shared, from, root, path, log, options)?
+    Store.import_in(.None, from, root, path, log, options)?
 }

@@ -371,7 +371,7 @@
     </p>
 
     <!-- TODO: fill after full compare/ run (1 store and 24 stores; v0.0.1, main with Env, RocksDB).
-         compare/src/group.rs must first open its 24 stores in one Env with Store::create_in.
+         All stores of a run now share one Env: see env_for in compare/src/xf.rs.
          Replace each TBD below, and set the colors as in the tiles above. -->
     <div class="chart-wrap" style="margin-top: 14px;">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">

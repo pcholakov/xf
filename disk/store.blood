@@ -24,9 +24,14 @@ pub enum RecordRefused {
     TooLarge,
     /// The tables of all stores in the `Env` need more memory than it may give. Only this machine
     /// is short of it, so never skip the record or replace it: apply the same one again once there
-    /// is room. That is after another store is closed, or after `xf.Env.resize_metadata`.
+    /// is room. That takes one of these:
+    /// - The store that has the tables lets go of them: as it applies a record, or publishes a root
+    ///   that waits, or once it is closed or reclaimed. Releasing a snapshot frees nothing before
+    ///   that.
+    /// - `xf.Env.resize_metadata` or `xf.Env.resize_cache` raises a budget far enough.
     ///
-    /// To make room, snapshots may have expired, and a waiting root may have been published.
+    /// To make room, snapshots may have expired, the cache may have shrunk, and a waiting root may
+    /// have been published.
     MemoryFull,
 }
 
@@ -74,8 +79,9 @@ pub enum StoreRefused {
     /// The root was written with other operators.
     WrongOperators,
     /// The shared `Env` has no room for this store's memtables, or for the metadata of its tables:
-    /// see `xf.Env.has_room`. Retry after another store is closed or reclaimed, or after
-    /// `xf.Env.resize_metadata`.
+    /// see `xf.Env.has_room`. Retry after another store is closed or reclaimed. For metadata,
+    /// `xf.Env.resize_metadata` helps too, and so does another store that lets go of old tables:
+    /// see `RecordRefused.MemoryFull`. A larger cache does not help.
     MemoryFull,
 }
 
@@ -93,7 +99,7 @@ pub linear struct Store {
     priv leftovers: Vec<xf.ContentId>,
 }
 
-/// Gives back the counted share that `Store.create_in` or another `_in` form took.
+/// Gives back the handle that an `_in` form got. The store has one of its own.
 priv fn release_env_option(move env: Option<xf.Env>) {
     if move env is .Some(shared) { xf.Env.release(move shared) }
 }
@@ -118,9 +124,13 @@ priv fn write_first_root(engine: xf.Store, directory: Directory)
     directory.permit.unmark()?
 }
 
-/// Makes a store in `path` in `env`, or with an `Env` of its own if `env` is `.None`.
-priv fn Store.create_at(
-    env: Option<xf.Env>,
+/// The same as `Store.create`, in the memory of `env`, or in an `Env` of its own if that is
+/// `.None`.
+///
+/// Without room in `env` it makes nothing. But if the room goes while it makes the directory, that
+/// stays, as if this had not finished. The next `create` or `import` there clears it away.
+pub fn Store.create_in(
+    move env: Option<xf.Env>,
     path: str,
     log: LogRange,
     config: xf.Config,
@@ -128,6 +138,7 @@ priv fn Store.create_at(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
 {
+    defer release_env_option(move env)
     config.validate()?
     // An empty store lacks every record that was trimmed.
     if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
@@ -168,28 +179,7 @@ pub fn Store.create(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
 {
-    let env: Option<xf.Env> = .None
-    defer release_env_option(move env)
-    Store.create_at(env, path, log, config, options)?
-}
-
-/// Makes a store in `path` in the memory of `env`, and its empty root durable. The other rules are
-/// those of `Store.create`.
-///
-/// Without room in `env` it makes nothing. But if the room goes while it makes the directory, that
-/// stays, as if this had not finished. The next `create` or `import` there clears it away.
-pub fn Store.create_in(
-    env: xf.Env,
-    path: str,
-    log: LogRange,
-    config: xf.Config,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
-{
-    let shared: Option<xf.Env> = .Some(xf.Env.share(env))
-    defer release_env_option(move shared)
-    Store.create_at(shared, path, log, config, options)?
+    Store.create_in(.None, path, log, config, options)?
 }
 
 /// A store whose defined root is durable, and which has no records after it.
@@ -247,15 +237,16 @@ priv fn Store.rewrite_root_on_open(
     assert engine.root_published().lsn == manifest.lsn
 }
 
-/// Opens the store in `path` in `env`, or with an `Env` of its own if `env` is `.None`.
-priv fn Store.open_at(
-    env: Option<xf.Env>,
+/// The same as `Store.open`, in the memory of `env`, or in an `Env` of its own if that is `.None`.
+pub fn Store.open_in(
+    move env: Option<xf.Env>,
     path: str,
     log: LogRange,
     options: xf.LocalOptions,
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
+    defer release_env_option(move env)
     let (directory, manifest) = Store.find_root(path, log)?
     errdefer Directory.close(move directory)
     let engine = try {
@@ -290,24 +281,7 @@ pub fn Store.open(
 ) -> Store
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
-    let env: Option<xf.Env> = .None
-    defer release_env_option(move env)
-    Store.open_at(env, path, log, options)?
-}
-
-/// Opens a store at its newest root in the memory of `env`. The other rules are those of
-/// `Store.open`.
-pub fn Store.open_in(
-    env: xf.Env,
-    path: str,
-    log: LogRange,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
-{
-    let shared: Option<xf.Env> = .Some(xf.Env.share(env))
-    defer release_env_option(move shared)
-    Store.open_at(shared, path, log, options)?
+    Store.open_in(.None, path, log, options)?
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.

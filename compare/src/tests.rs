@@ -19,7 +19,9 @@ impl Scratch {
     }
 
     fn engines(&self) -> (xf::Xf, rocks::Rocks) {
-        let xf = xf::Xf::create(&self.0.join("xf"), 1 << 20, 4, true, 0).expect("opens");
+        let options = xf::options(4);
+        let env = xf::env_for([(xf::CONFIG, options)], 1 << 20).expect("is valid");
+        let xf = xf::Xf::create(&env, &self.0.join("xf"), options, true, 0).expect("opens");
         (xf, self.rocks(rocks::Layout::Shared))
     }
 
@@ -95,10 +97,15 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
                 skew,
                 is_scaled: true,
                 table_bytes_min: 256 << 10,
-                cache_bytes_max: 1 << 20,
             };
+            let options = xf::options(group::OPEN_FILES_MAX);
+            let configs = settings.configs();
+            let stores = configs.len() as u64;
+            let limits = configs.into_iter().map(|config| (config, options));
+            let env = xf::env_for(limits, 1 << 20).expect("is valid");
             let dir = scratch.0.join(format!("group-{tenants}-{skew}"));
-            let mut group = group::Group::create(&dir, settings).expect("opens");
+            let mut group = group::Group::create(&env, &dir, settings).expect("opens");
+            assert_eq!(env.stats().expect("answers").stores_open, stores);
             seen.push(digests(&mut group, batch));
         }
     }

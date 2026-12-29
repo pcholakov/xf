@@ -30,18 +30,25 @@ pub enum Error {
     /// The record writes more than `Config::record_bytes_max`. Every replica refuses it. Apply one
     /// without writes at its LSN instead.
     RecordTooLarge,
-    /// The shared [`Env`](crate::Env) has too little memory. Retry after another store is closed or
-    /// reclaimed, or after [`Env::resize_metadata`](crate::Env::resize_metadata).
+    /// The shared [`Env`](crate::Env) has too little memory. Retry once there is room.
     ///
     /// A store that cannot be created, opened or imported finds no room for its memtables, or for
-    /// the indexes and filters of its tables. This can persist indefinitely if even an empty `Env`
-    /// cannot fit the store.
+    /// the indexes and filters of its tables. Closing another store makes room for both, and
+    /// [`Env::resize_metadata`](crate::Env::resize_metadata) for the second. A larger cache does
+    /// not help. This can persist indefinitely if even an empty `Env` cannot fit the store.
     ///
     /// From [`Store::apply`](crate::Store::apply), it means that the tables of all stores need too
     /// much. The record is not applied: the applied LSN and all keys and values are as before, and
     /// the store can still be read. To make room, the call may have expired snapshots, shrunk the
     /// shared cache, or published a root that was waiting. Other replicas may have taken the
     /// record, so never skip or replace it: apply the same one again.
+    ///
+    /// There is room once the store that has the tables lets go of them: as it applies a record, or
+    /// publishes a root that waits, or once it is closed or reclaimed, which dropping a stopped
+    /// [`Store`](crate::Store) does. Dropping a [`Snapshot`](crate::Snapshot) alone frees no table
+    /// before that. Or raise a budget far enough, with
+    /// [`Env::resize_metadata`](crate::Env::resize_metadata) or
+    /// [`Env::resize_cache`](crate::Env::resize_cache).
     MemoryFull,
     /// Readers have as many scans or snapshots open as the [`Env`](crate::Env) allows. Retry once
     /// one of them is dropped. The one scan and the one snapshot that each store reserves for its
