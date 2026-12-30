@@ -483,7 +483,7 @@ rust_fast() {
         fail rust
         return
     fi
-    rust_tests 30 2 lib int-env int-handles doc
+    rust_tests 30 2 lib int-env int-handles int-os_faults doc
 }
 
 # Runs each example of the crate, and shows what it printed if it fails.

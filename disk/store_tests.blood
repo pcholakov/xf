@@ -939,3 +939,236 @@ test "a store closes and opens again on a real file system" {
         }
     }
 }
+
+/// The bytes that the files of the disk take, as the disk counts them.
+priv fn disk_bytes_used(d: FaultyDisk) -> u64 {
+    let seen: Set<u64> = Set.new()
+    let used: u64 = 0
+    for pair in d.names.entries_cloned() {
+        if seen.insert(pair.1) { used += d.files[pair.1].cached.len() }
+    }
+    for pair in d.names_on_disk.entries_cloned() {
+        if seen.insert(pair.1) { used += d.files[pair.1].cached.len() }
+    }
+    used
+}
+
+/// The durable bytes of the file at `path`, or zero if its name is not durable.
+priv fn durable_bytes(d: FaultyDisk, path: str) -> u64 {
+    match d.names_on_disk.get_cloned(path) {
+        .Some(file) => d.files[file].on_disk.len()
+        .None => 0
+    }
+}
+
+/// Whether the disk leaves no room for more than one manifest, including its reserve.
+priv fn is_disk_full() needs { Nemesis } {
+    let d = Nemesis.state()
+    let .Some(capacity) = d.capacity else { assert false; return }
+    let free = capacity.saturating_sub(disk_bytes_used(d))
+    let manifest = durable_bytes(d, "/store/manifest")
+    let reserve = durable_bytes(d, "/store/reserve")
+    assert manifest > 0
+    // A durable reserve is whole, and it takes all of the free space.
+    assert reserve == 0 || (reserve == manifest && free == 0)
+    // Free space plus the durable reserve never exceeds the room for one manifest.
+    assert free + reserve <= manifest
+}
+
+/// Asserts that a whole durable reserve is present, with exactly `free_expected` bytes free.
+priv fn is_disk_reserved(free_expected: u64) needs { Nemesis } {
+    let d = Nemesis.state()
+    let .Some(capacity) = d.capacity else { assert false; return }
+    let free = capacity.saturating_sub(disk_bytes_used(d))
+    let manifest = durable_bytes(d, "/store/manifest")
+    let reserve = durable_bytes(d, "/store/reserve")
+    assert manifest > 0
+    assert reserve == manifest
+    assert free == free_expected
+}
+
+/// Opens the store with `fault` striking at `nth` and no free space, then restarts or loses power.
+priv fn open_dies_full(c: Caller, fault: Fault, nth: u64, is_power_loss: bool) -> bool
+    needs { std.sys.Fs, Nemesis, xf.Operators }
+    fails { StoreRefused }
+{
+    let fired_before = Nemesis.fired().len()
+    Nemesis.inject(fault, nth)
+    let failed = try {
+        Store.close(move Store.open(STORE_PATH, c.log, xf.local())?)
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+        why => fail why
+    }
+    let fired = Nemesis.fired()
+    let struck = fired.len() == fired_before + 1 && fired[fired.len() - 1] == fault
+    Nemesis.calm()
+    if is_power_loss { Nemesis.power_loss() } else { Nemesis.restart() }
+    assert failed
+    struck
+}
+
+/// Bytes of the leftover table in the nested recovery test, freed by the open that deletes it.
+priv const LEFTOVER_BYTES: u64 = 16_384
+
+test "nested crashes during recovery on a full disk preserve the reserve" (seed: u64) {
+    let r = Reference.new(seed, 160)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let c = Caller.new()
+        c.log.highest = r.last.lsn
+        {
+            let s = wake(c)?
+            defer Store.close(move s)
+            for i in 0..r.log.len() { s.apply(r.log[i].0, r.log[i].1)? }
+            s.publish()?
+            c.log.trimmed = s.lsn_durable()
+            assert s.root_defined() == r.last
+        }
+        // An open without faults syncs the names of the leftovers that publishing deleted, so the
+        // durable disk holds only what the root needs and its reserve.
+        {
+            let s = Store.open(STORE_PATH, c.log, xf.local())?
+            Store.close(move s)
+        }
+        // A durable table file that no root names leaves no free space beyond the reserve. Opening
+        // deletes it only after writing the manifest again, and its space is then free for replay.
+        let leftover = xf.ContentId.of([9, 9, 9])
+        let leftover_path = "$STORE_PATH/${std.enc.hex_32(leftover.raw)}$TABLE_SUFFIX"
+        let filler = Vec.zeroed_u8(LEFTOVER_BYTES)
+        plant(leftover_path, filler.view_of())?
+        {
+            let dir_fd = std.sys.Fs.open(STORE_PATH, .Read)?
+            defer std.sys.Fs.close_quiet(move dir_fd)
+            std.sys.Fs.sync(dir_fd, .Stable)?
+        }
+        Nemesis.limit(.Some(0))
+        is_disk_full()
+        is_disk_reserved(0)
+        let faults: [Fault; 5] = [.Halts, .WriteFails, .SyncFails, .NameFails, .NameFails]
+        let counts: [u64; 5] = [3, 1, 1, 1, 2]
+        for i in 0..5u64 {
+            is_disk_full()
+            let struck = open_dies_full(c, faults[i], counts[i], i % 2 == 0)?
+            assert struck
+            is_disk_full()
+        }
+        Nemesis.calm()
+        let s = Store.open(STORE_PATH, c.log, xf.local())?
+        defer Store.close(move s)
+        is_disk_reserved(LEFTOVER_BYTES)
+        replay(mut s, mut c, r)?
+    }
+}
+
+/// Room for two stores with the smallest configuration.
+priv fn two_store_env() -> xf.Env {
+    let one = xf.EnvConfig.for_store(xf.tiny(), xf.local())
+    xf.Env.new(xf.EnvConfig {
+        memtable_bytes_max: 2 * one.memtable_bytes_max,
+        snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
+        cache_bytes_max: one.cache_bytes_max,
+        scans_max: one.scans_max,
+        snapshots_max: one.snapshots_max,
+        oversize_bytes_max: one.oversize_bytes_max,
+        metadata_bytes_max: one.metadata_bytes_max,
+        prefault: false,
+    }) catch { _ => assert false }
+}
+
+/// Writes a final cycle that always fills its tables, whatever the seed's log ended with. Its cost
+/// stays below `memtable_bytes_max` and its record count below `cycle_records_max`.
+priv fn apply_compaction_tail(mut s: Store, seed: u64, from: u64)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let value: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    for j in 0..40u64 {
+        let lsn = xf.Lsn { raw: from + 1 + j }
+        let key = xf.key_of((seed + j * 37) % xf.KEY_SPACE)
+        let write: xf.Write = .Put { key, value: value.clone() }
+        s.apply(lsn, xf.Batch { writes: [write], is_checkpoint: false })?
+    }
+    let last_key = xf.key_of((seed + 41 * 37) % xf.KEY_SPACE)
+    let last: xf.Write = .Put { key: last_key, value: [1] }
+    s.apply(xf.Lsn { raw: from + 41 }, xf.Batch { writes: [last], is_checkpoint: true })?
+}
+
+test "a bit flip in a compaction read stops only the damaged store" (seed: u64) {
+    let log_a = xf.log_of(seed, .Uniform, 300)
+    let b_ref = Reference.new(seed + 1, 300)?
+    let log_b = b_ref.log.clone()
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let env = two_store_env()
+        defer xf.Env.release(move env)
+        env.resize_cache(0)
+        let zero = xf.Lsn { raw: 0 }
+        let options = xf.local()
+        let range_a = LogRange { trimmed: zero, highest: log_a[log_a.len() - 1].0 }
+        let range_b = LogRange { trimmed: zero, highest: log_b[log_b.len() - 1].0 }
+        let a = Store.create_in(.Some(env.share()), "/a", range_a, xf.tiny(), options)?
+        defer Store.close(move a)
+        let b = Store.create_in(.Some(env.share()), "/b", range_b, xf.tiny(), options)?
+        defer Store.close(move b)
+        for i in 0..150 {
+            let batch = log_a[i].1
+            let is_checkpoint = i == 149 || batch.is_checkpoint
+            a.apply(log_a[i].0, xf.Batch { writes: batch.writes.clone(), is_checkpoint })?
+            b.apply(log_b[i].0, log_b[i].1)?
+        }
+        apply_compaction_tail(mut a, seed, log_a[149].0.raw)?
+        a.publish()?
+        b.publish()?
+        let root_a = a.root_published()
+        let before = Nemesis.state()
+        // Each table read flips one bit somewhere in its file, and keeps it.
+        for _ in 0..256 { Nemesis.inject(.BitFlips, 1) }
+        let .Some(loan) = a.lend() else { assert false }
+        assert loan.advance(std.u64.MAX)
+        let stopped: Option<StopCause> = try {
+            a.take_back(move loan)?
+            .None
+        } catch {
+            Stopped { cause } => .Some(cause)
+        }
+        let .Some(cause) = stopped else { assert false }
+        match cause {
+            .Damaged { how } => assert how is .BadHash
+            _ => assert false
+        }
+        let after_stop = a.stop_cause()
+        let .Some(after_stop) = after_stop else { assert false }
+        match after_stop {
+            .Damaged { how } => assert how is .BadHash
+            _ => assert false
+        }
+        // A stopped store takes neither a root nor another record.
+        assert try { a.publish()?; false } catch { Stopped { .. } => true }
+        let next = xf.Lsn { raw: a.applied().raw + 1 }
+        let next_batch = xf.Batch { writes: [], is_checkpoint: false }
+        assert try { a.apply(next, next_batch)?; false } catch {
+            Stopped { .. } => true
+            RecordRefused.OutOfOrder | RecordRefused.TooLarge | RecordRefused.MemoryFull => false
+        }
+        assert Nemesis.fired().contains(.BitFlips)
+        Nemesis.calm()
+        assert a.root_published() == root_a
+        // The changed bit is in both the cache and the disk, and stays there.
+        let after = Nemesis.state()
+        let in_cache: u64 = 0
+        let on_disk: u64 = 0
+        for i in 0..before.files.len() {
+            if after.files[i].cached != before.files[i].cached { in_cache += 1 }
+            if after.files[i].on_disk != before.files[i].on_disk { on_disk += 1 }
+        }
+        assert in_cache > 0
+        assert on_disk > 0
+        // The healthy sibling in the same Env applies and publishes the rest of its log.
+        for record in log_b {
+            if record.0 <= b.applied() { continue }
+            b.apply(record.0, record.1)?
+        }
+        b.publish()?
+        assert b.stop_cause() is .None
+        assert b.root_defined() == b_ref.last
+    }
+}

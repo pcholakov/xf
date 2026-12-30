@@ -10,6 +10,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `race.sh` | Lets processes fight over one store, and kills some of them. |
 | `flakey.sh` | Makes the syncs of those file systems fail. Needs root. |
 | `interrupt.sh` | Interrupts a store's calls to the system, as a signal does. |
+| `pause-fsync.sh` | Holds one store's syncs for two seconds while its sibling in one `Env` goes on. |
 | `simulate.sh` | Runs two stores, their readers and their exports on a faulty disk, in orders that seeds decide. |
 | `fuzz.sh` | Fuzzes everything that decodes bytes, guided by coverage. |
 | `boundary.sh` | Calls the C interface with anything, with a sanitizer in the store. |

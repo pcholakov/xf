@@ -121,6 +121,74 @@ priv struct Board {
 /// The first of the threads that work on what a store lends out. Each store has its own.
 priv const HELPERS: u64 = STORES + 2
 
+/// What optional kinds of work a run does. Zero is off, and one seed out of three does all.
+@derive(Copy)
+priv struct SimWeights {
+    priv checkpoints: u64,
+    priv publishes: u64,
+    priv exports: u64,
+    priv snapshots: u64,
+    priv reads: u64,
+    priv is_single_key: bool,
+}
+
+priv fn SimWeights.uniform() -> SimWeights {
+    SimWeights {
+        checkpoints: 1,
+        publishes: 20,
+        exports: 4,
+        snapshots: 1,
+        reads: 4,
+        is_single_key: false,
+    }
+}
+
+/// The weight table that `seed` decides. Every third seed keeps the uniform table.
+priv fn swarm_of(seed: u64) -> SimWeights {
+    let w = SimWeights.uniform()
+    if seed % 3 == 0 { return w }
+    let r = xf.Random { state: seed ^ 0x9e37_79b9_7f4a_7c15 }
+    let first = r.below(5)
+    let second = (first + 1 + r.below(4)) % 5
+    for off in [first, second] {
+        if off == 0 { w.checkpoints = 0 }
+        if off == 1 { w.publishes = 0 }
+        if off == 2 { w.exports = 0 }
+        if off == 3 { w.snapshots = 0 }
+        if off == 4 { w.reads = 0 }
+    }
+    w.is_single_key = r.below(2) == 0
+    w
+}
+
+/// The log after `w` turns off checkpoints or puts every write on one key.
+priv fn tuned_log(log: Vec<(xf.Lsn, xf.Batch)>, w: SimWeights) -> Vec<(xf.Lsn, xf.Batch)> {
+    let out: Vec<(xf.Lsn, xf.Batch)> = []
+    let hot = xf.key_of(0)
+    for record in log {
+        let writes: Vec<xf.Write> = []
+        for old in record.1.writes {
+            let key = if w.is_single_key {
+                hot.clone()
+            } else {
+                match old {
+                    .Put { key, .. } => key.clone()
+                    .Delete { key } => key.clone()
+                    .Merge { key, .. } => key.clone()
+                }
+            }
+            writes.push(match old {
+                .Put { value, .. } => .Put { key, value: value.clone() }
+                .Delete { .. } => .Delete { key }
+                .Merge { operand, .. } => .Merge { key, operand: operand.clone() }
+            })
+        }
+        let is_checkpoint = w.checkpoints > 0 && record.1.is_checkpoint
+        out.push((record.0, xf.Batch { writes, is_checkpoint }))
+    }
+    out
+}
+
 /// Every loan is back with its store when a life ends, unless the test has failed.
 pub fn Loan.drop_late(move l: Loan) needs { std.sys.Fs } {
     let Loan { inner, files, turn, .. } = move l
@@ -265,10 +333,11 @@ priv fn serve(
     s: Store,
     readers: std.sync.Channel<Reader>,
     exports: std.sync.Channel<Export>,
+    w: SimWeights,
     mut r: xf.Random,
 ) {
-    offer_reader(readers, s.reader())
-    if r.below(4) > 0 { return }
+    if w.snapshots > 0 { offer_reader(readers, s.reader()) }
+    if w.exports == 0 || r.below(w.exports) > 0 { return }
     let export = s.export() catch { ExportUnderway {} => return }
     match exports.try_send(move export) {
         .Ok(_) => {}
@@ -326,6 +395,7 @@ priv fn run_store(
     exports: std.sync.Channel<Export>,
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
+    w: SimWeights,
     mut r: xf.Random,
 ) -> Session
     needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators }
@@ -381,7 +451,7 @@ priv fn run_store(
     expect(board, at == s.lsn_durable(), "a store came back ahead of its root")
     check_root(s, t, board)
     let has_stopped = false
-    let end = try { apply_log(mut s, who, t, board, readers, exports, lent, back, mut r)? } catch {
+    let end = try { run_log(mut s, who, t, board, readers, exports, lent, back, w, mut r)? } catch {
         Stopped { cause } => {
             has_stopped = true
             meet_stop(board, cause)
@@ -447,7 +517,7 @@ priv fn check_root(s: Store, t: Truth, board: std.sync.Shared<std.sync.Mutex<Boa
 }
 
 /// Applies the rest of the log, and lends out work as it goes or not.
-priv fn apply_log(
+priv fn run_log(
     mut s: Store,
     who: u64,
     t: Truth,
@@ -456,6 +526,7 @@ priv fn apply_log(
     exports: std.sync.Channel<Export>,
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
+    w: SimWeights,
     mut r: xf.Random,
 ) -> Session
     needs { DiskLock, std.sim.Disk, Nemesis, std.sys.Fs, Turns, xf.Operators }
@@ -467,7 +538,7 @@ priv fn apply_log(
         let is_lent = false
         // The store cannot be closed without it.
         defer give_up_lent(mut s, is_lent, back)
-        apply_lending(mut s, mut is_lent, who, t, board, readers, exports, lent, back, mut r)?
+        apply_lending(mut s, mut is_lent, who, t, board, readers, exports, lent, back, w, mut r)?
     }
 }
 
@@ -553,12 +624,13 @@ priv fn apply_lending(
     exports: std.sync.Channel<Export>,
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
+    w: SimWeights,
     mut r: xf.Random,
 ) -> Session
     needs { DiskLock, std.sys.Fs, Nemesis, Turns, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
-    let publish_odds = 1 + r.below(20)
+    let publish_odds = if w.publishes == 0 { 0 } else { 1 + r.below(w.publishes) }
     let is_lending = r.below(2) == 0
     for record in t.log {
         if record.0 <= s.applied() { continue }
@@ -578,7 +650,7 @@ priv fn apply_lending(
         s.apply(record.0, record.1)?
         std.sync.Shared.with_mutex(board) { mut b => b.applied[who] = record.0 }
         check_root(s, t, board)
-        if r.below(publish_odds) == 0 { publish_noted(mut s, who, board)? }
+        if publish_odds > 0 && r.below(publish_odds) == 0 { publish_noted(mut s, who, board)? }
         // The caller may trim whatever is durable.
         std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
         if r.below(6) == 0 {
@@ -586,11 +658,13 @@ priv fn apply_lending(
                 s.engine.compact_ahead(r.below(4000))?
             }
         }
-        if r.below(4) == 0 {
+        if w.reads > 0 && r.below(w.reads) == 0 {
             let key = random_key(t, mut r)
             expect(board, s.get(key)? == t.get(key, record.0), "a store reads wrong")
         }
-        if r.below(4) == 0 { serve(s, readers, exports, mut r) }
+        if (w.snapshots > 0 || w.exports > 0) && r.below(4) == 0 {
+            serve(s, readers, exports, w, mut r)
+        }
     }
     Turns.pass()
     if is_lent { exchange_until(mut s, mut is_lent, lent, back) { _s, is_lent => !is_lent }? }
@@ -633,6 +707,7 @@ priv fn keep_applying(
     exports: std.sync.Channel<Export>,
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
+    w: SimWeights,
 )
     needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
@@ -642,7 +717,7 @@ priv fn keep_applying(
     let is_done = false
     for _ in 0..SESSIONS_MAX {
         if is_done || !goes_on(board) { break }
-        match run_store(who, t, board, readers, exports, lent, back, mut r) {
+        match run_store(who, t, board, readers, exports, lent, back, w, mut r) {
             .Finished => { is_done = true }
             .Closed => {}
             .Lost => start_over(who, board, mut r)
@@ -736,13 +811,14 @@ priv fn keep_looking(
     board: std.sync.Shared<std.sync.Mutex<Board>>,
     readers_a: std.sync.Channel<Reader>,
     readers_b: std.sync.Channel<Reader>,
+    w: SimWeights,
 )
     needs { std.sys.Fs, Nemesis, Turns, xf.Operators }
 {
     Turns.begin(who)
     defer Turns.end()
     let r = xf.Random { state: seed }
-    while goes_on(board) && is_busy(board) {
+    while goes_on(board) && is_busy(board) && w.snapshots > 0 {
         let store = r.below(STORES)
         let got = if store == 0 { readers_a.try_recv() } else { readers_b.try_recv() }
         let .Ok(reader) = move got else {
@@ -1019,7 +1095,12 @@ priv fn threaten(
 }
 
 /// All threads from the start of the process to its end.
-priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r: xf.Random)
+priv fn live_once(
+    t: Truth,
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    w: SimWeights,
+    mut r: xf.Random,
+)
     needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
 {
     let readers_a: std.sync.Channel<Reader> = std.sync.Channel.new(2)
@@ -1044,11 +1125,15 @@ priv fn live_once(t: Truth, board: std.sync.Shared<std.sync.Mutex<Board>>, mut r
     let seeds: Vec<u64> = [r.next() for _ in 0..THREADS_MAX]
     Turns.open(THREADS_MAX)
     scope {
-        let a = fork { keep_applying(0, seeds[0], t, board, readers_a, exports, lent_a, back_a) }
+        let a = fork {
+            keep_applying(0, seeds[0], t, board, readers_a, exports, lent_a, back_a, w)
+        }
         errdefer std.tasks.Task.cancel(move a)
-        let b = fork { keep_applying(1, seeds[1], t, board, readers_b, exports, lent_b, back_b) }
+        let b = fork {
+            keep_applying(1, seeds[1], t, board, readers_b, exports, lent_b, back_b, w)
+        }
         errdefer std.tasks.Task.cancel(move b)
-        let c = fork { keep_looking(2, seeds[2], t, board, readers_a, readers_b) }
+        let c = fork { keep_looking(2, seeds[2], t, board, readers_a, readers_b, w) }
         errdefer std.tasks.Task.cancel(move c)
         let d = fork { keep_helping(0, seeds[4], board, lent_a, back_a) }
         errdefer std.tasks.Task.cancel(move d)
@@ -1071,7 +1156,7 @@ priv struct SimResult {
 }
 
 /// One run, from an empty disk to two stores that have the whole log.
-priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
+priv fn simulate(t: Truth, is_lying: bool, w: SimWeights, mut r: xf.Random) -> SimResult
     needs { DiskLock, std.sim.Disk, std.sys.Fs, Nemesis, Turns, xf.Operators, std.tasks.Tasks }
 {
     let board = Board.shared(is_lying)
@@ -1080,7 +1165,7 @@ priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
     for life in 0..lives {
         // Nothing fails in the last one, so it must finish.
         if life + 1 < lives { threaten(board, is_lying, mut r) }
-        live_once(t, board, mut r)
+        live_once(t, board, w, mut r)
         if !Nemesis.state().is_halted {
             expect(board, paths_open().len() == 0, "files are open, but no store is")
         }
@@ -1095,8 +1180,8 @@ priv fn simulate(t: Truth, is_lying: bool, mut r: xf.Random) -> SimResult
     }
 }
 
-/// The run that `seed` decides.
-priv fn run_of(seed: u64) -> SimResult
+/// The run that `seed` and `w` decide.
+priv fn run_with(seed: u64, w: SimWeights) -> SimResult
     needs { Alarm, std.tasks.Tasks }
     fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
 {
@@ -1105,6 +1190,7 @@ priv fn run_of(seed: u64) -> SimResult
     let config = xf.random_config(mut r)
     let keys = xf.KEYS_ALL[r.below(6)]
     let log = xf.log_of(r.next(), keys, 20 + r.below(300))
+    let log = tuned_log(log, w)
     provide {
         Nemesis.Fresh(r.next()),
         Turns.By(random_habit(mut r), r.next(), "XF_SIMULATE=$seed:1"),
@@ -1114,8 +1200,16 @@ priv fn run_of(seed: u64) -> SimResult
         xf.Tail,
     } {
         let t = Truth.new(config, log)?
-        simulate(t, is_lying, mut r)
+        simulate(t, is_lying, w, mut r)
     }
+}
+
+/// The run that `seed` decides, with the weights of its swarm.
+priv fn run_of(seed: u64) -> SimResult
+    needs { Alarm, std.tasks.Tasks }
+    fails { xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
+{
+    run_with(seed, swarm_of(seed))?
 }
 
 /// What went wrong in the run of `seed`, with what replays it.
@@ -1138,9 +1232,11 @@ priv fn verdict_of(seed: u64) -> Option<str> needs { Alarm, std.tasks.Tasks } {
     .Some("XF_SIMULATE=$seed:1: $what, ${got.count}")
 }
 
-/// What a run of `seed` counted, if it ran and nothing went wrong.
-priv fn count_of(seed: u64) -> Option<SimCount> needs { Alarm, std.tasks.Tasks } {
-    let got = run_of(seed) catch {
+/// What a run of `seed` with `w` counted, if it ran and nothing went wrong.
+priv fn count_with(seed: u64, w: SimWeights) -> Option<SimCount>
+    needs { Alarm, std.tasks.Tasks }
+{
+    let got = run_with(seed, w) catch {
         std.sys.IoError { .. } | xf.ConfigError.TooSmall | xf.ConfigError.TooLarge => return .None
         xf.ConfigError.TooFewLevels | xf.ApplyError.OutOfOrder | xf.ApplyError.RootWaiting => {
             return .None
@@ -1151,6 +1247,11 @@ priv fn count_of(seed: u64) -> Option<SimCount> needs { Alarm, std.tasks.Tasks }
     let .Some(what) = got.wrong else { return .Some(got.count) }
     Alarm.sound("XF_SIMULATE=$seed:1: $what, ${got.count}")
     .None
+}
+
+/// What a run of `seed` counted, if it ran and nothing went wrong.
+priv fn count_of(seed: u64) -> Option<SimCount> needs { Alarm, std.tasks.Tasks } {
+    count_with(seed, swarm_of(seed))
 }
 
 /// The seeds to run, from `XF_SIMULATE=START:COUNT`, or a few that follow from the test's own.
@@ -1184,13 +1285,21 @@ test "simulation: a seed always decides the same run" (seed: u64) {
 
 test "simulation: the runs reach what they are for" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
-        let counts = std.tasks.par_map_dynamic(
-            [seed * 1000 + i for i in 0..40u64],
+        let seeds = [seed * 1000 + i for i in 0..40u64]
+        let counts = std.tasks.par_map_dynamic(seeds.clone(), 1, { i => count_of(i) })
+        // Keep the uniform baseline of every run beside the swarm, so that no kind of coverage
+        // disappears as a seed changes.
+        let plain = std.tasks.par_map_dynamic(
+            seeds,
             1,
-            { i => count_of(i) },
+            { i => count_with(i, SimWeights.uniform()) },
         )
         let all = SimCount.zero()
         for count in counts {
+            let .Some(c) = count else { assert false }
+            all.add(c)
+        }
+        for count in plain {
             let .Some(c) = count else { assert false }
             all.add(c)
         }
