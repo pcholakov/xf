@@ -8,6 +8,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
+use std::thread;
 
 use common::{CONFIG, Change, Dir, Model, RECORD_BYTES_MAX, Random, Tail};
 use xf::{Error, LocalOptions, LogRange, Stop, Store, Transaction, Write};
@@ -117,11 +118,13 @@ fn run(seed: u64, records_max: u64) {
 
 #[test]
 fn reads_agree_with_a_model_and_grouping_does_not_change_roots() {
-    for seed in 1..=3 {
-        for records_max in [1, 5, 60] {
-            run(seed, records_max);
+    thread::scope(|scope| {
+        for seed in 1..=3 {
+            for records_max in [1, 5, 60] {
+                scope.spawn(move || run(seed, records_max));
+            }
         }
-    }
+    });
 }
 
 #[test]

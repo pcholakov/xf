@@ -20,3 +20,8 @@ external Blood library API that nothing in the workspace calls outside tests, an
 each entry is public, exists, and is still uncalled; `exceptions.tsv` names per-place exceptions
 with reasons; `surface.tsv` and `allocating.tsv` hold the caps and the allocating functions.
 `run.sh quick` also warns when a core file is within 2% of its line cap.
+
+`run.sh` runs the full gate: the heavy Blood test files that do not use `@budget` run in parallel
+`--release` shards, while the `@budget` tests and the rest of the suite stay in `--dev` shards.
+`run.sh fast` runs `quick`, `allocs`, the `--dev` Blood shards and the fast Rust targets for the
+inner loop. It does not replace `run.sh` or `pre-push`, which still run every Blood and Rust test.

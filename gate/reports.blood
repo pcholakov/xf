@@ -4,6 +4,25 @@ namespace xf.gate
 /// Definitions of ours start with this. Those of packages that we use do not.
 priv const OURS: str = "xf."
 
+/// Reads what `cargo metadata --no-deps --format-version 1` printed, and returns the name of every
+/// integration test target, in the order they appear.
+pub fn cargo_test_targets(report: str) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    let packages = std.json.Cursor.new(report).field("packages")?
+    while packages.next_elem()? is .Some(package) {
+        let targets = package.field("targets")?
+        while targets.next_elem()? is .Some(target) {
+            let kinds = target.field("kind")?
+            let is_test = false
+            while kinds.next_elem()? is .Some(kind) {
+                if kind.as_str()? == "test" { is_test = true }
+            }
+            if is_test { names.push(target.field("name")?.as_str()?.clone()) }
+        }
+    }
+    names
+}
+
 /// Reads what `blood lint --json` prints. Any lint of ours breaks the rule, also a mere advice.
 pub fn check_lints(report: str, mut out: Vec<Finding>) fails { std.json.Bad } {
     let findings = std.json.Cursor.new(report).field("findings")?
@@ -129,34 +148,69 @@ priv fn parse_metric(line: str, key: str) -> Option<u64> {
     .None
 }
 
-/// Reads what `blood test` printed, and fails if the summary line is missing, fewer than
-/// `min_passed` tests passed, or any test failed, was skipped, or was refused.
-pub fn check_blood_tests(output: str, min_passed: u64, mut out: Vec<Finding>) {
+/// Reads what one or more `blood test` shards printed, and fails if any shard did not print
+/// exactly one summary line, fewer than `min_passed` tests passed in total, `expected_picked > 0`
+/// and fewer or more tests were picked, or any test failed, was skipped, or was refused. A
+/// summary line starts with `ok listed=` or `listed=`. A zero `expected_picked` skips that check.
+pub fn check_blood_tests_shards(
+    shards: Vec<str>,
+    min_passed: u64,
+    expected_picked: u64,
+    mut out: Vec<Finding>,
+) {
     assert min_passed > 0
-    let summary = ""
-    for line in output.lines() {
-        if line.starts_with("ok listed=") || line.starts_with("listed=") {
-            summary = line.clone()
-        }
-    }
-    if summary.is_empty() {
-        let what = "blood test printed no summary line"
+    if shards.is_empty() {
+        let what = "blood test ran no shards"
         out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
         return
     }
-    let picked = parse_metric(summary, "picked") ?? 0
-    let passed = parse_metric(summary, "passed") ?? 0
-    let failed = parse_metric(summary, "failed") ?? 1
-    let skipped = parse_metric(summary, "skipped") ?? 1
-    let refused = parse_metric(summary, "refused") ?? 1
+    let summaries: u64 = 0
+    let picked: u64 = 0
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    let refused: u64 = 0
+    for i in 0..shards.len() {
+        let shard_summaries: u64 = 0
+        for line in shards[i].lines() {
+            if !line.starts_with("ok listed=") && !line.starts_with("listed=") { continue }
+            shard_summaries += 1
+            picked += parse_metric(line, "picked") ?? 0
+            passed += parse_metric(line, "passed") ?? 0
+            failed += parse_metric(line, "failed") ?? 1
+            skipped += parse_metric(line, "skipped") ?? 1
+            refused += parse_metric(line, "refused") ?? 1
+        }
+        summaries += shard_summaries
+        if shard_summaries != 1 {
+            let shard = i + 1
+            let what = "blood test shard $shard printed $shard_summaries summary lines, expected 1"
+            out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
+        }
+    }
+    if summaries == 0 { return }
     if passed < min_passed {
         let what = "passed $passed tests, below floor $min_passed"
         out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
     }
-    if passed != picked || failed > 0 || skipped > 0 || refused > 0 {
-        let what = "expected all $picked tests to pass (summary: $summary)"
+    if expected_picked > 0 && picked != expected_picked {
+        let what = "picked $picked tests, expected $expected_picked"
         out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
     }
+    if passed != picked || failed > 0 || skipped > 0 || refused > 0 {
+        let what = "expected all $picked tests to pass (passed $passed, failed $failed)"
+        out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
+    }
+}
+
+/// Reads what a single `blood test` run printed. See `check_blood_tests_shards`.
+pub fn check_blood_tests(
+    output: str,
+    min_passed: u64,
+    expected_picked: u64,
+    mut out: Vec<Finding>,
+) {
+    check_blood_tests_shards([output.clone()], min_passed, expected_picked, mut out)
 }
 
 priv fn parse_rust_count(line: str, label: str) -> Option<u64> {

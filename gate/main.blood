@@ -18,8 +18,13 @@
 /// - `plant NUMBER` plants one of them in the current directory.
 /// - `verdicts FILE` reads what happened to them. Each line has a number and a verdict: `caught`,
 ///   `survived` or `invalid`.
+/// - `cargo-tests FILE` prints the name of each integration test target from what
+///   `cargo metadata --no-deps --format-version 1` printed.
 /// - `blood-tests FILE` checks that `blood test` executed at least `BLOOD_TESTS_MIN` tests with no
 ///   skips or refusals.
+/// - `blood-tests MIN EXPECTED FILE...` checks the same across one or more shard logs with an
+///   explicit floor and expected picked count (`EXPECTED` 0 skips that check), requiring exactly
+///   one summary line in each FILE.
 /// - `rust-tests MIN FILE` checks that `cargo test` passed at least MIN tests with none ignored.
 namespace xf.gate
 
@@ -221,8 +226,16 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         std.sys.write_text(m.path, m.plant(std.sys.Fs.read_text(m.path)?))?
     } else if command == "verdicts" && args.len() == 2 {
         return check_verdicts(std.sys.Fs.read_text(args[1])?)?
+    } else if command == "cargo-tests" && args.len() == 2 {
+        for name in cargo_test_targets(std.sys.Fs.read_text(args[1])?)? { say(name) }
     } else if command == "blood-tests" && args.len() == 2 {
-        check_blood_tests(std.sys.Fs.read_text(args[1])?, BLOOD_TESTS_MIN, mut found)
+        check_blood_tests(std.sys.Fs.read_text(args[1])?, BLOOD_TESTS_MIN, 0, mut found)
+    } else if command == "blood-tests" && args.len() >= 4 {
+        let min_passed = std.num.parse_u64(args[1])?
+        let expected_picked = std.num.parse_u64(args[2])?
+        let shards: Vec<str> = []
+        for i in 3..args.len() { shards.push(std.sys.Fs.read_text(args[i])?) }
+        check_blood_tests_shards(shards, min_passed, expected_picked, mut found)
     } else if command == "rust-tests" && args.len() == 3 {
         let min_passed = std.num.parse_u64(args[1])?
         check_rust_tests(std.sys.Fs.read_text(args[2])?, min_passed, mut found)

@@ -11,7 +11,9 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -436,24 +438,63 @@ impl World {
 #[test]
 fn every_call_agrees_with_a_model() {
     let chosen = std::env::var("XF_MODEL_SEEDS").ok();
-    let (start, count) = chosen.as_ref().map_or((0, 6), |text| {
+    let (start, count): (u64, u64) = chosen.as_ref().map_or((0, 6), |text| {
         let (start, count) = text.split_once(':').expect("START:COUNT");
         (start.parse().unwrap(), count.parse().unwrap())
     });
+    assert!(
+        count == 0 || start.checked_add(count - 1).is_some(),
+        "XF_MODEL_SEEDS overflows u64"
+    );
+    let workers = thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(usize::try_from(count).unwrap_or(usize::MAX))
+        .max(1);
+    let next = AtomicU64::new(0);
     let mut seen = Seen::new();
-    for seed in start..start + count {
-        let run = thread::spawn(move || {
-            let mut world = World::new(seed);
-            (0..STEPS).for_each(|_| world.step());
-            world.reopen();
-            world.seen
-        });
-        let Ok(new) = run.join() else {
+    thread::scope(|scope| {
+        let runs: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || -> Result<Seen, u64> {
+                    let mut seen = Seen::new();
+                    loop {
+                        let offset = next.fetch_add(1, Ordering::Relaxed);
+                        if offset >= count {
+                            return Ok(seen);
+                        }
+                        let seed = start + offset;
+                        let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+                            let mut world = World::new(seed);
+                            (0..STEPS).for_each(|_| world.step());
+                            world.reopen();
+                            world.seen
+                        }));
+                        let Ok(new) = outcome else {
+                            return Err(seed);
+                        };
+                        new.into_iter()
+                            .for_each(|(what, n)| *seen.entry(what).or_default() += n);
+                    }
+                })
+            })
+            .collect();
+        let mut failed = None;
+        for run in runs {
+            let Ok(new) = run.join() else {
+                panic!("a model worker panicked");
+            };
+            match new {
+                Ok(new) => new
+                    .into_iter()
+                    .for_each(|(what, n)| *seen.entry(what).or_default() += n),
+                Err(seed) => failed = Some(seed),
+            }
+        }
+        if let Some(seed) = failed {
             panic!("seed {seed} failed");
-        };
-        new.into_iter()
-            .for_each(|(what, n)| *seen.entry(what).or_default() += n);
-    }
+        }
+    });
     println!("{seen:?}");
     assert!(chosen.is_some() || seen.len() == 8, "{seen:?}");
 }

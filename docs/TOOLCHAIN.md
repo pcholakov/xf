@@ -87,6 +87,13 @@ In the order of [STYLE.md "Techniques, strongest first"](STYLE.md#techniques-str
 | [`gate/run.sh`](../gate/run.sh), before each commit and push, and on GitHub once a week | the rules below, the proof, `blood check`, `blood lint` without a single finding of ours, and all tests |
 | Review only | everything else in STYLE.md |
 
+The full gate runs the heavy Blood test files that do not use `@budget` in parallel `--release`
+shards; this keeps every assertion and overflow check while cutting their run time. Files with
+`@budget` tests stay in `--dev` shards, because `-O3` makes their instrumentation much slower, and
+the remaining test files are split across the other `--dev` shards. `gate/run.sh fast` runs `quick`,
+`allocs`, those `--dev` shards and the fast Rust targets for the inner loop. It does not replace
+`gate/run.sh` or `pre-push`, which still run every Blood and Rust test.
+
 The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`:
 
 | rule | in Blood | in Rust |

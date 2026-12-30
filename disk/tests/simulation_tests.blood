@@ -1138,6 +1138,21 @@ priv fn verdict_of(seed: u64) -> Option<str> needs { Alarm, std.tasks.Tasks } {
     .Some("XF_SIMULATE=$seed:1: $what, ${got.count}")
 }
 
+/// What a run of `seed` counted, if it ran and nothing went wrong.
+priv fn count_of(seed: u64) -> Option<SimCount> needs { Alarm, std.tasks.Tasks } {
+    let got = run_of(seed) catch {
+        std.sys.IoError { .. } | xf.ConfigError.TooSmall | xf.ConfigError.TooLarge => return .None
+        xf.ConfigError.TooFewLevels | xf.ApplyError.OutOfOrder | xf.ApplyError.RootWaiting => {
+            return .None
+        }
+        xf.ApplyError.RecordTooLarge | xf.Corrupt.Missing | xf.Corrupt.BadHash => return .None
+        xf.Corrupt.BadFormat | xf.ApplyError.MemoryFull => return .None
+    }
+    let .Some(what) = got.wrong else { return .Some(got.count) }
+    Alarm.sound("XF_SIMULATE=$seed:1: $what, ${got.count}")
+    .None
+}
+
 /// The seeds to run, from `XF_SIMULATE=START:COUNT`, or a few that follow from the test's own.
 priv fn seeds_of(seed: u64) -> Vec<u64>
     needs { std.sys.Env } fails { std.Malformed, std.Overflow }
@@ -1169,8 +1184,16 @@ test "simulation: a seed always decides the same run" (seed: u64) {
 
 test "simulation: the runs reach what they are for" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
+        let counts = std.tasks.par_map_dynamic(
+            [seed * 1000 + i for i in 0..40u64],
+            1,
+            { i => count_of(i) },
+        )
         let all = SimCount.zero()
-        for i in 0..40u64 { all.add(run_of(seed * 1000 + i)?.count) }
+        for count in counts {
+            let .Some(c) = count else { assert false }
+            all.add(c)
+        }
         assert all.reads > 1000
         assert all.amid > 100
         assert all.beside_apply > 50

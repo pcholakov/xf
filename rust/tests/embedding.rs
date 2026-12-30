@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -307,6 +307,16 @@ fn readers_agree_with_a_model_while_records_are_applied() {
         Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, operators.clone()).unwrap();
     // The replica below has none.
     store.start_helper().unwrap();
+    let replica = thread::spawn(|| {
+        let dir = Dir::new("replica");
+        let mut replica =
+            Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+        for lsn in 1..=LSN_MAX {
+            write(&mut replica, lsn, &record(lsn)).unwrap();
+        }
+        let Progress { root_lsn, root, .. } = replica.progress().unwrap();
+        (root_lsn, root)
+    });
     let reads = run(&mut store, &mut model, 1..=LSN_MAX);
     let before = store.progress().unwrap();
     assert_eq!(before.applied, LSN_MAX);
@@ -336,13 +346,7 @@ fn readers_agree_with_a_model_while_records_are_applied() {
     assert_eq!((after.root_lsn, after.root), (before.root_lsn, before.root));
 
     // Another replica, with nobody reading, gets the same root.
-    let dir = Dir::new("replica");
-    let mut replica =
-        Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
-    for lsn in 1..=LSN_MAX {
-        write(&mut replica, lsn, &record(lsn)).unwrap();
-    }
-    let Progress { root_lsn, root, .. } = replica.progress().unwrap();
+    let (root_lsn, root) = replica.join().unwrap();
     assert_eq!((root_lsn, root), (before.root_lsn, before.root));
 
     let calls = operators.calls.load(Ordering::Relaxed);
@@ -616,14 +620,14 @@ fn record_with(lsn: u64, operand: &[u8]) -> Vec<Change> {
 }
 
 /// Opens a store that has stopped, with sound operators, and checks that replay takes it to the
-/// same root as one that never failed.
-fn check_reopened(path: &Path, operand: &[u8]) {
+/// same root as one that never failed. `has_helper` keeps the sound directory unique per case.
+fn check_reopened(path: &Path, operand: &[u8], has_helper: bool) {
     const END: u64 = 5000;
     let log = LogRange {
         trimmed: 0,
         highest: END,
     };
-    let other = Dir::new(&format!("sound-{}", operand[0]));
+    let other = Dir::new(&format!("sound-{}-{has_helper}", operand[0]));
     let stores = [
         Store::open(path, log, OPTIONS, Tail::default()),
         Store::create(&other.store(), NO_LOG, CONFIG, OPTIONS, Tail::default()),
@@ -643,28 +647,33 @@ fn check_reopened(path: &Path, operand: &[u8]) {
 #[test]
 fn a_failure_while_writing_stops_the_store() {
     let cases = [PANIC, OVERGROW].map(|operand| [(operand, false), (operand, true)]);
-    for (operand, has_helper) in cases.into_iter().flatten() {
-        let dir = Dir::new(&format!("writer-{}", operand[0]));
-        let path = dir.store();
-        in_time(move || {
-            let (mut store, last) = store_with(&dir, &Tail::default(), operand);
-            if has_helper {
-                store.start_helper().unwrap();
-            }
-            let mut old = store.snapshot().unwrap();
-            let failed = (last + 1..last + 2000)
-                .find_map(|lsn| write(&mut store, lsn, &record_with(lsn, operand)).err())
-                .expect("two operands meet within a few cycles");
-            assert_stopped(failed, operand);
-            assert_stopped(store.publish().unwrap_err(), operand);
-            assert_stopped(old.get(b"key").unwrap_err(), operand);
-            assert_stopped(store.snapshot().err().unwrap(), operand);
-            drop(store);
-            // The same process can open it again, while a snapshot of the lost one is still held.
-            check_reopened(&path, operand);
-            assert_stopped(old.get(b"key").unwrap_err(), operand);
-        });
-    }
+    thread::scope(|scope| {
+        for (operand, has_helper) in cases.into_iter().flatten() {
+            let dir = Dir::new(&format!("writer-{}-{has_helper}", operand[0]));
+            let path = dir.store();
+            scope.spawn(move || {
+                in_time(move || {
+                    let (mut store, last) = store_with(&dir, &Tail::default(), operand);
+                    if has_helper {
+                        store.start_helper().unwrap();
+                    }
+                    let mut old = store.snapshot().unwrap();
+                    let failed = (last + 1..last + 2000)
+                        .find_map(|lsn| write(&mut store, lsn, &record_with(lsn, operand)).err())
+                        .expect("two operands meet within a few cycles");
+                    assert_stopped(failed, operand);
+                    assert_stopped(store.publish().unwrap_err(), operand);
+                    assert_stopped(old.get(b"key").unwrap_err(), operand);
+                    assert_stopped(store.snapshot().err().unwrap(), operand);
+                    drop(store);
+                    // The same process can open it again, while a snapshot of the lost one is
+                    // still held.
+                    check_reopened(&path, operand, has_helper);
+                    assert_stopped(old.get(b"key").unwrap_err(), operand);
+                });
+            });
+        }
+    });
 }
 
 /// An operator panics and the store is opened again while another thread copies exports of it. The
@@ -721,40 +730,56 @@ fn an_export_stops_with_its_store_and_leaves_whole_copies() {
 /// A reader meets the operator while others read and write. Nobody hangs, and all are told.
 #[test]
 fn a_failure_while_reading_stops_every_thread() {
-    for operand in [PANIC, OVERGROW] {
-        for _ in 0..20 {
-            in_time(move || {
-                let dir = Dir::new(&format!("reader-{}", operand[0]));
-                let (mut store, last) = store_with(&dir, &Tail::default(), operand);
-                let snapshots: Vec<_> = (0..4).map(|_| store.snapshot().unwrap()).collect();
-                thread::scope(|scope| {
-                    for mut snapshot in snapshots {
-                        scope.spawn(move || {
-                            let error = (0..KEYS)
-                                .rev()
-                                .cycle()
-                                .find_map(|n| snapshot.get(&key_of(n)).err())
-                                .unwrap();
-                            assert!(matches!(error, Error::Stopped(_)), "{error:?}");
-                        });
+    let cases: Vec<(&[u8], u64)> = [PANIC, OVERGROW]
+        .into_iter()
+        .flat_map(|operand| (0..20).map(move |iter| (operand, iter)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            let (cases, next) = (&cases, &next);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= cases.len() {
+                        break;
                     }
-                    scope.spawn(move || {
-                        // Records that leave the operand alone.
-                        let error = (last + 1..)
-                            .find_map(|lsn| store.apply(lsn, &[], false).err())
-                            .unwrap();
-                        assert!(matches!(error, Error::Stopped(_)), "{error:?}");
+                    let (operand, iter) = cases[index];
+                    in_time(move || {
+                        let dir = Dir::new(&format!("reader-{}-{iter}", operand[0]));
+                        let (mut store, last) = store_with(&dir, &Tail::default(), operand);
+                        let snapshots: Vec<_> = (0..4).map(|_| store.snapshot().unwrap()).collect();
+                        thread::scope(|scope| {
+                            for mut snapshot in snapshots {
+                                scope.spawn(move || {
+                                    let error = (0..KEYS)
+                                        .rev()
+                                        .cycle()
+                                        .find_map(|n| snapshot.get(&key_of(n)).err())
+                                        .unwrap();
+                                    assert!(matches!(error, Error::Stopped(_)), "{error:?}");
+                                });
+                            }
+                            scope.spawn(move || {
+                                // Records that leave the operand alone.
+                                let error = (last + 1..)
+                                    .find_map(|lsn| store.apply(lsn, &[], false).err())
+                                    .unwrap();
+                                assert!(matches!(error, Error::Stopped(_)), "{error:?}");
+                            });
+                        });
+                        let log = LogRange {
+                            trimmed: 0,
+                            highest: u64::MAX,
+                        };
+                        let mut store =
+                            Store::open(&dir.store(), log, OPTIONS, Tail::default()).unwrap();
+                        store.snapshot().unwrap().get(&key_of(0)).unwrap();
                     });
-                });
-                let log = LogRange {
-                    trimmed: 0,
-                    highest: u64::MAX,
-                };
-                let mut store = Store::open(&dir.store(), log, OPTIONS, Tail::default()).unwrap();
-                store.snapshot().unwrap().get(&key_of(0)).unwrap();
+                }
             });
         }
-    }
+    });
 }
 
 /// A failure is the matter of one store. This thread, and other stores, go on.

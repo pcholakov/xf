@@ -1,8 +1,10 @@
 #!/bin/bash
 # Checks the rules that `STYLE.md` and `AGENTS.md` set. Exits with 1 if one is broken.
 #
-#   gate/run.sh            everything: what `quick` does, the tests, Rust, the commits that
-#                          `origin/main` does not have, and the proof if they change what it covers
+#   gate/run.sh            everything: what `quick` does, all Blood and Rust tests, the commits
+#                          that `origin/main` does not have, and the proof if they change what it
+#                          covers
+#   gate/run.sh fast       what `quick` does, the fast Blood and Rust tests; for the inner loop
 #   gate/run.sh quick      the source files, `blood check` and `blood lint`; a few seconds
 #   gate/run.sh allocs     engine functions with allocator relocations against `gate/allocating.tsv`
 #   gate/run.sh map        what each file of the store uses and offers, as Markdown
@@ -166,31 +168,305 @@ message() {
         fail message
 }
 
-test_blood() {
-    # Other builds on this machine can make some cases take longer than 30 seconds.
-    if BLOOD_TEST_TIMEOUT_MS=120000 blood test --slowest 5 . > "$scratch/tests"; then
-        awk '/^(ok )?listed=/ { show = 1 } show' "$scratch/tests"
-        "$scratch/gate" blood-tests "$scratch/tests" || fail "blood test floor"
-    else
-        cat "$scratch/tests"
-        fail "blood test"
+# Fills $scratch/shard-1..7 with every workspace `*_tests.blood` file, once each.
+# Shards 1..4 are the heavy tests that run faster as `--release`; 5..7 hold the rest as `--dev`.
+blood_shards() {
+    local -a s1=(
+        engine/tests/stall_tests.blood
+        engine/config_tests.blood
+    )
+    local -a s2=(disk/export_tests.blood)
+    local -a s3=(disk/store_tests.blood)
+    local -a s4=(
+        disk/tests/simulation_tests.blood
+        disk/tests/every_order_tests.blood
+        disk/tests/faulty_disk_tests.blood
+        disk/tests/export_conformance_tests.blood
+    )
+    local path h is_heavy
+    for path in "${s1[@]}" "${s2[@]}" "${s3[@]}" "${s4[@]}"; do
+        if [ ! -f "$path" ]; then
+            echo "gate: heavy Blood test file $path is missing" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' "${s1[@]}" > "$scratch/shard-1" || return 1
+    printf '%s\n' "${s2[@]}" > "$scratch/shard-2" || return 1
+    printf '%s\n' "${s3[@]}" > "$scratch/shard-3" || return 1
+    printf '%s\n' "${s4[@]}" > "$scratch/shard-4" || return 1
+    find engine disk embed gate trial -name '*_tests.blood' > "$scratch/discovered" ||
+        return 1
+    sort "$scratch/discovered" > "$scratch/all-tests" || return 1
+    [ -s "$scratch/all-tests" ] || return 1
+    : > "$scratch/shard-5" || return 1
+    : > "$scratch/shard-6" || return 1
+    : > "$scratch/shard-7" || return 1
+    while IFS= read -r path; do
+        is_heavy=0
+        for h in "${s1[@]}" "${s2[@]}" "${s3[@]}" "${s4[@]}"; do
+            if [ "$path" = "$h" ]; then is_heavy=1; break; fi
+        done
+        [ "$is_heavy" -eq 0 ] || continue
+        case $path in
+            engine/tests/*_tests.blood) echo "$path" >> "$scratch/shard-6" || return 1 ;;
+            engine/*_tests.blood) echo "$path" >> "$scratch/shard-5" || return 1 ;;
+            disk/* | embed/* | gate/* | trial/*) echo "$path" >> "$scratch/shard-7" || return 1 ;;
+            *)
+                echo "gate: Blood test file $path is in no shard" >&2
+                return 1
+                ;;
+        esac
+    done < "$scratch/all-tests" || return 1
+    cat "$scratch"/shard-{1,2,3,4,5,6,7} > "$scratch/shards-unsorted" || return 1
+    sort "$scratch/shards-unsorted" > "$scratch/shards-all" || return 1
+    if ! cmp -s "$scratch/all-tests" "$scratch/shards-all"; then
+        echo "gate: Blood shards do not cover the workspace test files exactly" >&2
+        diff -u "$scratch/all-tests" "$scratch/shards-all" >&2 || true
+        return 1
     fi
+}
+
+# Runs one Blood shard, given its number, with its own verdict database.
+run_blood_shard() {
+    local n=$1
+    local -a files=()
+    mapfile -t files < "$scratch/shard-$n"
+    if [ "${#files[@]}" -eq 0 ]; then
+        : > "$scratch/shard-$n.log"
+        return 0
+    fi
+    local -a args=(--slowest 5)
+    if [ "$n" -le 4 ]; then
+        args+=(--release)
+    fi
+    BLOOD_DB="$scratch/db-s$n" BLOOD_TEST_TIMEOUT_MS=120000 \
+        blood test "${args[@]}" "${files[@]}" > "$scratch/shard-$n.log" 2>&1
+}
+
+# Prints how many tests `blood test --list` lists for the targets, failing if none are listed.
+blood_expected() {
+    local expected
+    if ! BLOOD_DB="$scratch/db-list" blood test --list "$@" > "$scratch/list" 2>&1; then
+        cat "$scratch/list"
+        return 1
+    fi
+    expected=$(awk '
+        /^(ok )?listed=/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^listed=/) {
+                    sub(/^listed=/, "", $i)
+                    print $i
+                }
+            }
+        }
+    ' "$scratch/list" | tail -n 1) || return 1
+    if [ -z "$expected" ] || [ "$expected" -eq 0 ]; then
+        cat "$scratch/list"
+        return 1
+    fi
+    printf '%s\n' "$expected"
+}
+
+# Runs the given Blood shard numbers in parallel, prints their summaries and slowest tests, and
+# checks their summed output with the gate.
+blood_test_shards() {
+    local min=$1 expected=$2
+    shift 2
+    local -a shards=("$@")
+    local -a pids=()
+    local -a nums=()
+    local -a shard_logs=()
+    local i idx failed=0
+    for i in "${shards[@]}"; do
+        run_blood_shard "$i" &
+        pids+=("$!")
+        nums+=("$i")
+    done
+    for idx in "${!pids[@]}"; do
+        if ! wait "${pids[$idx]}"; then
+            failed=1
+            i=${nums[$idx]}
+            echo "gate: blood shard $i failed" >&2
+            cat "$scratch/shard-$i.log" >&2
+        fi
+    done
+    if [ "$failed" -ne 0 ]; then
+        fail "blood test"
+        return
+    fi
+    : > "$scratch/tests" || { fail "blood test"; return; }
+    : > "$scratch/slow" || { fail "blood test"; return; }
+    for i in "${shards[@]}"; do
+        if [ ! -f "$scratch/shard-$i.log" ]; then
+            echo "gate: blood shard $i has no log" >&2
+            fail "blood test"
+            return
+        fi
+        if [ -s "$scratch/shard-$i" ]; then
+            shard_logs+=("$scratch/shard-$i.log")
+        fi
+        cat "$scratch/shard-$i.log" >> "$scratch/tests" ||
+            { fail "blood test"; return; }
+        awk '/^ *[0-9]+ ms  / {
+            ms = $1
+            line = $0
+            sub(/^ */, "", line)
+            print ms "\t" line
+        }' "$scratch/shard-$i.log" >> "$scratch/slow" ||
+            { fail "blood test"; return; }
+    done
+    echo "gate: blood shard summaries:" >&2
+    awk '/^(ok )?listed=/ { print "    " $0 }' "$scratch/tests" >&2
+    if [ -s "$scratch/slow" ]; then
+        sort -k1,1nr "$scratch/slow" | head -n 5 > "$scratch/top" || true
+        echo "gate: slowest tests:" >&2
+        cut -f2- "$scratch/top" >&2
+    fi
+    if [ "${#shard_logs[@]}" -eq 0 ]; then
+        echo "gate: no nonempty blood shards ran" >&2
+        fail "blood test floor"
+        return
+    fi
+    "$scratch/gate" blood-tests "$min" "$expected" "${shard_logs[@]}" ||
+        fail "blood test floor"
+}
+
+test_blood() {
+    if ! blood_shards; then
+        fail "blood shards"
+        return
+    fi
+    local expected
+    if ! expected=$(blood_expected .); then
+        fail "blood test --list"
+        return
+    fi
+    blood_test_shards 400 "$expected" 1 2 3 4 5 6 7
+}
+
+test_blood_fast() {
+    if ! blood_shards; then
+        fail "blood shards"
+        return
+    fi
+    cat "$scratch/shard-5" "$scratch/shard-6" "$scratch/shard-7" > "$scratch/fast-files"
+    local -a files=()
+    mapfile -t files < "$scratch/fast-files"
+    if [ "${#files[@]}" -eq 0 ]; then
+        fail "no fast Blood tests"
+        return
+    fi
+    local expected
+    if ! expected=$(blood_expected "${files[@]}"); then
+        fail "blood test --list"
+        return
+    fi
+    blood_test_shards 350 "$expected" 5 6 7
 }
 
 # Each Cargo profile that runs build.rs must finish using Blood before the test suite takes
 # the store lock. Clippy uses a workspace wrapper and can build its own copy of the library.
 rust_prepare() {
-    (cd trial/soak && cargo check --quiet --all-targets) &&
+    (
+        cd trial/soak &&
+            cargo check --quiet --all-targets &&
+            cargo clippy --quiet --all-targets -- -D warnings
+    ) &&
         (
             cd rust &&
-                cargo test --quiet --release --no-run &&
-                cargo check --quiet --all-targets &&
+                cargo test --quiet --release --no-run --all-targets &&
+                cargo build --quiet --release --examples &&
                 cargo clippy --quiet --all-targets -- -D warnings
         )
 }
 
+# Prints the names of every Rust integration test target, from cargo metadata.
+rust_test_targets() {
+    (
+        cd rust &&
+            cargo metadata --no-deps --format-version 1
+    ) > "$scratch/rust-meta" || return 1
+    "$scratch/gate" cargo-tests "$scratch/rust-meta" > "$scratch/rust-targets" ||
+        return 1
+    [ -s "$scratch/rust-targets" ] || return 1
+}
+
+# Runs one Rust test target in the background and writes its output to a file for its label.
+# `lib` is --lib, `doc` is --doc, and `int-NAME` is --test NAME. The prefix keeps names apart.
+run_rust_target() {
+    local label=$1
+    local -a args=(--quiet --release)
+    case $label in
+        lib) args+=(--lib) ;;
+        doc) args+=(--doc) ;;
+        int-*) args+=(--test "${label#int-}") ;;
+        *) return 1 ;;
+    esac
+    (cd rust && cargo test "${args[@]}") > "$scratch/rust-$label.out" 2>&1
+}
+
+# Runs the named Rust test targets in parallel. `lib` is --lib, `doc` is --doc, and `int-NAME` is
+# --test NAME. Checks every exit code, sums the results, and checks floors.
+rust_tests() {
+    local floor=$1 doc_floor=$2
+    shift 2
+    local -a labels=("$@")
+    local -a pids=()
+    local label failed=0 idx out
+    for label in "${labels[@]}"; do
+        run_rust_target "$label" &
+        pids+=("$!")
+    done
+    for idx in "${!pids[@]}"; do
+        if ! wait "${pids[$idx]}"; then
+            failed=1
+            label=${labels[$idx]}
+            echo "gate: Rust test $label failed" >&2
+            cat "$scratch/rust-$label.out" >&2
+        fi
+    done
+    if [ "$failed" -ne 0 ]; then
+        fail rust
+        return
+    fi
+    : > "$scratch/rust-tests"
+    : > "$scratch/rust-doc"
+    for label in "${labels[@]}"; do
+        out=$scratch/rust-$label.out
+        if [ "$label" = doc ]; then
+            cat "$out" >> "$scratch/rust-doc"
+        else
+            cat "$out" >> "$scratch/rust-tests"
+        fi
+    done
+    "$scratch/gate" rust-tests "$floor" "$scratch/rust-tests" || fail rust
+    "$scratch/gate" rust-tests "$doc_floor" "$scratch/rust-doc" || fail rust
+}
+
 rust_run() {
     # `compare` needs RocksDB, which takes minutes to build, so its lints are left to its builds.
+    (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
+    (cd trial/soak && cargo fmt --check) || fail "trial/soak"
+    (
+        cd rust &&
+            cargo fmt --check &&
+            RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
+    ) || fail rust
+    if ! rust_test_targets; then
+        fail rust
+        return
+    fi
+    local -a targets=(lib doc)
+    local name
+    while IFS= read -r name; do
+        [ -n "$name" ] || continue
+        targets+=("int-$name")
+    done < "$scratch/rust-targets"
+    rust_tests 50 2 "${targets[@]}"
+    examples
+}
+
+rust_fast() {
     (cd compare && cargo fmt --check) || fail "cargo fmt in compare"
     (
         cd trial/soak &&
@@ -198,19 +474,16 @@ rust_run() {
             cargo clippy --quiet --all-targets -- -D warnings
     ) || fail "trial/soak"
     (
-        # In a list, because `set -e` does not count before `||`.
         cd rust &&
             cargo fmt --check &&
             cargo clippy --quiet --all-targets -- -D warnings &&
-            (cargo test --quiet --release > "$scratch/rust-tests" ||
-                { cat "$scratch/rust-tests"; false; }) &&
-            "$scratch/gate" rust-tests 50 "$scratch/rust-tests" &&
-            (cargo test --quiet --release --doc > "$scratch/rust-doc" ||
-                { cat "$scratch/rust-doc"; false; }) &&
-            "$scratch/gate" rust-tests 2 "$scratch/rust-doc" &&
             RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
     ) || fail rust
-    examples
+    if ! rust_test_targets; then
+        fail rust
+        return
+    fi
+    rust_tests 30 2 lib int-env int-handles doc
 }
 
 # Runs each example of the crate, and shows what it printed if it fails.
@@ -232,6 +505,7 @@ dependent() {
     local head repository
     head=$(git rev-parse HEAD) repository=file://$PWD
     (
+        unset BLOOD_DB
         export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE=$scratch/packages
         # This directory is outside the workspace, so nothing else says which Blood to use.
         BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
@@ -254,6 +528,44 @@ allocs() {
         xf.trial.main -- phases /dev/null > "$scratch/alloc" ||
         { cat "$scratch/alloc"; fail "blood profile --alloc"; return; }
     "$scratch/gate" allocating "$scratch/alloc" || fail allocating
+}
+
+# The inner-loop tier: quick checks, fast Blood shards, and the fast Rust targets in parallel.
+fast() {
+    timed build build
+    timed quick quick
+    timed allocs allocs
+    set -m
+    (
+        exec 9>&-
+        status=0
+        timed "fast blood" test_blood_fast
+        exit "$status"
+    ) &
+    blood_pid=$!
+    set +m
+    set -m
+    (
+        exec 9>&-
+        status=0
+        timed "fast rust" rust_fast
+        exit "$status"
+    ) > "$scratch/rust.out" 2>&1 &
+    rust_pid=$!
+    set +m
+    wait "$blood_pid" || status=1
+    blood_pid=
+    if [ -n "$rust_pid" ]; then
+        rust_result=0
+        wait "$rust_pid" || rust_result=$?
+        rust_pid=
+        if [ "$rust_result" -eq 0 ]; then
+            tail -n 1 "$scratch/rust.out" >&2
+        else
+            cat "$scratch/rust.out" >&2
+            fail rust
+        fi
+    fi
 }
 
 install() { git config --local core.hooksPath gate/hooks; }
@@ -310,6 +622,7 @@ case ${1:-all} in
         timed proof prove
         timed ledger ledger
         ;;
+    fast) fast ;;
     quick) build; quick ;;
     allocs) build; allocs ;;
     map)
@@ -330,7 +643,7 @@ case ${1:-all} in
         git push origin HEAD:main
         exit
         ;;
-    *) sed -n '3,19p' "$0" >&2; exit 2 ;;
+    *) awk 'NR >= 3 && /^set -euo/ { exit } NR >= 3 { print }' "$0" >&2; exit 2 ;;
 esac
 [ $status = 0 ] && echo "gate: passed"
 exit $status

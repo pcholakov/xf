@@ -799,28 +799,72 @@ priv fn cache_resize(c: Cache, mut out: Vec<u8>) {
 test "blood test floor rejects silent skips and missing summaries" {
     let ok_found: Vec<Finding> = []
     let good = "ok listed=429 picked=429 executed=429 passed=429 failed=0 skipped=0 refused=0\n"
-    check_blood_tests(good, 400, mut ok_found)
+    check_blood_tests(good, 400, 429, mut ok_found)
     assert ok_found.is_empty()
 
     let cached_found: Vec<Finding> = []
     let warm =
         "ok listed=429 picked=429 executed=6 passed=429 failed=0 skipped=0 refused=0 cached=423\n"
-    check_blood_tests(warm, 400, mut cached_found)
+    check_blood_tests(warm, 400, 0, mut cached_found)
     assert cached_found.is_empty()
 
     let missing: Vec<Finding> = []
-    check_blood_tests("nothing ran\n", 400, mut missing)
+    check_blood_tests("nothing ran\n", 400, 0, mut missing)
     assert missing.len() == 1
 
     let low: Vec<Finding> = []
     let too_few = "ok listed=12 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0\n"
-    check_blood_tests(too_few, 400, mut low)
+    check_blood_tests(too_few, 400, 0, mut low)
     assert low.len() == 1
 
     let skipped: Vec<Finding> = []
     let has_skip = "ok listed=429 picked=429 executed=429 passed=428 failed=0 skipped=1 refused=0\n"
-    check_blood_tests(has_skip, 400, mut skipped)
+    check_blood_tests(has_skip, 400, 0, mut skipped)
     assert skipped.len() == 1
+}
+
+test "blood test floor sums shards and rejects missing or bad shards" {
+    let shard_a =
+        "ok listed=300 picked=300 executed=300 passed=300 failed=0 skipped=0 refused=0\n"
+    let shard_b = "listed=152 picked=152 executed=150 passed=152 failed=0 skipped=0 refused=0\n"
+    let ok_found: Vec<Finding> = []
+    check_blood_tests_shards([shard_a.clone(), shard_b.clone()], 400, 452, mut ok_found)
+    assert ok_found.is_empty()
+
+    let none: Vec<Finding> = []
+    check_blood_tests_shards([], 400, 452, mut none)
+    assert none.len() == 1
+
+    let short: Vec<Finding> = []
+    check_blood_tests_shards([shard_a.clone()], 250, 452, mut short)
+    assert short.len() == 1
+
+    let compensated: Vec<Finding> = []
+    check_blood_tests_shards(["no summary\n", "$shard_a$shard_b"], 400, 452, mut compensated)
+    assert compensated.len() == 2
+
+    let extra_shard: Vec<Finding> = []
+    let extra = "ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0\n"
+    check_blood_tests_shards(["$shard_a$extra"], 250, 300, mut extra_shard)
+    assert extra_shard.len() == 1
+
+    let failed: Vec<Finding> = []
+    let bad_a =
+        "ok listed=300 picked=300 executed=300 passed=299 failed=1 skipped=0 refused=0\n"
+    check_blood_tests_shards([bad_a, shard_b.clone()], 400, 452, mut failed)
+    assert failed.len() == 1
+
+    let skipped: Vec<Finding> = []
+    let skip_a =
+        "ok listed=300 picked=300 executed=300 passed=299 failed=0 skipped=1 refused=0\n"
+    check_blood_tests_shards([skip_a, shard_b.clone()], 400, 452, mut skipped)
+    assert skipped.len() == 1
+
+    let refused: Vec<Finding> = []
+    let refuse_a =
+        "ok listed=300 picked=300 executed=300 passed=299 failed=0 skipped=0 refused=1\n"
+    check_blood_tests_shards([refuse_a, shard_b.clone()], 400, 452, mut refused)
+    assert refused.len() == 1
 }
 
 test "rust test floor rejects zero-work runs and ignored tests" {
