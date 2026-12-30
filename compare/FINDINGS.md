@@ -30,6 +30,125 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   22% slower, because its scans read more blocks one after another.
 - **Equal stores work,** which RocksDB cannot offer: a store imported from an export replays the log
   to the same root hash as the store that it came from.
+- **`main` is faster than `752be7c`,** the commit before the latest changes. On another machine, one
+  store does 32% more records a second at `4b6e164`. 24 stores at a fixed rate take 2.8 GiB of memory,
+  and RocksDB 3.2. See [the runs](#main-after-001-on-a-faster-ebs-volume). The figures above are older.
+
+## Main after 0.0.1, on a faster EBS volume
+
+*Measured* on 2026-12-30: `xf` at `4b6e164`, with formats `XFM6` and `XFT4` and a helper thread,
+beside RocksDB 11.14.0. Blood 0.0.23 compiled `xf`. The machine is `pavel-devbox`, with an AMD EPYC
+9R45, 16 cores and 61 GiB of memory. Its gp3 volume of 800 GB wrote 667 MiB/s and read 601 MiB/s in a
+test. **Do not compare these figures with those of `09c47fe` below,** which come from an
+`i7i.4xlarge` with other disks. NVMe is *not measured* here.
+
+### One store
+
+With 1 GiB of memory and 2 records a transaction. `typical` has 400,000 records and shows the median
+of 3 runs, except for `752be7c`, the commit before these changes, which ran once. `long` has 2,000,000
+records, and one run each:
+
+| | `typical`, `752be7c` | `typical`, `4b6e164` | `typical`, RocksDB | `long`, `4b6e164` | `long`, RocksDB |
+|---|---|---|---|---|---|
+| records a second | 19,948 | 26,364 | 16,842 | 25,353 | 14,119 |
+| the same, with the rest | 19,948 | 26,364 | 14,793 | 25,353 | 13,214 |
+| seconds to fill the store | 124.2 | 82.7 | 47.6 | 82.6 | 49.7 |
+| CPU seconds after that, all threads | 14.2 | 12.1 | 20.0 | 64.5 | 105.5 |
+| read from the disk after that, MiB | 312 | 347 | 1,635 | 1,640 | 9,655 |
+| written for each byte received | 4.28 | 4.59 | 5.58 | 4.56 | 6.33 |
+| memory of the process at most, MiB | 180 | 181 | 265 | 185 | 266 |
+| 99.9% of transactions, ms | 6.82 | 2.88 | 3.41 | 4.59 | 2.82 |
+
+- **The engine is 32% faster in `typical`.** Machine, volume, workload and settings are the same for
+  both commits. On the volume that this machine had before, `752be7c` was as fast as 0.0.1. We did not
+  measure how much each later change gave.
+- **`xf` does 57% more records a second than RocksDB in `typical`, and 80% more in `long`.** It takes
+  about 40% less CPU time after filling, and in `long` it reads 83% less.
+- **The result of RocksDB in `typical` depends on when it compacts.** Its three runs did 14,983, 16,842
+  and 19,748. On the slower volume that this machine had before, it did 11,297, 26,412 and 26,668, and
+  led in two of three. In the two fast runs it had put off more compaction: it had written 2.0 and 3.1
+  bytes for each byte received. Trust `long` more.
+- **RocksDB still fills a store faster,** in 48 to 50 seconds against 83.
+- **In `long`, the slowest transactions take longer in `xf`:** 4.59 ms against 2.82 for 99.9% of them,
+  and 20.9 against 7.7 for the worst.
+- **`xf` writes 7% more than before `XFM6`.** The likely reason is that cycles end sooner, since each
+  entry now counts 26 bytes and not 9: 13 cycles ended in `typical`, and 11 before. More cycles mean
+  more flushes and compaction. In return a store reserves [67 MiB for its memtables, and not
+  139](../docs/STATIC_MEMORY.md#21-slabs-and-per-store-reservations). The files did not grow.
+
+From when a record arrives until it is committed, 99% / 99.9% / worst, in milliseconds. One run each,
+with up to 32 records a transaction:
+
+| records a second | `xf` | RocksDB |
+|---|---|---|
+| 1,000 (`slow-paced`) | 0.95 / 1.97 / 3.18 | 1.28 / 2.00 / 5.51 |
+| 4,000 (`paced`) | 1.15 / 2.36 / 5.89 | 2.23 / 51.38 / 62.01 |
+
+- **At 4,000 a second, one record in a thousand waits 22 times as long in RocksDB.** At 1,000 the two
+  are level there.
+
+### 24 stores at a fixed rate
+
+1,000 records a second in each store, 24,000 in all, with 24 GiB of memory and `stagger`. One run each.
+RocksDB has a database for each partition. The stores of `xf` share an `Env` with 768 MiB of cache
+(`memory=96`; the default is 1,536). RocksDB has 2,048 MiB for its cache and memtables together:
+
+| | `xf` | RocksDB, split |
+|---|---|---|
+| memory of the process at most, MiB | 2,876 | 3,233 |
+| CPU seconds after filling, all threads | 197.3 | 266.4 |
+| written for each byte received | 4.62 | 5.81 |
+| seconds to fill the stores | 605 | 305 |
+| files at the end, MiB | 24,565 | 19,323 |
+| from arrival to commit, 99% / 99.9% / worst, ms | 0.77 / 1.28 / 10.72 | 0.28 / 0.37 / 6.60 |
+
+- **`xf` takes 357 MiB less memory than RocksDB, and 26% less CPU time after filling.** With the
+  filling, it takes 7% more: 2,187.5 CPU seconds against 2,050.8. At `09c47fe` the same workload took
+  5,880 MiB on the other machine. Part of the change is the smaller cache. On this machine, with
+  its slower volume, `752be7c` took 4,023 MiB with a cache of 1,536 MiB, and 3,004 with 768.
+- **RocksDB still has the shorter waits** at this rate, as it had at `09c47fe`.
+- **24 stores need more than 1,024 open files.** A run with that limit stopped with error 24, too many
+  open files.
+
+### Calls in memory
+
+`trial cost` on the same machine, with one thread. Medians of 6 runs, in which the three builds took
+turns, in nanoseconds a call:
+
+| call | `752be7c` | `4b6e164` | `2ff750b` |
+|---|---|---|---|
+| `scan`, 20,000 pairs | 779,000 | 1,278,000 | 600,000 |
+| `table`, a `get` from a cached block | 665 | 649 | 635 |
+| `memtable`, a `get` from the memtable | 377 | 374 | 362 |
+| `reader-table`, `Reader.get` from a cached block | | 636 | 614 |
+| `fresh-table`, the same with a snapshot for each call | | 845 | 827 |
+| `reader-memtable`, `Reader.get` from the memtable | | 353 | 355 |
+| `fresh-memtable`, the same with a snapshot for each call | | 533 | 533 |
+| `apply`, a record with 4 writes | 2,235 | 2,095 | 1,888 |
+
+- **Scans had become slower, and are now faster than before.** `5dc6a4b` added two files, and the
+  compiler then stopped copying 17 small functions into the loop of a scan. `2ff750b` makes it copy
+  them. A scan takes 53% less time than at `4b6e164`, and 23% less than at `752be7c`. **The runs of
+  `compare/` above are from before that change.**
+- **`Reader.get` saves 26% for a cached block and 33% for the memtable** at `2ff750b`, because it takes
+  no snapshot.
+- **`apply` takes 16% less time than at `752be7c`, but the runs overlap.** The six of `2ff750b` took from
+  1,843 to 2,127 ns, and those of `752be7c` from 2,041 to 2,368.
+
+### What is still to be measured
+
+- **24 stores at full speed on EBS.** Other programs used the disk, and probably memory for cached files,
+  during those runs. RocksDB alone varied by a factor of two. So there is no figure here and no line in
+  `summary.tsv` until an idle machine repeats them.
+- **Everything on NVMe** at `4b6e164` or later.
+- **The [ledger](README.md#every-commit-that-could-change-the-speed).** It needs `perf`, which this
+  machine does not permit.
+
+Other programs also ran during the runs above. They used at most 25 MiB/s of the disk and 2.7 cores on
+average. A run with more than 40 MiB/s or 4 cores was repeated. In every pair both engines read the same
+and ended with the same contents. [`summary.tsv`](summary.tsv) has the lines, under
+`4b6e164/devbox-ebs` and `752be7c/devbox-ebs`. The runs on the slower volume have none. What the runs
+printed is not on `bench-results` yet.
 
 ## Both engines at 0.0.1
 

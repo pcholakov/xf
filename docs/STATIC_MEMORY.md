@@ -1,7 +1,7 @@
 # Bounded Node Memory
 
-**Status.** Steps 0–5 are built and are described here as they are. Steps 6–7 are the plan that
-remains (section 10).
+**Status.** Steps 0–6 are built and are described here as they are. Step 7 is optional and not
+started (section 10).
 
 `xf` puts correctness first, availability second, and steady, predictable performance ahead of peak
 throughput. This note describes the memory budgets an `Env` enforces and what they do not cover.
@@ -78,7 +78,7 @@ slabs, and so do keys longer than the 4 KiB key prefix kept beside an entry head
 **What a cycle counts.** An entry counts for its key, its body and 26 bytes towards
 `memtable_bytes_max` (`cycle_cost` in [`engine/config.blood`](../engine/config.blood)). In a slab it
 takes a header of 20 bytes, and its place in the B+ tree takes about 9 more in the worst case. So a
-memtable of tiny entries takes little more memory than its cycle counts. Until format `XFM5` an
+memtable of tiny entries takes little more memory than its cycle counts. Through format `XFM5`, an
 entry counted for only 9 bytes there, and tiny entries took more than three times what was counted.
 
 Nothing else changed its unit. `record_bytes_max`, the sizes of tables and levels, and the work of a
@@ -129,6 +129,12 @@ of tiny entries fits into the reservation just below both limits of a cycle" in
 [`engine/tests/env_tests.blood`](../engine/tests/env_tests.blood) applies such a record one byte
 below each limit. It shows that both fit, and that a reservation without the 17 extra bytes would
 have been too small.
+
+**What this costs.** Cycles end sooner, because each entry counts for more. In the one-store runs of
+[`compare/`](../compare/FINDINGS.md#main-after-001-on-a-faster-ebs-volume), 13 cycles ended where 11
+did before. The store wrote 4.59 bytes for each byte received, up from 4.28. We think that the first
+explains the second. Other changes landed between those two commits, and we did not measure this one
+alone.
 
 `EnvConfig.memtable_bytes_max` is the total that all stores in the `Env` may reserve for their own
 memtables. A store that cannot reserve its slabs is refused at `open` or `import` with
@@ -364,6 +370,12 @@ Runtime resizing: `Env.resize_cache` changes `cache_bytes_max`; `Env.resize_meta
 ---
 
 ## 8. Uncounted Items and Known Limits
+
+**How much a process takes.** *Measured* at `4b6e164`, with 24 stores that each applied 1,000 records a
+second: the process took at most 2,876 MiB. The stores shared one `Env` with a cache of 768 MiB, and
+had reserved 1,608 MiB for memtables. RocksDB, with a database for each partition, took 3,233 MiB.
+[FINDINGS.md](../compare/FINDINGS.md#24-stores-at-a-fixed-rate) describes the run, `p24-1000-stagger`.
+This is one workload, and not a limit.
 
 Everything below is outside the `Env` budgets. It is bounded by code or caller behavior, or it is a
 known limit of the current implementation.

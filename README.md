@@ -63,20 +63,42 @@ implied.
 - **0.0.1 is faster than these runs.** It has a newer memtable, and scans that ask the disk for more
   at once. In shorter runs of `xf` alone, the two together did [13% more records a second on NVMe and
   38% on EBS](compare/FINDINGS.md#scans-from-disk), with a fifth less memory.
-- **Memory for many stores is built through `Env` (Steps 0–5).** Before those changes, 24 of them
-  took 6.2 GiB, and RocksDB, with a database for each, 3.1. On EBS that memory is missing for
-  Linux's cache of files. Stores can now share one accounted budget; Steps 6–7 remain. See
-  [Bounded memory](docs/STATIC_MEMORY.md).
+- **24 of these stores took 6.2 GiB,** and RocksDB, with a database for each, 3.1. On EBS that memory
+  is missing for Linux's cache of files. `main` has since changed this: see below.
 
-Each figure in the table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Version 0.0.1
+Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Version 0.0.1
 uses Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
-It also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
+**`main` has changed since 0.0.1.** We measured `4b6e164` on another machine, with 16 cores and a
+faster EBS volume. Do not compare these figures with those above:
+
+| | `xf` | RocksDB |
+|---|---|---|
+| one store, 2,000,000 records, records a second | 25,353 | 14,119 |
+| CPU seconds for that, after filling | 64.5 | 105.5 |
+| filling one store, seconds | 83 | 50 |
+| 99.9% wait at 4,000 records a second | 2.36 ms | 51.38 ms |
+| 24 stores at 24,000 records a second, memory at most | 2,876 MiB | 3,233 MiB |
+| 99.9% wait in that run of 24 stores | 1.28 ms | 0.37 ms |
+
+- **One store does 32% more records a second** than at `752be7c`, the commit before these changes:
+  26,364, from 19,948, over 400,000 records.
+- **Many stores can share one memory budget, an `Env`.** By default, each store reserves 67 MiB for its
+  memtables. That was 139 MiB before formats `XFM6` and `XFT4`, which 0.0.1 cannot open. See [Bounded
+  memory](docs/STATIC_MEMORY.md).
+- **`Reader::get` usually needs no snapshot if the answer is in memory.** That saves 26% of the time for
+  a cached block, and 33% for a memtable. A key with more versions than fit in one slice still needs a
+  snapshot, so that read can fail with `TooBusy` or `SnapshotTooOld`.
+- **Not measured yet:** 24 stores at full speed on this volume, and the full comparison on NVMe at
+  `4b6e164` or later. The
+  [findings](compare/FINDINGS.md#main-after-001-on-a-faster-ebs-volume) say why.
+
+The store also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
 million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
 equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
 new table indexes in memory. None of them changes the files, and 0.0.1 passed a 16-minute
-[soak](trial/soak/README.md) at 1/64 of the size.
+[soak](trial/soak/README.md) at 1/64 of the size. No 24-hour run covers what `main` has added since.
 
 ## Find your way
 
@@ -93,7 +115,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [`proof/`](proof) | The proof, in Lean, that compaction keeps up. |
 | [`trial/`](trial) | Runs on real disks: crashes, failing syncs, exports, and a soak that lasts a day. |
 | [`compare/`](compare) | Benchmarks beside RocksDB on a recorded workload, and [what we learned](compare/FINDINGS.md). |
-| [`gate/`](gate) | The rules for the source and for commits. It runs before each commit and push. |
+| [`gate/`](gate) | The rules for the source and for commits. Git runs quick checks before each commit, and all tests before each push. |
 
 | what to read | |
 |---|---|
@@ -108,7 +130,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
 | [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
-| [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the Steps 6–7 plan. |
+| [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the one optional step that is left. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
 | [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |

@@ -1426,9 +1426,9 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
-**The first two targets after 0.0.1,** in this order. Target 4 is partly built: Steps 0–5 of
-[STATIC_MEMORY.md](STATIC_MEMORY.md) are done, including `Env`, the shared cache, and the
-accounted memory pools; Steps 6–7 remain. Target 5 is not started.
+**The first two targets after 0.0.1,** in this order. Steps 0–6 of target 4 are
+complete: `Env`, the shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. Step 7 is
+optional: see [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0
    to 3.3: see [FINDINGS.md](../compare/FINDINGS.md#many-partitions). The stores should share one
