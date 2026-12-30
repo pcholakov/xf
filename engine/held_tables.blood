@@ -31,8 +31,8 @@ priv fn held_tables_with(h: HeldTables, id: ContentId, f: |Table| -> ()) -> bool
 
 /// Adds a table that is not held.
 priv fn held_tables_insert(mut h: HeldTables, move table: Table) {
-    assert !held_tables_has(h, table.info.id)
-    h.places.insert(table.info.id, h.shares.len_linear())
+    assert !held_tables_has(h, table.row.id)
+    h.places.insert(table.row.id, h.shares.len_linear())
     h.shares.push_linear(std.sync.Shared.new(move table))
 }
 
@@ -43,7 +43,7 @@ priv fn held_tables_remove(mut h: HeldTables, id: ContentId) -> Option<u64> {
     let last = h.shares.pop_linear() catch { std.NotFound => assert false }
     let gone = if at < h.shares.len_linear() {
         // The last one takes its place.
-        h.places.insert(last.with { table => table.info.id }, at)
+        h.places.insert(last.with { table => table.row.id }, at)
         std.mem.replace(mut h.shares[at], move last)
     } else {
         last
@@ -75,7 +75,7 @@ priv fn table_shares_none(count: u64) -> Vec<TableShare> {
 /// the right one, however long ago the share was taken.
 priv fn table_share_is_of(t: TableShare, id: ContentId) -> bool {
     let .Some(share) = t.table else { return false }
-    share.with { table => table.info.id == id }
+    share.with { table => table.row.id == id }
 }
 
 /// Runs `f` with the table, which must be there.

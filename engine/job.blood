@@ -117,7 +117,7 @@ priv fn Cutter.finish(mut cutter: Cutter, c: Config, state: ReadHandle)
 {
     if cutter.buffers.builder.entry_bytes() == 0 { return }
     let table = cutter.end_table(state)
-    let id = table.info.id
+    let id = table.row.id
     let is_held = state.with { mut s => read_state_claim(mut s, id) }
     if !is_held {
         let file = cutter.file_started()?
@@ -348,7 +348,7 @@ pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuff
             for info in part.sources { added_by_level[target].push(info.clone()) }
         }
         for table in move output {
-            added_by_level[target].push(table.info.clone())
+            added_by_level[target].push(table_info(table))
             new.push(table)
         }
     }
@@ -365,7 +365,7 @@ pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuff
 pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
     assert j.is_done()
     let out: Vec<TableInfo> = []
-    for tables in j.outputs { for table in tables { out.push(table.info.clone()) } }
+    for tables in j.outputs { for table in tables { out.push(table_info(table)) } }
     out
 }
 

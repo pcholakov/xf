@@ -412,9 +412,10 @@ known limit of the current implementation.
   outside all budgets (the 24-store measurements once showed about 1.4 GiB of this before Step 2;
   the copy shapes have changed since). The cache's 64 shards take about 42 KiB, and `Env`'s fixed
   book arrays, oversize seats and slot seats (128 bytes for each store that fits, at most 512 KiB)
-  are allocated at `Env.new`; none of that is charged to a pool. Free slabs are
-  kept in the fixed free list up to its cap; slabs returned beyond the cap or beyond `env_slabs_max`
-  go back to the system outside the lock. No `madvise` or other page-return call is used.
+  are allocated at `Env.new`; none of that is charged to a pool. `Env` keeps a free slab only while
+  the stores' own memtables can still need it within `memtable_bytes_max`. All others go back to the
+  system outside the lock, so a burst of snapshots does not keep its memory. With `prefault`, those
+  of the snapshot budget stay too. No `madvise` or other page-return call is used.
 - **Snapshots on disk.** Table files kept by snapshots are governed by `snapshot_disk_bytes_max`, not
   by a node memory budget. A snapshot that keeps replaced tables counts its tables' metadata against
   `metadata_bytes_max` until the snapshot expires or its store drops them.

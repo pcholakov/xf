@@ -134,14 +134,15 @@ fn compare(verdict: &mut Verdict, samples: &[Sample]) {
     let name = |what: &str| format!("{what} at record {ended}, thousandths of a new process's");
     verdict.at_most(&name("files"), share(|s| s.files), most("files"));
     verdict.at_most(&name("heap"), share(|s| s.heap), most("heap"));
-    // How many times what is live the slabs may hold. It grows for as long as a process lives.
+    // Each thread holds a few slabs, however little is live in them. More than that is there only
+    // because small blocks live long, and then it grows for as long as a process lives.
     let (held, live) = (middle(last, |s| s.held), middle(last, |s| s.live));
-    if live == 0 {
+    if held == 0 {
         let what = "found no slabs: does `gauge` know this Blood?";
         verdict.wrong.push(what.into());
     }
     let what = format!("KiB that slabs hold at record {ended}, with {live} live");
-    verdict.at_most(&what, held, live * most("slabs"));
+    verdict.at_most(&what, held, most("slabs"));
 }
 
 fn judge_these(samples: &[Sample], checkpoints: &[(u64, u64)]) -> Verdict {
@@ -210,7 +211,7 @@ mod tests {
         // Files, and then the heap too.
         assert_eq!(soak(30, 700, usual).wrong.len(), 1);
         assert_eq!(soak(60, 700, usual).wrong.len(), 2);
-        assert_eq!(soak(10, 100 * most("slabs") + 1, usual).wrong.len(), 1);
+        assert_eq!(soak(10, most("slabs") + 1, usual).wrong.len(), 1);
         assert_eq!(soak(10, 700, 8 * MEMTABLE_BYTES).wrong.len(), 1);
         // Nothing to judge is no success.
         assert_eq!(judge_these(&[], &[]).wrong.len(), 2);

@@ -423,9 +423,9 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
         for id in held_tables_ids(state.tables).to_vec() {
             if needed.contains(id) { continue }
             let _ = held_tables_with(state.tables, id) { table =>
-                files += table.info.file_bytes
-                memory += table.info.tail_bytes + 8 * table_block_count(table)
-                memory += table.info.key_first.len() + table.info.key_last.len()
+                files += table.row.file_bytes
+                memory += table.row.tail_bytes + 8 * table_block_count(table)
+                memory += table.row.first_len + table.row.last_len
             }
         }
         for cycle in state.memtables.keys_view().to_vec() {

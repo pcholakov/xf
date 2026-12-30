@@ -4,21 +4,6 @@ namespace xf
 /// when the same log makes other tables.
 pub const MANIFEST_MAGIC: u32 = 0x364d_4658
 
-/// One table's fixed-size metadata in a `LevelRun`. Its keys lie in the run's buffer.
-priv struct TableRow {
-    priv id: ContentId,
-    priv entry_bytes: u64,
-    priv entries: u64,
-    priv deletes: u64,
-    priv operands: u64,
-    priv file_bytes: u64,
-    priv tail_bytes: u64,
-    /// Where the first key starts in `LevelRun.keys`. The last key follows it.
-    priv keys_at: u64,
-    priv first_len: u64,
-    priv last_len: u64,
-}
-
 /// A sorted run of tables. The keys of every table are in one buffer, so a clone takes O(1)
 /// allocations and rebuilding a run takes two.
 pub struct LevelRun {
@@ -52,19 +37,7 @@ priv fn level_run_push_row(mut r: LevelRun, row: TableRow, first: [u8], last: [u
 
 /// Adds `t` at the end.
 pub fn LevelRun.push(mut r: LevelRun, t: TableInfo) {
-    let row = TableRow {
-        id: t.id,
-        entry_bytes: t.entry_bytes,
-        entries: t.entries,
-        deletes: t.deletes,
-        operands: t.operands,
-        file_bytes: t.file_bytes,
-        tail_bytes: t.tail_bytes,
-        keys_at: 0,
-        first_len: 0,
-        last_len: 0,
-    }
-    level_run_push_row(mut r, row, t.key_first, t.key_last)
+    level_run_push_row(mut r, table_row_of(t), t.key_first, t.key_last)
 }
 
 /// `r` without the tables named in `gone`, and with `added` merged in by first key.
@@ -74,7 +47,19 @@ priv fn level_run_replaced(
     move added: Vec<TableInfo>,
 ) -> LevelRun {
     added.sort_by { a, b => a.key_first.cmp(b.key_first) }
-    let out = level_run_new()
+    // The store keeps this run, so it gets room for just what is in it: no more from doubling, nor
+    // for what is gone.
+    let (key_bytes, rows) = (0u64, added.len())
+    for t in added { key_bytes += t.key_first.len() + t.key_last.len() }
+    for row in r.rows {
+        if gone.contains(row.id) { continue }
+        key_bytes += row.first_len + row.last_len
+        rows += 1
+    }
+    let out = LevelRun {
+        keys: Vec.with_capacity<u8>(key_bytes),
+        rows: Vec.with_capacity<TableRow>(rows),
+    }
     let next: u64 = 0
     for i in 0..r.rows.len() {
         let row = r.rows[i]
@@ -91,20 +76,7 @@ priv fn level_run_replaced(
 }
 
 /// Entry `i` of the run, with its keys copied out.
-priv fn level_run_info(r: LevelRun, i: u64) -> TableInfo {
-    let row = r.rows[i]
-    TableInfo {
-        id: row.id,
-        entry_bytes: row.entry_bytes,
-        entries: row.entries,
-        deletes: row.deletes,
-        operands: row.operands,
-        file_bytes: row.file_bytes,
-        tail_bytes: row.tail_bytes,
-        key_first: bytes_copy(level_run_key_first(r, row)),
-        key_last: bytes_copy(level_run_key_last(r, row)),
-    }
-}
+priv fn level_run_info(r: LevelRun, i: u64) -> TableInfo { table_row_info(r.rows[i], r.keys) }
 
 /// Every table of the run, with its keys copied out.
 priv fn level_run_tables(r: LevelRun) -> Vec<TableInfo> {

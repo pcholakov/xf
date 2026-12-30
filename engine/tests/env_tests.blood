@@ -243,10 +243,91 @@ test "an env has all its memory back when its stores are closed" (seed: u64) {
             assert after.active_memtable_bytes == 0
             assert after.quiet_memtable_bytes == 0
             assert after.snapshot_slab_bytes == 0
-            // It keeps slabs for the next stores, but no more than it may give out.
+            // It keeps slabs for the next stores, but no more than their memtables can need.
             assert free_slabs(env) > 0
-            assert free_slabs(env) <= 2 * tiny_slabs() + 2
+            assert free_slabs(env) <= 2 * tiny_slabs()
         }
+    }
+}
+
+/// Goes on for some cycles with a snapshot of each, and then releases them.
+priv fn keep_with_snapshots(mut s: Store)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt, TooBusy }
+{
+    let snapshots = Vec.new_linear<Snapshot>()
+    defer Vec.drain_with(move snapshots) { move held => Snapshot.release(move held) }
+    for _ in 0..6 {
+        end_cycle(mut s, TO_FLUSH)?
+        snapshots.push(s.snapshot()?)
+    }
+    end_cycle(mut s, TO_FLUSH)?
+}
+
+/// The slabs that the memtables of stores hold for themselves, and those that nobody has.
+priv fn active_and_free(e: Env) -> u64 {
+    e.stats().active_memtable_bytes / SLAB_BYTES + free_slabs(e)
+}
+
+test "the memory of memtables that only snapshots kept goes back to the system" {
+    provide { MemoryTables, Tail } {
+        for prefault in [false, true] {
+            let env = env_of_slabs(tiny_slabs(), 12, 0, prefault)
+            defer Env.release(move env)
+            let s = Store.create_in(env, tiny(), local())?
+            errdefer Store.close(move s)
+            let kept = if prefault { tiny_slabs() + 12 } else { tiny_slabs() }
+            keep_with_snapshots(mut s)?
+            assert env.stats().snapshot_slab_bytes >= 10 * SLAB_BYTES
+            for _ in 0..3 {
+                end_cycle(mut s, TO_FLUSH)?
+                // While the store is open too, and not only once it is closed.
+                assert active_and_free(env) <= kept
+            }
+            assert env.stats().snapshot_slab_bytes == 0
+            Store.close(move s)
+            assert free_slabs(env) <= kept
+            assert !prefault || free_slabs(env) == kept
+        }
+    }
+}
+
+test "a store that is closed with many snapshots leaves no more than the others can need" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 12, 0)
+        defer Env.release(move env)
+        let other = Store.create_in(env, tiny(), local())?
+        defer Store.close(move other)
+        end_cycle(mut other, TO_FLUSH)?
+        let s = Store.create_in(env, tiny(), local())?
+        errdefer Store.close(move s)
+        // The store has not reported since these were released, so the books still count them.
+        keep_with_snapshots(mut s)?
+        assert env.stats().snapshot_slab_bytes >= 10 * SLAB_BYTES
+        Store.close(move s)
+        assert env.stats().snapshot_slab_bytes == 0
+        assert active_and_free(env) <= 2 * tiny_slabs()
+    }
+}
+
+test "what snapshots of two stores kept goes back, though one is closed before it reports" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(2, 24, 0)
+        defer Env.release(move env)
+        let a = Store.create_in(env, tiny(), local())?
+        defer Store.close(move a)
+        {
+            let b = Store.create_in(env, tiny(), local())?
+            defer Store.close(move b)
+            keep_with_snapshots(mut a)?
+            keep_with_snapshots(mut b)?
+            assert env.stats().snapshot_slab_bytes >= 20 * SLAB_BYTES
+        }
+        assert active_and_free(env) <= 2 * tiny_slabs()
+        for _ in 0..3 {
+            end_cycle(mut a, TO_FLUSH)?
+            assert active_and_free(env) <= 2 * tiny_slabs()
+        }
+        assert env.stats().snapshot_slab_bytes == 0
     }
 }
 
@@ -1021,35 +1102,47 @@ priv fn warm_up(mut s: Store)
 
 test "an env of its own keeps nothing once the store is closed, whoever holds a handle" {
     provide { MemoryTables, Tail } {
-        let options = local()
-        options.cache_bytes_max = 1_000_000
-        let s = Store.create(tiny(), options)?
-        let env = env_of_store(s)
-        defer Env.release(move env)
-        let reader = s.reader()
-        defer Reader.release(move reader)
-        let snapshot = s.snapshot() catch { TooBusy {} => assert false }
-        defer Snapshot.release(move snapshot)
-        {
-            defer Store.close(move s)
-            warm_up(mut s)?
-            assert env.stats().cache_bytes > 0
-            assert env.stats().active_memtable_bytes > 0
-            // As when it has more than it may keep.
-            let unused: Vec<OwnedSlab> = []
-            s.state.with { mut state => { unused = slab_pool_trim(mut state.slabs, 0) } }
-            env_return_slabs(env, s.id(), move unused)
-            assert free_slabs(env) > 0
+        for advance_cycles in [false, true] {
+            let options = local()
+            options.cache_bytes_max = 1_000_000
+            let s = Store.create(tiny(), options)?
+            let env = env_of_store(s)
+            defer Env.release(move env)
+            let reader = s.reader()
+            defer Reader.release(move reader)
+            let snapshots = Vec.new_linear<Snapshot>()
+            defer Vec.drain_with(move snapshots) { move held => Snapshot.release(move held) }
+            {
+                defer Store.close(move s)
+                // Before the snapshot, whose memtable counts for what the store itself can need.
+                warm_up(mut s)?
+                assert env.stats().cache_bytes > 0
+                assert env.stats().active_memtable_bytes > 0
+                // As when it has more than it may keep.
+                let unused: Vec<OwnedSlab> = []
+                s.state.with { mut state => { unused = slab_pool_trim(mut state.slabs, 0) } }
+                env_return_slabs(env, s.id(), move unused)
+                assert free_slabs(env) > 0
+                let snapshot = s.snapshot() catch { TooBusy {} => assert false }
+                snapshots.push(move snapshot)
+                if advance_cycles {
+                    // From here on, only the snapshot needs the memtable of its cycle.
+                    for _ in 0..2 { end_cycle(mut s, TO_FLUSH)? }
+                    assert env.stats().snapshot_slab_bytes > 0
+                } else {
+                    assert free_slabs(env) > 0
+                }
+            }
+            let after = env.stats()
+            assert after.cache_bytes == 0
+            assert after.cache_bytes_max == 0
+            assert after.stores_open == 0
+            assert after.active_memtable_bytes == 0
+            assert after.snapshot_slab_bytes == 0
+            assert free_slabs(env) == 0
+            assert rooms(env).1 == 0
+            assert live_of(snapshots)? == [false]
         }
-        let after = env.stats()
-        assert after.cache_bytes == 0
-        assert after.cache_bytes_max == 0
-        assert after.stores_open == 0
-        assert after.active_memtable_bytes == 0
-        assert after.snapshot_slab_bytes == 0
-        assert free_slabs(env) == 0
-        assert rooms(env).1 == 0
-        assert is_too_old(snapshot)?
     }
 }
 

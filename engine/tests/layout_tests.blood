@@ -10,8 +10,8 @@ test "pooled and high-count structs keep their exact layout" {
     assert std.mem.size_of<CacheSlot>() == 56
     // The same without the name, on its way from one place in the cache to another.
     assert std.mem.size_of<CachedBlock>() == 16
-    // TableInfo (128) and two Vec fields (48). One for each table that is held.
-    assert std.mem.size_of<Table>() == 176
+    // TableRow (104) and two Vec fields (48). One for each table that is held.
+    assert std.mem.size_of<Table>() == 152
     assert std.mem.size_of<KeySlot>() == 48
     assert std.mem.size_of<GhostEntry>() == 40
     // ContentId (32) plus nine u64 fields.

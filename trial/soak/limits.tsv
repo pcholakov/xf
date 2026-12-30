@@ -1,19 +1,34 @@
 # What the small soak may measure at most: name, number. `src/limits.rs` and `src/profile.rs` say what
 # each one is. Lower a number when the store gets better. Raising one needs a `Checks: ` line.
 #
-# `slabs` was 9.1 while an index had one small block of memory for each block of the table. Now it is
-# about 5, and what is held hardly grows with the life of a process.
+# `allocated` is about 3200 now. With the fault in `planted/checkpoints.patch` it is about 5080.
 #
-# `blood_kept` has four slabs of 1 MiB. These memtables have 512 KiB, but each takes at least two slabs,
-# one for entries and one for nodes. Right after a checkpoint the pool has those of the last memtable
-# and of the one before it. That is how it should be, and leaves the same 0.2 MB for a leak as before.
-allocated	7200
+# `slabs` is KiB. Each thread holds a few slabs of 16 KiB however little is in them, so what they
+# hold is judged, and not how many times what is live. Before 0.0.2 the two keys of each table had
+# small blocks of their own. The slabs then held 15.8 MB at the end of a soak, and went on growing.
+#
+# `blood_kept` is 5.25 MB. Four slabs of 1 MiB are 4,194,304 of that. These memtables have 512 KiB,
+# but each takes at least two slabs, one for entries and one for nodes. Right after a checkpoint the
+# pool has those of the last memtable and of the one before it. The other 1.05 MB are the
+# `WorkBuffers` that a store keeps from one job to the next, which a new process has not filled. They
+# stop growing: it is 5.58 MB after twice as many records, and 5.50 after four times as many. That
+# leaves 0.25 MB for a leak. One of 1 KiB for each cycle comes to 1 MB: see `planted/kept.patch`.
+#
+# `checkpoint` was between 7386 and 7408 in three soaks. The limit was 7400, and went up by 4 % with
+# the format `XFM6` and `XFT4`. Which records ask for a checkpoint depends only on their LSN, so
+# there are as many as before, and each writes more. If nothing is done ahead, the mean went from
+# 8808 to 9148. We measured the two causes apart:
+# - 215 of the 340 come from `XFT4`. A block now ends before the entry that would make it too large,
+#   and not after it. Blocks are smaller, and the same tables take 2.8 % more bytes in files.
+# - 125 come from the 26 bytes that an entry counts towards the end of a cycle, and not 9. The same
+#   records make 1374 cycles, and not 1299, with a flush and compaction for each.
+allocated	4000
 rust_kept	256
-blood_kept	4800000
+blood_kept	5500000
 files	1025
 orphans	0
 open_deleted	0
 open_tables	65
 heap	1050
-slabs	7
-checkpoint	7400
+slabs	1024
+checkpoint	7700

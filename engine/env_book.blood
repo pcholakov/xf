@@ -165,14 +165,30 @@ priv fn env_book_take(
     .Some(used)
 }
 
-/// Counts `count` slabs as given back by `store`, and returns how many of them to keep, so that
-/// there are at most `max`. The rest stay in the caller's list and go back to the system outside
-/// the lock.
-priv fn env_book_give_back(mut b: EnvBook, store: StoreId, count: u64, max: u64) -> u64 {
-    let .Some(i) = env_book_find(b, store) else { return 0 }
-    b.uses[i].held = b.uses[i].held.saturating_sub(count)
-    let room = std.num.min(max.saturating_sub(env_book_total(b).held), b.free.len())
-        .saturating_sub(b.free_len)
+/// Counts `count` slabs as given back by `store`, and returns how many of them to keep: no more
+/// than the stores' own memtables can still take, if they may have `max`. The rest stay in the
+/// caller's list and go back to the system outside the lock. Otherwise a burst of snapshots would
+/// keep its memory for good.
+///
+/// With `for_snapshots`, `max` is for the memtables that only snapshots need too. Without, a store
+/// counts for no more than it reserved, since only snapshots can need what it has beyond that.
+/// `StoreUse.snapshot` does not say how much that is: it is as old as the store's last report.
+priv fn env_book_give_back(
+    mut b: EnvBook,
+    store: StoreId,
+    count: u64,
+    max: u64,
+    for_snapshots: bool,
+) -> u64 {
+    let .Some(at) = env_book_find(b, store) else { return 0 }
+    b.uses[at].held = b.uses[at].held.saturating_sub(count)
+    let held: u64 = 0
+    for i in 0..b.uses_len {
+        let u = b.uses[i]
+        let counted = if for_snapshots { u.held } else { std.num.min(u.held, u.reserved) }
+        held = held.saturating_add(counted)
+    }
+    let room = std.num.min(max.saturating_sub(held), b.free.len()).saturating_sub(b.free_len)
     std.num.min(count, room)
 }
 

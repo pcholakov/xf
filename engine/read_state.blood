@@ -220,7 +220,7 @@ priv fn read_state_write(
 /// Adds tables that no reader sees yet. The next `drop_unused` drops them unless told not to.
 priv fn read_state_hold(mut s: ReadState, move added: Vec<Table>) {
     for table in move added {
-        let id = table.info.id
+        let id = table.row.id
         let _ = s.claimed.remove(id)
         // Two pieces of work can write the same table. The new one takes the place of the other.
         if held_tables_remove(mut s.tables, id) is .Some(same) { s.metadata_bytes -= same }

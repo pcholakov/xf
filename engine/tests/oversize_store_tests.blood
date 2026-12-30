@@ -348,7 +348,7 @@ test "a reader lets go of a large block after its last entry, and uses small one
                 }
             }
             let (table, rest) = TableBuilder.finish(move t)
-            let info = table.info.clone()
+            let info = table_info(table)
             table_write(info.id, rest)?
             let tables: Map<ContentId, Table> = Map.new()
             tables.insert(info.id, table)

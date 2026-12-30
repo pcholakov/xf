@@ -60,9 +60,9 @@ test "a reader takes the lock of the store once for a table, not for each block"
         for half in 0..2u64 {
             let built = build_table(entries[200 * half..200 * (half + 1)], 128)
             assert table_block_count(built.table) > 10
-            table_write(built.table.info.id, built.bytes)?
-            run.push(built.table.info.id)
-            tables.insert(built.table.info.id, built.table)
+            table_write(built.table.row.id, built.bytes)?
+            run.push(built.table.row.id)
+            tables.insert(built.table.row.id, built.table)
         }
         let state = ReadHandle.new(empty_manifest(), tables, 0)
         defer ReadHandle.release(move state)

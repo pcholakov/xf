@@ -47,6 +47,28 @@ test "a manifest with a table twice in the flush or in one level is refused" {
     }
 }
 
+test "a run that tables leave keeps no room for them" {
+    let (small, large) = (named_table(1), named_table(4))
+    large.key_last = Vec.filled(500_000, 9u8)
+    let run = level_run_of([small.clone(), large.clone()])
+    let gone: Set<ContentId> = Set.new()
+    let _ = gone.insert(large.id)
+    // The smallest buffer has room for more than two short keys.
+    let left = level_run_replaced(run, gone, [])
+    assert level_run_ids(left) == [small.id]
+    assert left.keys.cap() < 100
+    assert left.rows.cap() == 1
+    let next = level_run_replaced(run, gone, [named_table(6)])
+    assert level_run_len(next) == 2
+    assert next.keys.cap() < 100
+    assert next.rows.cap() == 2
+    let _ = gone.insert(small.id)
+    let empty = level_run_replaced(run, gone, [])
+    assert level_run_empty(empty)
+    assert empty.keys.cap() == 0
+    assert empty.rows.cap() == 0
+}
+
 /// Decodes a manifest with one huge level under a step budget, so a quadratic scan cannot pass:
 /// 15,000 tables fit under 150M steps linearly, while the old quadratic check needs more.
 @budget(max_steps: 135_000_000)

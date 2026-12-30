@@ -11,23 +11,19 @@ priv const TABLE_BYTES: u64 = 96
 
 /// A held table with one block and no real file behind it.
 priv fn synthetic_table(i: u64) -> Table {
-    let tail: Vec<u8> = Vec.filled(80, 0u8)
-    let entries_at: Vec<u64> = [0]
-    Table {
-        info: TableInfo {
-            id: ContentId.of(key_of(i)),
-            entry_bytes: 0,
-            entries: 1,
-            deletes: 0,
-            operands: 0,
-            file_bytes: 128,
-            tail_bytes: 80,
-            key_first: key_of(i),
-            key_last: key_of(i),
-        },
-        tail,
-        entries_at,
+    let info = TableInfo {
+        id: ContentId.of(key_of(i)),
+        entry_bytes: 0,
+        entries: 1,
+        deletes: 0,
+        operands: 0,
+        file_bytes: 128,
+        tail_bytes: 80,
+        key_first: key_of(i),
+        key_last: key_of(i),
     }
+    let tail: Vec<u8> = Vec.filled(80, 0u8)
+    table_new(table_row_of(info), tail, info.key_first, info.key_last, [0])
 }
 
 /// A map of `SCALE_TABLES` held tables, numbered so their names differ.
@@ -35,7 +31,7 @@ priv fn scale_tables() -> Map<ContentId, Table> {
     let tables: Map<ContentId, Table> = Map.new()
     for i in 0..SCALE_TABLES {
         let table = synthetic_table(i)
-        tables.insert(table.info.id, table)
+        tables.insert(table.row.id, table)
     }
     tables
 }

@@ -40,6 +40,54 @@ pub struct TableInfo {
     pub key_last: Vec<u8>,
 }
 
+/// One table's fixed-size metadata. Its keys lie in the buffer of the `LevelRun` or `Table` that
+/// has the row.
+priv struct TableRow {
+    priv id: ContentId,
+    priv entry_bytes: u64,
+    priv entries: u64,
+    priv deletes: u64,
+    priv operands: u64,
+    priv file_bytes: u64,
+    priv tail_bytes: u64,
+    /// Where the first key starts in that buffer. The last key follows it.
+    priv keys_at: u64,
+    priv first_len: u64,
+    priv last_len: u64,
+}
+
+/// The row of `t`, without its keys.
+priv fn table_row_of(t: TableInfo) -> TableRow {
+    TableRow {
+        id: t.id,
+        entry_bytes: t.entry_bytes,
+        entries: t.entries,
+        deletes: t.deletes,
+        operands: t.operands,
+        file_bytes: t.file_bytes,
+        tail_bytes: t.tail_bytes,
+        keys_at: 0,
+        first_len: 0,
+        last_len: 0,
+    }
+}
+
+/// What a manifest records about the table of `row`. Copies its keys out of `buffer`.
+priv fn table_row_info(row: TableRow, buffer: [u8]) -> TableInfo {
+    let last_at = row.keys_at + row.first_len
+    TableInfo {
+        id: row.id,
+        entry_bytes: row.entry_bytes,
+        entries: row.entries,
+        deletes: row.deletes,
+        operands: row.operands,
+        file_bytes: row.file_bytes,
+        tail_bytes: row.tail_bytes,
+        key_first: bytes_copy(buffer[row.keys_at..last_at]),
+        key_last: bytes_copy(buffer[last_at..last_at + row.last_len]),
+    }
+}
+
 /// What the index says about a block.
 @derive(Eq)
 priv struct BlockInfo {
@@ -51,12 +99,14 @@ priv struct BlockInfo {
     pub lower: Vec<u8>,
 }
 
-/// A table whose blocks stay in its file. Only the tail is in memory.
+/// A table whose blocks stay in its file. Only the tail and two keys are in memory.
 ///
-/// It is one buffer, as it is in the file, and not one for each block: many small ones that live
-/// as long as the table would leave holes all over the memory of the process.
+/// They are in one buffer, and not in one for each block or key: many small ones that live as long
+/// as the table would leave holes all over the memory of the process.
 priv struct Table {
-    pub info: TableInfo,
+    /// Its keys lie in `tail`.
+    priv row: TableRow,
+    /// The tail as it is in the file, then the first key and the last.
     priv tail: Vec<u8>,
     /// Where the index entry of each block starts in `tail`.
     priv entries_at: Vec<u64>,
@@ -189,7 +239,7 @@ priv fn table_builder_end(mut t: TableBuilder) -> Table {
     t.index.push_u64_le(index_bytes)
     t.index.push_u32_le(TABLE_MAGIC)
     block_builder_add_tail(mut t.builder, t.index)
-    let info = TableInfo {
+    let row = TableRow {
         id: ContentId.of(t.index),
         entry_bytes: t.entry_bytes,
         entries: t.entries,
@@ -197,11 +247,31 @@ priv fn table_builder_end(mut t: TableBuilder) -> Table {
         operands: t.operands,
         file_bytes: t.blocks_end + t.index.len(),
         tail_bytes: t.index.len(),
-        key_first: bytes_copy(t.key_first),
-        key_last: bytes_copy(t.builder.key_last()),
+        keys_at: 0,
+        first_len: 0,
+        last_len: 0,
     }
-    // Copies, because what grew has room to spare.
-    Table { info, tail: bytes_copy(t.index), entries_at: t.entries_at.clone() }
+    table_new(row, t.index, t.key_first, t.builder.key_last(), t.entries_at)
+}
+
+/// The table of `row` with these keys. Copies the rest, because what grew has room to spare.
+priv fn table_new(
+    row: TableRow,
+    tail: [u8],
+    first: [u8],
+    last: [u8],
+    entries_at: Vec<u64>,
+) -> Table {
+    let bytes = Vec.with_capacity<u8>(tail.len() + first.len() + last.len())
+    bytes.push_bytes(tail)
+    bytes.push_bytes(first)
+    bytes.push_bytes(last)
+    let (keys_at, first_len, last_len) = (tail.len(), first.len(), last.len())
+    Table {
+        row: TableRow { keys_at, first_len, last_len, ..row },
+        tail: bytes,
+        entries_at: entries_at.clone(),
+    }
 }
 
 /// Makes the builder like a new one, but keeps memory: up to `BlockBuilder.bytes_kept_max` for
@@ -255,16 +325,17 @@ priv fn table_of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     }
     let blocks_end = info.file_bytes - info.tail_bytes
     if entries_at.len() == 0 || start != blocks_end { fail Corrupt.BadFormat }
-    Table { info: info.clone(), tail: bytes_copy(tail), entries_at: entries_at.clone() }
+    table_new(table_row_of(info), tail, info.key_first, info.key_last, entries_at)
 }
+
+/// What a manifest records about the table, with its keys copied out.
+priv fn table_info(t: Table) -> TableInfo { table_row_info(t.row, t.tail) }
 
 /// How many blocks the table has: at least one.
 priv fn table_block_count(t: Table) -> u64 { t.entries_at.len() }
 
-/// What the table takes: its tail, where the entry of each block starts in it, and its two keys.
-priv fn table_memory_bytes(t: Table) -> u64 {
-    t.tail.len() + table_offset_bytes(t) + t.info.key_first.len() + t.info.key_last.len()
-}
+/// What the table takes: its tail, its two keys, and where the entry of each block starts.
+priv fn table_memory_bytes(t: Table) -> u64 { t.tail.len() + table_offset_bytes(t) }
 
 /// The part of `table_memory_bytes` that only the table itself says, and no manifest.
 priv fn table_offset_bytes(t: Table) -> u64 { 8 * t.entries_at.len() }
@@ -272,7 +343,7 @@ priv fn table_offset_bytes(t: Table) -> u64 { 8 * t.entries_at.len() }
 /// Where block number `block` is.
 priv fn table_place(t: Table, block: u64) -> BlockPlace {
     BlockPlace {
-        table: t.info.id,
+        table: t.row.id,
         block: BlockInfo {
             id: content_id_at(t.tail, t.entries_at[block]),
             start: if block == 0 { 0 } else { t.block_end(block - 1) },
@@ -295,7 +366,7 @@ priv fn Table.lower(t: Table, block: u64) -> [u8] {
 
 /// Tells which keys the table does not have: see filter.blood.
 priv fn table_filter(t: Table) -> [u8] {
-    let end = t.tail.len() - FOOTER_BYTES
+    let end = t.row.tail_bytes - FOOTER_BYTES
     t.tail[std.bytes.load_u64_le(t.tail, end)..end]
 }
 

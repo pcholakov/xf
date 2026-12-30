@@ -400,8 +400,8 @@ priv fn Store.finish_flush(mut s: Store)
     let (added, shares, buffers) = Flush.finish(move flush)
     let infos: Vec<TableInfo> = []
     for table in added {
-        s.traffic.written += table.info.entry_bytes
-        infos.push(table.info.clone())
+        s.traffic.written += table.row.entry_bytes
+        infos.push(table_info(table))
     }
     s.visible.flush = level_run_of(infos)
     // Opening the root would refuse it otherwise. See DESIGN.md "Sizing" for when this happens.

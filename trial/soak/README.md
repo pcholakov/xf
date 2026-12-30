@@ -75,8 +75,9 @@ counts hardly differ from run to run, so a small leak shows after a minute (`src
   deleted table may still be open.
 - **An old process beside a new one.** `a` ends once, and is opened again with the same data. The old
   process may have only a little more files and heap than the new one.
-- **Slabs.** What Blood's allocator holds for small blocks may be only a few times what is in use.
-  It grows without end if many small blocks live long, as those of the table indexes once did.
+- **Slabs.** What Blood's allocator holds for small blocks has a limit in KiB. Each thread keeps a
+  few slabs, however little is in use. But if many small blocks live long, the slabs grow without
+  end. Those of the table indexes once did that, and later those of each table's keys.
 - **Checkpoints.** What one writes, on average, beside the size of a memtable.
 
 There are no limits in seconds, because those depend on the machine.

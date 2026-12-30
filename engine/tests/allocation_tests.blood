@@ -24,6 +24,27 @@ priv fn take_beside_open(mut t: TableBuilder) {
     t.take_finished()
 }
 
+/// One buffer for the tail and both keys, and one for where the entries of blocks start.
+@budget(max_heap_allocs: 2)
+priv fn new_table(row: TableRow, tail: [u8], key: [u8], entries_at: Vec<u64>) -> Table {
+    table_new(row, tail, key, key, entries_at)
+}
+
+/// Whatever lives as long as a table is there thousands of times. If it is small, it keeps memory
+/// that short-lived blocks around it had, and a process then grows for as long as it lives.
+test "a table has no small blocks of memory for its keys" {
+    let builder = TableBuilder.new(100)
+    for i in 0..50u64 { builder.push(key_of(i), .Value, [7u8; 20]) }
+    let (table, _) = TableBuilder.finish(move builder)
+    let tail = table.tail[0..table.row.tail_bytes].to_vec()
+    let copy = new_table(table.row, tail, key_of(3), table.entries_at)
+    let info = table_info(copy)
+    assert info.key_first == key_of(3)
+    assert info.key_last == key_of(3)
+    assert table_memory_bytes(copy) == tail.len() + 8 * table_block_count(table) + 8
+    assert std.bytes.eq(table_filter(copy), table_filter(table))
+}
+
 test "a buffer of just the size that a builder keeps stays when a block is open" {
     let t = TableBuilder.new(16_384)
     t.builder.bytes = Vec.with_capacity<u8>(t.builder.bytes_kept_max)

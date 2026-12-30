@@ -1,0 +1,21 @@
+Each table keeps its keys in small blocks of their own. Breaks the limit on slabs.
+
+diff --git a/engine/table.blood b/engine/table.blood
+--- a/engine/table.blood
++++ b/engine/table.blood
+@@ -110,6 +110,7 @@ priv struct Table {
+     priv tail: Vec<u8>,
+     /// Where the index entry of each block starts in `tail`.
+     priv entries_at: Vec<u64>,
++    priv keys: Vec<Vec<u8>>,
+ }
+ 
+ /// Everything needed to read one block.
+@@ -271,6 +272,7 @@ priv fn table_new(
+         row: TableRow { keys_at, first_len, last_len, ..row },
+         tail: bytes,
+         entries_at: entries_at.clone(),
++        keys: [bytes_copy(first), bytes_copy(last)],
+     }
+ }
+ 

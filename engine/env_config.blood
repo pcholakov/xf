@@ -103,7 +103,7 @@ priv fn oversize_step_max(c: Config) -> u64 {
     std.num.max(7 * (c.record_bytes_max + c.block_bytes_target), OVERSIZE_STEP_BYTES)
 }
 
-/// The most slabs that are kept, whether stores have them or nobody. Rounds each budget down.
+/// The most slabs that the budgets allow, whether stores have them or nobody. Rounds each down.
 priv fn env_slabs_max(c: EnvConfig) -> u64 {
     c.memtable_bytes_max / SLAB_BYTES + c.snapshot_slab_bytes_max / SLAB_BYTES
 }

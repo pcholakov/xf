@@ -51,6 +51,7 @@ xf.groups_of
 xf.held_tables_insert
 xf.level_run_ids
 xf.level_run_push_row
+xf.level_run_replaced
 xf.level_run_tables
 xf.manifest_bytes
 xf.next_run
@@ -74,5 +75,5 @@ xf.read_state_table_set
 xf.sharded_cache_new
 xf.slab_pool_reserved
 xf.slab_pool_trim
-xf.table_builder_end
+xf.table_new
 xf.table_of_tail

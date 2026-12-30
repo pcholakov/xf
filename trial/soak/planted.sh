@@ -1,6 +1,6 @@
 #!/bin/bash
-# Shows that the small soak notices what it is for. Runs parts of it on copies of the repository,
-# three at once, with one of the faults in planted/ in each. Each must fail at the limit that is
+# Shows that the small soak notices what it is for. Runs parts of it on copies of the repository, up
+# to four at once, with one of the faults in planted/ in each. Each must fail at the limit that is
 # named here, and only there.
 #
 #   planted.sh [profile|soak|all] [DIR]
@@ -19,6 +19,7 @@ declare -A limit=(
     [profile-checkpoints]="bytes allocated in Blood"
     [soak-files]="(files at|tables on disk)"
     [soak-heap]="heap at"
+    [soak-slabs]="KiB that slabs hold"
     [soak-checkpoints]="bytes that a checkpoint"
 )
 status=0
