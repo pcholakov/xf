@@ -245,13 +245,17 @@ another). Both have a maximum of 65,536, and zero refuses every reader scan or s
   reserved slots keep `apply` unaffected.
 - `Store.close` and `Env.reclaim` release all of the store's slots at once. A trapped store never
   holds slots from healthy peers.
+- `Reader.get` takes a slot only when a block that it needs is not in the cache, or when the key's
+  complete entry versions in a memtable exceed one slice (more than 4,096 versions or 256 KiB
+  across multiple versions, counting the base value and operands together; a single larger entry
+  still fits in one slice). It returns the slot before it returns.
 - **Pin bound:** one store holds at most `snapshots_max + scans_max + 2` pins. An open scan keeps
   the pin of its snapshot after the snapshot is released, so scans count too; the 2 are the
   writer's reserved snapshot and scan slots.
 
 ### 5.2 Reads of keys with many operands
 
-`Store.get`, `Snapshot.get` and scans copy a key with many operands in bounded slices, each under
+`Store.get`, `Snapshot.get`, `Reader.get` and scans copy a key with many operands in bounded slices, each under
 its own lock. One slice is at most 256 KiB of entries or 4,096 versions, whichever comes first, and
 always includes one version even if larger. One lock passes at most two slices (or one slice plus
 one larger entry). A read continues from an entry's position and header, not from a tree place, so
@@ -347,7 +351,7 @@ maximum, 64 TiB; a shared host sets its own limit).
 | Shared snapshot slab budget exceeded | Local readers | Oldest snapshot-only memtables across stores expire (`SnapshotTooOld`); idle store caveat applies | no |
 | Block cache full | Nobody | Evicts S3-FIFO blocks | no |
 | Reader scan pool full | Caller of reader `scan` | `TooBusy`; writer's reserved slot unaffected | no |
-| Reader snapshot pool full | Caller of reader `snapshot`/`share` | `TooBusy`; writer's reserved slot unaffected | no |
+| Reader snapshot pool full | Caller of reader `snapshot`/`share`, or of a reader `get` that needs a file or reads a key whose in-memory versions exceed one slice | `TooBusy`; writer's reserved slot unaffected | no |
 | Oversize step budget busy | Store helper or `apply` | Waits FIFO; trap frees the turn via `Env.release_oversize` | no |
 | Metadata budget full on `create`/`open`/`import`, or four fifths used by other stores | Caller | `MemoryFull` before admitting store | no |
 | Metadata budget exceeded on a running store | Writer of any store in the `Env` | 1. Shrinks shared cache.<br>2. Expires that store's own snapshots pinning old tables, oldest first.<br>3. Returns retryable `MemoryFull` on `apply` (reads stay open). Never stops the store. | no |

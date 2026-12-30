@@ -1,18 +1,19 @@
 //! What an [`Env`] still does once the process has few handles left, or none. The limit is for the
 //! whole process, so these tests take turns, and no others belong in this file. A store that stops
-//! never gives back its handles, nor those of its snapshots, so no test may stop one with many.
+//! never gives back its handle, nor those of its snapshots, so no test may stop one with many.
+//! Those of its readers do come back.
 #![allow(clippy::unwrap_used, reason = "a test fails by panicking")]
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use xf::{
-    Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Snapshot, Stop,
-    Store, Write,
+    Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Reader, Snapshot,
+    Stop, Store, Write,
 };
 
 const KEY: &[u8] = b"key";
@@ -87,6 +88,29 @@ impl Operators for Failing {
     }
 }
 
+/// Lets the calls that need the value of `MEET` go on once all of them are there. Panics at any
+/// other key that has an operand.
+struct Meeting(Barrier);
+
+const MEET: &[u8] = b"meet";
+
+impl Operators for Meeting {
+    fn id(&self) -> u64 {
+        1
+    }
+    fn apply(&self, key: &[u8], _: Option<&[u8]>, operand: &[u8], out: &mut Output<'_>) {
+        assert_eq!(key, MEET, "as the test wants");
+        self.0.wait();
+        out.extend_from_slice(operand);
+    }
+    fn combine(&self, _: &[u8], _: &[u8], _: &[u8], _: &mut Output<'_>) {
+        panic!("no key has two operands");
+    }
+    fn keep(&self, _: &[u8], _: &[u8]) -> bool {
+        true
+    }
+}
+
 /// Room for `stores` stores with `config`, and for as many snapshots as there can be handles. Only
 /// one large step runs at a time.
 fn env_for(stores: u64, config: Config) -> Env {
@@ -100,7 +124,12 @@ fn env_for(stores: u64, config: Config) -> Env {
     .unwrap()
 }
 
-fn create(env: &Env, path: &Path, config: Config, operators: Failing) -> Result<Store, Error> {
+fn create(
+    env: &Env,
+    path: &Path,
+    config: Config,
+    operators: impl Operators,
+) -> Result<Store, Error> {
     Store::create_in(env, path, LOG, config, LocalOptions::default(), operators)
 }
 
@@ -191,6 +220,131 @@ fn a_store_starts_with_the_last_handle() {
     }
     assert_eq!(take_all(&mut store).len(), 2);
     assert_eq!(env.stats().unwrap().stores_open, 1);
+}
+
+/// Threads that use one reader at once, so that it wants more than one handle.
+fn read_at_once(reader: &Reader) {
+    const THREADS: usize = 8;
+    let barrier = Barrier::new(THREADS);
+    thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                barrier.wait();
+                for _ in 0..500 {
+                    assert_eq!(reader.get(KEY).unwrap(), Some(b"1".to_vec()));
+                    assert_eq!(reader.get_in_memory(KEY).unwrap(), Some(b"1".to_vec()));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_reader_works_without_a_handle_to_spare_and_gives_back_what_it_took() {
+    let alone = Alone::new("reader");
+    let config = Config::default();
+    let env = env_for(1, config);
+    let mut store = create(&env, &alone.dir.join("a"), config, Failing::default()).unwrap();
+    let large = vec![7; (1 << 20) + 1];
+    let puts = [(KEY, b"1".as_slice()), (b"large", &large)];
+    let puts = puts.map(|(key, value)| Write::Put { key, value });
+    store.apply(1, &puts, false).unwrap();
+    let free = take_all(&mut store).len();
+
+    let reader = store.reader().unwrap();
+    read_at_once(&reader);
+    assert!(take_all(&mut store).len() < free);
+    let clone = reader.clone();
+    drop(reader);
+    read_at_once(&clone);
+    drop(clone);
+    assert_eq!(take_all(&mut store).len(), free);
+
+    // This one never gets a second handle, so its threads take turns.
+    let reader = store.reader().unwrap();
+    let mut snapshots = take_all(&mut store);
+    assert_eq!(snapshots.len(), free - 1);
+    read_at_once(&reader);
+    assert_eq!(reader.snapshot().err(), Some(Error::TooMany));
+    // Nor can another take its place after a large value, so it stays and works.
+    for _ in 0..2 {
+        assert_eq!(reader.get(b"large").unwrap().as_ref(), Some(&large));
+        read_at_once(&reader);
+    }
+    // Once there is one, the reader takes it for itself and keeps it.
+    drop(snapshots.pop().unwrap());
+    read_at_once(&reader);
+    assert_eq!(take_all(&mut store).len(), 0);
+    drop(snapshots);
+    let mut snapshot = reader.snapshot().unwrap();
+    assert_eq!(snapshot.get(KEY).unwrap(), Some(b"1".as_slice()));
+    drop(snapshot);
+    drop(reader);
+    assert_eq!(take_all(&mut store).len(), free);
+}
+
+#[test]
+fn a_reader_takes_a_snapshot_with_the_last_handle() {
+    let alone = Alone::new("snapshot");
+    let config = Config::default();
+    let env = env_for(1, config);
+    let mut store = create(&env, &alone.dir.join("a"), config, Failing::default()).unwrap();
+    let put = Write::Put {
+        key: KEY,
+        value: b"1",
+    };
+    store.apply(1, &[put], false).unwrap();
+    let reader = store.reader().unwrap();
+    let mut snapshots = take_all(&mut store);
+    drop(snapshots.pop().unwrap());
+    // The reader keeps none for itself, so the second one can have it, too.
+    for _ in 0..2 {
+        let mut snapshot = reader.snapshot().unwrap();
+        assert_eq!(snapshot.get(KEY).unwrap(), Some(b"1".as_slice()));
+        assert_eq!(take_all(&mut store).len(), 0);
+    }
+}
+
+#[test]
+fn a_reader_of_a_stopped_store_loses_only_the_handle_whose_call_trapped() {
+    const THREADS: usize = 64;
+    let alone = Alone::new("trapped");
+    let config = Config::default();
+    let env = env_for(2, config);
+    let mut filler = create(&env, &alone.dir.join("filler"), config, Failing::default()).unwrap();
+    // The operator panics in a call of the reader, and then in one of a snapshot.
+    for is_reader in [true, false] {
+        let path = alone.dir.join(format!("stops-{is_reader}"));
+        let meeting = Meeting(Barrier::new(THREADS));
+        let mut store = create(&env, &path, config, meeting).unwrap();
+        let merges = [KEY, MEET].map(|key| Write::Merge { key, operand: b"1" });
+        store.apply(1, &merges, false).unwrap();
+        let free = take_all(&mut filler).len();
+
+        let reader = store.reader().unwrap();
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| assert_eq!(reader.get(MEET).unwrap(), Some(b"1".to_vec())));
+            }
+        });
+        assert_eq!(take_all(&mut filler).len(), free - THREADS - 1);
+
+        let stopped = if is_reader {
+            reader.get(KEY).unwrap_err()
+        } else {
+            let mut snapshot = store.snapshot().unwrap();
+            snapshot.get(KEY).unwrap_err()
+        };
+        assert!(matches!(stopped, Error::Stopped(Stop::OperatorPanicked(_))));
+        if is_reader {
+            // The pool is empty at once: the reader has its first handle, and the other is lost.
+            assert_eq!(take_all(&mut filler).len(), free - 2);
+        }
+        // This order takes the store back before the reader lets go of it.
+        drop(store);
+        drop(reader);
+        assert_eq!(take_all(&mut filler).len(), free - 1);
+    }
 }
 
 #[test]

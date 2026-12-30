@@ -456,7 +456,7 @@ pub fn Store.snapshot(s: Store) -> Snapshot fails { xf.TooBusy } {
     Snapshot { inner: s.engine.snapshot()?, files: s.files.share() }
 }
 
-/// Takes snapshots on other threads. Release it when done.
+/// Reads on other threads. Release it when done.
 pub fn Store.reader(s: Store) -> Reader {
     Reader { inner: s.engine.reader(), files: s.files.share() }
 }
@@ -467,6 +467,30 @@ pub linear struct Reader { priv inner: xf.Reader, priv files: OpenFiles }
 /// See `xf.Reader.snapshot`.
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { xf.StoreClosed, xf.TooBusy } {
     Snapshot { inner: r.inner.snapshot()?, files: r.files.share() }
+}
+
+/// See `xf.Reader.share`.
+pub fn Reader.share(r: Reader) -> Reader {
+    Reader { inner: r.inner.share(), files: r.files.share() }
+}
+
+/// The value of `key` after the last applied record: see `xf.Reader.get`. It may read files.
+pub fn Reader.get(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Fs, xf.Operators }
+    fails { xf.StoreClosed, xf.TooBusy, xf.SnapshotTooOld, std.sys.IoError, xf.Corrupt }
+{
+    provide { OpenTables(r.files.dir, r.files.held) } { r.inner.get(key)? }
+}
+
+/// The same as `get`, if that takes no file: see `xf.Reader.get_in_memory`.
+pub fn Reader.get_in_memory(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { xf.Operators }
+    fails { xf.StoreClosed, xf.TooBusy, xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
+{
+    r.inner.get_in_memory(key) catch {
+        std.sys.IoError { .. } => fail WouldBlock {}
+        e => fail e
+    }
 }
 
 /// Gives the reader back. Its snapshots stay.
@@ -507,27 +531,12 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
 @derive(Copy)
 pub struct WouldBlock {}
 
-/// Has no files to read, so that the engine gets no further than what is in memory.
-priv layer MemoryOnly: xf.TableFiles {
-    fn start() -> u64 fails { std.sys.IoError } { fail std.sys.io(.WouldBlock, "") }
-    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {
-        fail std.sys.io(.WouldBlock, "")
-    }
-    fn finish(_file: u64, _id: xf.ContentId) fails { std.sys.IoError } {
-        fail std.sys.io(.WouldBlock, "")
-    }
-    fn read(_id: xf.ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        fail std.sys.io(std.sys.IoKind.WouldBlock, "")
-    }
-    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
-}
-
 /// The same as `get`, if that takes no file: only memtables and cached blocks. It may still wait
 /// for a lock, which nobody holds while using the disk.
 pub fn Snapshot.get_in_memory(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
 {
-    provide { MemoryOnly } {
+    provide { xf.MemoryOnly } {
         s.inner.get(key) catch {
             std.sys.IoError { .. } => fail WouldBlock {}
             e => fail e
@@ -585,7 +594,7 @@ pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
 pub fn Scan.visit_in_memory(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     needs { xf.Operators } fails { xf.SnapshotTooOld, WouldBlock, xf.Corrupt }
 {
-    provide { MemoryOnly } {
+    provide { xf.MemoryOnly } {
         s.inner.visit(bytes_max, f) catch {
             std.sys.IoError { .. } => fail WouldBlock {}
             e => fail e

@@ -149,7 +149,7 @@ priv fn Memtable.push_pieces(m: Memtable, e: Held, mut out: EntryList) {
     let done: u64 = 0
     while done < e.key_len {
         let piece = m.entries.piece(e.key_at + done, e.key_len - done)
-        out.extend_key(piece)
+        entry_list_extend_key(mut out, piece)
         done += piece.len()
     }
     done = 0

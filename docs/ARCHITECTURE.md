@@ -70,7 +70,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 |---:|---|---|
 | 4 | `engine/memtable_read.blood` | Reads of a `Memtable`: one key, scans in chunks both ways, and the slices of a flush |
 | 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `Root`, `TableSet`, level validation and growth |
-| 4 | `engine/table_files.blood` | `TableFiles` service, `table_open`, `table_file`, `block_place_read` |
+| 4 | `engine/table_files.blood` | `TableFiles` service, the `MemoryOnly` layer, `table_open`, `table_file`, `block_place_read` |
 | 4 | `engine/held_tables.blood` | `HeldTables`: the tables a store holds, each counted, and `TableShare`, with which a reader goes through one without a lock |
 | 4 | `engine/cache_shards.blood` | The block cache that stores share: up to 64 `BlockCache`s, each with its own lock |
 | 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
@@ -106,7 +106,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
 | 13 | `disk/table_file.blood` | The file under `new` while a table is built, table listings, and manifest file helpers |
 | 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
-| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
+| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop`, `Reader`, `Snapshot`, `Scan` |
 | 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
 | 16 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
 
@@ -116,9 +116,10 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 |---:|---|---|
 | 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
 | 17 | `embed/status.blood` | The `XF_*` status constants of the C ABI |
-| 18 | `embed/store.blood` | Store `c_*` C ABI functions, boxed handles, `xf_host_lend` zero-copy buffer |
+| 18 | `embed/store.blood` | Store, loan and export `c_*` C ABI functions, boxed handles |
+| 19 | `embed/read.blood` | Reader, snapshot and scan `c_*` C ABI functions, `xf_host_lend` zero-copy buffers |
 | 19 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
-| Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Reader`, `Snapshot`), `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
+| Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Snapshot`), `reader.rs`, `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
 
 ---
 
@@ -143,7 +144,8 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 
 1. Any thread takes a `Snapshot` from a `Reader` (`engine/snapshot.blood`), pinning a `ReadPoint` in `ReadState`.
 2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`block_place_read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
-3. For foreign callers, `embed/store.blood` writes the resolved value (or a packed batch of `(key, value)` pairs for `Scan`) into a buffer owned by the handle and calls `xf_host_lend(ptr, len)`. The Rust binding ties that slice's lifetime to `&mut self` on `Snapshot` or `Scan`, avoiding copies and allocations.
+3. `Reader.get` skips the pin. It takes the same `Lookup` of the newest state under one lock, then uses only blocks that are in the cache. It takes a snapshot, and starts again, only if a block is missing or the key's complete entry versions in a memtable exceed one slice (more than 4,096 versions or 256 KiB across multiple versions, counting base value and operands; a single larger entry still fits in one slice).
+4. For foreign callers, `embed/read.blood` writes the resolved value (or a packed batch of `(key, value)` pairs for `Scan`) into a buffer owned by the handle and calls `xf_host_lend(ptr, len)`. The Rust binding ties that slice's lifetime to `&mut self` on `Snapshot` or `Scan`, avoiding copies and allocations. `Reader::get` copies the value once, because its handle goes back to a pool.
 
 ### Live export and import path
 
@@ -160,7 +162,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | Read the overview, trade-offs, and benchmarks | [PAPER.md](PAPER.md) and [DESIGN.md](DESIGN.md) |
 | Embed `xf` from Blood | [BLOOD_TUTORIAL.md](BLOOD_TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
 | Embed `xf` from Rust | [TUTORIAL.md](TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
-| Call `xf` from C or another language | [C_API.md](C_API.md) and [`embed/store.blood`](../embed/store.blood) |
+| Call `xf` from C or another language | [C_API.md](C_API.md), [`embed/store.blood`](../embed/store.blood) and [`embed/read.blood`](../embed/read.blood) |
 | Audit crash safety and `fsync` rules | [FAULTS.md](FAULTS.md), [`disk/directory.blood`](../disk/directory.blood), [`disk/sync_once.blood`](../disk/sync_once.blood) |
 | Check the compaction backlog proof | [`engine/plan.blood`](../engine/plan.blood) and [`proof/budget.lean`](../proof/budget.lean) |
 | Change a file or table format | [`engine/table.blood`](../engine/table.blood), [`engine/manifest.blood`](../engine/manifest.blood), and [TOOLCHAIN.md#golden-stores](TOOLCHAIN.md#golden-stores) |

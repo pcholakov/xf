@@ -39,6 +39,8 @@ that another store is made from. `cargo doc --open` describes every call. In sho
   another.
 - **`Snapshot`** and **`Scan`** read, on any thread. They lend the bytes they find until the next
   call, so nothing is copied or allocated for it. Copy what must live longer.
+- **`Reader`** gets single keys on any thread, without a snapshot if the answer is in memory. It also
+  takes snapshots for other threads.
 - **`Transaction`** reads writes that are not applied yet.
 - **`Operators`** is what the program defines: how to merge, and which values to drop. Results go
   straight into the store's memory.

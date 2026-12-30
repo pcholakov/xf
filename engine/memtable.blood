@@ -393,7 +393,7 @@ priv fn Memtable.push_entry(
     }
     m.entries.keep_together(MEM_HEADER_BYTES + std.num.min(key.len(), MEM_KEY_TOGETHER_MAX))
     let at = m.entries.add_room(mut pool, MEM_HEADER_BYTES)
-    m.entries.set_u64(at, lsn.raw)
+    slab_bytes_set_u64(mut m.entries, at, lsn.raw)
     // Fits: a record has 2^29 bytes at most.
     m.entries.set_u32(at + 8, key.len().to_u32())
     // Fits: the same.
@@ -413,7 +413,8 @@ priv fn Memtable.insert(mut m: Memtable, node: u32, at: u64, words: u64) {
     assert (end + words) * WORD_BYTES <= MEM_NODE_BYTES
     let start = node.to_u64() * MEM_NODE_BYTES
     let to = start + (at + words) * WORD_BYTES
-    m.nodes.copy_within(to, start + at * WORD_BYTES, (end - at) * WORD_BYTES)
+    let from = start + at * WORD_BYTES
+    slab_bytes_copy_within(mut m.nodes, to, from, (end - at) * WORD_BYTES)
     m.set_word(node, 0, (count + 1).to_u32()) // Fits: at most 61.
 }
 

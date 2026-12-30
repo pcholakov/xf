@@ -683,6 +683,11 @@ pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
 pub fn Store.snapshot(s: Store) -> Snapshot fails { TooBusy }
 pub fn Store.reader(s: Store) -> Reader
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed, TooBusy }
+pub fn Reader.share(r: Reader) -> Reader
+pub fn Reader.get(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    fails { StoreClosed, TooBusy, SnapshotTooOld }
+pub fn Reader.get_in_memory(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    fails { StoreClosed, TooBusy, SnapshotTooOld }
 pub fn Reader.release(move r: Reader)
 pub fn Snapshot.share(s: Snapshot) -> Snapshot fails { SnapshotTooOld, TooBusy }
 pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
@@ -769,6 +774,23 @@ One thread applies records. Any number of others read, each through its own `Sna
   set of tables, which reads the same as the one before.
 - **Any thread can take a snapshot,** with a `Reader` that the store gave it. It gets the state after
   the last applied record.
+- **A `Reader` gets one key without a snapshot, if the answer is in memory.** It copies what the
+  memtables have under one lock, and that is the state it answers from. Then it needs only blocks
+  from the cache. A block is named by the hash of its bytes, so a cached one is right even if its
+  table is gone by then, and nothing has to be pinned.
+  - If a block is not in memory, or the key's complete entry versions in a memtable exceed one
+    slice (more than 4,096 versions or 256 KiB across multiple versions, counting the base value
+    and operands together; a single larger entry still fits in one slice), `get` takes a snapshot
+    and looks the key up again. So the bound on pins stays as it is.
+  - Only then can it fail with `TooBusy`, or with `SnapshotTooOld` if the store expired that
+    snapshot before the call was done. For a multi-slice key, this can happen even when all
+    versions are in memory. If the store was closed meanwhile, it says `StoreClosed` instead.
+  - `get_in_memory` says at once that a block is missing: `WouldBlock`, also when no slot is free.
+  - *Replicas and recovery.* These answers depend on one machine's cache and load, so 24 equal
+    replicas may give different ones. They never change a root. After `TooBusy` the caller releases
+    snapshots and calls again. After `SnapshotTooOld` it calls again, and reads a newer state. After
+    `WouldBlock` it calls `get` where it may wait. `StoreClosed` stays until the store is opened
+    again, with a new `Reader`.
 - **`Snapshot` and `Scan` are linear,** so the compiler rejects one that is never given back. A scan
   holds its own share of the snapshot, so the snapshot it came from can be released first. To read
   from another thread, send it a share through a channel.

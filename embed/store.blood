@@ -1,4 +1,6 @@
-/// The C interface of a store. `rust/src/ffi.rs` is the other side of it.
+/// The C interface of a store. `rust/src/ffi.rs` is the other side of it, and `read.blood` has the
+/// calls that read.
+///
 /// A store, a snapshot or a scan is a number the host passes back. Calls on different ones may run
 /// at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
 /// The operators are the host's. Every call that may need them takes the `context` they expect,
@@ -10,19 +12,12 @@
 /// directory locked until the process ends.
 namespace xf.embed
 
-/// A snapshot, and the value that was read last. That is lent to the host until the next call.
-priv linear struct HostSnapshot { priv snapshot: xf.disk.Snapshot, priv value: Vec<u8> }
-
-/// A scan, and its last batch, which is lent in the same way.
-priv linear struct HostScan { priv scan: xf.disk.Scan, priv pairs: Vec<u8> }
-
-/// What tells the kinds of numbers apart. Each takes a hash to make, so that is done only once.
+/// What tells the kinds of numbers apart, here and in `read.blood`. Each takes a hash to make, so
+/// that is done only once.
 priv const STORE: std.hot.BoxKey<xf.disk.Store> = std.hot.box_key<xf.disk.Store>()
 priv const LOAN: std.hot.BoxKey<xf.disk.Loan> = std.hot.box_key<xf.disk.Loan>()
-priv const READER: std.hot.BoxKey<xf.disk.Reader> = std.hot.box_key<xf.disk.Reader>()
-priv const SNAPSHOT: std.hot.BoxKey<HostSnapshot> = std.hot.box_key<HostSnapshot>()
-priv const SCAN: std.hot.BoxKey<HostScan> = std.hot.box_key<HostScan>()
 priv const EXPORT: std.hot.BoxKey<xf.disk.Export> = std.hot.box_key<xf.disk.Export>()
+
 /// Calls `f` with what the host calls `raw`. Nobody else can use it meanwhile.
 @inline
 priv fn with_box<T: std.Storable + ?Discard>(
@@ -313,259 +308,12 @@ pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
     }
 }
 
-/// Takes a snapshot after the last applied record, whose LSN goes to `lsn`.
-@export("xf_snapshot")
-pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
-        let taken = held.snapshot() catch { xf.TooBusy {} => return TOO_BUSY }
-        lsn = taken.lsn().raw
-        box_snapshot(move taken, mut snapshot)
-    }
-}
-
-priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
-    let boxed = HostSnapshot { snapshot: move taken, value: [] }
-    match std.hot.try_box_new_shared_with_key<HostSnapshot>(move boxed, SNAPSHOT) {
-        .Ok(raw) => {
-            snapshot = raw
-            OK
-        }
-        .Err(extra) => {
-            let HostSnapshot { snapshot: unused, .. } = move extra
-            xf.disk.Snapshot.release(move unused)
-            TOO_MANY
-        }
-    }
-}
-
-/// Something that takes snapshots while another thread uses the store, one thread at a time.
-@export("xf_reader")
-pub fn c_reader(store: u64, mut reader: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
-        let made = held.reader()
-        match std.hot.try_box_new_shared_with_key<xf.disk.Reader>(move made, READER) {
-            .Ok(raw) => {
-                reader = raw
-                OK
-            }
-            .Err(extra) => {
-                xf.disk.Reader.release(move extra)
-                TOO_MANY
-            }
-        }
-    }
-}
-
-/// Gives a reader back.
-@export("xf_reader_release")
-pub fn c_reader_release(reader: u64) -> i32 {
-    retire_box<xf.disk.Reader>(reader, READER) { move held =>
-        xf.disk.Reader.release(move held)
-    }
-}
-
-/// The same as `xf_snapshot`, on any thread.
-@export("xf_reader_snapshot")
-pub fn c_reader_snapshot(reader: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
-    with_box<xf.disk.Reader>(reader, READER) { held =>
-        let taken = held.snapshot() catch {
-            xf.StoreClosed {} => return STORE_CLOSED
-            xf.TooBusy {} => return TOO_BUSY
-        }
-        lsn = taken.lsn().raw
-        box_snapshot(move taken, mut snapshot)
-    }
-}
-
-/// Gives a snapshot back. Its scans go on.
-@export("xf_snapshot_release")
-pub fn c_snapshot_release(snapshot: u64) -> i32 {
-    retire_box<HostSnapshot>(snapshot, SNAPSHOT) { move held =>
-        let HostSnapshot { snapshot: inner, .. } = move held
-        xf.disk.Snapshot.release(move inner)
-    }
-}
-
-/// Makes another handle on the same snapshot point, and writes its number to `out`.
-///
-/// The new handle takes a shared reader snapshot slot. A null `out` is `INVALID`; a failed
-/// call leaves `*out` unchanged.
-@export("xf_snapshot_share")
-pub fn c_snapshot_share(snapshot: u64, out: Option<std.ffi.MutPtr<u64>>) -> i32 {
-    let .Some(dest) = out else { return INVALID }
-    let ticket = match std.hot.try_box_ticket<HostSnapshot>(snapshot, SNAPSHOT) {
-        .Claimed(t) => move t
-        .Busy => return BUSY
-        .Invalid => return INVALID
-    }
-    let (lease, held) = std.hot.box_open<HostSnapshot>(move ticket)
-    let made: Result<xf.disk.Snapshot, i32> = try {
-        .Ok(held.snapshot.share()?)
-    } catch {
-        xf.SnapshotTooOld {} => .Err(SNAPSHOT_TOO_OLD)
-        xf.TooBusy {} => .Err(TOO_BUSY)
-    }
-    std.hot.box_restore(move lease, move held)
-    let shared = match made {
-        .Ok(shared) => move shared
-        .Err(status) => return status
-    }
-    let boxed: u64 = 0
-    let status = box_snapshot(move shared, mut boxed)
-    if status == OK {
-        assert boxed != 0
-        assert boxed != snapshot
-        provide { std.Unsafe } { dest.write(boxed) }
-    }
-    status
-}
-
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
 priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     len = bytes.len()
     if len > out.len { return TOO_SMALL }
     let _ = std.slice.copy_from<u8>(mut out[0..len], bytes.view_of())
     OK
-}
-
-/// Lends `key`'s value with `Host.lend` until the next call. With `in_memory`, returns
-/// `WOULD_BLOCK` instead of reading a file.
-@export("xf_snapshot_get")
-pub fn c_snapshot_get(
-    snapshot: u64,
-    context: u64,
-    key: [u8],
-    in_memory: u32,
-    lent: u64,
-) -> i32 {
-    with_box<HostSnapshot>(snapshot, SNAPSHOT) { held =>
-        provide { xf.disk.RealFiles, Host, HostOperators(context) } {
-            try {
-                let found = if in_memory != 0 {
-                    held.snapshot.get_in_memory(key)?
-                } else {
-                    held.snapshot.get(key)?
-                }
-                if move found is .Some(value) {
-                    held.value = value
-                    // SAFETY: `held` moves soon, but the bytes of a `Vec` are on the heap.
-                    Host.lend(lent, held.value)
-                    OK
-                } else {
-                    NONE
-                }
-            } catch {
-                xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
-                std.sys.IoError { .. } => IO
-                xf.disk.WouldBlock {} => WOULD_BLOCK
-                xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
-            }
-        }
-    }
-}
-
-/// Starts a scan of `from..to`, backward if `is_backward` is set, with its own hold on the state.
-@export("xf_scan")
-pub fn c_scan(
-    snapshot: u64,
-    from: [u8],
-    to: [u8],
-    is_backward: u32,
-    mut scan: u64,
-) -> i32 {
-    with_box<HostSnapshot>(snapshot, SNAPSHOT) { held =>
-        let (lo, hi) = (xf.bytes_copy(from), xf.bytes_copy(to))
-        let go_back = is_backward != 0
-        let inner = try {
-            if go_back { held.snapshot.scan_back(lo, hi)? } else { held.snapshot.scan(lo, hi)? }
-        } catch {
-            xf.SnapshotTooOld {} => return SNAPSHOT_TOO_OLD
-            xf.TooBusy {} => return TOO_BUSY
-        }
-        let made = HostScan { scan: move inner, pairs: [] }
-        match std.hot.try_box_new_shared_with_key<HostScan>(move made, SCAN) {
-            .Ok(raw) => {
-                scan = raw
-                OK
-            }
-            .Err(extra) => {
-                let HostScan { scan: unused, .. } = move extra
-                xf.disk.Scan.close(move unused)
-                TOO_MANY
-            }
-        }
-    }
-}
-
-/// Adds a pair as `Batch` in `rust/src/scan.rs` reads it.
-priv fn push_pair(mut out: Vec<u8>, key: [u8], value: [u8]) {
-    assert key.len < 4_294_967_296 // A record is smaller.
-    assert value.len < 4_294_967_296 // As above.
-    out.push_u64_le(value.len << 32 | key.len) // In one call, as this runs for every pair.
-    out.push_bytes(key)
-    out.push_bytes(value)
-}
-
-/// Lends the next pairs with `Host.lend`, about `bytes_max` of them. `NONE` at the end; with
-/// `in_memory`, `WOULD_BLOCK` instead of reading a file.
-@export("xf_scan_next")
-pub fn c_scan_next(
-    scan: u64,
-    context: u64,
-    bytes_max: u64,
-    in_memory: u32,
-    lent: u64,
-) -> i32 {
-    with_box<HostScan>(scan, SCAN) { held =>
-        let pairs = std.mem.take(mut held.pairs)
-        pairs.clear()
-        let status = provide { xf.disk.RealFiles, Host, HostOperators(context) } {
-            try {
-                let count = if in_memory != 0 {
-                    held.scan.visit_in_memory(bytes_max) { key, value =>
-                        push_pair(mut pairs, key, value)
-                    }?
-                } else {
-                    held.scan.visit(bytes_max) { key, value => push_pair(mut pairs, key, value) }?
-                }
-                if count > 0 { OK } else { NONE }
-            } catch {
-                xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
-                std.sys.IoError { .. } => IO
-                xf.disk.WouldBlock {} => WOULD_BLOCK
-                xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
-            }
-        }
-        held.pairs = pairs
-        // SAFETY: as in `c_snapshot_get`.
-        if status == OK { provide { Host } { Host.lend(lent, held.pairs) } }
-        status
-    }
-}
-
-/// Asks the disk for the scan's first blocks, and returns without waiting for them.
-@export("xf_scan_expect")
-pub fn c_scan_expect(scan: u64) -> i32 {
-    with_box<HostScan>(scan, SCAN) { held =>
-        provide { xf.disk.RealFiles } {
-            try {
-                held.scan.expect()?
-                OK
-            } catch {
-                xf.SnapshotTooOld {} => SNAPSHOT_TOO_OLD
-                xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
-            }
-        }
-    }
-}
-
-/// Gives a scan back, before or after its end.
-@export("xf_scan_close")
-pub fn c_scan_close(scan: u64) -> i32 {
-    retire_box<HostScan>(scan, SCAN) { move held =>
-        let HostScan { scan: inner, .. } = move held
-        xf.disk.Scan.close(move inner)
-    }
 }
 
 /// Begins an export of the published root. The host has to release it.

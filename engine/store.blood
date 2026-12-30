@@ -510,8 +510,7 @@ pub fn Store.reader(s: Store) -> Reader { Reader { state: s.state.share() } }
 pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    let lookup = Lookup { versions: [], blocks: [] }
-    s.state.with { mut state => { lookup = read_state_find(state, read_state_now(state), key) } }
+    let .Some(lookup) = lookup_now(s.state, key) else { assert false } // Only `close` clears it.
     lookup_finish(move lookup, s.state, key, .None) catch {
         SnapshotTooOld {} => assert false // There is no pin that could expire.
         e => fail e

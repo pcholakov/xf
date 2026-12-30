@@ -138,7 +138,7 @@ Trim your log only up to `s.lsn_durable()`, never `s.applied()`. If a record exc
 
 ## Step 3: Linear Snapshots, `Scan.visit`, and Non-Blocking Reads
 
-`Store.snapshot()` pins the latest applied LSN; `Store.reader()` creates a handle that other threads use to take snapshots concurrently while one thread writes. All three handles (`Reader`, `Snapshot`, and `Scan`) are `linear`.
+`Store.snapshot()` pins the latest applied LSN; `Store.reader()` creates a handle that other threads use to take snapshots concurrently while one thread writes, or to get single keys with `Reader.get`. All three handles (`Reader`, `Snapshot`, and `Scan`) are `linear`.
 
 `Scan.visit` lends borrowed `[u8]` views directly into your closure without allocating per pair. `Snapshot.get_in_memory` does not request `std.sys.Fs` in its `needs` clause, so the compiler guarantees it cannot block on disk I/O. A scan that may read files also asks for `xf.disk.ReadAhead`, with which it tells the disk what it will read next. `RealFiles` provides it:
 

@@ -1,8 +1,8 @@
 //! A deterministic, ordered key-value store that runs under a log of the caller.
 //!
 //! One thread at a time writes, through [`Store`]. Any thread reads, through a [`Snapshot`] of its
-//! own. The merge operators are written in Rust: see [`Operators`]. A caller that must read what it
-//! has not applied yet uses a [`Transaction`].
+//! own, or one key at a time through a [`Reader`]. The merge operators are written in Rust: see
+//! [`Operators`]. A caller that must read what it has not applied yet uses a [`Transaction`].
 //!
 //! A trap in the store, or a panic in an operator, stops the store and everything that came from
 //! it. The call that met it returns [`Error::Stopped`], and so does every later one. Other stores
@@ -28,6 +28,7 @@ mod export;
 mod ffi;
 mod helper;
 mod operators;
+mod reader;
 mod scan;
 mod transaction;
 
@@ -43,6 +44,7 @@ pub use export::{Export, ExportCount, Root, exports_in};
 use ffi::Wait;
 use helper::Helper;
 pub use operators::{NoOperators, Operators, Output};
+pub use reader::Reader;
 pub use scan::{Batch, PairRef, Scan};
 pub use transaction::{SavePoint, Transaction, TransactionScan};
 
@@ -167,18 +169,6 @@ pub struct Store {
 pub struct Snapshot {
     raw: Mutex<u64>,
     lsn: u64,
-    shared: Arc<Shared>,
-}
-
-/// Takes snapshots of a store from any thread, while another one applies records. It can outlive
-/// the store, but only to find that it is closed.
-#[derive(Clone)]
-pub struct Reader(Arc<HostReader>);
-
-struct HostReader {
-    raw: u64,
-    /// Held during a call, since only one thread at a time may use `raw`.
-    turn: Mutex<()>,
     shared: Arc<Shared>,
 }
 
@@ -392,23 +382,10 @@ impl Store {
         Export::new(ffi::export(&self.shared, self.raw)?, &self.shared)
     }
 
-    /// Takes snapshots on other threads.
+    /// Reads on other threads.
     pub fn reader(&mut self) -> Result<Reader, Error> {
         let raw = ffi::reader(&self.shared, self.raw)?;
-        Ok(Reader(Arc::new(HostReader {
-            raw,
-            turn: Mutex::new(()),
-            shared: self.shared.clone(),
-        })))
-    }
-}
-
-impl Reader {
-    /// The state after the last applied record. That may be a newer one by the time this returns.
-    pub fn snapshot(&self) -> Result<Snapshot, Error> {
-        let HostReader { raw, turn, shared } = &*self.0;
-        let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Snapshot::new(ffi::reader_snapshot(shared, *raw)?, shared))
+        Ok(Reader::new(raw, self.shared.clone()))
     }
 }
 
@@ -519,12 +496,6 @@ impl Drop for Store {
                 let _ = env.reclaim(self.store_id);
             }
         }
-    }
-}
-
-impl Drop for HostReader {
-    fn drop(&mut self) {
-        ffi::reader_release(&self.shared, self.raw);
     }
 }
 

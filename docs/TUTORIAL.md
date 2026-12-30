@@ -61,7 +61,7 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 
 ## Step 2: Zero-Copy Snapshots, Scans, and Concurrent Readers
 
-One thread writes through `&mut Store`. Any number of threads read through a cloned `Reader`, which creates immutable `Snapshot` handles pinned to the latest applied LSN.
+One thread writes through `&mut Store`. Any number of threads read through a cloned `Reader`, which creates immutable `Snapshot` handles pinned to the latest applied LSN. For a single key, `reader.get(key)` costs less: it returns a copy of the newest value, and takes no snapshot slot when the key's complete in-memory versions (base value and operands) fit in one slice (up to 4,096 versions or 256 KiB, or a single larger entry) and cached blocks. Use a `Snapshot` when several reads must see the same state.
 
 Reads lend memory owned by the store instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
 

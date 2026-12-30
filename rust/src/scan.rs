@@ -143,7 +143,7 @@ impl Drop for Scan {
 /// The two lengths before each pair.
 const PAIR_HEADER_BYTES: usize = 8;
 
-/// Splits what `push_pair` in `store.blood` wrote into the first pair and the rest.
+/// Splits what `push_pair` in `read.blood` wrote into the first pair and the rest.
 #[inline]
 fn split_pair(bytes: &[u8]) -> (PairRef<'_>, &[u8]) {
     let (lengths, rest) = bytes

@@ -1,4 +1,5 @@
-//! The calls between Rust and Blood. `store.blood` and `operators.blood` are the other side.
+//! The calls between Rust and Blood. `store.blood`, `read.blood` and
+//! `operators.blood` are the other side.
 
 use std::ffi::{CStr, c_char};
 use std::os::fd::RawFd;
@@ -115,8 +116,17 @@ unsafe extern "C" {
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_reader(store: u64, reader: *mut u64) -> i32;
+    fn xf_reader_share(reader: u64, out: *mut u64) -> i32;
     fn xf_reader_release(reader: u64) -> i32;
     fn xf_reader_snapshot(reader: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
+    fn xf_reader_get(
+        reader: u64,
+        context: u64,
+        key: *const u8,
+        key_len: usize,
+        in_memory: u32,
+        lent: u64,
+    ) -> i32;
     fn xf_snapshot_release(snapshot: u64) -> i32;
     fn xf_snapshot_share(snapshot: u64, out: *mut u64) -> i32;
     fn xf_snapshot_get(
@@ -243,7 +253,8 @@ fn context_of(shared: &Shared) -> u64 {
 
 /// Makes one call, unless the store has stopped. Stops it if the call traps.
 ///
-/// Returns the positive statuses. Every other function here goes through this one.
+/// Returns the positive statuses. Every other function here goes through this one, except
+/// `reader_release`.
 #[inline]
 fn call(shared: &Shared, f: impl FnOnce() -> i32) -> Result<i32, Error> {
     if let Some(stop) = shared.stop.get() {
@@ -293,7 +304,7 @@ fn trap_message() -> String {
     message.to_string_lossy().into_owned()
 }
 
-/// What the negative statuses in `store.blood` mean.
+/// What the negative statuses in `status.blood` mean.
 fn error_of(status: i32) -> Error {
     match status {
         IO => Error::Io,
@@ -664,7 +675,7 @@ fn root_of(bytes: &[u8; 40]) -> Root {
 }
 
 /// Returns whether the store was closed. One that has stopped for good is not, because a lock in it
-/// may be lost. The same goes for those below: their memory stays taken.
+/// may be lost. The same goes for those below, except readers: their memory stays taken.
 pub fn close(shared: &Shared, store: u64) -> bool {
     let mut is_closed = false;
     // The result does not tell: another thread can stop the store after this has closed it.
@@ -682,9 +693,16 @@ pub fn snapshot_release(shared: &Shared, snapshot: u64) {
     let _ = call(shared, || unsafe { xf_snapshot_release(snapshot) });
 }
 
+/// Gives a reader back, also one of a store that has stopped. That takes no lock, which a call that
+/// trapped could still have: it only counts down who shares the state of the store. The stopped
+/// store is never closed, so it keeps its own share, and this one is not the last. A reader whose
+/// call trapped is busy for good. Blood refuses to release it, and it stays.
 pub fn reader_release(shared: &Shared, reader: u64) {
     // SAFETY: takes no pointers.
-    let _ = call(shared, || unsafe { xf_reader_release(reader) });
+    let status = unsafe { xf_reader_release(reader) };
+    if status == TRAPPED {
+        let _ = failure(shared, status);
+    }
 }
 
 pub fn scan_expect(shared: &Shared, scan: u64) -> Result<(), Error> {
@@ -861,7 +879,19 @@ pub fn reader(shared: &Shared, store: u64) -> Result<u64, Error> {
     Ok(raw)
 }
 
-/// Only one thread at a time may use the reader.
+/// Makes another reader of the same store. Like the two calls below, it needs `reader` to itself.
+pub fn reader_share(shared: &Shared, reader: u64) -> Result<u64, Error> {
+    let mut raw = 0;
+    // SAFETY: the pointer goes to `raw`.
+    if let Err(error) = call(shared, || unsafe { xf_reader_share(reader, &mut raw) }) {
+        if raw != 0 {
+            reader_release(shared, raw);
+        }
+        return Err(error);
+    }
+    Ok(raw)
+}
+
 pub fn reader_snapshot(shared: &Shared, reader: u64) -> Result<(u64, u64), Error> {
     let (mut raw, mut lsn) = (0, 0);
     // SAFETY: the pointers go to separate variables.
@@ -869,6 +899,23 @@ pub fn reader_snapshot(shared: &Shared, reader: u64) -> Result<(u64, u64), Error
         xf_reader_snapshot(reader, &mut raw, &mut lsn)
     })?;
     Ok((raw, lsn))
+}
+
+/// The value of `key` now, which Blood lends until the next call on this reader.
+pub fn reader_get(
+    shared: &Shared,
+    reader: u64,
+    key: &[u8],
+    wait: Wait,
+) -> Result<Option<Lent>, Error> {
+    let (context, in_memory) = (context_of(shared), wait.in_memory());
+    let mut lent = Lent::EMPTY;
+    // SAFETY: the pointer covers `key`, and `lent` lives until the call returns.
+    let status = call(shared, || unsafe {
+        let (at, len) = (key.as_ptr(), key.len());
+        xf_reader_get(reader, context, at, len, in_memory, lent.address())
+    })?;
+    Ok((status != NONE).then_some(lent))
 }
 
 /// The value of `key`, which Blood lends until the next call on this snapshot.
@@ -911,7 +958,7 @@ pub fn scan(
     Ok(raw)
 }
 
-/// The next pairs as `push_pair` in `store.blood` writes them, or nothing at the end. Blood lends
+/// The next pairs as `push_pair` in `read.blood` writes them, or nothing at the end. Blood lends
 /// them until the next call on this scan.
 pub fn scan_next(shared: &Shared, scan: u64, bytes_max: u64, wait: Wait) -> Result<Lent, Error> {
     let (context, in_memory) = (context_of(shared), wait.in_memory());

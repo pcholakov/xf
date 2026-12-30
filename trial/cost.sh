@@ -7,6 +7,7 @@
 # Valgrind, one with twice as many calls as the other, so what is only done once does not count.
 # Unlike time, they are nearly the same on a busy machine. Rust only counts its own allocations.
 #
+# `reader-*` gets a key through a `Reader`, and `fresh-*` through a snapshot taken for that one key.
 # `scan` goes through 20,000 pairs. `examples/cost.rs` and `cost.blood` say what the others do.
 set -euo pipefail
 count=${1:-2000}
@@ -39,7 +40,7 @@ each() { # CALL COUNT COMMAND...
 
 echo "| Call | Blood | Rust | More | Allocations in Blood | in Rust |"
 echo "|---|---|---|---|---|---|"
-for call in table memtable merge scan apply; do
+for call in table memtable merge scan apply {reader,fresh}-{table,memtable}; do
     calls=$count
     [ $call != scan ] || calls=$((count / 500 + 1))
     read -r blood blood_heap blood_sum < <(each $call "$calls" "$scratch/trial" cost)

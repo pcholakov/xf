@@ -70,6 +70,17 @@ priv fn read_state_find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
     l
 }
 
+/// Looks `key` up after the last applied record, under one lock. `None` if the store is closed.
+priv fn lookup_now(state: ReadHandle, key: [u8]) -> Option<Lookup> {
+    let found: Option<Lookup> = .None
+    state.with { mut s =>
+        if !read_state_is_cleared(s) {
+            found = .Some(read_state_find(s, read_state_now(s), key))
+        }
+    }
+    found
+}
+
 /// Combines what the memtables have, then reads blocks from newest to oldest until one settles the
 /// value. `pin` is what holds the point of the lookup. Without one, the caller is the thread that
 /// applies records, so nothing changes meanwhile.
@@ -82,6 +93,44 @@ priv fn lookup_finish(
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     let Lookup { versions, blocks } = move l
+    let found = lookup_combine(move versions, state, pin)?
+    for place in blocks {
+        if entry_settles(found) { break }
+        let .Some(older) = read_handle_find_in_block(state, place, key)? else { continue }
+        found = merge_older(move found, move older)
+    }
+    lookup_value(move found)
+}
+
+/// The same with only the blocks that are in memory. The outer `None` says that one is missing.
+/// Nothing has to hold the point of the lookup, which must not be cut: the lookup has its own copy
+/// of what the memtables had, and a block never changes.
+priv fn lookup_finish_cached(move l: Lookup, state: ReadHandle, key: [u8])
+    -> Option<Option<Vec<u8>>>
+    needs { Operators }
+{
+    assert !lookup_is_cut(l)
+    let Lookup { versions, blocks } = move l
+    let found = lookup_combine(move versions, state, .None) catch {
+        SnapshotTooOld {} => assert false // Only a cut lookup goes back to the memtables.
+    }
+    for place in blocks {
+        if entry_settles(found) { break }
+        let .Some(in_block) = read_handle_find_cached(state, place, key) else { return .None }
+        let .Some(older) = move in_block else { continue }
+        found = merge_older(move found, move older)
+    }
+    .Some(lookup_value(move found))
+}
+
+/// Combines what the memtables have, until something settles the value. `pin`: see `lookup_finish`.
+priv fn lookup_combine(
+    move versions: Vec<Found>,
+    state: ReadHandle,
+    pin: Option<u64>,
+) -> Option<Entry>
+    needs { Operators } fails { SnapshotTooOld }
+{
     let found: Option<Entry> = .None
     for some in move versions {
         if entry_settles(found) { break }
@@ -97,11 +146,11 @@ priv fn lookup_finish(
         if cut is .Some(from) { entry = lookup_add_older(state, pin, cycle, from, move entry)? }
         found = merge_older(move found, move entry)
     }
-    for place in blocks {
-        if entry_settles(found) { break }
-        let .Some(older) = read_handle_find_in_block(state, place, key)? else { continue }
-        found = merge_older(move found, move older)
-    }
+    found
+}
+
+/// The value that all entries of a key together come to.
+priv fn lookup_value(move found: Option<Entry>) -> Option<Vec<u8>> needs { Operators } {
     let .Some(entry) = move found else { return .None }
     let .Some(resolved) = entry_resolve(move entry) else { return .None }
     .Some(resolved.body)

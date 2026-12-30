@@ -53,7 +53,7 @@ pub fn OpenFiles.close(o: OpenFiles) needs { std.sys.Fs } {
 }
 
 /// Closes the file of table `id`. Call it after the file is deleted or replaced, not before.
-pub fn forget_file(held: std.sync.Shared<std.sync.Mutex<HeldFiles>>, id: xf.ContentId)
+priv fn forget_file(held: std.sync.Shared<std.sync.Mutex<HeldFiles>>, id: xf.ContentId)
     needs { std.sys.Fs }
 {
     let found: Option<HeldFile> = .None
@@ -65,7 +65,7 @@ pub fn forget_file(held: std.sync.Shared<std.sync.Mutex<HeldFiles>>, id: xf.Cont
 }
 
 /// The bytes from `start` to `end` of the file of table `id` in the directory `dir`.
-pub fn read_file(
+priv fn read_file(
     dir: str,
     held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
     id: xf.ContentId,
@@ -100,7 +100,7 @@ pub fn read_file(
 }
 
 /// Asks the disk for these bytes without waiting for them. A failure is left for `read_file`.
-pub fn expect_read(
+priv fn expect_read(
     dir: str,
     held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
     id: xf.ContentId,

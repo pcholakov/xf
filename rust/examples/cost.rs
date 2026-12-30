@@ -8,7 +8,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use xf::{Config, Error, LocalOptions, LogRange, Operators, Output, Snapshot, Store, Write};
+use xf::{
+    Config, Error, LocalOptions, LogRange, Operators, Output, Reader, Snapshot, Store, Write,
+};
 
 const KEYS: u64 = 20_000;
 const OPERANDS: u64 = 64;
@@ -108,12 +110,12 @@ fn scan(snapshot: &mut Snapshot) -> Result<u64, Error> {
     Ok(sum)
 }
 
-fn read(snapshot: &mut Snapshot, what: &str, count: u64) -> Result<u64, Error> {
+fn read(reader: &Reader, snapshot: &mut Snapshot, what: &str, count: u64) -> Result<u64, Error> {
     // Every block is in memory after this.
     let mut sum = scan(snapshot)?;
     let (first, keys) = match what {
-        "table" => (0, KEYS),
-        "memtable" => (KEYS, KEYS),
+        "table" | "reader-table" | "fresh-table" => (0, KEYS),
+        "memtable" | "reader-memtable" | "fresh-memtable" => (KEYS, KEYS),
         "merge" => (2 * KEYS, 1),
         "scan" => {
             for _ in 0..count {
@@ -126,8 +128,13 @@ fn read(snapshot: &mut Snapshot, what: &str, count: u64) -> Result<u64, Error> {
     };
     for i in 0..count {
         let key = black_box(key(first + i * 7919 % keys));
-        if let Some(value) = snapshot.get(&key)? {
-            sum += value.len() as u64 + u64::from(value[0]);
+        let mut add = |value: &[u8]| sum += value.len() as u64 + u64::from(value[0]);
+        if what.starts_with("reader-") {
+            reader.get(&key)?.as_deref().map(&mut add);
+        } else if what.starts_with("fresh-") {
+            reader.snapshot()?.get(&key)?.map(&mut add);
+        } else {
+            snapshot.get(&key)?.map(&mut add);
         }
     }
     Ok(sum)
@@ -149,6 +156,7 @@ fn main() -> Result<(), Error> {
     let mut lsn = 0;
     fill(&mut store, &mut lsn)?;
     let mut snapshot = store.snapshot()?;
+    let reader = store.reader()?;
     let start = Instant::now();
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     let mut sum = 0;
@@ -157,7 +165,7 @@ fn main() -> Result<(), Error> {
             put(&mut store, &mut lsn, KEYS + 4 * i % KEYS, 4, false)?;
         }
     } else {
-        sum = read(&mut snapshot, what, count)?;
+        sum = read(&reader, &mut snapshot, what, count)?;
     }
     let ns = start.elapsed().as_nanos();
     let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations;

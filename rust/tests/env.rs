@@ -412,6 +412,176 @@ fn shared_snapshot_slots_cap_readers_while_the_writer_keeps_its_own() {
 }
 
 #[test]
+fn a_reader_gets_what_is_in_memory_while_every_snapshot_slot_is_taken() {
+    let dir = Dir::new("env-reader-get");
+    let env = Env::new(EnvConfig {
+        snapshots_max: 1,
+        ..EnvConfig::for_store(CONFIG, OPTIONS).unwrap()
+    })
+    .unwrap();
+    let path = dir.0.join("a");
+    let mut store = Store::create_in(&env, &path, log_to(9), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let put = |key, value| [Write::Put { key, value }];
+    store.apply(1, &put(b"cold", b"in a table"), true).unwrap();
+    // The table is visible once the next record has made it.
+    store.apply(2, &put(b"warm", b"in memory"), false).unwrap();
+    let reader = store.reader().unwrap();
+    let held = reader.snapshot().unwrap();
+    assert_eq!(reader.snapshot().err(), Some(Error::TooBusy));
+
+    let (cold, warm) = (Some(b"in a table".to_vec()), Some(b"in memory".to_vec()));
+    assert_eq!(reader.get(b"warm").unwrap(), warm);
+    assert_eq!(reader.get_in_memory(b"warm").unwrap(), warm);
+    // Only a read of a file needs a slot, and `get_in_memory` never gets that far.
+    assert_eq!(reader.get(b"cold"), Err(Error::TooBusy));
+    assert_eq!(reader.get_in_memory(b"cold"), Err(Error::WouldBlock));
+    assert_eq!(env.stats().unwrap().snapshots_open, 1);
+    drop(held);
+    assert_eq!(reader.get_in_memory(b"cold"), Err(Error::WouldBlock));
+    assert_eq!(reader.get(b"cold").unwrap(), cold);
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+
+    // Now the block is in the cache.
+    let held = reader.snapshot().unwrap();
+    assert_eq!(reader.get(b"cold").unwrap(), cold);
+    assert_eq!(reader.get_in_memory(b"cold").unwrap(), cold);
+    assert_eq!(reader.get(b"none").unwrap(), None);
+    drop(store);
+    // A closed store says so, even while no slot is free.
+    assert_eq!(reader.get(b"warm"), Err(Error::StoreClosed));
+    assert_eq!(reader.get_in_memory(b"cold"), Err(Error::StoreClosed));
+    drop(held);
+}
+
+/// Record `lsn` puts `lsn` at the key `lsn % RACE_KEYS`. So what a key holds after any record is
+/// known, and a value says which record wrote it.
+const RACE_KEYS: u64 = 40;
+
+fn race_key(n: u64) -> Vec<u8> {
+    format!("race-{n:03}").into_bytes()
+}
+
+/// Checks a read of key `n` that began after record `from` was applied, and ended before any after
+/// `to` was begun.
+fn check_race(n: u64, value: Option<&[u8]>, from: u64, to: u64) {
+    let found = value.map_or(0, |v| u64::from_be_bytes(v[..8].try_into().unwrap()));
+    // The newest record up to `from` that wrote the key, or 0.
+    let oldest = from.saturating_sub((from + RACE_KEYS - n) % RACE_KEYS);
+    assert!(
+        (oldest..=to).contains(&found),
+        "{found} is not in {oldest}..={to}"
+    );
+    assert!(found == 0 || found % RACE_KEYS == n, "{found} at key {n}");
+}
+
+#[test]
+fn threads_that_share_a_reader_agree_with_the_log_while_the_store_writes() {
+    const THREADS: u64 = 8;
+    const RECORDS: u64 = 6000;
+    let dir = Dir::new("reader-race");
+    let env = tight_env(1, OPTIONS).unwrap();
+    let path = dir.0.join("a");
+    let mut store =
+        Store::create_in(&env, &path, log_to(RECORDS), CONFIG, OPTIONS, TriggerOps).unwrap();
+    store.start_helper().unwrap();
+    let reader = store.reader().unwrap();
+    let (begun, applied) = (AtomicU64::new(0), AtomicU64::new(0));
+    let barrier = Barrier::new(THREADS as usize + 1);
+    let (blocked, found) = (AtomicU64::new(0), AtomicU64::new(0));
+    thread::scope(|scope| {
+        for thread in 0..THREADS {
+            let reader = reader.clone();
+            let (begun, applied, barrier) = (&begun, &applied, &barrier);
+            let (blocked, found) = (&blocked, &found);
+            scope.spawn(move || {
+                barrier.wait();
+                let mut i = thread;
+                while applied.load(Ordering::SeqCst) < RECORDS {
+                    i += 1;
+                    let n = i * 7 % RACE_KEYS;
+                    let from = applied.load(Ordering::SeqCst);
+                    match i % 3 {
+                        0 => {
+                            let value = reader.get(&race_key(n)).unwrap();
+                            check_race(n, value.as_deref(), from, begun.load(Ordering::SeqCst));
+                        }
+                        1 => match reader.get_in_memory(&race_key(n)) {
+                            Ok(value) => {
+                                found.fetch_add(1, Ordering::Relaxed);
+                                check_race(n, value.as_deref(), from, begun.load(Ordering::SeqCst));
+                            }
+                            Err(error) => {
+                                assert_eq!(error, Error::WouldBlock);
+                                blocked.fetch_add(1, Ordering::Relaxed);
+                            }
+                        },
+                        _ => {
+                            let mut snapshot = reader.snapshot().unwrap();
+                            let lsn = snapshot.lsn();
+                            assert!((from..=begun.load(Ordering::SeqCst)).contains(&lsn));
+                            check_race(n, snapshot.get(&race_key(n)).unwrap(), lsn, lsn);
+                        }
+                    }
+                }
+            });
+        }
+        barrier.wait();
+        for lsn in 1..=RECORDS {
+            begun.store(lsn, Ordering::SeqCst);
+            let mut value = vec![0; 80];
+            value[..8].copy_from_slice(&lsn.to_be_bytes());
+            write_value(&mut store, lsn, &race_key(lsn % RACE_KEYS), &value).unwrap();
+            applied.store(lsn, Ordering::SeqCst);
+        }
+    });
+    assert!(found.load(Ordering::Relaxed) > 0);
+    println!("{blocked:?} of the reads in memory needed a file");
+    for n in 0..RACE_KEYS {
+        check_race(
+            n,
+            reader.get(&race_key(n)).unwrap().as_deref(),
+            RECORDS,
+            RECORDS,
+        );
+    }
+    assert_eq!(env.stats().unwrap().snapshots_open, 0);
+}
+
+#[test]
+fn an_operator_that_panics_during_a_reader_get_stops_only_its_store() {
+    let dir = Dir::new("reader-panic");
+    let env = tight_env(2, OPTIONS).unwrap();
+    let (path_a, path_b) = (dir.0.join("a"), dir.0.join("b"));
+    let mut a = Store::create_in(&env, &path_a, log_to(9), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let mut b = Store::create_in(&env, &path_b, log_to(9), CONFIG, OPTIONS, TriggerOps).unwrap();
+    let merge = Write::Merge {
+        key: TRIGGER_KEY,
+        operand: b"1",
+    };
+    a.apply(1, &[merge], false).unwrap();
+    write_value(&mut a, 2, b"key", b"a").unwrap();
+    write_value(&mut b, 1, b"key", b"b").unwrap();
+    let (of_a, of_b) = (a.reader().unwrap(), b.reader().unwrap());
+    assert_eq!(of_a.get(b"key").unwrap(), Some(b"a".to_vec()));
+    let stopped = of_a.get(TRIGGER_KEY).unwrap_err();
+    assert!(matches!(stopped, Error::Stopped(Stop::OperatorPanicked(_))));
+    // Every later call says why, and none finds a handle that is busy for good.
+    for _ in 0..3 {
+        assert_eq!(of_a.get(b"key"), Err(stopped.clone()));
+        assert_eq!(of_a.get_in_memory(b"key"), Err(stopped.clone()));
+        assert_eq!(of_a.snapshot().err(), Some(stopped.clone()));
+        assert_eq!(of_b.get(b"key").unwrap(), Some(b"b".to_vec()));
+    }
+    drop(a);
+    assert_eq!(of_a.get(b"key"), Err(stopped));
+    drop(of_a);
+    let mut again = Store::open_in(&env, &path_a, log_to(9), OPTIONS, TriggerOps).unwrap();
+    write_value(&mut again, 1, b"key", b"again").unwrap();
+    let reader = again.reader().unwrap();
+    assert_eq!(reader.get(b"key").unwrap(), Some(b"again".to_vec()));
+}
+
+#[test]
 fn cloned_snapshots_read_the_same_point_while_the_store_writes() {
     let dir = Dir::new("snapshot-clone-read");
     let env = tight_env(1, OPTIONS).unwrap();

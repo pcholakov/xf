@@ -98,6 +98,16 @@ priv fn visit_all(mut s: Scan) -> u64
 @budget(max_heap_allocs: 1, max_buffer_copies: 0, max_steps: 20_000)
 priv fn seek_once(b: Block, key: [u8]) -> BlockPosition { b.seek(key) }
 
+/// The versions, their list, the key and the value. A pin or a snapshot would add
+/// to them.
+@budget(max_heap_allocs: 4, max_buffer_copies: 0, max_steps: 8_000)
+priv fn get_from_memtable(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { Operators }
+    fails { StoreClosed, TooBusy, SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    r.get_in_memory(key)?
+}
+
 /// One write, which goes straight into a slab. No block or body is copied.
 @budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 15_000)
 priv fn apply_one(mut s: Store, lsn: Lsn, mut record: Record)
@@ -239,6 +249,20 @@ test "a record that finds nothing to compact copies nothing, and does little for
             assert s.applied() == Lsn { raw: 999 }
             assert s.work().total == 0
         }
+    }
+}
+
+test "a reader gets a key from the memtable with few allocations, and pins nothing" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(Config.default(), local())?
+        defer Store.close(move s)
+        let writes: Vec<Write> = [.Put { key: key_of(i), value: [7] } for i in 0..1000u64]
+        apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: false })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let pin_next = s.state.with { mut state => state.pin_next }
+        for i in 0..1000u64 { assert get_from_memtable(reader, key_of(i))? == .Some([7]) }
+        assert s.state.with { mut state => state.pin_next } == pin_next
     }
 }
 

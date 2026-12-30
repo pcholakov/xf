@@ -286,7 +286,7 @@ pub fn RunReader.body(r: RunReader) -> [u8] {
 }
 
 /// `Entry.bytes_len` of the entry at the reader's position.
-pub fn RunReader.bytes_len(r: RunReader) -> u64 { r.position.bytes_len() }
+pub fn RunReader.bytes_len(r: RunReader) -> u64 { block_position_bytes_len(r.position) }
 
 /// Moves past the entry at the reader's position.
 pub fn RunReader.skip(mut r: RunReader) {

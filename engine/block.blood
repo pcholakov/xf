@@ -489,7 +489,7 @@ pub fn BlockPosition.kind(p: BlockPosition) -> EntryKind {
 }
 
 /// `Entry.bytes_len` of the position's entry.
-pub fn BlockPosition.bytes_len(p: BlockPosition) -> u64 {
+priv fn block_position_bytes_len(p: BlockPosition) -> u64 {
     let .Some(e) = p.at else { assert false }
     ENTRY_HEADER_BYTES + p.key.len() + e.end - e.body_start
 }

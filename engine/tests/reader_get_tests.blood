@@ -1,0 +1,285 @@
+/// Reads of one key through a `Reader`: what they return, and that they take no snapshot when
+/// memory has the answer.
+namespace xf
+
+/// What came of one read.
+@derive(Eq, Show)
+priv enum GetAnswer { Value { value: Option<Vec<u8>> }, Blocked, TooOld, Closed, Busy }
+
+priv fn is_value(answer: GetAnswer, wanted: [u8]) -> bool {
+    if answer is .Value { value: .Some(bytes) } { std.bytes.eq(bytes, wanted) } else { false }
+}
+
+priv fn ask_get(r: Reader, key: [u8]) -> GetAnswer
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    try { .Value { value: r.get(key)? } } catch {
+        StoreClosed {} => .Closed
+        TooBusy {} => .Busy
+        SnapshotTooOld {} => .TooOld
+        e => fail e
+    }
+}
+
+/// It has no `TableFiles`, so it cannot read a file.
+priv fn ask_memory(r: Reader, key: [u8]) -> GetAnswer needs { Operators } fails { Corrupt } {
+    try { .Value { value: r.get_in_memory(key)? } } catch {
+        StoreClosed {} => .Closed
+        TooBusy {} => .Busy
+        SnapshotTooOld {} => .TooOld
+        std.sys.IoError { kind, .. } => {
+            assert kind is .WouldBlock
+            .Blocked
+        }
+        e => fail e
+    }
+}
+
+/// Puts `key_of(1)` in a table and `key_of(2)` in the memtable. No block is in the cache.
+priv fn put_cold_and_warm(mut s: Store)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    apply(mut s, Lsn { raw: 1 }, Batch {
+        writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: true,
+    })?
+    // The table is visible once the next record has made it.
+    apply(mut s, Lsn { raw: 2 }, Batch {
+        writes: [.Put { key: key_of(2), value: [2] }], is_checkpoint: false,
+    })?
+    assert tables_visible(s).files().len() > 0
+}
+
+test "a reader gets what the store has, from memtables, the cache and tables" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_roomy(0)
+        defer Env.release(move env)
+        let c = checked_new(env, local_brief(), seed)?
+        defer checked_close(move c)
+        let reader = c.store.reader()
+        defer Reader.release(move reader)
+        let r = Random { state: seed }
+        let (blocked, found): (u64, u64) = (0, 0)
+        for _ in 0..600u64 {
+            go_on(mut c)?
+            let key = key_of(r.below(KEY_SPACE))
+            let wanted = c.model.values.get_cloned(key)
+            let in_memory = ask_memory(reader, key)?
+            if in_memory is .Blocked {
+                blocked += 1
+            } else {
+                assert in_memory == .Value { value: wanted.clone() }
+            }
+            if wanted is .Some(_) { found += 1 }
+            assert ask_get(reader, key)? == .Value { value: wanted }
+            assert env.stats().snapshots_open == 0
+        }
+        assert blocked > 0
+        assert found > 0
+    }
+}
+
+test "a reader needs no snapshot for what is in memory, even when none is left" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        put_cold_and_warm(mut s)?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        {
+            let held = reader.snapshot()?
+            defer Snapshot.release(move held)
+            assert ask_reader(reader) == .Busy
+            // The memtable has it.
+            assert is_value(ask_get(reader, key_of(2))?, [2])
+            assert is_value(ask_memory(reader, key_of(2))?, [2])
+            // Nothing in memory has it, and only a read of the file needs a snapshot.
+            assert ask_memory(reader, key_of(1))? == .Blocked
+            assert ask_get(reader, key_of(1))? == .Busy
+            assert env.stats().snapshots_open == 1
+        }
+        assert ask_memory(reader, key_of(1))? == .Blocked
+        assert is_value(ask_get(reader, key_of(1))?, [1])
+        assert env.stats().snapshots_open == 0
+        let held = reader.snapshot()?
+        defer Snapshot.release(move held)
+        // Now the cache has it.
+        assert is_value(ask_get(reader, key_of(1))?, [1])
+        assert is_value(ask_memory(reader, key_of(1))?, [1])
+        // The bounds of the table show that it has no such key.
+        assert ask_memory(reader, key_of(9))? == .Value { value: .None }
+        assert env.stats().snapshots_open == 1
+    }
+}
+
+test "a reader combines operands in the memtable with a cached block, and takes no snapshot" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        put_cold_and_warm(mut s)?
+        apply(mut s, Lsn { raw: 3 }, Batch {
+            writes: [.Merge { key: key_of(1), operand: [3] }], is_checkpoint: false,
+        })?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        assert ask_memory(reader, key_of(1))? == .Blocked
+        assert is_value(ask_get(reader, key_of(1))?, [1, 3])
+        let held = reader.snapshot()?
+        defer Snapshot.release(move held)
+        assert is_value(ask_get(reader, key_of(1))?, [1, 3])
+        assert is_value(ask_memory(reader, key_of(1))?, [1, 3])
+    }
+}
+
+test "a key with more operands than one lock may copy is read in a snapshot" {
+    provide { MemoryTables, Append } {
+        let l = long_new()?
+        defer long_close(move l)
+        long_fill(mut l, 100)?
+        let reader = l.store.reader()
+        defer Reader.release(move reader)
+        let cut: u64 = 0
+        for k in KEYS_LONG {
+            let key = key_of(k)
+            let .Some(lookup) = lookup_now(l.store.state, key) else { assert false }
+            if lookup_is_cut(lookup) { cut += 1 }
+            let wanted: GetAnswer = .Value { value: l.model.values.get_cloned(key) }
+            assert ask_get(reader, key)? == wanted
+            // All of it is in the memtable, so no file is needed.
+            assert ask_memory(reader, key)? == wanted
+        }
+        assert cut >= 2
+        assert l.store.state.with { mut state => state.pins.len() } == 0
+    }
+}
+
+test "a key with too many operands is busy, not blocked, when no snapshot is left" {
+    provide { MemoryTables, Append } {
+        let one = EnvConfig.for_store(long_config(), local())
+        let env = Env.new(EnvConfig { snapshots_max: 1, ..one })?
+        defer Env.release(move env)
+        let s = Store.create_in(env, long_config(), local())?
+        defer Store.close(move s)
+        apply(mut s, Lsn { raw: 1 }, late_batch())?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        let wanted = s.get(key_of(KEY_BARE))?
+        {
+            let held = reader.snapshot()?
+            defer Snapshot.release(move held)
+            assert ask_get(reader, key_of(KEY_BARE))? == .Busy
+            assert ask_memory(reader, key_of(KEY_BARE))? == .Busy
+        }
+        assert ask_get(reader, key_of(KEY_BARE))? == .Value { value: wanted.clone() }
+        assert ask_memory(reader, key_of(KEY_BARE))? == .Value { value: wanted }
+        assert env.stats().snapshots_open == 0
+    }
+}
+
+test "a reader of a closed store says so, and so does a share of it" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 0)
+        defer Env.release(move env)
+        let live = Vec.new_linear<Store>()
+        defer Vec.drain_with(move live) { move s => Store.close(move s) }
+        live.push_linear(Store.create_in(env, tiny(), local())?)
+        put_cold_and_warm(mut live[0])?
+        let reader = live[0].reader()
+        defer Reader.release(move reader)
+        let shared = reader.share()
+        defer Reader.release(move shared)
+        assert is_value(ask_get(shared, key_of(2))?, [2])
+        let owned = live.pop_linear() catch { _ => assert false }
+        Store.close(move owned)
+        for i in 1..3u64 {
+            assert ask_get(reader, key_of(i))? == .Closed
+            assert ask_memory(shared, key_of(i))? == .Closed
+        }
+    }
+}
+
+/// Like `ExpiringTables`, but the store is closed as well.
+priv layer ClosingTables(state: std.sync.Shared<std.sync.Mutex<ReadState>>): TableFiles {
+    fn start() -> u64 fails { std.sys.IoError } { 0 }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {}
+    fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(state) { mut s => {
+            s.pins = Map.new()
+            s.sets = Map.new()
+        } }
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
+}
+
+test "a read that loses its file says whether its snapshot expired or the store was closed" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_snapshots(1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        put_cold_and_warm(mut s)?
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        provide { ExpiringTables(s.state.shared) } {
+            assert ask_get(reader, key_of(1))? == .TooOld
+        }
+        assert env.stats().snapshots_open == 0
+        // The next one gets a newer snapshot.
+        provide { ClosingTables(s.state.shared) } {
+            assert ask_get(reader, key_of(1))? == .Closed
+        }
+        assert env.stats().snapshots_open == 0
+    }
+}
+
+/// How many records the test below applies.
+priv const ROUNDS: u64 = 2000
+
+/// Reads one key until it has the last value. Returns whether it never went back.
+priv fn read_rising(readers: std.sync.Channel<Reader>) -> bool needs { TableFiles, Operators } {
+    let reader = readers.recv() catch { std.sync.ChannelClosed {} => return false }
+    defer Reader.release(move reader)
+    let last: u64 = 0
+    // Ends because the writer does.
+    while last < ROUNDS {
+        let own = reader.share()
+        defer Reader.release(move own)
+        let value = own.get(key_of(1)) catch {
+            StoreClosed {} | TooBusy {} | SnapshotTooOld {} | std.sys.IoError { .. } => return false
+            Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => return false
+        }
+        let now = if value is .Some(bytes) { count_of(bytes) } else { 0 }
+        if now < last { return false }
+        last = now
+    }
+    true
+}
+
+test "shares of a reader on other threads never see the store go back" {
+    provide { MemoryTables, Counter, std.tasks.PoolTasks } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let readers: std.sync.Channel<Reader> = std.sync.Channel.new(2)
+        defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
+        let first = s.reader()
+        assert offer(readers, first.share())
+        assert offer(readers, move first)
+        scope {
+            let one = fork { read_rising(readers) }
+            errdefer std.tasks.Task.cancel(move one)
+            let two = fork { read_rising(readers) }
+            errdefer std.tasks.Task.cancel(move two)
+            for i in 1..=ROUNDS {
+                let writes: Vec<Write> = [.Merge { key: key_of(1), operand: count_bytes(1) }]
+                apply(mut s, Lsn { raw: i }, Batch { writes, is_checkpoint: false })?
+            }
+            assert std.tasks.Task.join_ok(move one)
+            assert std.tasks.Task.join_ok(move two)
+        }
+    }
+}

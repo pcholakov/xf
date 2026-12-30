@@ -1,6 +1,6 @@
 # `xf` C Interface Reference
 
-`embed/store.blood`, `embed/env.blood`, `embed/status.blood`, and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
+`embed/store.blood`, `embed/read.blood`, `embed/env.blood`, `embed/status.blood`, and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
 
 ---
 
@@ -11,7 +11,7 @@ Every live object is an opaque `u64` handle: **environment**, **store**, **loan*
 - **Cross-handle concurrency is safe.** Calls on *different* handles may run concurrently on any OS threads.
 - **Same-handle concurrency is refused while a lease is held.** Two calls on the same handle do not race; if one overlaps another's box lease, the second immediately returns `XF_BUSY` (`-1`). This holds for environment handles too, although a call leases one only for the moment that it takes to make a counted share: see [Environment calls](#environment-calls) for how several threads use one environment.
 - **Invalid or retired handles** return `XF_INVALID` (`-2`).
-- **One `context` per store.** Every call that may invoke host operators accepts a `u64 context` pointer. Pass the same `context` for a store and all loans, snapshots, and scans derived from it, and keep what it points to alive until all calls return.
+- **One `context` per store.** Every call that may invoke host operators accepts a `u64 context` pointer. Pass the same `context` for a store and all loans, readers, snapshots, and scans derived from it, and keep what it points to alive until all calls return.
 
 ---
 
@@ -22,7 +22,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | Constant | Value | Meaning |
 |---|---:|---|
 | `XF_OK` | `1` | Call succeeded. |
-| `XF_NONE` | `2` | Key absent (`xf_snapshot_get`), scan ended (`xf_scan_next`), no loan available (`xf_lend`), or loan finished (`xf_loan_advance`). |
+| `XF_NONE` | `2` | Key absent (`xf_snapshot_get`, `xf_reader_get`), scan ended (`xf_scan_next`), no loan available (`xf_lend`), or loan finished (`xf_loan_advance`). |
 | `XF_TOO_SMALL` | `3` | Caller buffer too small; `*len` holds required byte count. Retry with a larger buffer. |
 | `XF_TRAPPED` | `0` | Blood assertion or runtime trap fired. Call `blood_last_trap_msg()` on the same thread for details. |
 | `XF_BUSY` | `-1` | Handle is in use on another thread or was lost to a trap. |
@@ -34,14 +34,14 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | `XF_OUT_OF_ORDER` | `-12` | `lsn <= applied`. Store unchanged. |
 | `XF_RECORD_TOO_LARGE` | `-13` | Record exceeded `record_bytes_max`. Store unchanged; apply empty batch at same LSN. |
 | `XF_STOPPED` | `-14` | Store stopped on a disk or corruption error. Call `xf_stop_cause` for details. |
-| `XF_SNAPSHOT_TOO_OLD` | `-15` | Snapshot expired or store closed. |
+| `XF_SNAPSHOT_TOO_OLD` | `-15` | Snapshot expired or store closed. From `xf_reader_get`: the store expired the snapshot that the call held, while it read a file or read a key whose in-memory versions (base value and operands) exceeded one slice. Call again. |
 | `XF_TOO_MANY` | `-16` | Handle table full. |
 | `XF_WOULD_BLOCK` | `-17` | `in_memory != 0` read needed disk I/O; retry with `in_memory = 0`. |
 | `XF_STORE_CLOSED` | `-18` | Parent store of `reader` or `export` closed. |
 | `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced. |
 | `XF_TAKEN` / `XF_TARGET_DAMAGED` / `XF_EXPORT_UNDERWAY` | `-20` .. `-22` | Export directory has non-export files (`-20`), newest export corrupt (`-21`), or another export already holds the store's root (`-22`). |
 | `XF_MEMORY_FULL` | `-23` | The shared environment has too little memory. From create, open, or import: no room for the store's memtables or table metadata. From `xf_apply`: the tables of all stores in the environment need too much memory, a condition global to that environment. The record is not applied, so the applied LSN and all keys and values are as before, and the store is not stopped and can still be read. But the call may have made room first: snapshots can have expired (`XF_SNAPSHOT_TOO_OLD`), the shared cache can be smaller, and a root that was waiting can have been published, which raises the durable LSN. Never skip the record; apply the same one again. The condition clears once enough tables are freed: the owning store runs cleanup (`xf_apply`, or `xf_publish` when a root waits), closes (`xf_close`), or is reclaimed (`xf_env_reclaim`); or the operator raises `metadata_bytes_max` with `xf_env_resize_metadata` or `cache_bytes_max` with `xf_env_resize_cache` sufficiently. Releasing a snapshot alone does not free its table metadata immediately; the owning store must run cleanup, close, or be reclaimed. |
-| `XF_TOO_BUSY` | `-24` | Every shared slot for a scan, or for a snapshot, in the environment is in use. Retry later. The store's writer keeps one reserved slot of each kind. |
+| `XF_TOO_BUSY` | `-24` | Every shared slot for a scan, or for a snapshot, in the environment is in use. `xf_reader_get` needs a snapshot slot if it must read a file, or if a memtable holds more than one slice of complete entry versions for the key (more than 4,096 versions or 256 KiB across multiple versions, counting the base value and operands together; a single larger entry still fits in one slice), even with all of it in memory. Retry later. The store's writer keeps one reserved slot of each kind. |
 
 ---
 
@@ -49,6 +49,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 
 - Blood catches traps inside every `xf_*` entry point and returns `XF_TRAPPED` (`0`) without unwinding across C.
 - A trapped handle stays `XF_BUSY` and its Blood memory remains allocated until process exit.
+- After a trap, the host may still call `xf_reader_release` on every reader of the store, on any thread. It takes no lock that the trapped call could hold. The reader whose call trapped returns `XF_BUSY` and stays allocated, so each trapped call loses one handle at most. Do not release snapshots or close scans of that store: they need such a lock.
 - `xf_create`, `xf_open`, and `xf_import` write the directory's lock file descriptor into `*lock`. When `env` is nonzero they require a non-null `out_store_id` and write the store's id there, which `xf_env_reclaim` takes; when `env` is zero, `out_store_id` may be null or receives zero. The `store`, `lock`, and `out_store_id` outputs are written only on `XF_OK`; on any failure, including `XF_TOO_MANY`, they are left unchanged.
 - If a store stops due to a trap or host panic (so `xf_close` is skipped), the host may close `*lock` **once no helper or writer thread is using the store**, allowing the same process to immediately reopen the directory and replay. With a shared environment, call `xf_env_reclaim(env, store_id)` as well, under the same condition: no thread may be in a call on the store, not even one that waits inside `xf_apply` or `xf_loan_advance`.
 - With a shared environment, call `xf_env_release_oversize(env, store_id)` **at once** when `xf_apply`, `xf_publish`, `xf_lend`, `xf_loan_advance`, or `xf_take_back` returns `XF_TRAPPED`, on the thread that made the call. The store may have trapped while it worked on an entry of more than 1 MiB, and until this call other stores can wait for that memory. Other threads may still be using the store. It keeps all else that it reserved until `xf_env_reclaim`. Calling this twice, or for a store that has no such memory, does nothing. Use a handle that no other thread is using, so that this cannot return `XF_BUSY`: other stores wait until it succeeds.
@@ -66,11 +67,11 @@ The host links five C symbols that Blood invokes during writes, compaction, and 
 | `int32_t xf_host_apply(context, key, key_len, has_value, val, val_len, op, op_len, out, out_len, *len)` | Writes merged value into zeroed `out[0..out_len]` and total length into `*len`. Returns `0` on success, `-1` on panic/failure. |
 | `int32_t xf_host_combine(context, key, key_len, older, older_len, newer, newer_len, out, out_len, *len)` | Combines two operands into `out`, setting `*len`. Returns `0` or `-1`. |
 | `int32_t xf_host_keep(context, key, key_len, val, val_len)` | Returns `1` to keep, `0` to drop, `-1` on panic/failure. |
-| `void xf_host_lend(uint64_t lent, const uint8_t *at, size_t len)` | Records a zero-copy borrow of Blood-owned bytes during `xf_snapshot_get` or `xf_scan_next`. |
+| `void xf_host_lend(uint64_t lent, const uint8_t *at, size_t len)` | Records a zero-copy borrow of Blood-owned bytes during `xf_snapshot_get`, `xf_reader_get` or `xf_scan_next`. |
 
 ### Zero-copy lending lifetime
 
-When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to `xf_host_lend` stays valid **until the next call on that same snapshot or scan handle** (including `xf_snapshot_release` / `xf_scan_close`). Calling `xf_snapshot_get` or `xf_scan_next` again overwrites or frees the lent buffer. Do not dereference lent bytes if the call returned anything other than `XF_OK` (or if the host stopped the store concurrently).
+When `xf_snapshot_get`, `xf_reader_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to `xf_host_lend` stays valid **until the next call on that same snapshot, reader or scan handle** (including `xf_snapshot_release` / `xf_reader_release` / `xf_scan_close`). Calling one of them again overwrites or frees the lent buffer. Do not dereference lent bytes if the call returned anything other than `XF_OK` (or if the host stopped the store concurrently).
 
 ---
 
@@ -86,7 +87,7 @@ When `xf_snapshot_get` or `xf_scan_next` returns `XF_OK`, the pointer passed to 
 - **Environment:** `xf_env_new`, `xf_env_share`, `xf_env_release`, `xf_env_resize_cache`, `xf_env_resize_metadata`, `xf_env_stats`, `xf_env_reclaim`, `xf_env_release_oversize`, `xf_env_for_store`
 - **Lifecycle:** `xf_defaults`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
-- **Reads:** `xf_snapshot`, `xf_snapshot_share`, `xf_reader`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
+- **Reads:** `xf_snapshot`, `xf_snapshot_share`, `xf_reader`, `xf_reader_share`, `xf_reader_get`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
 
 ### Environment calls
@@ -111,6 +112,20 @@ Either way, make two more handles at the start, each with a mutex of its own: on
 ### Snapshots
 
 `xf_snapshot_share(snapshot, out)` makes another handle on the same snapshot point and writes its number to `*out`. The new handle takes one of the shared reader snapshot slots; it never takes a writer's reserved slot. Calls on the two handles may run concurrently, and each handle keeps its own lent buffer. A null `out` returns `XF_INVALID`. On any failure, `*out` is unchanged. It returns `XF_SNAPSHOT_TOO_OLD` if the snapshot has expired or its store is closed, `XF_TOO_BUSY` if every shared snapshot slot is in use, and `XF_TOO_MANY` if the handle table is full; in the last case the new snapshot is released.
+
+### Readers
+
+A reader reads the store on any thread while another thread writes. `xf_reader(store, *reader)` makes the first one.
+
+`xf_reader_share(reader, out)` makes another reader of the same store and writes its number to `*out`. Calls on the two may run concurrently, so give each thread its own. It takes a handle but no snapshot slot. A null `out` returns `XF_INVALID`, and a full handle table returns `XF_TOO_MANY`. On any failure, `*out` is unchanged.
+
+`xf_reader_get(reader, context, key, key_len, in_memory, lent)` lends the value of `key` after the last applied record. For one key it costs less than taking a snapshot, but two calls may see different records.
+
+- **If memtables and cached blocks have the answer,** it takes no snapshot slot, so it works even when all are in use. The last case below is the exception.
+- **If it needs a file,** it holds a snapshot slot until it returns. It can then return `XF_TOO_BUSY` when no slot is free, or `XF_SNAPSHOT_TOO_OLD` when the store expired its snapshot before the disk had answered. The caller can retry either. With `in_memory != 0` it returns `XF_WOULD_BLOCK` instead, without a slot.
+- **If the key's complete entry versions in a memtable exceed one slice** (more than 4,096 versions or 256 KiB across multiple versions, counting the base value together with operands; a single larger entry still fits in one slice), it holds a slot and keeps the memtable until it returns, even if all of it is in memory and with either value of `in_memory`. So it can return `XF_TOO_BUSY` or `XF_SNAPSHOT_TOO_OLD` here, too.
+
+It returns `XF_STORE_CLOSED` once the store is closed. The reader keeps the memory of the last value until the next value that it reads, or until its release.
 
 ---
 

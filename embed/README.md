@@ -5,7 +5,8 @@ on it.
 
 | part | file |
 |---|---|
-| Store, snapshot, scan, loan and export calls | `store.blood` |
+| Store, loan and export calls | `store.blood` |
+| Reader, snapshot and scan calls | `read.blood` |
 | Status codes | `status.blood` |
 | Environment and store lifecycle calls | `env.blood` |
 | The operators that the host program provides | `operators.blood` |

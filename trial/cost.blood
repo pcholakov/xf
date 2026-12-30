@@ -77,16 +77,18 @@ priv fn cost_scan(s: xf.disk.Snapshot, from: u64, to: u64) -> u64
     }
 }
 
-priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
+priv fn cost_read(r: xf.disk.Reader, s: xf.disk.Snapshot, what: str, count: u64) -> u64
     needs { xf.disk.ReadAhead, std.sys.Fs, xf.Operators }
-    fails { Failure, xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError, xf.Corrupt }
+    fails {
+        Failure, xf.StoreClosed, xf.SnapshotTooOld, xf.TooBusy, std.sys.IoError, xf.Corrupt,
+    }
 {
     let sum: u64 = 0
     // Every block is in memory after this.
     sum += cost_scan(s, 0, COST_KEYS)?
     let first = match what {
-        "table" => 0
-        "memtable" => COST_KEYS
+        "table" | "reader-table" | "fresh-table" => 0
+        "memtable" | "reader-memtable" | "fresh-memtable" => COST_KEYS
         "merge" => 2 * COST_KEYS
         "scan" => {
             for _ in 0..count { sum += cost_scan(s, 0, COST_KEYS)? }
@@ -98,7 +100,16 @@ priv fn cost_read(s: xf.disk.Snapshot, what: str, count: u64) -> u64
     let keys = if what == "merge" { 1 } else { COST_KEYS }
     for i in 0..count {
         let key = cost_key(first + i * 7919 % keys)
-        if s.get(key)? is .Some(value) { sum += value.len() + value[0].to_u64() }
+        let found = if what.starts_with("reader-") {
+            r.get(key)?
+        } else if what.starts_with("fresh-") {
+            let own = r.snapshot()?
+            defer xf.disk.Snapshot.release(move own)
+            own.get(key)?
+        } else {
+            s.get(key)?
+        }
+        if found is .Some(value) { sum += value.len() + value[0].to_u64() }
     }
     sum
 }
@@ -119,6 +130,8 @@ pub fn cost(dir: str, what: str, count: u64)
             xf.TooBusy {} => fail Failure { what: "every snapshot slot was busy" }
         }
         defer xf.disk.Snapshot.release(move snapshot)
+        let reader = store.reader()
+        defer xf.disk.Reader.release(move reader)
         let start = std.perf.now_ns()
         let allocations = std.perf.heap_allocs()
         let sum: u64 = 0
@@ -128,7 +141,7 @@ pub fn cost(dir: str, what: str, count: u64)
                 cost_apply(mut store, [cost_put(first + j) for j in 0..4u64], false)?
             }
         } else {
-            sum = cost_read(snapshot, what, count) catch {
+            sum = cost_read(reader, snapshot, what, count) catch {
                 Failure { what: w } => fail Failure { what: w }
                 _ => fail Failure { what: "a read failed" }
             }

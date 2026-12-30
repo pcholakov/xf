@@ -77,6 +77,55 @@ fn snapshot_share_refuses_null_output_and_invalid_handles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn reader_share_refuses_null_output_and_invalid_handles() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-reader-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let (log, config, options) = (
+        LogRange::default(),
+        Config::default(),
+        LocalOptions::default(),
+    );
+    let (store, _lock, _) = create(0, &shared, &dir.join("s"), log, config, options).unwrap();
+    let first = reader(&shared, store).unwrap();
+    let mut out = 777u64;
+    // SAFETY: the null output needs no writable memory.
+    let result = call(&shared, || unsafe {
+        xf_reader_share(first, std::ptr::null_mut())
+    });
+    assert_eq!(result, Err(Error::Unexpected(INVALID)));
+    for number in [u64::MAX, store] {
+        // SAFETY: the pointer goes to `out`, which nothing else refers to.
+        let result = call(&shared, || unsafe { xf_reader_share(number, &mut out) });
+        assert_eq!(result, Err(Error::Unexpected(INVALID)));
+        assert_eq!(out, 777);
+    }
+    // The refused calls left the reader usable, and its share outlives it.
+    let second = reader_share(&shared, first).unwrap();
+    assert_ne!(second, first);
+    reader_release(&shared, first);
+    assert!(matches!(
+        reader_get(&shared, first, b"key", Wait::ForDisk),
+        Err(Error::Unexpected(INVALID))
+    ));
+    assert!(matches!(
+        reader_get(&shared, second, b"key", Wait::ForDisk),
+        Ok(None)
+    ));
+    assert!(close(&shared, store));
+    assert!(matches!(
+        reader_get(&shared, second, b"key", Wait::Never),
+        Err(Error::StoreClosed)
+    ));
+    reader_release(&shared, second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 
@@ -322,12 +371,13 @@ fn progress_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {
 /// Takes a snapshot or a reader.
 fn take(w: &World, r: &mut Random, number: u64) -> Answer {
     let (mut made, mut lsn) = (0, 0);
-    let kind = r.below(4);
+    let kind = r.below(5);
     // SAFETY: the pointers go to separate variables.
     let result = call(&w.shared, || unsafe {
         match kind {
             0 => xf_snapshot(number, &mut made, &mut lsn),
             1 => xf_reader(number, &mut made),
+            2 => xf_reader_share(number, &mut made),
             _ => xf_reader_snapshot(number, &mut made, &mut lsn),
         }
     });
@@ -340,13 +390,18 @@ fn take(w: &World, r: &mut Random, number: u64) -> Answer {
 fn get_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     let (key, in_memory) = (r.key(), (r.below(4) == 0).into());
     let context = context_of(&w.shared);
-    // Another thread may use the same snapshot, so nothing here may read what was lent.
+    let is_reader = r.below(2) == 0;
+    // Another thread may use the same handle, so nothing here may read what was lent.
     let mut lent = Lent::EMPTY;
     // SAFETY: the pointer covers `key`, `lent` outlives the call, and `context` belongs to
     // `shared`.
     let result = call(&w.shared, || unsafe {
         let (at, len) = (key.as_ptr(), key.len());
-        xf_snapshot_get(number, context, at, len, in_memory, lent.address())
+        if is_reader {
+            xf_reader_get(number, context, at, len, in_memory, lent.address())
+        } else {
+            xf_snapshot_get(number, context, at, len, in_memory, lent.address())
+        }
     });
     // The operator may have failed on another thread during the call.
     let is_stopped = matches!(result, Err(Error::Stopped(_)));
@@ -354,6 +409,9 @@ fn get_anything(w: &World, r: &mut Random, number: u64) -> Answer {
         result == Ok(OK) || is_stopped || lent.len() == 0,
         "lent without a value"
     );
+    if is_reader {
+        return (result, &[Error::StoreClosed, Error::SnapshotTooOld]);
+    }
     (result, &[Error::SnapshotTooOld])
 }
 

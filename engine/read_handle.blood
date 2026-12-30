@@ -196,15 +196,25 @@ priv fn read_handle_expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64
     for b in missing { TableFiles.expect(b.table, b.start, b.end) }
 }
 
+/// The entry for `key` in a block that is in memory, if it has one. The outer `None` says that the
+/// block is not there. Nothing has to pin the block's table: the name of a block is the hash of its
+/// bytes, so one that is found is right, even if its table is gone.
+priv fn read_handle_find_cached(h: ReadHandle, place: BlockPlace, key: [u8])
+    -> Option<Option<Entry>>
+{
+    let .Some(held) = h.cached(place.block.id) else { return .None }
+    defer std.sync.Shared.release(move held)
+    let found: Option<Entry> = .None
+    held.with { block => { found = block.find(key) } }
+    .Some(found)
+}
+
 /// The entry for `key` in a block, if it has one. Copies only that.
 priv fn read_handle_find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -> Option<Entry>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
+    if read_handle_find_cached(h, place, key) is .Some(found) { return found }
     let id = place.block.id
-    if h.cached(id) is .Some(held) {
-        defer std.sync.Shared.release(move held)
-        return held.with { block => block.find(key) }
-    }
     let block = block_place_read(place)?
     let found = block.find(key)
     h.keep(id, move block)

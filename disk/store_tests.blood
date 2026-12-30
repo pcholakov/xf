@@ -753,6 +753,62 @@ test "a read in memory gives what the others give, or says that it needs a file"
     }
 }
 
+test "a reader gets one key from memory, or says that it needs a file" (seed: u64) {
+    let r = Reference.new(seed, 200)?
+    provide {
+        DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
+    } {
+        let c = Caller.new()
+        // Room for every block.
+        let options = xf.local()
+        options.cache_bytes_max = 1_048_576
+        let live = Vec.new_linear<Store>()
+        defer Vec.drain_with(move live) { move s => Store.close(move s) }
+        live.push_linear(Store.create(STORE_PATH, c.log, xf.tiny(), options)?)
+        replay(mut live[0], mut c, r)?
+        let reader = live[0].reader()
+        defer Reader.release(move reader)
+        let (blocked, found): (u64, u64) = (0, 0)
+        for n in 0..xf.KEY_SPACE {
+            let key = xf.key_of(n)
+            let early: Option<Option<Vec<u8>>> = .None
+            try { early = .Some(reader.get_in_memory(key)?) } catch {
+                WouldBlock {} => { blocked += 1 }
+                e => fail e
+            }
+            if early is .None {
+                // A failed read stops nothing.
+                Nemesis.inject(.ReadFails, 1)
+                let has_failed = try { let _ = reader.get(key)?; false } catch {
+                    std.sys.IoError { .. } => true
+                    e => fail e
+                }
+                assert has_failed
+            }
+            let value = reader.get(key)?
+            if early is .Some(same) { assert same == value }
+            // The block is in the cache now.
+            assert reader.get_in_memory(key)? == value
+            assert live[0].get(key)? == value
+            if value is .Some(_) { found += 1 }
+        }
+        assert blocked > 0
+        assert found > 10
+        let shared = reader.share()
+        defer Reader.release(move shared)
+        let owned = live.pop_linear() catch { _ => assert false }
+        Store.close(move owned)
+        assert try { let _ = shared.get(xf.key_of(1))?; false } catch {
+            xf.StoreClosed {} => true
+            e => fail e
+        }
+        assert try { let _ = reader.get_in_memory(xf.key_of(1))?; false } catch {
+            xf.StoreClosed {} => true
+            e => fail e
+        }
+    }
+}
+
 test "a scan of an empty range reads no table" {
     provide {
         DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,
@@ -876,5 +932,10 @@ test "a store closes and opens again on a real file system" {
         s.publish()?
         assert s.root_defined() == r.last
         assert s.lsn_durable() == r.last.lsn
+        let reader = s.reader()
+        defer Reader.release(move reader)
+        for n in 0..xf.KEY_SPACE {
+            assert reader.get(xf.key_of(n))? == s.get(xf.key_of(n))?
+        }
     }
 }

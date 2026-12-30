@@ -25,7 +25,7 @@ priv fn snapshot_new(state: ReadHandle, is_writer: bool) -> Snapshot
     Snapshot { lsn, state: state.share(), pin, is_writer, slot }
 }
 
-/// Takes snapshots of a store from any thread, while another one applies records.
+/// Reads a store from any thread, while another one applies records.
 ///
 /// It can outlive the store, but only to find that it is closed.
 pub linear struct Reader { priv state: ReadHandle }
@@ -34,6 +34,81 @@ pub linear struct Reader { priv state: ReadHandle }
 /// with `TooBusy` when readers hold `EnvConfig.snapshots_max` already.
 pub fn Reader.snapshot(r: Reader) -> Snapshot fails { StoreClosed, TooBusy } {
     snapshot_new(r.state, false)?
+}
+
+/// Another reader of the same store, for another thread. Each one must be released. It takes no
+/// lock and no snapshot.
+pub fn Reader.share(r: Reader) -> Reader { Reader { state: r.state.share() } }
+
+/// How far a lookup got without a snapshot.
+priv enum ReaderTry {
+    Done { value: Option<Vec<u8>> },
+    /// It needs a block that is not in memory.
+    NotCached,
+    /// The key has more operands than one lock may copy, so its memtables must be pinned.
+    Cut,
+}
+
+/// Looks `key` up after the last applied record, as far as one lock on the store and the blocks in
+/// memory go.
+priv fn reader_try(r: Reader, key: [u8]) -> ReaderTry needs { Operators } fails { StoreClosed } {
+    let .Some(lookup) = lookup_now(r.state, key) else { fail StoreClosed {} }
+    if lookup_is_cut(lookup) { return .Cut }
+    let .Some(value) = lookup_finish_cached(move lookup, r.state, key) else { return .NotCached }
+    .Done { value }
+}
+
+/// Looks `key` up in a snapshot that only this call holds.
+priv fn reader_get_pinned(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { TableFiles, Operators }
+    fails { StoreClosed, TooBusy, SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    let snapshot = r.snapshot()?
+    defer Snapshot.release(move snapshot)
+    snapshot.get(key) catch {
+        SnapshotTooOld {} => {
+            let is_closed = r.state.with { mut state => read_state_is_cleared(state) }
+            if is_closed { fail StoreClosed {} }
+            fail SnapshotTooOld {}
+        }
+        e => fail e
+    }
+}
+
+/// The value of `key` after the last applied record, which may be a newer one by the time this
+/// returns.
+///
+/// If memtables and cached blocks have the answer, it takes one lock on the store and no snapshot,
+/// unless a memtable holds more than one slice of complete entry versions for the key—more than
+/// 4,096 versions or more than 256 KiB across multiple versions, counting the base value together
+/// with operands; a single larger version still fits in one slice (`lookup_is_cut`).
+///
+/// In that case, and if it must read a file, it holds a snapshot until it returns. A multi-slice
+/// key also keeps the memtables. So even a key that is all in memory can then fail in two more
+/// ways: with `TooBusy` as `Reader.snapshot` does, and with `SnapshotTooOld` if the store expires
+/// that snapshot before the call is done. Then call again, which reads a newer state.
+pub fn Reader.get(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { TableFiles, Operators }
+    fails { StoreClosed, TooBusy, SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    match reader_try(r, key)? {
+        .Done { value } => value
+        .NotCached | .Cut => reader_get_pinned(r, key)?
+    }
+}
+
+/// The same as `get`, but fails with an `IoError` of kind `WouldBlock` instead of reading a file.
+/// It takes a snapshot only when a key's in-memory versions (base value and operands) exceed one
+/// slice, so only then can it fail with `TooBusy` or `SnapshotTooOld`.
+pub fn Reader.get_in_memory(r: Reader, key: [u8]) -> Option<Vec<u8>>
+    needs { Operators }
+    fails { StoreClosed, TooBusy, SnapshotTooOld, std.sys.IoError, Corrupt }
+{
+    match reader_try(r, key)? {
+        .Done { value } => value
+        .NotCached => fail std.sys.io(.WouldBlock, "")
+        .Cut => provide { MemoryOnly } { reader_get_pinned(r, key)? }
+    }
 }
 
 /// Gives the reader back. Its snapshots stay.

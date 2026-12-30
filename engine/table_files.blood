@@ -22,6 +22,22 @@ pub shareable service TableFiles {
     fn expect(id: ContentId, start: u64, end: u64)
 }
 
+/// Has no files, so that a read gets no further than what is in memory: one that needs a file fails
+/// with `WouldBlock`.
+pub layer MemoryOnly: TableFiles {
+    fn start() -> u64 fails { std.sys.IoError } { fail std.sys.io(.WouldBlock, "") }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {
+        fail std.sys.io(.WouldBlock, "")
+    }
+    fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "")
+    }
+    fn expect(_id: ContentId, _start: u64, _end: u64) {}
+}
+
 /// Tells a damaged file from a failed read. No file is as long as a damaged manifest can claim, and
 /// a disk may call such a read invalid, so it is not even asked.
 priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>

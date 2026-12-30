@@ -34,7 +34,7 @@ pub fn EntryList.push(mut l: EntryList, key: [u8], kind: EntryKind, body: [u8]) 
 }
 
 /// Adds `piece` to the end of the last entry's key, which must not have a body yet.
-pub fn EntryList.extend_key(mut l: EntryList, piece: [u8]) {
+priv fn entry_list_extend_key(mut l: EntryList, piece: [u8]) {
     l.extend_body(piece)
     let last = l.slots.len() - 1
     assert l.slots[last].body_start + piece.len() == l.bytes.len()

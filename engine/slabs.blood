@@ -187,12 +187,12 @@ pub fn SlabBytes.set_u32(mut b: SlabBytes, at: u64, value: u32) {
 }
 
 /// Writes `value` over the eight bytes at `at`, which are in one slab.
-pub fn SlabBytes.set_u64(mut b: SlabBytes, at: u64, value: u64) {
+priv fn slab_bytes_set_u64(mut b: SlabBytes, at: u64, value: u64) {
     b.slabs[at / SLAB_BYTES].bytes.put_u64_le(at % SLAB_BYTES, value) // Rounds down.
 }
 
 /// Copies `count` bytes from `from` to `to`. Both ranges are in the same slab, and may overlap.
-pub fn SlabBytes.copy_within(mut b: SlabBytes, to: u64, from: u64, count: u64) {
+priv fn slab_bytes_copy_within(mut b: SlabBytes, to: u64, from: u64, count: u64) {
     if count == 0 { return } // At the end of a slab, `to` can then be in the next one.
     assert to / SLAB_BYTES == from / SLAB_BYTES // Rounds down.
     let slab = to / SLAB_BYTES // Rounds down.

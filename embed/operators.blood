@@ -50,7 +50,7 @@ priv fn result_of(status: i32, move out: Vec<u8>, len: u64) -> Vec<u8> {
 }
 
 /// Hands every call to the host, with the context of one store.
-pub layer HostOperators(context: u64): xf.Operators needs { Host } {
+priv layer HostOperators(context: u64): xf.Operators needs { Host } {
     fn id() -> u64 { Host.id(context) }
     fn apply(key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         let has_value = if value is .Some(_) { 1u32 } else { 0u32 }

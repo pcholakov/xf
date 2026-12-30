@@ -14,4 +14,4 @@ diff --git a/engine/snapshot.blood b/engine/snapshot.blood
 +    Snapshot { lsn, state, pin, is_writer, slot }
  }
 
- /// Gives the reader back. Its snapshots stay.
+ /// Another reader of the same store, for another thread. Each one must be released. It takes no
