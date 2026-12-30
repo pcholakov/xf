@@ -155,7 +155,7 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">v0.0.1 · main: XFM6 / XFT4 · Experimental · Apache 2.0</span>
+    <span class="eyebrow">v0.0.2 · XFM6 / XFT4 · Experimental · Apache 2.0</span>
     <h1>A deterministic key-value store<br />for replicated systems.</h1>
     <p class="lead">
       <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
@@ -212,8 +212,8 @@
       A node with a store per partition or actor may hold 24 to 100 of them or more, and limits set per store multiply.
       Stores that share an <code>Env</code> share its budgets instead. When a budget fills, <code>xf</code> shrinks the cache,
       expires old snapshots, makes a large step wait, or returns a typed error. It never changes a root hash.
-      <code>Env</code> is on <code>main</code> and came after <code>v0.0.1</code>. With 24 stores at 24,000 records a second in total, the process
-      took at most 2.81 GiB, and split RocksDB 3.16 GiB (<a href="#main-ebs">measured on EBS</a>).
+      <code>Env</code> is new in <code>v0.0.2</code>. With 24 stores at 24,000 records a second in total, the process
+      took at most 2.81 GiB, and split RocksDB 3.16 GiB. At full speed it took 3.08 GiB, and RocksDB 3.16 GiB (<a href="#main-ebs">measured on EBS</a>).
     </p>
     <div class="grid-3">
       <div class="feat">
@@ -323,7 +323,7 @@
       </div>
       <div class="feat">
         <strong>Commit checks and bug list</strong>
-        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every logged bug (35 so far) and surviving mutant to code. <code>gate/exceptions.tsv</code> is empty.</p>
+        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every logged bug (37 so far) and surviving mutant to code. <code>gate/exceptions.tsv</code> is empty.</p>
       </div>
     </div>
   </section>
@@ -368,13 +368,13 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated on that machine: <code>v0.0.1</code> pins Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory) and adds a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated on that machine. Since <code>v0.0.1</code>, <code>xf</code> pins Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory) and has a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
     </p>
 
     <div class="chart-wrap" id="main-ebs" style="margin-top: 14px;">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-        <strong style="font-size:13px;"><code>main</code> after v0.0.1, with <code>Env</code>, on a faster EBS volume</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">4b6e164 · Blood 0.0.23 · EPYC 9R45, 16 cores · gp3, 667 MiB/s write</span>
+        <strong style="font-size:13px;"><code>v0.0.2</code>, with <code>Env</code>, on a faster EBS volume</strong>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">4b6e164, 24 stores at full speed 00b32c7 · Blood 0.0.23 · EPYC 9R45, 16 cores · gp3, 667 MiB/s write</span>
       </div>
       <div class="grid-4" style="margin-bottom: 0;">
         <div class="metric">
@@ -399,8 +399,8 @@
         </div>
         <div class="metric">
           <div class="k">24 Stores at full speed (EBS)</div>
-          <div class="v" style="color: var(--muted);">pending</div>
-          <div class="d">needs an idle machine</div>
+          <div class="v" style="color: var(--amber);">129k rec/s</div>
+          <div class="d">RocksDB split: 204k w/ comp (309k raw) · Peak RSS: <code>xf</code> 3.08 GiB, RocksDB 3.16 GiB</div>
         </div>
         <div class="metric">
           <div class="k">1 and 24 Stores (NVMe)</div>
@@ -409,12 +409,13 @@
         </div>
       </div>
       <div class="chart-note">
-        One run each, on another machine and disk than the runs above, so do not compare the two sets.
+        These two commits came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
         In a shorter run of 400,000 records (median of three), <code>xf</code> does 26,364 rec/s and RocksDB 16,842. The commit before these changes, <code>752be7c</code>, does 19,948 in one run.
         RocksDB still fills one store faster (50 s vs. 83 s) and has shorter waits with 24 stores.
         The 24 <code>xf</code> stores share a 768 MiB cache; RocksDB has 2,048 MiB for cache and memtables.
-        After these runs, <code>2ff750b</code> cut a scan of 20,000 pairs in memory from 1,278 to 600 µs.
-        Details are in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#main-after-001-on-a-faster-ebs-volume">compare/FINDINGS.md</a>.
+        At full speed, both engines move 571 to 600 MiB/s, about what the volume allows, so the disk is probably the limit. <code>xf</code> writes 4.57 bytes for each byte received, and RocksDB 2.76 in this short run.
+        After the runs of <code>4b6e164</code>, <code>2ff750b</code> cut a scan of 20,000 pairs in memory from 1,278 to 600 µs.
+        Details are in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#002-on-a-faster-ebs-volume">compare/FINDINGS.md</a>.
       </div>
     </div>
   </section>
@@ -466,7 +467,7 @@
   </section>
 
   <footer>
-    <span><code>xf</code> v0.0.1 · <code>main</code> writes XFM6 / XFT4, which v0.0.1 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
+    <span><code>xf</code> v0.0.2 · writes XFM6 / XFT4, which v0.0.1 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
     <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
   </footer>
 </div>

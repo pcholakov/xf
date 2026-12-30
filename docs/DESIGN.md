@@ -1,6 +1,6 @@
 # `xf`: design note
 
-This is the design of 0.0.1. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
+This is the design of 0.0.2. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
 engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
 binding](#from-rust), with transactions. Object storage is not built.
 
@@ -1426,9 +1426,9 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 3. **Bloom filters and block compression,** in one new format version. Done, and what they gained is
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
-**The first two targets after 0.0.1,** in this order. Steps 0–6 of target 4 are
-complete: `Env`, the shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. Step 7 is
-optional: see [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
+**The first two targets after 0.0.1,** in this order. 0.0.2 has steps 0–6 of target 4: `Env`, the
+shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. Step 7 is optional: see
+[STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0
    to 3.3: see [FINDINGS.md](../compare/FINDINGS.md#many-partitions). The stores should share one
@@ -1458,6 +1458,28 @@ optional: see [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Tar
    *probable*. They would help each scan that can skip a table, not only those that find nothing.
    They change stored bytes, so they need a new format version, and every replica has to take the
    same prefix of a key. They also stay in memory, which works against target 4.
+
+**The direction for 0.0.3: write fewer bytes.** Nothing of this is built, and its order beside target 5
+is not decided. With 24 stores at full speed on EBS, `xf` [probably waits for the
+disk](../compare/FINDINGS.md#24-stores-at-full-speed) and not for the CPU: it moves 4.6 KiB for each
+record, and RocksDB 2.0 before it catches up. Its files are also a third larger, 26,600 MiB against
+19,874. RocksDB uses Zstd for the deepest level, and `xf` has only LZ4. There are two parts:
+
+- **Compress harder where data stays longest,** with a codec such as Zstd for the deepest level, or
+  with one chosen for each level. Smaller files need less write bandwidth, disk and page cache.
+  Exports and snapshots in cloud storage get smaller too. The cost is CPU time, of which these runs
+  had some to spare.
+  - *It must be deterministic.* Replicas store what the compressor makes, so it has to give the same
+    bytes on x86-64 and ARM64, and with every build. If Zstd cannot promise that, we do not use it.
+  - *It changes stored bytes.* So it needs a new format version, and golden files. The codec of each
+    level belongs in the configuration that all replicas share, and in the job key of an [adopted
+    result](#object-storage-and-sharing).
+- **Tune the length of a cycle and the growth of the levels** (`memtable_bytes_max` and `level_growth`)
+  for fewer bytes written. A longer cycle flushes and compacts less often, but each store then
+  reserves more memory. A smaller growth rewrites less at each level, but may need more levels. Both
+  change roots, so all replicas must use the same values.
+
+Measure each part alone, with one store and with 24, on NVMe and EBS.
 
 ### Speculative near future
 

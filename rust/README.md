@@ -23,7 +23,7 @@ have a clone:
 
 ```toml
 [dependencies]
-xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.1" }
+xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.2" }
 
 # An operator that panics can only stop its store if panics unwind, which is the default.
 [profile.release]

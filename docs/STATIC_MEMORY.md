@@ -131,10 +131,10 @@ below each limit. It shows that both fit, and that a reservation without the 17 
 have been too small.
 
 **What this costs.** Cycles end sooner, because each entry counts for more. In the one-store runs of
-[`compare/`](../compare/FINDINGS.md#main-after-001-on-a-faster-ebs-volume), 13 cycles ended where 11
-did before. The store wrote 4.59 bytes for each byte received, up from 4.28. We think that the first
-explains the second. Other changes landed between those two commits, and we did not measure this one
-alone.
+[`compare/`](../compare/FINDINGS.md#002-on-a-faster-ebs-volume), 13 cycles ended where 11 did before.
+The store wrote 4.59 bytes for each byte received, up from 4.28. Two changes contribute. We measured
+them apart in the small soak, by what a checkpoint writes there: 37% of the increase came from the 26
+bytes, and 63% from the smaller blocks of `XFT4` ([`limits.tsv`](../trial/soak/limits.tsv)).
 
 `EnvConfig.memtable_bytes_max` is the total that all stores in the `Env` may reserve for their own
 memtables. A store that cannot reserve its slabs is refused at `open` or `import` with
