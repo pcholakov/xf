@@ -505,7 +505,7 @@ dependent() {
     local head repository
     head=$(git rev-parse HEAD) repository=file://$PWD
     (
-        unset BLOOD_DB
+        unset BLOOD_DB $(git rev-parse --local-env-vars)
         export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE=$scratch/packages
         # This directory is outside the workspace, so nothing else says which Blood to use.
         BLOOD_TOOLCHAIN=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
