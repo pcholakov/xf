@@ -290,6 +290,24 @@ pub fn table_write(id: ContentId, bytes: [u8]) needs { TableFiles } fails { std.
     TableFiles.finish(file, id)?
 }
 
+/// The names of the tables that a run set names.
+priv fn read_state_run_set_ids(s: ReadState, set: RunSet) -> Vec<ContentId> {
+    let out: Vec<ContentId> = []
+    for depth in 0..set.count.to_u64() + 1 {
+        let id = run_set_at(set, depth)
+        if id == 0 { continue }
+        let .Some(run) = s.runs.get_view(id) else { assert false }
+        for table in level_run_ids(run) { out.push(table) }
+    }
+    out
+}
+
+/// The tables of the current visible set.
+priv fn read_handle_table_set_current(h: ReadHandle) -> TableSet {
+    let set = read_handle_current_set(h)
+    read_handle_table_set(h, set)
+}
+
 /// The tables that reads use now.
 priv fn tables_visible(s: Store) -> TableSet { read_handle_table_set_current(s.state) }
 

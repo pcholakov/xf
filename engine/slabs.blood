@@ -57,11 +57,6 @@ priv fn slab_pool_reserved(count: u64) -> SlabPool {
     }
 }
 
-/// A pool that gets each slab it lacks from the system, for memtables that no store reserved for.
-priv fn slab_pool_growable() -> SlabPool {
-    SlabPool { free: [], is_growable: true, last: 0, before_last: 0 }
-}
-
 /// A free slab: see `is_growable` for when there is none.
 priv fn SlabPool.take(mut p: SlabPool) -> OwnedSlab {
     p.free.pop() catch {

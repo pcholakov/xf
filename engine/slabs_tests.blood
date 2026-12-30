@@ -11,6 +11,11 @@ test "the default configuration reserves 67 MiB of memtable slabs" {
     assert memtable_slabs_reserved(c, SLAB_BYTES) == 67
 }
 
+/// A pool that gets each slab it lacks from the system, for memtables that no store reserved for.
+priv fn slab_pool_growable() -> SlabPool {
+    SlabPool { free: [], is_growable: true, last: 0, before_last: 0 }
+}
+
 /// The slabs that `entries` entries can take which cost `cost` together.
 priv fn slabs_of(entries: u64, cost: u64, slab_bytes: u64) -> u64 {
     if entries == 0 { return 0 }

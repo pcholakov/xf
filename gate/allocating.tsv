@@ -41,7 +41,6 @@ xf.bytes_copy
 xf.choose
 xf.compressor_add
 xf.compressor_new
-xf.decompress
 xf.drop_unused_of
 xf.env_slots_new
 xf.env_take_slabs

@@ -591,6 +591,7 @@ pub fn check_lock_calls(
     targets.insert("xf.Block.find")
     targets.insert("xf.Block.check")
     targets.insert("xf.Block.enter")
+    targets.insert("xf.decompress")
     let files: [str; 3] = [
         "engine/env.blood", "engine/cache_shards.blood", "engine/oversize.blood",
     ]

@@ -112,7 +112,7 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | No `loop {` or `while true` in non-test `engine/`, `disk/` and `embed/` files | the gate | |
 | No dead non-test functions in `engine/` or `disk/`, except `@export` items and API in `gate/api.tsv` | the gate (`dead-code`), from `blood map --all --json` and `blood show --callers --json` | |
 | No internal-only `pub fn` in `engine/` | the gate (`internal-pub`), from the same reports; free functions must be used outside `engine/`, while a method is flagged only when all its callers are in its own file because Blood keeps `priv` methods to one file | |
-| No allocating function or `Block.between`, `Block.find`, `Block.check` or `Block.enter` reachable from a checked shared `Env` mutex closure | the gate (`env-lock-calls`), from the call graph and the mutex closures in `engine/env.blood`, `engine/cache_shards.blood` and `engine/oversize.blood`; it follows helpers transitively and reports a `caller -> callee` pair | |
+| No allocating function or `Block.between`, `Block.find`, `Block.check`, `Block.enter` or `decompress` reachable from a checked shared `Env` mutex closure | the gate (`env-lock-calls`), from the call graph and the mutex closures in `engine/env.blood`, `engine/cache_shards.blood` and `engine/oversize.blood`; it follows helpers transitively and reports a `caller -> callee` pair | |
 | `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
 | A check that is removed, changed or lowered is explained | the gate | the gate |
@@ -156,7 +156,7 @@ under the `EnvBook` lock (`with_book` and its wrappers), cache shard locks, and 
 book. It ignores `resize_lock` and the non-mutex `Shared` borrows such as `e.shared.with`. From
 every direct callee in a checked block it follows the call graph transitively and fails
 (`env-lock-calls`) when it reaches a function in [`gate/allocating.tsv`](../gate/allocating.tsv) or
-`Block.between`, `Block.find`, `Block.check` or `Block.enter`. A finding names the pair
+`Block.between`, `Block.find`, `Block.check`, `Block.enter` or `decompress`. A finding names the pair
 `caller -> callee`, so an exception covers only that call in that caller. Keep block searching,
 parsing and allocation outside those locks.
 

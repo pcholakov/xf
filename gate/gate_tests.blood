@@ -737,6 +737,7 @@ priv fn shard_check(c: Cache, id: u64) {
     c.shard.with {
         mut padded =>
         Block.check(padded)
+        decompress(padded, 0, mut out)
     }
 }
 """)
@@ -753,6 +754,7 @@ priv fn shard_check(c: Cache, id: u64) {
         ("xf.Block.find", "xf.shard_find", "fn", "engine/cache_shards.blood"),
         ("xf.blockcache_find", "xf.shard_find", "fn", "engine/cache_shards.blood"),
         ("xf.Block.check", "xf.shard_check", "fn", "engine/cache_shards.blood"),
+        ("xf.decompress", "xf.shard_check", "fn", "engine/cache_shards.blood"),
     ])
     let found: Vec<Finding> = []
     check_lock_calls(callers, "xf.env_take_slabs\nxf.bytes_copy\n", sources, mut found)?
@@ -760,6 +762,7 @@ priv fn shard_check(c: Cache, id: u64) {
     got.sort_by_key { line => line.clone() }
     assert got == [
         "env-lock-calls engine/cache_shards.blood xf.shard_check -> xf.Block.check",
+        "env-lock-calls engine/cache_shards.blood xf.shard_check -> xf.decompress",
         "env-lock-calls engine/cache_shards.blood xf.shard_find -> xf.Block.find",
         "env-lock-calls engine/env.blood xf.env_bad -> xf.Block.find",
         "env-lock-calls engine/env.blood xf.env_bad -> xf.env_take_slabs",
