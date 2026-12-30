@@ -69,6 +69,17 @@ pub fn push_varint(mut out: Vec<u8>, value: u64) requires value < 34_359_738_368
     out.push_byte(rest.to_u8()) // Fits: below 128.
 }
 
+/// How many bytes `push_varint` writes for `value`.
+priv fn varint_bytes(value: u64) -> u64 {
+    let bytes: u64 = 1
+    let rest = value / 128 // Rounds down, as below: seven bits are written each time.
+    while rest > 0 {
+        bytes += 1
+        rest = rest / 128
+    }
+    bytes
+}
+
 /// Reads integers and byte strings from untrusted bytes.
 pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
 

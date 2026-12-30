@@ -262,12 +262,13 @@ test "a store takes a turn for an entry of 1 MiB, whose block is a little larger
     }
 }
 
-test "a store takes a turn for many small entries whose restarts make the block large" {
+test "a store takes a turn for many small entries that fill a large block" {
     provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
         let base = large_config()
         let c = Config {
             table_bytes_target: 4_194_304,
-            block_bytes_target: 1_005_000,
+            // Only with its restarts does a block count.
+            block_bytes_target: OVERSIZE_STEP_BYTES + 1000,
             cycle_records_max: 1000,
             ..base
         }

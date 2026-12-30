@@ -17,7 +17,7 @@
 namespace xf
 
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
-pub const TABLE_MAGIC: u32 = 0x3354_4658
+pub const TABLE_MAGIC: u32 = 0x3454_4658
 priv const FOOTER_BYTES: u64 = 12
 /// Bytes of an index entry before the lower bound, and where two of its fields are.
 priv const INDEX_ENTRY_BYTES: u64 = 44
@@ -94,7 +94,8 @@ pub struct TableBuilder {
     priv key_first: Vec<u8>,
 }
 
-/// A block ends once it has `block_bytes_target` bytes.
+/// A block ends before the entry that would take it over `block_bytes_target` bytes in memory. An
+/// entry that is too large for any block has one of its own.
 pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
     TableBuilder {
         block_bytes_target,
@@ -114,11 +115,14 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
 
 /// Adds an entry, whose key is after the last one added.
 pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: [u8]) {
+    let is_open = t.builder.is_open()
+    if is_open && block_builder_bytes_with(t.builder, key, body) > t.block_bytes_target {
+        t.end_block()
+    }
     if t.entries == 0 {
         t.key_first.push_bytes(key)
     } else if !t.builder.is_open() {
         let shared = std.bytes.common_prefix_len(t.builder.key_last(), key)
-        t.lower.clear()
         t.lower.push_bytes(key[0..shared + 1]) // The key is after the last, so it goes on.
     }
     t.builder.push(key, kind, body)
@@ -127,15 +131,20 @@ pub fn TableBuilder.push(mut t: TableBuilder, key: [u8], kind: EntryKind, body: 
     t.hashes.push(filter_hash(key))
     if kind is .Delete { t.deletes += 1 }
     if kind is .Operand { t.operands += 1 }
-    if t.builder.bytes_len() >= t.block_bytes_target { t.end_block() }
+    // Nothing more fits. A large block then need not wait in memory for the next entry.
+    if block_builder_bytes_now(t.builder) >= t.block_bytes_target { t.end_block() }
 }
 
 /// What `oversize_of` says of the buffers that take one more entry, if `Entry.bytes_len` says
-/// `bytes`: those of the block in progress if that may end with it, and else only the entry.
+/// `bytes`: only the entry, unless a block may end.
+///
+/// The block in progress can end without the entry, or with it if that just fits, and a large entry
+/// can then end a block of its own. One block with all of it takes at least as much as each of
+/// these, and they never need their buffers at once.
 priv fn table_builder_push_oversize(t: TableBuilder, bytes: u64) -> u64 {
     let entry = block_entry_bytes_max(bytes)
-    if t.builder.bytes_len() + entry < t.block_bytes_target { return oversize_of(entry) }
-    block_builder_end_oversize(t.builder, entry)
+    let may_end = block_builder_bytes_max(t.builder, bytes) >= t.block_bytes_target
+    if may_end { block_builder_end_oversize(t.builder, entry) } else { oversize_of(entry) }
 }
 
 /// The same for ending the table, and with it the block in progress.
@@ -157,12 +166,9 @@ priv fn TableBuilder.end_block(mut t: TableBuilder) {
 /// `TableInfo.entry_bytes` so far.
 pub fn TableBuilder.entry_bytes(t: TableBuilder) -> u64 { t.entry_bytes }
 
-/// The next bytes of the file, if they can be taken now. While a block is in progress, there are
-/// none.
-pub fn TableBuilder.finished(t: TableBuilder) -> [u8] {
-    if t.builder.is_open() { return [] }
-    t.builder.finished()
-}
+/// The next bytes of the file: the blocks that ended since `take_finished`, and the rest once the
+/// table ended.
+pub fn TableBuilder.finished(t: TableBuilder) -> [u8] { t.builder.finished() }
 
 /// Drops what `finished` returned.
 pub fn TableBuilder.take_finished(mut t: TableBuilder) { t.builder.take_finished() }

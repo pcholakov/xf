@@ -112,16 +112,16 @@ priv fn hot_root(seed: u64, step_max: u64, is_lent: bool) -> str
     hex(s.root_defined().id)
 }
 
-/// The roots of `hot_log` for the seeds 1 to 3, as they were when a flush copied each key whole.
+/// The roots of `hot_log` for the seeds 1 to 3, in this version of the format.
 priv const ROOTS_LONG_TAIL: [str; 3] = [
-    "31f28bf2782f40d48340e2b42bcd724467b63dca90840954f5fe3e6dcb32e92f",
-    "b08e681d3ebba9128ddd111d39dd11db35fd8885e546eb6349df4a00031dbf0b",
-    "aefd926b8b3db4cdc7c4ad02033ed09e326dcaa53a1e751391fda94d5750654f",
+    "db6e84037154ee1d2c1fe7e686c7bc2aea4263cd94911438af0f1cdf6eb5f134",
+    "5729977f27eda166e0fb5ca0510aabf676f0fef2dded176ec3854cef6aea0c9d",
+    "c09867678653baea5569b62d31cfa4a3bbea14cfeb996d31516eedf07658f953",
 ]
 priv const ROOTS_TAIL: [str; 3] = [
-    "80d295613d11c66c7fd1c0d3836e2ef79bae9c41d5ac10cf0ed69a04965ad0ae",
-    "0e75c80c7cb5712cdeb2e6e67d45b893e1bede7b3a9f1fe9f20fd5d39706f080",
-    "ce1fc7e85a1c9ab2b422785daec6037148c56322b031284892e229e527c6c397",
+    "29f005600f4fccfbec40626f2e9301c857f79b721b53a4205093219eacd5f632",
+    "cb06757628afa4f40f8943bddefd08a92700c5a1189454e4ff69cec94f01bcf2",
+    "ed4a4c2cfb28bb2176152c4d9d5ec709177a1af043c473ed78be0164598ede5f",
 ]
 
 test "the hot keys have the versions that the log promises" {

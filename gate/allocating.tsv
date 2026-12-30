@@ -76,4 +76,3 @@ xf.slab_pool_reserved
 xf.slab_pool_trim
 xf.table_builder_end
 xf.table_of_tail
-xf.work_buf_make_room

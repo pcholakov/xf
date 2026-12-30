@@ -217,7 +217,7 @@
     <div class="grid-3">
       <div class="feat">
         <strong>Memtables reserved at open</strong>
-        <p>Memtables use fixed 1 MiB slabs. A store reserves 139 MiB by default when it opens, or is refused, so <code>apply</code> never waits for a slab. The next format version is planned to need about 42 MiB.</p>
+        <p>Memtables use fixed 1 MiB slabs. A store reserves 67 MiB by default when it opens, or is refused, so <code>apply</code> never waits for a slab.</p>
       </div>
       <div class="feat">
         <strong>One block cache</strong>
@@ -267,7 +267,7 @@
       <div class="arch-arrow">↓ provides TableFiles service to</div>
       <div class="arch-box accent">
         <strong>engine/ (xf · caps: [])</strong>
-        <span>No clock, no RNG, no OS I/O · Memtable → 1/16 Flush → Odd/Even Compaction → XFT3</span>
+        <span>No clock, no RNG, no OS I/O · Memtable → 1/16 Flush → Odd/Even Compaction → XFT4</span>
       </div>
     </div>
   </section>

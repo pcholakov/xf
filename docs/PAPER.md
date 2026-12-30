@@ -60,7 +60,7 @@ Blood checks service requirements at compile time. `engine/` needs only `TableFi
 
 Inside `engine/`, three design choices keep local state from changing stored bytes:
 
-1. **Budgets count logical entry bytes, never compressed file bytes.** Each entry counts as `9 + key.len + body.len` bytes (`ENTRY_HEADER_BYTES`). Changes to compression or local caching cannot shift cycle boundaries.
+1. **Budgets count logical entry bytes, never compressed file bytes.** Record limits, table cuts, level limits, and compaction work count each entry as `9 + key.len + body.len` bytes (`ENTRY_HEADER_BYTES`). Only the end and the progress of a cycle count it as `26 + key.len + body.len` (`cycle_cost`), which is closer to what a memtable needs for it. A cycle's progress decides how much compaction work falls due, but that work is itself counted with 9. Changes to compression or local caching cannot shift cycle boundaries.
 2. **Snapshots retain old tables instead of storing old versions inside tables.** Keeping old versions inside SSTables (as RocksDB does) lets local reader timing change compaction output. In `xf`, snapshots hold references in `ReadState` (`engine/read_state.blood`). Local memory and disk caps (`LocalOptions`) and the budgets of a shared `Env` (Section 5) limit that retention. Old snapshots expire with `SnapshotTooOld` rather than alter table contents.
 3. **Deterministic encoding.** `TableBuilder`, `BlockBuilder`, and the LZ4 compressor (`engine/compress.blood`) live inside `engine/` with no external C compression library. The encoder produces deterministic bytes. The decoder checks block structure and output length. It also rejects a non-zero match-length nibble in the final token (`9ded860`).
 
@@ -100,7 +100,7 @@ Blood provides compile-time restrictions, runtime contracts, and allocation-budg
 
 Writes accumulate in an active memtable until the log determines a cycle boundary:
 
-- the cycle receives `memtable_bytes_max` logical bytes (32 MiB in `Config.default()`),
+- the cycle's entries count for `memtable_bytes_max` bytes (32 MiB in `Config.default()`), where each counts for its key, its body and 26 more,
 - the cycle reaches `cycle_records_max` records (65,536), or
 - a record sets `is_checkpoint = true`.
 
@@ -147,7 +147,7 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 ## 4. Storage Format, Reads, Filters, and Exports
 
-A table (`XFT3`, `engine/table.blood`) is one immutable file:
+A table (`XFT4`, `engine/table.blood`) is one immutable file:
 
 ```mermaid
 flowchart LR
@@ -159,11 +159,11 @@ flowchart LR
 ```
 
 - **Tail-hashed naming.** The filename is the BLAKE3 hash of the tail (index + filter + footer). Because the index stores the 32-byte BLAKE3 hash of each compressed block, the filename cryptographically commits to every byte of the file. A point read can fetch and verify one block without reading the rest. Unlike a short per-block cyclic redundancy check (CRC), this catches a valid block read from the wrong offset or a stale table.
-- **Prefix-compressed blocks with LZ4.** Keys share prefixes within each 16 KiB target block. Prefix encoding restarts every 16 entries (`RESTART_INTERVAL = 16`) to support binary search. The in-engine LZ4 encoder (`engine/compress.blood`) compresses a block when compression saves at least 1/8th. Before dropping the uncompressed bytes, `BlockBuilder` decompresses every block and asserts byte equality (`check_packed`) so a compressor bug traps immediately rather than corrupting durable state.
+- **Prefix-compressed blocks with LZ4.** A block ends before the entry that would take it over 16 KiB in memory. Only a single entry larger than that makes a larger block. Keys share prefixes within a block. Prefix encoding restarts every 16 entries (`RESTART_INTERVAL = 16`) to support binary search. The in-engine LZ4 encoder (`engine/compress.blood`) compresses a block when compression saves at least 1/8th. Before dropping the uncompressed bytes, `BlockBuilder` decompresses every block and asserts byte equality (`check_packed`) so a compressor bug traps immediately rather than corrupting durable state.
 - **Reads and the S3-FIFO block cache.** Table indexes and Parquet-style split-block Bloom filters (10 bits/key, ~1% false positive rate) stay in memory. A point lookup reads at most one block from the flush table and one per level. It usually reads none from a table that lacks the key. Scans ask the operating system to read ahead two blocks per level at once (`Scan.expect` lets a caller start several scans together). The fixed-budget S3-FIFO block cache (`engine/cache.blood`) accepts blocks only after hash verification and identifies them by block hash, so it never caches unchecked bytes and cannot return a stale block after a table is rebuilt. Its admission and eviction policy reduces cache pollution from scans.
 - **Bottom-only compaction filters.** Compaction drops values rejected by `Operators.keep` only at the bottom level, so an older value from a deeper level can never resurface. Reads apply `keep` too, so compaction timing does not change read results.
 - **Exports and imports.** Roots, exports, and new replicas use the same content-addressed representation (`disk/export.blood`). `Store.export` places a non-expiring hold on the published root (at most one active hold per store) and copies only the tables the destination lacks, followed by the manifest. `Store.import` verifies every byte against the trusted root hash; the caller then replays the rest of the log.
-- **Format regression tests.** `disk/golden/` holds reference stores and exports for each format version (`XFM3-XFT2` through `XFM5-XFT3`). Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
+- **Format regression tests.** `disk/golden/` holds reference stores and exports for each format version (`XFM3-XFT2` through `XFM6-XFT4`). Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
 
 ### Key design choices and alternatives considered
 
@@ -196,7 +196,7 @@ An `Env` gives its stores one set of budgets to share. The host creates one and 
 | `oversize_bytes_max` | Flush and compaction buffers larger than 1 MiB | Steps wait in arrival order. A waiting step holds no store lock and no other turn, so steps cannot deadlock. A step larger than the whole budget runs alone. |
 | `metadata_bytes_max` | Table indexes, Bloom filters, footers, boundary keys, and table lists | Relief in the order below, then `apply` returns a retryable `MemoryFull`. |
 
-**Memtable reservations.** With `Config.default()`, a store reserves 139 MiB: room for one full memtable, for the first 1/16 of the next cycle, and for a record of maximum size in each. For 24 stores that is 3.3 GiB. This is the most their memtables may take, not what they always hold: stores take slabs as they need them, unless the host sets `prefault`. The next format version is planned to count the memory of each entry when it decides where a cycle ends. We calculate that this cuts the reservation to about 42 MiB per store, or 1.0 GiB for 24.
+**Memtable reservations.** With `Config.default()`, a store reserves 67 MiB: room for one full memtable, for the first 1/16 of the next cycle, and for a record of maximum size in each. For 24 stores that is 1.57 GiB. This is the most their memtables may take, not what they always hold: stores take slabs as they need them, unless the host sets `prefault`. The number is small because the end of a cycle counts nearly what an entry takes in memory: 26 bytes beyond its key and body. Before format `XFM6` it counted 9, and tiny entries took over three times what was counted. The reservation was then 139 MiB.
 
 **Frozen memtables go early.** The flush of a frozen memtable finishes by the first 1/16 of the next cycle, or sooner if a checkpoint ends that cycle early. Snapshots taken since the cycle boundary then move to the flushed table and stop holding the memtable. Scans already open keep it until they close. So does a `Snapshot.get` that needs several locks to read a long key, until it returns.
 

@@ -783,8 +783,8 @@ fn a_failure_while_reading_stops_every_thread() {
 }
 
 /// A failure is the matter of one store. This thread, and other stores, go on.
-/// Harms the files of a store with `harm`, and returns why it stops.
-fn stopped_by(name: &str, harm: impl FnOnce(&Path)) -> Stop {
+/// Harms the files of a store after `records` records with `harm`, and returns why it stops.
+fn stopped_by(name: &str, records: u64, harm: impl FnOnce(&Path)) -> Stop {
     let dir = Dir::new(name);
     let options = LocalOptions {
         cache_bytes_max: 0,
@@ -792,11 +792,11 @@ fn stopped_by(name: &str, harm: impl FnOnce(&Path)) -> Stop {
         ..OPTIONS
     };
     let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, options, Tail::default()).unwrap();
-    for lsn in 1..=1000 {
+    for lsn in 1..=records {
         write(&mut store, lsn, &record(lsn)).unwrap();
     }
     harm(&dir.store());
-    let error = (1001..3000)
+    let error = (records + 1..records + 2000)
         .find_map(|lsn| write(&mut store, lsn, &record(lsn)).err())
         .unwrap();
     assert_eq!(store.publish().unwrap_err(), error);
@@ -815,7 +815,7 @@ fn a_store_says_why_it_stopped() {
         let entries = std::fs::read_dir(path).unwrap().map(|e| e.unwrap().path());
         entries.filter(|p| p.extension().is_some_and(|e| e == "table"))
     };
-    let stop = stopped_by("damaged", |path| {
+    let stop = stopped_by("damaged", 1000, |path| {
         for table in tables(path) {
             let len = std::fs::metadata(&table).unwrap().len() as usize;
             std::fs::write(&table, vec![7; len]).unwrap();
@@ -825,7 +825,8 @@ fn a_store_says_why_it_stopped() {
         matches!(&stop, Stop::Damaged(text) if text.contains("hash")),
         "{stop:?}"
     );
-    let stop = stopped_by("failed", |path| std::fs::remove_dir_all(path).unwrap());
+    // The first cycle has no tables to miss, so what fails is the flush that writes the first.
+    let stop = stopped_by("failed", 10, |path| std::fs::remove_dir_all(path).unwrap());
     assert!(
         matches!(&stop, Stop::DiskFailed(text) if text.contains("store")),
         "{stop:?}"

@@ -221,10 +221,10 @@ priv const MEM_HEIGHT_MAX: u64 = 8
 
 priv fn ceil_div(a: u64, b: u64) -> u64 { (a + b - 1) / b }
 
-/// The most bytes of slabs that `entries` entries can take whose cycle has counted `bytes`.
+/// The most bytes of slabs that `entries` entries can take, whose `Entry.bytes_len` sum to `bytes`.
 priv fn memtable_stored_max(entries: u64, bytes: u64, slab_bytes: u64) -> u64 {
     // An entry's stored header is 20 bytes, its key and body are the same, so its slots take
-    // `bytes` plus 11 more for each entry than the cycle counted.
+    // `bytes` plus 11 more for each entry.
     let raw_entries = bytes + (MEM_HEADER_BYTES - ENTRY_HEADER_BYTES) * entries
     // `keep_together` skips at most one header and key prefix before an entry, once per slab.
     let slack = MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
@@ -240,23 +240,48 @@ priv fn memtable_nodes_max(entries: u64) -> u64 {
     leaves + ceil_div(leaves, MEM_INNER_MIN - 1) + MEM_HEIGHT_MAX
 }
 
-/// Whole slabs that one memtable can take when its cycle has counted `bytes`.
-priv fn memtable_slabs_for(bytes: u64, slab_bytes: u64) -> u64 {
-    if bytes == 0 { return 0 }
-    // Every entry counts at least the 9-byte header, so there are at most this many entries.
-    let entries = bytes / ENTRY_HEADER_BYTES
-    let entry_slabs = ceil_div(memtable_stored_max(entries, bytes, slab_bytes), slab_bytes)
-    if entries == 0 { return entry_slabs }
-    entry_slabs + ceil_div(memtable_nodes_max(entries) * MEM_NODE_BYTES, slab_bytes)
+/// The smallest slab for which `memtable_slabs_for` holds.
+priv const MEM_SLAB_BYTES_MIN: u64 = 16_384
+
+/// The most whole slabs that one memtable can take whose entries have a `cycle_cost` of `cost` in
+/// all, however many they are and however long their keys and bodies.
+///
+/// With more entries for the same cost, there are fewer bytes of entries and more nodes. So this
+/// takes the most entries that `cost` allows, `e`, and shows that `d` fewer never take more:
+/// - They take 6 `d` more bytes, since each counts for 26 and takes 20. That can also add a skip at
+///   the end of a slab, and one more for each `slab_bytes - slack` of those bytes. From
+///   `MEM_SLAB_BYTES_MIN` on, that is less than 8.1 `d` bytes and one `slack`.
+/// - They need at least `d / 30`, rounded down, fewer leaves of 256 bytes. That is more than
+///   8.5 `d` bytes less, except for one leaf.
+///
+/// So one `slack` and one node make up for both roundings. The entries and the nodes each leave a
+/// part of their last slab empty, which takes one slab more than if they shared them.
+///
+/// A larger cost never needs fewer slabs. One more entry takes 20 bytes, but the 25 that `cost` can
+/// have left before it are then gone. So at least 5 always count as left.
+priv fn memtable_slabs_for(cost: u64, slab_bytes: u64) -> u64 {
+    assert slab_bytes >= MEM_SLAB_BYTES_MIN
+    if cost == 0 { return 0 }
+    let entries = cost / CYCLE_ENTRY_BYTES // Rounds down: none counts for less.
+    let left_min = CYCLE_ENTRY_BYTES - 1 - MEM_HEADER_BYTES
+    let bytes = ENTRY_HEADER_BYTES * entries + std.num.max(cost % CYCLE_ENTRY_BYTES, left_min)
+    let rounding = MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX + MEM_NODE_BYTES
+    let stored = memtable_stored_max(entries, bytes, slab_bytes)
+    ceil_div(stored + memtable_nodes_max(entries) * MEM_NODE_BYTES + rounding, slab_bytes) + 1
+}
+
+/// The most that one record can add to the cost of a cycle: with nothing but empty entries, more
+/// than twice `record_bytes_max`.
+priv fn record_cycle_cost_max(c: Config) -> u64 {
+    cycle_cost(c.record_bytes_max / ENTRY_HEADER_BYTES, c.record_bytes_max) // Rounds down.
 }
 
 /// Whole `slab_bytes` slabs reserved for one store's active and flushing memtables: one full
-/// previous memtable (which may overshoot by a record), plus the next cycle's part before the
-/// previous one is released at 1/16, which also may overshoot by a record.
+/// previous memtable, plus the next cycle's part before the previous one is released at 1/16. The
+/// record that reaches either limit goes in whole, so each can overshoot by one record.
 priv fn memtable_slabs_reserved(c: Config, slab_bytes: u64) -> u64 {
-    assert slab_bytes > MEM_HEADER_BYTES + MEM_KEY_TOGETHER_MAX
     assert slab_bytes % MEM_NODE_BYTES == 0
-    let previous = c.memtable_bytes_max + c.record_bytes_max
-    let next = ceil_div(c.memtable_bytes_max, 16) + c.record_bytes_max
+    let previous = c.memtable_bytes_max + record_cycle_cost_max(c)
+    let next = ceil_div(c.memtable_bytes_max, 16) + record_cycle_cost_max(c)
     memtable_slabs_for(previous, slab_bytes) + memtable_slabs_for(next, slab_bytes)
 }

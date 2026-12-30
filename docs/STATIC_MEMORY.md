@@ -73,24 +73,62 @@ back to the system outside the lock. There are no runtime growth loops.
 
 Memtables store entries in uniform **1 MiB slabs**. The slab size is fixed (`SLAB_BYTES` in
 [`engine/slabs.blood`](../engine/slabs.blood)); there is no per-`Env` slab-size setting. Bodies span
-slabs, and so do keys longer than the 4 KiB key prefix kept beside an entry header. The 20-byte
-stored header costs 11 more bytes than the 9-byte `Entry.bytes_len` that cycles count, so slab
-reservation includes that overhead, slab-end slack, and B+ tree nodes.
+slabs, and so do keys longer than the 4 KiB key prefix kept beside an entry header.
 
-A store reserves its memtable slabs as part of admission:
+**What a cycle counts.** An entry counts for its key, its body and 26 bytes towards
+`memtable_bytes_max` (`cycle_cost` in [`engine/config.blood`](../engine/config.blood)). In a slab it
+takes a header of 20 bytes, and its place in the B+ tree takes about 9 more in the worst case. So a
+memtable of tiny entries takes little more memory than its cycle counts. Until format `XFM5` an
+entry counted for only 9 bytes there, and tiny entries took more than three times what was counted.
 
-- **One full previous memtable:** `memtable_bytes_max + record_bytes_max`.
-- **The next cycle's first `1/16`:** `ceil(memtable_bytes_max / 16) + record_bytes_max`.
-- Each part rounds up to whole slabs with `memtable_slabs_reserved`.
+Nothing else changed its unit. `record_bytes_max`, the sizes of tables and levels, and the work of a
+flush still count 9 bytes for each entry (`Entry.bytes_len`). So a store accepts the same records as
+before.
 
-Both components allow one `record_bytes_max` of overshoot, because a record may cross a cycle
-boundary in either part.
+**What a store reserves.** At `open`, a store reserves slabs for two memtables:
 
-With `Config.default()`, that is **139 slabs, or 139 MiB, per store** (matching
-`memtable_slabs_reserved(Config.default(), 1 MiB)` in [`engine/slabs.blood`](../engine/slabs.blood)
-and the test in [`engine/slabs_tests.blood`](../engine/slabs_tests.blood)). For 24 stores it is
-about **3.3 GiB**. The reservation is computed under **Option A**, which keeps 9-byte cycle counting
-and changes no stored bytes. Step 6 replaces it with Option B, about 42 MiB per store.
+| memtable | cost at most | default, bytes | slabs |
+|---|---|---:|---:|
+| the last cycle's, until its flush ends | `memtable_bytes_max + R` | 45,671,297 | 50 |
+| the next one, until 1/16 of its cycle | `ceil(memtable_bytes_max / 16) + R` | 14,214,017 | 17 |
+
+`R` is the most that one record can cost. The record that reaches a limit goes in whole, so each
+memtable can go over its limit by one record. A record of empty entries costs the most:
+
+```text
+R = record_bytes_max + 17 * floor(record_bytes_max / 9)
+  = 4,194,304 + 17 * 466,033 = 12,116,865 bytes with the default configuration
+```
+
+`memtable_slabs_for(cost, slab_bytes)` in [`engine/slabs.blood`](../engine/slabs.blood) gives the
+slabs for a cost `C`, with slabs of `S` bytes:
+
+```text
+e      = floor(C / 26)                          the most entries that C allows
+raw    = 20 * e + max(C mod 26, 5)              20 bytes each, and what is left of C
+skips  = floor(raw / (S - 4,116)) + 1           the ends of slabs
+stored = raw + skips * 4,116
+nodes  = L + ceil(L / 15) + 8                   where L = ceil(e / 30) leaves
+slabs  = ceil((stored + 256 * nodes + 4,372) / S) + 1
+```
+
+This holds for every number of entries that can cost `C`, not only for `e`. Taken together, `d`
+entries fewer add less than `8.1 * d + 4,116` bytes to `stored`, and save more than `8.5 * d - 256`
+bytes of nodes. One entry fewer can save no node at all, since nodes and slabs come whole. The 4,372
+bytes make up for that: they are 4,116 and 256. The comment of the function has the proof.
+
+A larger `C` never needs fewer slabs. That is why at least 5 bytes count as left: without them,
+`raw` would drop by 5 at each multiple of 26. Tests in
+[`engine/slabs_tests.blood`](../engine/slabs_tests.blood) check this, and the bound for every number
+of entries at both costs of the default configuration, and at other costs and slab sizes.
+
+With `Config.default()` that is **67 slabs, or 67 MiB, per store**, and 1.57 GiB for 24 stores. It
+was 139 MiB and 3.3 GiB before `XFM6`. The plan for this step said about 42 MiB, but it left out
+that a record of tiny entries can cost almost three times its `record_bytes_max`. The test "a record
+of tiny entries fits into the reservation just below both limits of a cycle" in
+[`engine/tests/env_tests.blood`](../engine/tests/env_tests.blood) applies such a record one byte
+below each limit. It shows that both fit, and that a reservation without the 17 extra bytes would
+have been too small.
 
 `EnvConfig.memtable_bytes_max` is the total that all stores in the `Env` may reserve for their own
 memtables. A store that cannot reserve its slabs is refused at `open` or `import` with
@@ -138,8 +176,8 @@ All stores in an `Env` share one S3-FIFO block cache, budgeted by `EnvConfig.cac
 - **At most 64 shards.** A shard has its own lock and byte cap. The cache uses fewer shards when
   fewer than 64 would leave each with less than 256 KiB, so a small budget still keeps blocks. A
   shard keeps no block larger than its share.
-- **Variable-size blocks.** Blocks are sized by their content, not fixed slots. Step 6 evaluates
-  fixed slots only after block cuts stop overfilling `block_bytes_target`.
+- **Variable-size blocks.** Blocks are sized by their content, not fixed slots. Nobody has evaluated
+  fixed slots yet (section 10).
 - **Resizing.** `Env.resize_cache` changes the host budget. Shards that lose memory give it up
   first, so the cache never holds more than the larger of the two budgets at any moment. Table
   metadata can take part of the cache budget; `EnvStats.cache_bytes_max` reports what is left for
@@ -398,11 +436,14 @@ known limit of the current implementation.
 
 ---
 
-## 10. Remaining Plan (Steps 6–7)
+## 10. Remaining Plan (Step 7)
+
+Step 6 is done: formats `XFM6` and `XFT4` have the 26-byte cycle cost (section 2.1) and blocks that
+end before they overfill `block_bytes_target` ([DESIGN.md](DESIGN.md)). Blocks of a known size allow
+a cache with slots of a fixed size, which nobody has evaluated yet.
 
 | step | work | changes roots? | effect |
 |---:|---|:---:|---|
-| 6 | **Next format version:** separate 26-byte deterministic memtable cycle cost (Option B) that decides only when a cycle ends, and cut table blocks before they overfill `block_bytes_target`. | **yes** | Cuts the per-store memtable reservation from 139 MiB to about 42 MiB (~1.0 GiB for 24 stores) and lets fixed-slot cache evaluation follow. |
 | 7 | **Optional for 100+ GiB stores:** read cold table indexes through the shared block cache. | maybe | Decouples RAM from total disk size. |
 
 Measure every change on `trial cost`, `trial measure`, and `compare/` (one store and 24 stores, NVMe
@@ -411,5 +452,4 @@ an explicit decision before landing.
 
 Decisions already settled: slabs are fixed at 1 MiB with bodies and long keys spanning; `prefault`
 is off by default; no checkpoint advisory exists for memory relief (it would break determinism and
-multiply write amplification); metadata pressure never stops a store; and the cycle cost stays on
-Option A until Step 6's format change.
+multiply write amplification); and metadata pressure never stops a store.

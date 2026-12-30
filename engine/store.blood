@@ -114,14 +114,6 @@ pub fn Store.close(move s: Store) {
     ReadHandle.release(move state)
 }
 
-/// What a record with this many `entries` counts towards the end of a cycle, in the unit of
-/// `memtable_bytes_max`. `bytes` is the sum of their `Entry.bytes_len`.
-///
-/// In this version of the format that is `bytes`. It decides where cycles end, and so every root:
-/// change it only together with `MANIFEST_MAGIC`. All else that counts bytes of entries, such as
-/// `record_bytes_max` and the work of a flush, does not go by this.
-priv fn cycle_cost(_entries: u64, bytes: u64) -> u64 { bytes }
-
 /// How far the cycle is after one more record, in steps of `PROGRESS_FULL`. The record has this
 /// many `entries` with `bytes` together. Depends only on the cycle's records.
 priv fn store_progress_after(s: Store, entries: u64, bytes: u64) -> Progress {

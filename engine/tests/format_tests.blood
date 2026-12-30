@@ -34,7 +34,7 @@ test "the root of a fixed log is pinned" {
         let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
-        let pinned = "ab3f6946fedb72f790daf50ade0b13b503b27733bc89388a496e22b6520e527f"
+        let pinned = "57d8916ebe1eb659716b29945ef5c39ab385f54b14295c11486aabce9f30c39a"
         assert hex(s.root_defined().id) == pinned
     }
 }
@@ -188,7 +188,10 @@ test "a manifest that breaks a limit is refused" {
         edge.tables.flush = level_run_new()
         let flush_max = c.memtable_bytes_max + c.record_bytes_max
         let most = config_table_bytes_max(c)
-        for bytes in [most, most, flush_max - 2 * most] {
+        let left = flush_max
+        while left > 0 {
+            let bytes = std.num.min(left, most)
+            left -= bytes
             let key = key_of(level_run_len(edge.tables.flush))
             edge.tables.flush.push(TableInfo {
                 id: ContentId.of(key),

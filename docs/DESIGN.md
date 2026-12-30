@@ -150,7 +150,8 @@ cycle n+1    1st sixteenth: frozen memtable n → flush table n, which defines r
    flush table. It never compacts the memtable that is taking writes. Work is done in slices after
    each record.
 3. **End.** The cycle ends after the first record at which any of these is true:
-   - the memtable has received `memtable_bytes_max` bytes;
+   - its records have written `memtable_bytes_max` bytes, where each entry counts for its key, its
+     body and 26 more;
    - the cycle has `cycle_records_max` records;
    - the record is a checkpoint record.
 4. **Define.** The memtable freezes. It and the cycle's compaction outputs are the contents of a new
@@ -263,9 +264,14 @@ that `validate` accepts:
 
 The same file proves how much compaction one record waits for: `config_record_work_max`. That is what
 falls due with the record, or what it may do ahead if that is more, and two entries. `apply` asserts
-it for every record. In the preset, a record of up to 3 KB reads 9.4 MB at most, of which 8.4 MB
-allow for two entries of the largest size. Beyond that, each byte adds up to 284 bytes. A checkpoint
-can have the rest of the cycle to do.
+it for every record. A record's share follows from what it costs of the cycle, where each entry
+counts for its key, its body and 26 bytes. In the preset, a cycle advances in steps of 512 such
+bytes. When no earlier compaction is waiting to catch up—such as after a helper returns an
+unfinished loan—a record that costs up to 3,584 takes at most 7 steps and reads 9.4 MB at most, of
+which 8.4 MB allow for two entries of the largest size. From 8 steps on, each step adds 145 KB. Many
+tiny entries cost far more than their `record_bytes_max` bytes say: 333 empty ones are 2,997 of
+those, but cost 8,658. That is up to 17 steps, and 10.9 MB. A checkpoint, or the first record after
+an unfinished loan returns, can have the rest of the cycle's due work to do.
 
 Tests also find that no level ends a cycle over its limit by more than `config_shed_bytes_max`. That
 is tighter than what is proved.
@@ -351,7 +357,12 @@ table is a run of blocks, an index, a filter and a footer.
 - **Keys share prefixes within a block,** and every 16th entry starts afresh so that a search can
   begin there.
 - **Budgets count entries at a fixed size,** nine bytes plus key and body, not what they take in the
-  file. Bounds then depend on the records alone, and not on how well keys compress.
+  file. Bounds then depend on the records alone, and not on how well keys compress. Only the end of a
+  cycle counts 26 bytes instead of nine, since it bounds memory, where an entry takes more.
+- **A block ends before the entry that would take it over `block_bytes_target`.** The size is that in
+  memory, with the restarts. An entry that is too large for any block has one of its own. So reads
+  of ordinary entries never unpack more than the target. Until `XFT3`, a block ended after the entry
+  that reached the target, and could be larger by almost that entry.
 - **Blocks are compressed,** in LZ4's block format, unless that saves less than an eighth. Replicas
   must store the same bytes, so the compressor, `engine/compress.blood`, is part of the engine, and
   a change to what it makes is a change of the format. Hashes cover the compressed bytes, so damage
@@ -610,10 +621,10 @@ are not a hard process RSS ceiling, because Section 8 of
 [STATIC_MEMORY.md](STATIC_MEMORY.md) is the full reference. In brief, `EnvConfig` sets:
 
 - **`memtable_bytes_max`:** total slabs all stores may reserve for active and flushing memtables.
-  Slabs are fixed at 1 MiB. Under `Config.default()`, each store reserves 139 MiB
-  (`memtable_slabs_reserved` in [`engine/slabs.blood`](../engine/slabs.blood)): one full previous
-  memtable plus one maximum record, and `1/16` of a cycle plus one maximum record. Both components
-  allow that one-record overshoot. A store that cannot reserve them is refused at open with
+  Slabs are fixed at 1 MiB. Under `Config.default()`, each store reserves 67 MiB
+  (`memtable_slabs_reserved` in [`engine/slabs.blood`](../engine/slabs.blood)): 50 for a full
+  previous memtable, and 17 for `1/16` of a cycle. Each part also has room for one record of maximum
+  size with as many entries as fit. A store that cannot reserve them is refused at open with
   `MemoryFull`; `apply` never waits for slabs.
 - **`snapshot_slab_bytes_max`:** shared slab budget for memtables that only snapshots need. When all
   stores exceed it, the oldest such memtables across stores expire (`SnapshotTooOld`). A store
@@ -827,7 +838,8 @@ by giving its slabs back.
   one for each record.
 - A large value goes on in the next slab, and so does a key of more than 4 KiB. So no slab has to be
   as large as the largest record.
-- Positions have 32 bits, so `memtable_bytes_max` can be 512 MiB at most.
+- Positions have 32 bits, so `memtable_bytes_max` can be 512 MiB at most. With one record of tiny
+  entries on top, that takes less than 1.7 GiB.
 - Each entry says how many bytes all versions of its key have up to there. Nearly every record may
   write the same key, and a flush has to know the size of all that to keep its pace. Reading 34,000
   versions one by one, far apart in memory, once took it 3 ms.
@@ -1079,7 +1091,7 @@ Preset `Config.default()`:
 
 | parameter | value | why |
 |---|---|---|
-| `memtable_bytes_max` | 32 MiB | One flush. At 50 MB/s of writes, a cycle lasts about 0.7 s. At most 512 MiB. |
+| `memtable_bytes_max` | 32 MiB | One flush. At 50 MB/s of writes, a cycle lasts about 0.7 s, or less if entries are small. At most 512 MiB. |
 | `cycle_records_max` | 65,536 | Bounds replay when records are tiny. |
 | `table_bytes_target` | 8 MiB | Small enough to fetch on demand. |
 | `block_bytes_target` | 16 KiB | One read per level. |
@@ -1110,12 +1122,11 @@ Preset `Config.default()`:
   - Only three levels were in use, so this says little about very large stores.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. The
   filters avoid most of these for keys that a table does not have.
-- **Memory.** Each store reserves 139 MiB of 1 MiB slabs for its active and flushing memtables
-  under `Config.default()` (`memtable_slabs_reserved` in
-  [`engine/slabs.blood`](../engine/slabs.blood): one full previous memtable plus one maximum
-  record, and `1/16` of a cycle plus one maximum record). Its slabs go to the active memtable and
-  the last one until that is in
-  tables, so typical use is little more than one: about 40 MiB for entries of 130 bytes. `Env`
+- **Memory.** Each store reserves 67 MiB of 1 MiB slabs for its active and flushing memtables
+  under `Config.default()`. [STATIC_MEMORY.md](STATIC_MEMORY.md#21-slabs-and-per-store-reservations)
+  derives that number. Its slabs go to the active memtable, and to the last one until that is in
+  tables. So typical use is little more than one memtable: *calculated*, about 36 MiB for entries of
+  130 bytes. `Env`
   shares one block cache (64 MiB preset for one store), one snapshot slab budget (256 MiB), the
   `oversize_bytes_max` and `metadata_bytes_max` budgets, and the reader
   `scans_max`/`snapshots_max` slots. Per-store `WorkBuffers` grow at first use and keep about

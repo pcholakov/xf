@@ -74,7 +74,8 @@ pub layer Counter: Operators {
 /// Small enough that a few thousand records fill every level.
 pub fn tiny() -> Config {
     Config {
-        memtable_bytes_max: 1024,
+        // Most entries here cost a cycle about twice what they take in a table.
+        memtable_bytes_max: 2048,
         cycle_records_max: 48,
         record_bytes_max: 160,
         table_bytes_target: 256,

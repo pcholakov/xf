@@ -416,13 +416,12 @@ test "the budget for one store has room for its largest step" {
         let c = Config { record_bytes_max: record, block_bytes_target: block, ..base }
         c.validate()?
         let job = Job.new([], work_buffers_new(c))
-        let i: u32 = 0
-        while job.cutter.buffers.builder.builder.bytes_len() + 8 < block {
-            let key: Vec<u8> = []
-            key.push_u32_be(i)
-            job.cutter.buffers.builder.push(key, .Value, [])
+        let i: u64 = 0
+        while block_builder_bytes_with(job.cutter.buffers.builder.builder, key_of(i), []) < block {
+            job.cutter.buffers.builder.push(key_of(i), .Value, [])
             i += 1
         }
+        assert job.cutter.buffers.builder.builder.is_open()
         let max = EnvConfig.for_store(c, local()).oversize_bytes_max
         assert cutter_merge_oversize(job.cutter, 2 * record + LOCK_SLICE_BYTES, c) <= max
         assert 3 * oversize_of(record + LOCK_SLICE_BYTES) <= max

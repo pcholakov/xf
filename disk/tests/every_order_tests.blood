@@ -30,8 +30,8 @@ priv fn write_next(mut s: Store) needs { DiskLock, std.sys.Fs, xf.Operators }
     let next = xf.Lsn { raw: s.applied().raw + 1 }
     // The names of the tables, which are hashes, decide which leftover goes first. With these
     // values it is the one that comes back.
-    // Fits: below 6.
-    let value = (3 + next.raw % 3).to_u8()
+    // Fits: below 9.
+    let value = (6 + next.raw % 3).to_u8()
     let writes: Vec<xf.Write> = [.Put { key: xf.key_of(1), value: [value] }]
     if next.raw == 1 { writes.push(.Put { key: xf.key_of(2), value: [value] }) }
     s.apply(next, xf.Batch { writes, is_checkpoint: true })?

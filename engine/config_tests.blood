@@ -68,6 +68,24 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
     }
 }
 
+test "DESIGN.md says how much one record reads at most in the preset" {
+    let c = Config.default()
+    // Wherever in a cycle it comes, a record that costs this much takes it 7 steps further at most.
+    let step = c.memtable_bytes_max / PROGRESS_FULL
+    assert step == 512
+    for from in 0..2 * step {
+        assert progress_at(c, from + 3584, 1) - progress_at(c, from, 0) <= 7
+    }
+    assert config_record_work_max(c, 7) == 9_437_184
+    assert config_record_work_max(c, 8) == 9_550_704
+    // Fewer than 3 KB, all of it empty entries.
+    let cost = cycle_cost(333, 333 * ENTRY_HEADER_BYTES)
+    assert cost == 8658
+    assert progress_at(c, cost, 1) == 16
+    assert progress_at(c, step - 1 + cost, 1) == 17
+    assert config_record_work_max(c, 17) == 10_858_062
+}
+
 priv fn is_accepted(c: Config) -> bool {
     try { c.validate()?; true } catch {
         ConfigError.TooSmall => false
@@ -101,7 +119,7 @@ test "limits derived from any valid configuration can be computed" (seed: u64) {
         for level in 1..c.levels { assert config_level_tables_max(c, level) >= 1 }
         // Pacing multiplies a cycle's work by up to this.
         assert config_cycle_work_max(c) * PROGRESS_HALF >= config_cycle_work_max(c)
-        assert (c.memtable_bytes_max + c.record_bytes_max) * PROGRESS_FULL > 0
+        assert (c.memtable_bytes_max + record_cycle_cost_max(c)) * PROGRESS_FULL > 0
     }
     assert accepted > 100
 }
@@ -168,7 +186,7 @@ test "the limits that follow from a configuration are these" {
     assert config_level_tables_max(c, 2) == 48 // 2 * 6144 bytes in tables of 256.
     assert config_level_tables_max(Config { table_bytes_target: 255, ..c }, 2) == 49 // Rounds up.
     // The flush into level 1, then a job for each of the three levels that are not the deepest.
-    assert config_cycle_work_max(c) == 3232 + 3 * 9 * 2272
+    assert config_cycle_work_max(c) == 4256 + 3 * 9 * 3296
 }
 
 /// A set whose only tables are one per level, with these bytes in it, from level 1 on.

@@ -65,6 +65,28 @@ pub fn BlockBuilder.new() -> BlockBuilder {
 /// The bytes that the entries of the block in progress take.
 pub fn BlockBuilder.bytes_len(b: BlockBuilder) -> u64 { b.bytes.len() - b.start }
 
+/// The size of the block in progress once it is in memory, with its restarts, if this entry were
+/// added and it ended then.
+priv fn block_builder_bytes_with(b: BlockBuilder, key: [u8], body: [u8]) -> u64 {
+    let is_restart = b.entries % RESTART_INTERVAL == 0
+    let shared = if is_restart { 0 } else { std.bytes.common_prefix_len(b.key_last, key) }
+    let rest = key.len() - shared
+    let restarts = b.restarts.len() + if is_restart { 1 } else { 0 }
+    // No kind changes how long the last length is: it fills two bits that are there anyway.
+    let lengths = varint_bytes(shared) + varint_bytes(rest) + varint_bytes(4 * body.len())
+    b.bytes_len() + lengths + rest + body.len() + 4 * (restarts + 1)
+}
+
+/// The same for the entries that it has.
+priv fn block_builder_bytes_now(b: BlockBuilder) -> u64 {
+    b.bytes_len() + 4 * (b.restarts.len() + 1)
+}
+
+/// At least `block_builder_bytes_with` for any entry of which `Entry.bytes_len` says `bytes`.
+priv fn block_builder_bytes_max(b: BlockBuilder, bytes: u64) -> u64 {
+    block_builder_bytes_now(b) + block_entry_bytes_max(bytes) + 4 // One more restart.
+}
+
 /// The most that one entry takes in a block, if `Entry.bytes_len` says `bytes`.
 priv fn block_entry_bytes_max(bytes: u64) -> u64 {
     bytes.saturating_sub(ENTRY_HEADER_BYTES) + 3 * VARINT_BYTES_MAX
@@ -162,16 +184,19 @@ pub fn BlockBuilder.key_last(b: BlockBuilder) -> [u8] { b.key_last }
 /// Whether a block is in progress.
 pub fn BlockBuilder.is_open(b: BlockBuilder) -> bool { b.entries > 0 }
 
-/// The bytes that nobody took yet. No block may be in progress.
-pub fn BlockBuilder.finished(b: BlockBuilder) -> [u8] {
-    assert !b.is_open()
-    b.bytes
-}
+/// The bytes that nobody took yet, without those of the block in progress.
+pub fn BlockBuilder.finished(b: BlockBuilder) -> [u8] { b.bytes[0..b.start] }
 
-/// Drops what `finished` returned.
+/// Drops what `finished` returned. Moves the block in progress to the front, which is smaller than
+/// the block target.
 pub fn BlockBuilder.take_finished(mut b: BlockBuilder) {
-    assert !b.is_open()
-    work_buf_reset(mut b.bytes, b.bytes_kept_max)
+    let left = b.bytes_len()
+    if b.bytes.cap() > b.bytes_kept_max {
+        b.bytes = bytes_copy(b.bytes[b.start..b.bytes.len()])
+    } else {
+        b.bytes.copy_within(0, b.start, left)
+        b.bytes.truncate(left)
+    }
     b.start = 0
 }
 
@@ -179,11 +204,13 @@ pub fn BlockBuilder.take_finished(mut b: BlockBuilder) {
 priv fn block_builder_add_tail(mut b: BlockBuilder, tail: [u8]) {
     assert !b.is_open()
     b.bytes.push_bytes(tail)
+    b.start = b.bytes.len()
 }
 
 /// Makes the builder like a new one, but keeps memory. No block may be in progress, so the buffers
 /// that only a block needs are empty already.
 priv fn block_builder_reset(mut b: BlockBuilder) {
+    assert !b.is_open()
     b.take_finished()
     b.is_new = true
     work_buf_reset(mut b.key_last, WORK_BUF_KEPT_BYTES)

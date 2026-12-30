@@ -1136,17 +1136,18 @@ test "env_take_slabs reserves the output list once outside the lock" {
     c.memtable_bytes_max = 2_097_152
     c.record_bytes_max = 4096
     c.level_1_bytes_max = 2_097_152
-    let reserved = memtable_slabs_reserved(c, SLAB_BYTES)
-    assert reserved >= 10
-    let env = env_of_slabs(reserved, 0, 0, true)
+    // Enough of them that a list which grows with each push would grow more than once.
+    let count = memtable_slabs_reserved(c, SLAB_BYTES)
+    assert count > 4
+    let env = env_of_slabs(count, 0, 0, true)
     defer Env.release(move env)
     let id = let_in(env, c, 0)?
     let out: Vec<OwnedSlab> = []
     let before = std.perf.heap_allocs()
-    env_take_slabs(env, id, 10, mut out)
+    env_take_slabs(env, id, count, mut out)
     let allocs = std.perf.heap_allocs() - before
-    assert out.len() == 10
-    // One allocation for `out.reserve(10)` outside the lock; without it, 10 pushes grow 3 times.
+    assert out.len() == count
+    // One allocation for `out.reserve` outside the lock.
     assert allocs == 1
     env_return_slabs(env, id, move out)
     env.reclaim(id)
@@ -1499,7 +1500,8 @@ test "an env for one store has just enough for the smallest entries" {
         defer Env.release(move env)
         let s = Store.create_in(env, c, local())?
         defer Store.close(move s)
-        let record = Batch { writes: tiny_writes(), is_checkpoint: false }.record().bytes()
+        let one = Batch { writes: tiny_writes(), is_checkpoint: false }.record()
+        let record = cycle_cost(one.entries.len(), one.bytes())
         let peak: u64 = 0
         // Three cycles, and the part of a fourth in which it needs the most.
         for lsn in 1..(3 * c.memtable_bytes_max + c.memtable_bytes_max / 8) / record {
@@ -1510,6 +1512,136 @@ test "an env for one store has just enough for the smallest entries" {
         let reserved = env.stats().reserved_memtable_bytes
         assert peak <= reserved
         assert peak + 2 * SLAB_BYTES >= reserved
+    }
+}
+
+/// Whether the store takes this record. It must not fail in another way.
+priv fn is_taken(mut s: Store, lsn: u64, mut record: Record) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    try {
+        s.apply_record(Lsn { raw: lsn }, mut record)?
+        true
+    } catch {
+        ApplyError.RecordTooLarge => false
+        e => fail e
+    }
+}
+
+/// Fills the cycle in progress until it costs `cost`, with entries of 4-byte keys that fall, so
+/// that they split leaves. The last entry has a body that takes it there exactly.
+priv fn fill_to(mut s: Store, mut lsn: u64, cost: u64)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let one = CYCLE_ENTRY_BYTES + 4
+    while s.cycle_cost < cost {
+        let record = Record.new(false)
+        let left = cost - s.cycle_cost
+        let count = std.num.min(left / one, 100_000) // Rounds down.
+        let rest = if count * one + one > left { left - count * one } else { 0 }
+        for i in 0..count {
+            // Fits: a cycle has far fewer entries.
+            let key = key_of(4_000_000_000 - lsn * 100_000 - i)
+            let body: Vec<u8> = if i + 1 == count { Vec.zeroed_u8(rest) } else { [] }
+            record.push(key, .Value, body)
+        }
+        lsn += 1
+        assert is_taken(mut s, lsn, mut record)?
+        publish(mut s)
+    }
+    assert s.cycle_cost == cost
+}
+
+/// A record of exactly `bytes`, as `record_bytes_max` counts them, with as many entries as fit.
+/// Their keys are empty, or have 4 bytes and fall.
+priv fn tiny_record(bytes: u64, is_empty: bool) -> Record {
+    let one = ENTRY_HEADER_BYTES + if is_empty { 0 } else { 4 }
+    let record = Record.new(false)
+    let count = bytes / one // Rounds down.
+    for i in 0..count {
+        let key: Vec<u8> = if is_empty { [] } else { key_of(4_100_000_000 - i) }
+        let body: Vec<u8> = if i + 1 == count { Vec.zeroed_u8(bytes % one) } else { [] }
+        record.push(key, .Value, body)
+    }
+    record
+}
+
+/// The slabs of the memtables that the store needs itself.
+priv fn slabs_in_use(s: Store) -> u64 {
+    let slabs: u64 = 0
+    s.state.with { mut state => { slabs = own_slabs(state) } }
+    slabs
+}
+
+/// Takes two cycles over each of their limits by a record of `record_bytes_max` that has as many
+/// entries as it can, starting one byte below the limit.
+priv fn check_overshoot(c: Config, is_empty: bool)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let env = Env.new(EnvConfig.for_store(c, local()))?
+    defer Env.release(move env)
+    let s = Store.create_in(env, c, local())?
+    defer Store.close(move s)
+    let reserved = memtable_slabs_reserved(c, SLAB_BYTES)
+    assert env.stats().reserved_memtable_bytes == reserved * SLAB_BYTES
+    let lsn: u64 = 0
+    // Each traps if a slab does not come from what the store reserved: see `SlabPool.take`.
+    fill_to(mut s, mut lsn, c.memtable_bytes_max - 1)?
+    assert s.cycle == 1
+    lsn += 1
+    assert is_taken(mut s, lsn, mut tiny_record(c.record_bytes_max, is_empty))?
+    publish(mut s)
+    assert s.cycle == 2
+    let previous = slabs_in_use(s)
+    fill_to(mut s, mut lsn, ceil_div(c.memtable_bytes_max, 16) - 1)?
+    assert s.phase is .Flush(_)
+    assert slabs_in_use(s) > previous
+    lsn += 1
+    assert is_taken(mut s, lsn, mut tiny_record(c.record_bytes_max, is_empty))?
+    // The record went in while the last memtable was still there, and then finished its flush.
+    assert !(s.phase is .Flush(_))
+    assert s.cycle == 2
+    let both = previous + slabs_in_use(s)
+    assert both <= reserved
+    // Counting the record for `record_bytes_max` and no more would not have been enough.
+    let bytes = c.memtable_bytes_max + c.record_bytes_max
+    let bytes_next = ceil_div(c.memtable_bytes_max, 16) + c.record_bytes_max
+    let naive = memtable_slabs_for(bytes, SLAB_BYTES) + memtable_slabs_for(bytes_next, SLAB_BYTES)
+    assert both > naive
+}
+
+test "a record of tiny entries fits into the reservation just below both limits of a cycle" {
+    provide { MemoryTables, Tail } {
+        check_overshoot(Config.default(), true)?
+        check_overshoot(Config.default(), false)?
+        // Not much more than one such record costs. If a record ends the cycle, the flush is done
+        // before it.
+        let c = Config.default()
+        c.memtable_bytes_max = 14_000_000
+        check_overshoot(c, true)?
+        check_overshoot(c, false)?
+    }
+}
+
+test "a record may have as many bytes as before, however many entries it has" {
+    provide { MemoryTables, Tail } {
+        let c = Config.default()
+        let max = c.record_bytes_max
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        assert is_taken(mut s, 1, mut tiny_record(max, true))?
+        assert is_taken(mut s, 2, mut tiny_record(max, false))?
+        assert !is_taken(mut s, 3, mut tiny_record(max + 1, true))?
+        assert !is_taken(mut s, 3, mut tiny_record(max + 1, false))?
+        let body = max - ENTRY_HEADER_BYTES - 4
+        let large = Record.new(false)
+        large.push(key_of(1), .Value, Vec.zeroed_u8(body))
+        assert is_taken(mut s, 3, mut large)?
+        let larger = Record.new(false)
+        larger.push(key_of(1), .Value, Vec.zeroed_u8(body + 1))
+        assert !is_taken(mut s, 4, mut larger)?
     }
 }
 

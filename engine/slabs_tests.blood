@@ -1,10 +1,108 @@
 /// Checks the slab reservation of memtables, also against real worst cases.
 namespace xf
 
-test "the default configuration reserves about 139 MiB of memtable slabs" {
-    let slabs = memtable_slabs_reserved(Config.default(), 1_048_576)
-    assert slabs >= 135
-    assert slabs <= 150
+test "the default configuration reserves 67 MiB of memtable slabs" {
+    let c = Config.default()
+    // A record of 4 MiB has room for 466,033 empty entries, which count 17 bytes more each.
+    assert record_cycle_cost_max(c) == 4_194_304 + 17 * 466_033
+    let overshoot = record_cycle_cost_max(c)
+    assert memtable_slabs_for(c.memtable_bytes_max + overshoot, SLAB_BYTES) == 50
+    assert memtable_slabs_for(c.memtable_bytes_max / 16 + overshoot, SLAB_BYTES) == 17
+    assert memtable_slabs_reserved(c, SLAB_BYTES) == 67
+}
+
+/// The slabs that `entries` entries can take which cost `cost` together.
+priv fn slabs_of(entries: u64, cost: u64, slab_bytes: u64) -> u64 {
+    if entries == 0 { return 0 }
+    let bytes = cost - (CYCLE_ENTRY_BYTES - ENTRY_HEADER_BYTES) * entries
+    ceil_div(memtable_stored_max(entries, bytes, slab_bytes), slab_bytes)
+        + ceil_div(memtable_nodes_max(entries) * MEM_NODE_BYTES, slab_bytes)
+}
+
+/// Checks the bound for every number of entries that can cost `cost`. Returns by how many slabs it
+/// is above the most that any of them take.
+priv fn check_bound(cost: u64, slab_bytes: u64) -> u64 needs { std.test.Asserts } {
+    let bound = memtable_slabs_for(cost, slab_bytes)
+    let most: u64 = 0
+    for entries in 0..cost / CYCLE_ENTRY_BYTES + 1 {
+        most = std.num.max(most, slabs_of(entries, cost, slab_bytes))
+    }
+    assert most <= bound
+    bound - most
+}
+
+test "a memtable never needs more slabs than its cost allows, however many entries it has" {
+    let c = Config.default()
+    let overshoot = record_cycle_cost_max(c)
+    // The two parts of the preset, for every number of entries.
+    assert check_bound(c.memtable_bytes_max + overshoot, SLAB_BYTES) <= 1
+    assert check_bound(c.memtable_bytes_max / 16 + overshoot, SLAB_BYTES) <= 1
+    let r = Random { state: 6 }
+    for slab_bytes in [MEM_SLAB_BYTES_MIN, 65_536u64, 262_144, SLAB_BYTES, 4 * SLAB_BYTES] {
+        // Around the first few entries, and around the edges of slabs and skips.
+        for cost in 0..200u64 { let _ = check_bound(cost, slab_bytes) }
+        for _ in 0..40 {
+            let cost = 1 + r.below(12 * slab_bytes) % 1_000_000
+            assert check_bound(cost, slab_bytes) <= 2
+        }
+        // Less than the whole cost never needs more.
+        let (before, cost) = (0u64, 0u64)
+        while cost < 6 * slab_bytes {
+            let bound = memtable_slabs_for(cost, slab_bytes)
+            assert before <= bound
+            before = bound
+            cost += 1 + r.below(slab_bytes / 50)
+        }
+    }
+}
+
+test "one more entry for a larger cost never needs fewer slabs" {
+    for slab_bytes in [MEM_SLAB_BYTES_MIN, 65_536u64, 262_144, SLAB_BYTES, 4 * SLAB_BYTES] {
+        for entries in 1..150_000u64 {
+            let cost = entries * CYCLE_ENTRY_BYTES
+            let bound = memtable_slabs_for(cost, slab_bytes)
+            assert memtable_slabs_for(cost - 1, slab_bytes) <= bound
+            assert bound <= memtable_slabs_for(cost + CYCLE_ENTRY_BYTES - 1, slab_bytes)
+        }
+    }
+}
+
+/// Whether a new store with this `memtable_bytes_max` gets its memory from an `Env` of `slabs`.
+priv fn has_room_in(memtable_bytes_max: u64, slabs: u64) -> bool needs { TableFiles, Operators } {
+    let c = Config.default()
+    c.record_bytes_max = 32
+    c.memtable_bytes_max = memtable_bytes_max
+    let env = env_of_slabs(slabs, 0, 0, false)
+    defer Env.release(move env)
+    try {
+        Store.close(move Store.create_in(env, c, local())?)
+        true
+    } catch {
+        MemoryFull {} => false
+        _ => assert false
+    }
+}
+
+test "a store with one byte more of memtable never fits where the smaller one does not" {
+    provide { MemoryTables, Tail } {
+        // With its overshoot, the second one has room for one more entry.
+        for bytes in [2_793_330u64, 2_793_331] {
+            assert !has_room_in(bytes, 6)
+            assert has_room_in(bytes, 7)
+        }
+    }
+}
+
+test "the positions in the largest memtable fit into 32 bits" {
+    let limit = MEMTABLE_BYTES_LIMIT
+    // Full but for one byte, with as few entries as can be, and then one record of empty ones.
+    let entries = limit / ENTRY_HEADER_BYTES
+    let stored = memtable_stored_max(entries, limit + limit, SLAB_BYTES)
+    assert stored > 1_700_000_000
+    assert stored < 1_825_361_101 // 1.7 GiB.
+    // Nor is there any other way to reach that cost which does not fit.
+    let cost = limit + cycle_cost(entries, limit)
+    assert memtable_stored_max(0, cost, SLAB_BYTES) < 1 << 32
 }
 
 /// Fills a memtable with one-byte descending keys (cycling) and empty bodies.

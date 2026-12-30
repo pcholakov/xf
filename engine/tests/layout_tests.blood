@@ -66,6 +66,9 @@ test "a node of the memtable tree is full at its maximum, and half full after a 
     assert MEM_INNER_MIN == 16
     // The memtable header is 11 bytes larger than `Entry.bytes_len`'s header.
     assert MEM_HEADER_BYTES == ENTRY_HEADER_BYTES + 11
+    // A cycle counts at least what an entry takes in a slab.
+    assert CYCLE_ENTRY_BYTES == MEM_HEADER_BYTES + 6
+    assert MEM_SLAB_BYTES_MIN < SLAB_BYTES
 }
 
 test "cache shard and entry-table constants keep their crossover exact" {

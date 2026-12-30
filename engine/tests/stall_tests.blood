@@ -56,16 +56,16 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
     let last = s.root_defined()
     let growth_before = c.level_growth
     for i in 0..count {
-        let bytes: u64 = 0
+        let cost: u64 = 0
         let writes: Vec<Write> = []
         for _ in 0..r.below(4) {
             let key = key_of(stall_key(mut r, keys, i))
             if r.below(8) == 0 {
-                bytes += ENTRY_HEADER_BYTES + key.len()
+                cost += CYCLE_ENTRY_BYTES + key.len()
                 writes.push(.Delete { key })
             } else {
                 let value = body_of(mut r)
-                bytes += ENTRY_HEADER_BYTES + key.len() + value.len()
+                cost += CYCLE_ENTRY_BYTES + key.len() + value.len()
                 writes.push(.Put { key, value })
             }
         }
@@ -81,9 +81,9 @@ priv fn extremes_of(seed: u64, keys: Keys, count: u64, checkpoint_one_in: u64) -
 
         // A checkpoint record finishes the cycle at once, so only the cycle's bound applies to it.
         if !is_checkpoint {
-            let by_bytes = bytes * PROGRESS_FULL / c.memtable_bytes_max
+            let by_cost = cost * PROGRESS_FULL / c.memtable_bytes_max
             let by_records = PROGRESS_FULL / c.cycle_records_max
-            let share = std.num.max(by_bytes, by_records) + 1
+            let share = std.num.max(by_cost, by_records) + 1
             // Each half may overshoot by the two entries it merges last.
             let entry_max = ENTRY_HEADER_BYTES + 4 + TAIL_BYTES
             let ahead = config_record_ahead_max(c)
@@ -213,20 +213,21 @@ test "a level sheds what it receives although records are far larger than tables
     }
 }
 
-/// Puts `count` entries of 16 bytes at the keys from `first` on.
+/// Puts `count` entries, which take 1024 bytes each and cost a cycle 1041, at the keys from `first`
+/// on.
 priv fn puts(first: u64, count: u64) -> Vec<Write> {
-    [.Put { key: key_of(i), value: [1, 2, 3] } for i in first..first + count]
+    [.Put { key: key_of(i), value: Vec.zeroed_u8(1011) } for i in first..first + count]
 }
 
 test "a record that follows a large one works ahead no more than allowed" {
     provide { MemoryTables, Tail } {
         let c = tiny()
-        c.memtable_bytes_max = 1 << 20
+        c.memtable_bytes_max = 1041 << 10
         c.cycle_records_max = 65_536
         c.record_bytes_max = 1 << 19
         c.table_bytes_target = 1 << 20
         c.block_bytes_target = 4096
-        c.level_1_bytes_max = 1 << 20
+        c.level_1_bytes_max = 1041 << 10
         c.level_growth = 2
         c.levels = 2
         let s = Store.create(c, local())?
@@ -234,9 +235,9 @@ test "a record that follows a large one works ahead no more than allowed" {
         let lsn: u64 = 0
         let key: u64 = 0
         // The third cycle's compaction then has work in both halves.
-        for count in [32_768u64, 32_768, 16_384, 32_768, 32_768, 16_384, 32_704] {
+        for count in [512u64, 512, 256, 512, 512, 256, 511] {
             lsn += 1
-            let batch = Batch { writes: puts(key, count), is_checkpoint: count == 16_384 }
+            let batch = Batch { writes: puts(key, count), is_checkpoint: count == 256 }
             apply(mut s, Lsn { raw: lsn }, batch)?
             key = if lsn == 3 { 0 } else { key + count } // So that the second round overlaps.
         }
@@ -244,12 +245,12 @@ test "a record that follows a large one works ahead no more than allowed" {
         // The first of these takes the cycle exactly to its half.
         for _ in 0..200 {
             lsn += 1
-            apply(mut s, Lsn { raw: lsn }, Batch { writes: puts(key, 64), is_checkpoint: false })?
-            key += 64
-            let share = 64 * 16 * PROGRESS_FULL / c.memtable_bytes_max
+            apply(mut s, Lsn { raw: lsn }, Batch { writes: puts(key, 1), is_checkpoint: false })?
+            key += 1
+            let share = 1041 * PROGRESS_FULL / c.memtable_bytes_max
             let due = due_max(c, share)
             // Each half may overshoot by the two entries it merges last.
-            assert s.work().record <= std.num.max(due, config_record_ahead_max(c)) + 4 * 16
+            assert s.work().record <= std.num.max(due, config_record_ahead_max(c)) + 4 * 1024
             most = std.num.max(most, s.work().record)
         }
         assert most >= config_record_ahead_max(c)

@@ -4,8 +4,8 @@ namespace xf
 /// How much memory an `Env` gives out. Stores that share it need not know this.
 @derive(Copy)
 pub struct EnvConfig {
-    /// What all stores together may reserve for their own memtables. The preset takes about 139 MiB
-    /// for each store.
+    /// What all stores together may reserve for their own memtables. The preset takes 67 MiB for
+    /// each store.
     pub memtable_bytes_max: u64,
     /// What memtables may take that only snapshots need. A store lets go of its own only when it
     /// applies a record, or is closed. Until then, the snapshots of a store without records can

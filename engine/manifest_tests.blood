@@ -19,7 +19,11 @@ priv fn named_table(n: u64) -> TableInfo {
 priv fn is_refused_with(tables: TableSet) -> bool {
     let manifest = provide { Tail } { manifest_empty(tiny()) }
     manifest.tables = tables.clone()
-    let bytes = manifest.encode()
+    is_format_refused(manifest.encode())
+}
+
+/// Whether decoding refuses these bytes for their format. Their name matches.
+priv fn is_format_refused(bytes: [u8]) -> bool {
     try { let _ = Manifest.decode(bytes, ContentId.of(bytes))?; false } catch {
         Corrupt.BadFormat => true
         Corrupt.BadHash | Corrupt.Missing => false
@@ -81,4 +85,14 @@ test "a manifest with many tables in one level decodes in linear steps" {
     manifest.tables.levels[0] = level
     let bytes = manifest.encode()
     assert decode_huge_level(bytes, ContentId.of(bytes)) == tables
+}
+
+test "a manifest of an older format is refused" {
+    let bytes = provide { Tail } { manifest_empty(tiny()) }.encode()
+    assert std.bytes.load_u32_le(bytes, 0) == MANIFEST_MAGIC
+    assert !is_format_refused(bytes)
+    // Cycles ended at other records there.
+    let old = std.bytes.of_str("XFM5")
+    old.push_bytes(bytes[old.len()..bytes.len()])
+    assert is_format_refused(old)
 }

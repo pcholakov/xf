@@ -19,6 +19,8 @@ use crate::xf::{CONFIG, Gauges, MIB, after, failure, options};
 
 /// What the store counts for an entry beyond its key and value.
 const ENTRY_HEADER_BYTES: u64 = 9;
+/// What it counts for each write towards the end of a cycle.
+const CYCLE_ENTRY_BYTES: u64 = 26;
 /// The part of the bytes that goes to rows of the partition itself.
 const PARTITION_SHARE: f64 = 0.15;
 
@@ -69,9 +71,9 @@ struct Member {
     transaction: Option<Transaction>,
     /// Whether the record that is being put together writes to it.
     is_in_record: bool,
-    /// Whether it has writes since the last end of a cycle, and how many bytes.
+    /// Whether it has writes since the last end of a cycle, and what they count towards the next.
     is_changed: bool,
-    cycle_bytes: u64,
+    cycle_cost: u64,
     memtable_bytes_max: u64,
     root_lsn: u64,
 }
@@ -83,6 +85,8 @@ pub struct Group {
     turn: usize,
     lsn: u64,
     cycle_bytes: u64,
+    /// What those bytes count towards the end of the cycle.
+    cycle_cost: u64,
     cycle_records: u64,
     /// `apply`, for each record in each store, unless it ends a cycle.
     applies: Times,
@@ -128,7 +132,7 @@ impl Group {
                 transaction: None,
                 is_in_record: false,
                 is_changed: false,
-                cycle_bytes: 0,
+                cycle_cost: 0,
                 memtable_bytes_max: config.memtable_bytes_max,
                 root_lsn: 0,
             });
@@ -139,6 +143,7 @@ impl Group {
             turn: 0,
             lsn: 0,
             cycle_bytes: 0,
+            cycle_cost: 0,
             cycle_records: 0,
             applies: Times::default(),
             endings: Times::default(),
@@ -237,17 +242,19 @@ impl Engine for Group {
             Kind::Get | Kind::Scan => unreachable!("not a write"),
         }
         let bytes = (key.len() + value.len()) as u64 + ENTRY_HEADER_BYTES;
+        let cost = bytes + CYCLE_ENTRY_BYTES - ENTRY_HEADER_BYTES;
         self.cycle_bytes += bytes;
+        self.cycle_cost += cost;
         let member = &mut self.members[self.turn];
-        member.cycle_bytes += bytes;
+        member.cycle_cost += cost;
         (member.is_in_record, member.is_changed) = (true, true);
     }
 
     fn end_record(&mut self) {
         self.lsn += 1;
         self.cycle_records += 1;
-        let is_full = |member: &Member| member.cycle_bytes >= member.memtable_bytes_max;
-        let is_ending = self.cycle_bytes >= CONFIG.memtable_bytes_max
+        let is_full = |member: &Member| member.cycle_cost >= member.memtable_bytes_max;
+        let is_ending = self.cycle_cost >= CONFIG.memtable_bytes_max
             || self.cycle_records >= CONFIG.cycle_records_max
             || self.members.iter().any(is_full);
         for member in &mut self.members {
@@ -260,13 +267,13 @@ impl Engine for Group {
                 member.is_in_record = false;
             }
             if is_ending {
-                (member.is_changed, member.cycle_bytes) = (false, 0);
+                (member.is_changed, member.cycle_cost) = (false, 0);
             }
         }
         if is_ending {
             self.is_ending = true;
             self.ending_received += self.cycle_bytes;
-            (self.cycle_bytes, self.cycle_records) = (0, 0);
+            (self.cycle_bytes, self.cycle_cost, self.cycle_records) = (0, 0, 0);
         }
     }
 

@@ -2,7 +2,7 @@ namespace xf
 
 /// `XFM` and the version of the format. It changes whenever the bytes of a manifest do, and so also
 /// when the same log makes other tables.
-pub const MANIFEST_MAGIC: u32 = 0x354d_4658
+pub const MANIFEST_MAGIC: u32 = 0x364d_4658
 
 /// One table's fixed-size metadata in a `LevelRun`. Its keys lie in the run's buffer.
 priv struct TableRow {

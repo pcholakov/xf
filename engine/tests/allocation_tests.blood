@@ -19,6 +19,24 @@ priv fn write_block(mut b: BlockBuilder, keys: Vec<Vec<u8>>, body: [u8]) -> u64 
     bytes
 }
 
+@budget(max_heap_allocs: 0)
+priv fn take_beside_open(mut t: TableBuilder) {
+    t.take_finished()
+}
+
+test "a buffer of just the size that a builder keeps stays when a block is open" {
+    let t = TableBuilder.new(16_384)
+    t.builder.bytes = Vec.with_capacity<u8>(t.builder.bytes_kept_max)
+    assert t.builder.bytes.cap() == t.builder.bytes_kept_max
+    t.push(key_of(1), .Value, Vec.zeroed_u8(16_000))
+    t.push(key_of(2), .Value, Vec.zeroed_u8(900))
+    assert t.finished().len() > 0
+    assert t.builder.is_open()
+    take_beside_open(mut t)
+    assert t.finished().len() == 0
+    assert t.builder.bytes.cap() == t.builder.bytes_kept_max
+}
+
 @budget(max_heap_allocs: 0, max_buffer_copies: 0, max_steps: 150_000)
 priv fn walk(b: Block, mut p: BlockPosition) -> u64 {
     let bytes: u64 = 0

@@ -17,20 +17,37 @@ priv type Progress = u64 where self <= PROGRESS_FULL
 /// Bytes counted for each entry beyond its key and body. Tables store most entries in fewer.
 pub const ENTRY_HEADER_BYTES: u64 = 9
 
+/// Bytes that an entry counts towards the end of a cycle, beyond its key and body. A memtable takes
+/// 20 for its header and most of the rest for its place in the tree.
+priv const CYCLE_ENTRY_BYTES: u64 = { assert 26 > ENTRY_HEADER_BYTES; 26 }
+
+/// What `entries` entries count towards the end of a cycle, in the unit of `memtable_bytes_max`.
+/// `bytes` is the sum of their `Entry.bytes_len`.
+///
+/// It decides where cycles end, and so every root: change it only together with `MANIFEST_MAGIC`.
+/// All else that counts bytes of entries, such as `record_bytes_max` and the work of a flush, does
+/// not go by this.
+priv fn cycle_cost(entries: u64, bytes: u64) -> u64 {
+    bytes + (CYCLE_ENTRY_BYTES - ENTRY_HEADER_BYTES) * entries
+}
+
 /// Everything that decides which bytes are stored. Every replica must use the same values, so they
 /// are part of the manifest.
 @derive(Eq, Copy)
 pub struct Config {
-    /// A cycle ends once its records have written this many bytes. At most 512 MiB.
+    /// A cycle ends once its records have written this many bytes, where each entry counts for its
+    /// key, its body and 26 more. At most 512 MiB.
     pub memtable_bytes_max: u64,
     /// A cycle ends once it has this many records.
     pub cycle_records_max: u64,
-    /// The most bytes one record may write. It bounds how far a memtable can overshoot.
+    /// The most bytes one record may write, where each entry counts for its key, its body and 9
+    /// more. It bounds how far a memtable can overshoot.
     pub record_bytes_max: u64,
     /// The size at which compaction cuts its output. Tables end up between this and one and a half
     /// times this, except for the last one of a part of the key range, which may be smaller.
     pub table_bytes_target: u64,
-    /// A block ends once it has this many bytes. A read fetches and checks one block at a time.
+    /// The most bytes of a block in memory, unless a single entry needs more and then has a block
+    /// of its own. A read fetches and checks one block at a time.
     pub block_bytes_target: u64,
     /// The most bytes level 1 holds at the end of a cycle.
     pub level_1_bytes_max: u64,
@@ -96,9 +113,10 @@ priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
 
 /// The largest `memtable_bytes_max`, which no record may exceed either.
 ///
-/// A memtable numbers its bytes in 32 bits. It overshoots by up to one record, takes at most 20
-/// bytes for each 9 that are counted, and leaves a few at the end of a slab: less than 2.3 GiB in
-/// all. Tables store lengths, and offsets within a block, in 32 bits too.
+/// A memtable numbers its bytes in 32 bits. Its entries take no more than their `cycle_cost`, but
+/// it overshoots by up to one record, which can take 20 bytes for each 9 that `record_bytes_max`
+/// counts. With the few left at the end of each slab, that is less than 1.7 GiB in all. Tables
+/// store lengths, and offsets within a block, in 32 bits too.
 priv const MEMTABLE_BYTES_LIMIT: u64 = 536_870_912
 
 /// Checks the limits the rest of the store relies on.

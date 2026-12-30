@@ -73,11 +73,14 @@ test "a table's tail leads to the one block that may hold a key" (seed: u64) {
                 let block = Block.unpack(content.to_vec())?
                 assert block_place_read(table_place(table, i))?.bytes == block.bytes
                 let held = block_entries(block)
-                // Only the last may be small, and one entry is all that a block goes over by.
-                let restarts = (held.len() + 15) / 16 // Rounds up.
-                let entries_bytes = block.bytes_len() - 4 * (restarts + 1)
-                assert i + 1 == blocks.len() || entries_bytes >= target
-                assert entries_bytes < target + 220 + 150 + 5
+                // Only one entry alone can be too large, and the next entry never fits.
+                assert block.bytes_len() <= target || held.len() == 1
+                if i + 1 < blocks.len() {
+                    let more = [Entry {
+                        key: e.key.clone(), kind: e.kind, body: e.body.clone(),
+                    } for e in entries[at..at + held.len() + 1]]
+                    assert block_of_entries(more)?.bytes_len() > target
+                }
                 for entry in held {
                     assert entry.key == entries[at].key
                     assert entry.body == entries[at].body
@@ -417,9 +420,9 @@ test "a step counts the block that it ends three times, and small ones not at al
     // An entry can take six bytes more in a block than its size says: three varints of five each.
     assert table_builder_push_oversize(t, OVERSIZE_STEP_BYTES - 6) == 0
     assert table_builder_push_oversize(t, OVERSIZE_STEP_BYTES - 5) == OVERSIZE_STEP_BYTES + 1
-    assert table_builder_push_oversize(t, 1_999_993) == 1_999_999
-    // One restart and their number take eight bytes.
-    assert table_builder_push_oversize(t, 1_999_994) == end_of(2_000_008)
+    // One restart and their number take eight bytes, and count for the size of a block.
+    assert table_builder_push_oversize(t, 1_999_985) == 1_999_991
+    assert table_builder_push_oversize(t, 1_999_986) == end_of(2_000_000)
     assert table_builder_end_oversize(t) == 0
     t.push(key_of(1), .Value, [7 for _ in 0..1_500_000u64])
     let bytes = t.builder.bytes_len()
@@ -429,19 +432,27 @@ test "a step counts the block that it ends three times, and small ones not at al
     assert table_builder_end_oversize(t) == end_of(bytes + 8)
 }
 
-/// Adds an entry. If a block ends with it, checks that what was counted is enough for that block,
-/// and returns how large it is in memory.
-priv fn push_counted(mut b: TableBuilder, key: [u8], body: [u8]) -> u64 fails { Corrupt } {
+/// Adds an entry. Checks that what was counted is enough for each block that ends before or with
+/// it, and returns how large those are in memory: two at most.
+priv fn push_counted(mut b: TableBuilder, key: [u8], body: [u8]) -> Vec<u64>
+    needs { std.test.Asserts } fails { Corrupt }
+{
     let counted = table_builder_push_oversize(b, ENTRY_HEADER_BYTES + key.len() + body.len())
-    let before = b.blocks_end
+    let (start, first) = (b.blocks_end, b.entries_at.len())
     b.push(key, .Value, body)
-    if b.blocks_end == before { return 0 }
-    let packed = b.finished()[before..b.blocks_end]
-    let bytes = block_unpacked_bytes(packed)?
-    let needed = oversize_of(bytes + 4) + oversize_of(packed.len()) + oversize_of(bytes)
-    assert counted >= needed
-    assert bytes <= OVERSIZE_STEP_BYTES || counted > 0
-    bytes
+    let out: Vec<u64> = []
+    for i in first..b.entries_at.len() {
+        let end = std.bytes.load_u64_le(b.index, b.entries_at[i] + INDEX_END_AT)
+        let packed = b.finished()[start..end]
+        let bytes = block_unpacked_bytes(packed)?
+        let needed = oversize_of(bytes + 4) + oversize_of(packed.len()) + oversize_of(bytes)
+        assert counted >= needed
+        assert bytes <= OVERSIZE_STEP_BYTES || counted > 0
+        out.push(bytes)
+        start = end
+    }
+    assert out.len() <= 2
+    out
 }
 
 test "an entry of 1 MiB counts, since its block is a little larger" {
@@ -450,18 +461,178 @@ test "an entry of 1 MiB counts, since its block is a little larger" {
         let body: Vec<u8> = [7 for _ in 0..OVERSIZE_STEP_BYTES - ENTRY_HEADER_BYTES - 4]
         if is_noise { for byte in mut body { byte = r.below(256).to_u8() } } // Fits: below 256.
         let t = TableBuilder.new(4096)
-        assert push_counted(mut t, [0, 0, 0, 1], body)? == 1_048_581
+        assert push_counted(mut t, [0, 0, 0, 1], body)? == [1_048_581]
     }
 }
 
-test "many small entries count once their restarts make the block large" {
-    let t = TableBuilder.new(1_005_000)
-    let bytes: u64 = 0
-    for i in 0..240_000u32 {
-        let key: Vec<u8> = []
-        key.push_u32_be(i)
-        assert bytes == 0
-        bytes = push_counted(mut t, key, [])?
+test "many small entries count when the block that they fill is large" {
+    // Without its restarts, the block would not count.
+    let target = OVERSIZE_STEP_BYTES + 1000
+    let t = TableBuilder.new(target)
+    let ended: Vec<u64> = []
+    let i: u32 = 0
+    while ended.len() == 0 {
+        assert t.builder.bytes_len() <= OVERSIZE_STEP_BYTES
+        ended = push_counted(mut t, key_of(i.to_u64()), [])?
+        i += 1
     }
-    assert bytes == 1_005_000 + 60_004
+    assert ended.len() == 1
+    assert ended[0] <= target
+    assert ended[0] > OVERSIZE_STEP_BYTES
+}
+
+test "an entry can end the block before it and its own, and both count" {
+    let r = Random { state: 4 }
+    let target: u64 = 1_500_000
+    for is_noise in [true, false] {
+        let bodies: Vec<Vec<u8>> = []
+        for bytes in [1_200_000u64, 2_000_000, 700_000] {
+            let b: Vec<u8> = [7 for _ in 0..bytes]
+            if is_noise { for byte in mut b { byte = r.below(256).to_u8() } } // Fits: below 256.
+            bodies.push(b)
+        }
+        let t = TableBuilder.new(target)
+        assert push_counted(mut t, key_of(1), bodies[0])? == []
+        let ended = push_counted(mut t, key_of(2), bodies[1])?
+        assert ended.len() == 2
+        assert ended[0] < target
+        assert ended[1] > 2_000_000
+        // Two that fill a block exactly, which then ends with the second one.
+        assert push_counted(mut t, key_of(3), bodies[2])? == []
+        let with = block_builder_bytes_with(t.builder, key_of(4), Vec.zeroed_u8(799_000))
+        let last = hot_body(mut r, 799_000 + target - with)
+        assert push_counted(mut t, key_of(4), last)? == [target]
+        assert !t.builder.is_open()
+    }
+}
+
+test "the size that a block would have with one more entry is exact" (seed: u64) {
+    let r = Random { state: seed }
+    let entries = assorted_entries(mut r, 200)
+    // Lengths around each step of a varint, too.
+    for bytes in [31u64, 32, 127, 128, 4095, 4096, 16_383, 16_384, 524_287, 524_288] {
+        let key: Vec<u8> = [200 for _ in 0..bytes % 40_000 + 1]
+        key.push_u32_be(bytes.to_u32()) // Fits: see above.
+        entries.push(Entry { key, kind: .Value, body: Vec.zeroed_u8(bytes) })
+    }
+    entries.sort_by { a, b => key_cmp(a.key, b.key) }
+    let b = BlockBuilder.new()
+    for e in entries {
+        let exact = block_builder_bytes_with(b, e.key, e.body)
+        assert exact <= block_builder_bytes_max(b, e.bytes_len())
+        b.push(e.key, e.kind, e.body)
+        assert block_builder_bytes_now(b) == exact
+    }
+    let bytes = block_builder_bytes_now(b)
+    assert Block.unpack(bytes_copy(b.end_block()))?.bytes_len() == bytes
+}
+
+test "no block of ordinary entries is larger than the target" (seed: u64) {
+    let r = Random { state: seed }
+    let target = Config.default().block_bytes_target
+    let t = TableBuilder.new(target)
+    let bytes: Vec<u8> = []
+    let is_taken_open = false
+    for i in 0..3000u64 {
+        t.push(key_of(i), .Value, hot_body(mut r, 100 + r.below(4096 - 100)))
+        // Ended blocks can be taken although the next one is in progress.
+        if t.finished().len() > 100_000 {
+            is_taken_open = is_taken_open || t.builder.is_open()
+            bytes.push_bytes(t.finished())
+            t.take_finished()
+        }
+        assert t.builder.bytes.len() < 100_000 + 2 * target
+    }
+    assert is_taken_open
+    let (table, rest) = TableBuilder.finish(move t)
+    bytes.push_bytes(rest)
+    assert bytes.len() == table.info.file_bytes
+    let blocks = blocks_of(table)
+    assert blocks.len() > 300
+    let (count, unpacked) = (0u64, 0u64)
+    for b in blocks {
+        let block = Block.unpack(bytes[b.start..b.end].to_vec())?
+        assert block.bytes_len() <= target
+        unpacked += block.bytes_len()
+        for e in block_entries(block) {
+            assert filter_may_have(table_filter(table), filter_hash(e.key))
+            count += 1
+        }
+    }
+    assert count == 3000
+    // They are not much smaller either: only an entry that did not fit is missing from each.
+    assert unpacked > (blocks.len() - 1) * (target - 4200)
+}
+
+/// Keys 0 to 199 with small values, but every 50th from 25 on with one that no block has room for.
+priv fn some_large_writes(mut r: Random) -> Vec<Write> {
+    [.Put {
+        key: key_of(i), value: hot_body(mut r, if i % 50 == 25 { 40_000 } else { 300 }),
+    } for i in 0..200u64]
+}
+
+test "an entry larger than a block has one of its own, which every read finds" {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: 8 }
+        let c = Config.default()
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        let writes = some_large_writes(mut r)
+        let wanted: Vec<(Vec<u8>, Vec<u8>)> = []
+        for w in writes {
+            let .Put { key, value } = w else { assert false }
+            // The operators keep the end of what is merged, but not of what is put.
+            wanted.push((key.clone(), value.clone()))
+        }
+        apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: true })?
+        apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: false })?
+        let alone: u64 = 0
+        for info in tables_visible(s).all() {
+            let table = table_open(info)?
+            let blocks = blocks_of(table)
+            for i in 0..blocks.len() {
+                let held = block_entries(block_place_read(table_place(table, i))?)
+                if i > 0 { assert !(held[0].key < blocks[i].lower) }
+                if held.len() > 1 {
+                    for e in held { assert e.body.len() == 300 }
+                } else if held[0].body.len() == 40_000 {
+                    alone += 1
+                }
+            }
+        }
+        assert alone == 4
+        for pair in wanted { assert s.get(pair.0)? == .Some(pair.1.clone()) }
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        for is_back in [false, true] {
+            let scan = if is_back {
+                snapshot.scan_back(key_of(0), key_of(200))?
+            } else {
+                snapshot.scan(key_of(0), key_of(200))?
+            }
+            defer Scan.close(move scan)
+            let seen: Vec<(Vec<u8>, Vec<u8>)> = []
+            while seen.len() < wanted.len() {
+                let pairs = scan.next(50_000)?
+                assert !pairs.is_empty()
+                seen.append_move(move pairs)
+            }
+            assert scan.next(1)?.is_empty()
+            if is_back { seen.reverse() }
+            assert seen == wanted
+        }
+    }
+}
+
+test "a table of an older format is refused" {
+    let built = build_table([Entry { key: [1], kind: .Value, body: [2] }], 100)
+    let info = built.table.info.clone()
+    let tail = built.bytes[built.bytes.len() - info.tail_bytes..built.bytes.len()].to_vec()
+    let magic_at = tail.len() - 4
+    assert std.bytes.load_u32_le(tail, magic_at) == TABLE_MAGIC
+    tail.truncate(magic_at)
+    tail.push_bytes(std.bytes.of_str("XFT3"))
+    // Its name matches, so only the format is wrong.
+    info.id = ContentId.of(tail)
+    assert (try table_of_tail(tail, info)) is .Err(.BadFormat)
 }

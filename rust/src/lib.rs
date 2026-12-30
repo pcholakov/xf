@@ -59,15 +59,18 @@ pub struct LogRange {
 /// fixed when a store is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// A cycle ends once its records have written this many bytes. At most 512 MiB.
+    /// A cycle ends once its records have written this many bytes, where each write counts for its
+    /// key, its value and 26 more. At most 512 MiB.
     pub memtable_bytes_max: u64,
     /// A cycle ends once it has this many records.
     pub cycle_records_max: u64,
-    /// The most bytes that one record may write.
+    /// The most bytes that one record may write, where each write counts for its key, its value and
+    /// 9 more.
     pub record_bytes_max: u64,
     /// The size at which compaction cuts its output.
     pub table_bytes_target: u64,
-    /// A block ends once it has this many bytes. A read fetches and checks one block at a time.
+    /// The most bytes of a block in memory, unless a single entry needs more and then has a block
+    /// of its own. A read fetches and checks one block at a time.
     pub block_bytes_target: u64,
     /// The most bytes that level 1 holds at the end of a cycle.
     pub level_1_bytes_max: u64,
