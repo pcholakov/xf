@@ -23,7 +23,15 @@ engine/block.blood	block_unpacked_bytes	if packed.len() < 4 { fail Corrupt.BadFo
 engine/block.blood	block_unpacked_bytes	if bytes_len / 255 > end { fail Corrupt.BadFormat }	if bytes_len / 255 >= end { fail Corrupt.BadFormat }	A token and two bytes of distance come before the first 255, so no input reaches this.
 engine/block.blood	block_entries_end	if bytes.len() < 4 { fail Corrupt.BadFormat }	if bytes.len() <= 4 { fail Corrupt.BadFormat }	Four bytes have no room for a restart, which the next check wants.
 engine/block.blood	block_entries_end	if restart < restarts && restart_at(bytes, entries_end, restart) == start {	if restart <= restarts && restart_at(bytes, entries_end, restart) == start {	The number after the last restart is how many there are. By then the entries are longer than that.
-engine/compress.blood	decompress	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
+engine/compress.blood	repeat_len	while end + 8 <= input.len() {	while end + 8 < input.len() {	The loop after it compares the last eight bytes one at a time.
+engine/compress.blood	copy_literals	if count <= 16 && literals.len() >= 16 && to + 16 <= out.len() {	if count < 16 && literals.len() >= 16 && to + 16 <= out.len() {	Sixteen literals are copied right by either branch.
+engine/compress.blood	copy_literals	if count <= 16 && literals.len() >= 16 && to + 16 <= out.len() {	if count <= 16 && literals.len() > 16 && to + 16 <= out.len() {	The last sixteen bytes of the input are copied right by either branch.
+engine/compress.blood	copy_literals	if count <= 16 && literals.len() >= 16 && to + 16 <= out.len() {	if count <= 16 && literals.len() >= 16 && to + 16 < out.len() {	The last sixteen bytes of the output are copied right by either branch.
+engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= out.len() {	if distance > 16 && count <= 32 && to + 32 <= out.len() {	A distance of sixteen is copied right by either branch.
+engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= out.len() {	if distance >= 16 && count < 32 && to + 32 <= out.len() {	A match of 32 bytes is copied right by either branch.
+engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= out.len() {	if distance >= 16 && count <= 32 && to + 32 < out.len() {	The last 32 bytes of the output are copied right by either branch.
+engine/compress.blood	decompress	out.reserve_u8(bytes)		Only saves moving a large output each time that it gets longer.
+engine/compress.blood	decompress_some	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
 disk/directory.blood	DiskPermit.publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
 engine/read_handle.blood	read_handle_write	t.sample_seen.store(sample, .Relaxed)		Only saves a lock: each record would report again.
 engine/read_handle.blood	read_handle_is_pressed	t.watermark_seen.store(watermark, .Relaxed)		Only saves a lock: each record would ask again.
@@ -40,7 +48,9 @@ engine/table_files.blood	table_open	if info.tail_bytes > info.file_bytes { fail 
 engine/table_files.blood	table_file	if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }	if info.tail_bytes >= info.file_bytes { fail Corrupt.BadFormat }	A table has at least one block before its tail, so the two are never equal.
 engine/cache.blood	blockcache_add	if size > c.data_bytes_max { return }	if size >= c.data_bytes_max { return }	Keeps no block that would fill the whole cache by itself.
 engine/cache.blood	BlockCache.shrink_to_fit	while c.gone.count > c.blocks.count {	while c.gone.count >= c.blocks.count {	Remembers one name less of the blocks that it let go.
-engine/memtable.blood	Memtable.is_up_to	let order = if len <= MEM_KEY_TOGETHER_MAX {	let order = if len < MEM_KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
+engine/memtable.blood	Memtable.is_up_to	if len <= MEM_KEY_TOGETHER_MAX {	if len < MEM_KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
+engine/memtable.blood	Memtable.is_up_to	if same < len && same < key.len() { return stored[same] < key[same] }	if same < len && same < key.len() { return stored[same] <= key[same] }	`same` is where the two differ, so they are never equal there.
+engine/memtable.blood	Memtable.is_up_to	if len != key.len() { return len < key.len() }	if len != key.len() { return len <= key.len() }	The two lengths differ here, so they are never equal.
 engine/memtable.blood	Memtable.split_leaf	let is_left = slot <= kept && !is_last	let is_left = slot < kept && !is_last	The new entry goes to the start of the right leaf instead of the end of the left one.
 engine/memtable.blood	Memtable.add_child	for i in INNER_PAIRS + 2 * half + 1..INNER_PAIRS + 2 * count {	for i in INNER_PAIRS + 2 * half..INNER_PAIRS + 2 * count {	Copies one more word, over the count of the new node, which is set right after.
 engine/memtable_read.blood	memtable_flush_slice	if bytes >= std.num.max(bytes_max, 1) { break }	if bytes > std.num.max(bytes_max, 1) { break }	Only decides whether a slice that is exactly full takes one more entry. The tables are the same.

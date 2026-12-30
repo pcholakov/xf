@@ -142,3 +142,149 @@ test "the last place where a match can begin is used, and none after it" {
 test "a match may fill the output, if an empty token follows" {
     assert decompressed([16, 7, 1, 0, 0], 5)? == [7u8, 7, 7, 7, 7]
 }
+
+/// The compressor in its plainest form. What it makes is the format, so `compressor_add` must make
+/// the same bytes, however it goes about it.
+priv fn plain_compress(input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let seen: Vec<u32> = Vec.filled(1u64 << TABLE_BITS, 0u32)
+    let literals: u64 = 0 // Where those start that are not written yet.
+    let at: u64 = 0
+    let missed: u64 = 0 // How long since a match.
+    while at + END_NO_MATCH < input.len() {
+        let four = std.bytes.load_u32_le(input, at)
+        let slot = hash_of(four)
+        let before = seen[slot].to_u64()
+        seen[slot] = (at + 1).to_u32() // Fits: inputs of tests are small.
+        let is_match = before > 0 && at + 1 - before <= DISTANCE_MAX
+            && std.bytes.load_u32_le(input, before - 1) == four
+        if !is_match {
+            // Goes faster through what does not compress.
+            missed += 1
+            at += 1 + missed / 32
+            continue
+        }
+        missed = 0
+        let from = before - 1
+        let rest = input[at + MATCH_BYTES_MIN..input.len() - END_LITERALS]
+        let more = std.bytes.common_prefix_len(
+            input[from + MATCH_BYTES_MIN..from + MATCH_BYTES_MIN + rest.len()], rest)
+        plain_sequence(mut out, input[literals..at], .Some((at - from, more)))
+        at += MATCH_BYTES_MIN + more
+        literals = at
+    }
+    plain_sequence(mut out, input[literals..input.len()], .None)
+    out
+}
+
+/// Writes literals, and then a match, except at the end: its distance, and how many bytes it has
+/// beyond the fewest.
+priv fn plain_sequence(mut out: Vec<u8>, literals: [u8], match_: Option<(u64, u64)>) {
+    let more = if match_ is .Some(m) { m.1 } else { 0 }
+    let token = std.num.min(literals.len(), 15) * 16 + std.num.min(more, 15)
+    out.push(token.to_u8()) // Fits: 15 and 15 make 255.
+    plain_length(mut out, literals.len())
+    out.push_bytes(literals)
+    if match_ is .Some(m) {
+        out.push_u16_le(m.0.to_u16()) // Fits: at most `DISTANCE_MAX`.
+        plain_length(mut out, more)
+    }
+}
+
+/// Writes what of a length does not fit in the token.
+priv fn plain_length(mut out: Vec<u8>, length: u64) {
+    if length < 15 { return }
+    let rest = length - 15
+    while rest >= 255 {
+        out.push(255)
+        rest -= 255
+    }
+    out.push(rest.to_u8()) // Fits: below 255.
+}
+
+/// Compresses `input` both ways, behind bytes that must stay.
+priv fn check_same(mut c: Compressor, input: [u8]) {
+    let packed: Vec<u8> = [1, 2, 3]
+    compressor_add(mut c, input, mut packed)
+    assert std.bytes.eq(packed[0..3], [1u8, 2, 3])
+    assert std.bytes.eq(packed[3..packed.len()], plain_compress(input))
+}
+
+test "every size makes the bytes of the plain compressor" (seed: u64) {
+    let r = Random { state: seed }
+    let c = compressor_new()
+    // Each input is a prefix, so every way to end is tried: in literals, in a match and after one.
+    let mixed = some_input(mut r, 3000)
+    for bytes in 0..std.num.min(mixed.len(), 600) { check_same(mut c, mixed[0..bytes]) }
+    for bytes in [16_383u64, 16_384, 16_385, 65_535, 65_536, 65_549, 200_000] {
+        // Fits: below 256.
+        let random: Vec<u8> = [r.below(256).to_u8() for _ in 0..bytes]
+        check_same(mut c, random)
+        // Fits: below 4. Few different bytes make many short matches.
+        let few: Vec<u8> = [r.below(4).to_u8() for _ in 0..bytes]
+        check_same(mut c, few)
+        for period in [1u64, 2, 7, 8, 15, 16, 17, 300] {
+            check_same(mut c, [random[i % period] for i in 0..bytes])
+        }
+    }
+}
+
+test "mixed inputs make the bytes of the plain compressor" (seed: u64) {
+    let r = Random { state: seed }
+    let c = compressor_new()
+    for i in 0..300u64 {
+        check_same(mut c, some_input(mut r, if i % 100 == 0 { 200_000 } else { 1 + 60 * i }))
+    }
+}
+
+/// Fewest and most bytes that one copy, one piece and a loop take, at any distance.
+test "matches of every short length and distance come back" {
+    let r = Random { state: 3 }
+    let c = compressor_new()
+    for distance in 1..40u64 {
+        for count in 4..70u64 {
+            // Fits: below 256.
+            let input: Vec<u8> = [r.below(256).to_u8() for _ in 0..distance]
+            for i in 0..count { input.push(input[i]) }
+            for _ in 0..r.below(40) { input.push(r.below(256).to_u8()) } // Fits: below 256.
+            check_same(mut c, input)
+            let packed: Vec<u8> = []
+            compressor_add(mut c, input, mut packed)
+            assert decompressed(packed, input.len())? == input
+        }
+    }
+}
+
+/// Memory that is reserved but not used costs nothing, and `out` is as long as what was used.
+test "damaged bytes that claim a large output do not make it take memory" {
+    let out: Vec<u8> = []
+    let is_refused = try {
+        decompress(Vec.zeroed_u8(262_144), 66_846_720, mut out)?
+        false
+    } catch {
+        Corrupt.BadFormat => true
+        Corrupt.BadHash | Corrupt.Missing => false
+    }
+    assert is_refused
+    assert out.len() <= ZEROED_BYTES
+}
+
+test "an output of several steps comes back, whatever crosses from one to the next" {
+    let c = compressor_new()
+    let r = Random { state: 5 }
+    // Fits: below 256.
+    let random: Vec<u8> = [r.below(256).to_u8() for _ in 0..300]
+    for bytes in [ZEROED_BYTES - 1, ZEROED_BYTES, ZEROED_BYTES + 1, 3 * ZEROED_BYTES + 7] {
+        for period in [1u64, 5, 16, 40, 300] {
+            // One long match, and then many short ones between literals.
+            let whole: Vec<u8> = [random[i % period] for i in 0..bytes]
+            let broken = bytes_copy(whole)
+            for i in 0..bytes / 23 { broken[23 * i] = r.below(256).to_u8() } // Fits: below 256.
+            for input in [whole, broken] {
+                let packed: Vec<u8> = []
+                compressor_add(mut c, input, mut packed)
+                assert decompressed(packed, bytes)? == input
+            }
+        }
+    }
+}

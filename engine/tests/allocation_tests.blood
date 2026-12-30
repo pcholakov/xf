@@ -108,6 +108,29 @@ test "blocks are written without allocating, once the first has made room" {
     assert write_block(mut b, later, body) > ENTRIES * body.len()
 }
 
+/// Its worst case is reserved before a block is compressed, however little it then takes.
+test "a large block leaves no room to compress behind, and ordinary ones still do not allocate" {
+    let b = BlockBuilder.new()
+    b.push(key_of(0), .Value, Vec.zeroed_u8(550_000))
+    assert b.end_block().len() < 5000
+    assert b.packed.cap() <= PACKED_KEPT_BYTES
+    b.take_finished()
+    let next: u64 = 1
+    for round in 0..4u64 {
+        while b.bytes_len() < 16_384 {
+            b.push(key_of(next), .Value, [7u8; 70])
+            next += 1
+        }
+        let before = std.perf.heap_allocs()
+        let _ = b.end_block()
+        // The first makes room again, and the others use it.
+        if round > 0 { assert std.perf.heap_allocs() == before }
+        assert b.packed.cap() >= compressed_bytes_max(16_384)
+        assert b.packed.cap() <= PACKED_KEPT_BYTES
+        b.take_finished()
+    }
+}
+
 test "blocks are walked, and entries copied and found, without allocating" {
     let keys = entry_keys()
     let builder = BlockBuilder.new()
@@ -133,7 +156,7 @@ test "blocks are compressed and read again without allocating, once there is roo
     let packed: Vec<u8> = []
     compressor_add(mut c, input, mut packed)
     assert packed.len() < input.len()
-    let again: Vec<u8> = Vec.with_capacity_u8(packed.len())
+    let again: Vec<u8> = Vec.with_capacity_u8(compressed_bytes_max(input.len()))
     compress(mut c, input, mut again)
     assert again == packed
     let out: Vec<u8> = Vec.with_capacity_u8(input.len())

@@ -39,6 +39,7 @@ xf.block_builder_add_tail
 xf.block_entries_end
 xf.bytes_copy
 xf.choose
+xf.compressor_add
 xf.compressor_new
 xf.decompress
 xf.drop_unused_of
@@ -58,10 +59,8 @@ xf.overlaps_of
 xf.oversize_gate_new
 xf.plan_flush
 xf.plan_level
-xf.push_length
 xf.push_level_part
 xf.push_row
-xf.push_sequence
 xf.read_handle_clear
 xf.read_handle_expect$clos0
 xf.read_handle_write$clos0

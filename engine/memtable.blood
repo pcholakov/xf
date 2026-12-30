@@ -164,15 +164,20 @@ priv const LSN_LAST: Lsn = Lsn { raw: std.u64.MAX }
 
 /// Whether the entry at `position` has a key before `key`, or that key and an LSN up to `lsn`.
 /// Every search spends its time here.
+@inline(always)
 priv fn Memtable.is_up_to(m: Memtable, position: u32, key: [u8], lsn: Lsn) -> bool {
     let slab = m.entries.slab(position.to_u64())
     let at = position.to_u64() % SLAB_BYTES
     let len = std.bytes.load_u32_le(slab, at + 8).to_u64()
-    let order = if len <= MEM_KEY_TOGETHER_MAX {
-        key_cmp(slab[at + MEM_HEADER_BYTES..at + MEM_HEADER_BYTES + len], key)
-    } else {
-        memtable_key_order(m, m.held(position), key)
+    if len <= MEM_KEY_TOGETHER_MAX {
+        let stored = slab[at + MEM_HEADER_BYTES..at + MEM_HEADER_BYTES + len]
+        // As `key_cmp`, which would be a call.
+        let same = std.bytes.common_prefix_len(stored, key)
+        if same < len && same < key.len() { return stored[same] < key[same] }
+        if len != key.len() { return len < key.len() }
+        return std.bytes.load_u64_le(slab, at) <= lsn.raw
     }
+    let order = memtable_key_order(m, m.held(position), key)
     match order {
         .Less => true
         .Equal => std.bytes.load_u64_le(slab, at) <= lsn.raw
@@ -213,6 +218,7 @@ priv fn Memtable.held_key_order(m: Memtable, a: Held, b: Held) -> std.Ordering {
 
 /// How many of the positions in a node are of entries that `is_up_to` accepts: the first so many.
 /// `first` is the word of the first one, and `step` how many words further the next is.
+@inline(always)
 priv fn Memtable.seek_in(
     m: Memtable,
     node: u32,
@@ -232,6 +238,18 @@ priv fn Memtable.seek_in(
     }
 }
 
+/// `seek_in` with `Memtable.is_up_to`. All that one step needs is inlined here.
+priv fn Memtable.seek_key(
+    m: Memtable,
+    node: u32,
+    first: u64,
+    step: u64,
+    key: [u8],
+    lsn: Lsn,
+) -> u64 {
+    m.seek_in(node, first, step) { position => m.is_up_to(position, key, lsn) }
+}
+
 /// The place after all entries that `is_up_to` accepts. The memtable must have an entry.
 priv fn Memtable.seek_by(m: Memtable, is_up_to: |u32| -> bool) -> Cursor {
     let leaf = m.root
@@ -244,7 +262,12 @@ priv fn Memtable.seek_by(m: Memtable, is_up_to: |u32| -> bool) -> Cursor {
 
 /// The place after all entries that have a key before `key`, or that key and an LSN up to `lsn`.
 priv fn memtable_seek(m: Memtable, key: [u8], lsn: Lsn) -> Cursor {
-    m.seek_by { position => m.is_up_to(position, key, lsn) }
+    let leaf = m.root
+    for _ in 0..m.height {
+        let child = m.seek_key(leaf, INNER_PAIRS, 2, key, lsn)
+        leaf = m.word(leaf, INNER_CHILD + 2 * child)
+    }
+    m.settled(Cursor { leaf, slot: m.seek_key(leaf, LEAF_ENTRIES, 1, key, lsn) })
 }
 
 /// The same for the key of an entry. Takes no memory, even if the key is in several slabs.
@@ -328,11 +351,11 @@ pub fn Memtable.write(
     let leaf = m.root
     for level in 0..m.height {
         // After those with the same key, which are older.
-        let child = m.seek_in(leaf, INNER_PAIRS, 2) { p => m.is_up_to(p, key, LSN_LAST) }
+        let child = m.seek_key(leaf, INNER_PAIRS, 2, key, LSN_LAST)
         path[level] = Step { node: leaf, child }
         leaf = m.word(leaf, INNER_CHILD + 2 * child)
     }
-    let slot = m.seek_in(leaf, LEAF_ENTRIES, 1) { p => m.is_up_to(p, key, LSN_LAST) }
+    let slot = m.seek_key(leaf, LEAF_ENTRIES, 1, key, LSN_LAST)
     let bytes = ENTRY_HEADER_BYTES + key.len() + body.len()
     m.bytes += bytes
     // Without one in this leaf there is none: the first entry of every other leaf stays the first.
