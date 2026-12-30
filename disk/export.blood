@@ -248,7 +248,7 @@ priv fn Store.import_manifest(from: str, root: xf.Root, log: LogRange) -> xf.Man
 }
 
 /// Copies every table that the export names into the new store, checking every byte (rule 15).
-priv fn copy_import_tables(from: str, directory: Directory, manifest: xf.Manifest)
+priv fn copy_import_tables(from: str, mut directory: Directory, manifest: xf.Manifest)
     needs { std.sys.Fs } fails { std.sys.IoError, xf.Corrupt }
 {
     for info in manifest.tables.files() {
@@ -291,7 +291,7 @@ pub fn Store.import_in(
     }
     errdefer Directory.close(move directory)
     let engine = try {
-        copy_import_tables(from, directory, manifest)?
+        copy_import_tables(from, mut directory, manifest)?
         provide { TablesToRead(path) } {
             if env is .Some(shared) {
                 xf.Store.open_in(shared, manifest.clone(), options)?

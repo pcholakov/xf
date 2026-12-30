@@ -187,7 +187,7 @@ pub fn Store.at_root(
     move engine: xf.Store,
     move directory: Directory,
     options: xf.LocalOptions,
-) -> Store {
+) -> Store needs { std.sys.Fs } {
     assert engine.unpublished() is .None
     assert engine.root_defined() == engine.root_published()
     assert engine.applied() == engine.root_published().lsn

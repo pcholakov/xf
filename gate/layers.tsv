@@ -45,6 +45,7 @@ disk/read_ahead.blood	11
 disk/sync_once.blood	12
 disk/table_names.blood	12
 disk/open_files.blood	13
+disk/table_file.blood	13
 disk/directory.blood	14
 disk/store.blood	15
 disk/export.blood	16

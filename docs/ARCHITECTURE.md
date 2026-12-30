@@ -104,6 +104,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | 12 | `disk/sync_once.blood` | `SyncCall` FFI to `fsync` without `EINTR` retry; `SyncOnce` and `RealFiles` layers |
 | 12 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
 | 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
+| 13 | `disk/table_file.blood` | The file under `new` while a table is built, table listings, and manifest file helpers |
 | 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
 | 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop`, `Snapshot`, `Scan` |
 | 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
@@ -129,7 +130,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 2. `disk/store.blood` runs `engine/store.blood::Store.apply_record` under `SharedTables` (so table writes go through `DiskTurn`).
 3. Inside `engine/store.blood`, writes enter the active `Memtable` via `read_handle_write`, which first takes the slabs that it lacks from `Env`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
 4. During the next cycle, `Flush` builds the flush table in `[0, 1/16)` of progress, defining the new `Root`. Then `Job` runs odd-half compaction in `[1/16, 1/2)` and even-half compaction in `[1/2, 1]`.
-5. `disk/directory.blood::publish_root` syncs the new tables, syncs the directory, writes and syncs `manifest.new`, renames it over `manifest`, and syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
+5. `disk/table_file.blood::unfinished_finish` syncs each table once before closing and renaming it. `disk/directory.blood::publish_root` syncs the directory names, writes and syncs `manifest.new`, renames it over `manifest`, then syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 
 ### Background helper path (`Loan`)
 

@@ -61,7 +61,7 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
 pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
     let Loan { inner, waiting, files, turn, failure } = move l
     OpenFiles.release(move files)
-    DiskTurn.release(move turn)
+    turn_release_shared(move turn)
     if move failure is .Some(cause) {
         s.engine.give_up(move inner)
         fail s.stop(cause)
@@ -75,7 +75,7 @@ pub fn Store.take_back(mut s: Store, move l: Loan) fails { Stopped } {
 pub fn Store.give_up(mut s: Store, move l: Loan) {
     let Loan { inner, files, turn, .. } = move l
     OpenFiles.release(move files)
-    DiskTurn.release(move turn)
+    turn_release_shared(move turn)
     s.engine.give_up(move inner)
 }
 

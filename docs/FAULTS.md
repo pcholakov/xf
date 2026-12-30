@@ -29,10 +29,11 @@ Each rule prevents a specific failure. "Model" means a planted bug in
    only after that delete tables the new root does not need. When creating a store, also sync the
    directory that contains it.
    Tables may be written and synced long before the root that names them, since nothing reads them
-   after a crash. A table is written in pieces to the file `new`, each synced before the file is
-   closed again, and gets its name once it is whole. Tables that nothing needs any more are deleted
-   one with each record, after checking again that nothing needs them, and the last ones with the
-   next root. A failed delete does not stop the store. The file is a leftover, and is tried again.
+   after a crash. The store writes a table in pieces to one open file `new`, syncs the file once
+   before closing it, and gives the table its name once it is whole. Tables that nothing needs any
+   more are deleted one with each record, after checking again that nothing needs them, and the
+   last ones with the next root. A failed delete does not stop the store. The file is a leftover,
+   and is tried again.
    (Model: `rename_unsynced`, `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.

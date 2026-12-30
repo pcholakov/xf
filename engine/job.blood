@@ -1,8 +1,8 @@
 /// Runs a planned half in slices. How the work is sliced never changes the output.
 namespace xf
 
-/// A table's file is written, and made durable, in about this many pieces. More of them make for
-/// shorter pauses, but some disks take long to sync even a little.
+/// A table's file is written in about this many pieces, and synced once when it is whole. More
+/// pieces make for smaller writes.
 priv const TABLE_PIECES: u64 = 4
 
 /// The memory that a store works with when it writes tables.

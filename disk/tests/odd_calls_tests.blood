@@ -29,7 +29,8 @@ priv fn apply_until_stop(mut s: Store, r: Reference) -> Option<StopCause>
 test "without descriptors, or on a disk that takes no changes, a store stops and says why" (
     seed: u64,
 ) {
-    let r = Reference.new(seed, 160)?
+    // More records than the smaller checks, since a table syncs once now and has fewer steps.
+    let r = Reference.new(seed, 200)?
     for fault in [Fault.TooManyFiles, .TurnsReadOnly] {
         let stops: u64 = 0
         for nth in 1..2000u64 {

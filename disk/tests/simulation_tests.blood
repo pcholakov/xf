@@ -122,7 +122,7 @@ priv struct Board {
 priv const HELPERS: u64 = STORES + 2
 
 /// Every loan is back with its store when a life ends, unless the test has failed.
-pub fn Loan.drop_late(move l: Loan) {
+pub fn Loan.drop_late(move l: Loan) needs { std.sys.Fs } {
     let Loan { inner, files, turn, .. } = move l
     OpenFiles.release(move files)
     DiskTurn.release(move turn)
@@ -458,7 +458,7 @@ priv fn apply_log(
     back: std.sync.Channel<Loan>,
     mut r: xf.Random,
 ) -> Session
-    needs { DiskLock, std.sim.Disk, Nemesis, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, Nemesis, std.sys.Fs, Turns, xf.Operators }
     fails { RecordRefused, Stopped, std.sys.IoError, xf.Corrupt }
 {
     let turn = s.turn.share()
@@ -660,7 +660,7 @@ priv fn keep_helping(
     lent: std.sync.Channel<Loan>,
     back: std.sync.Channel<Loan>,
 )
-    needs { DiskLock, std.sim.Disk, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Turns, xf.Operators }
 {
     Turns.begin(HELPERS + store)
     defer Turns.end()

@@ -38,7 +38,7 @@ priv fn rooted(count: u64) -> Vec<RootFiles>
     out
 }
 
-priv fn write_root(d: Directory, root: RootFiles)
+priv fn write_root(mut d: Directory, root: RootFiles)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     for table in root.tables { d.permit.write_table(table.0.id, table.1)? }
@@ -81,12 +81,12 @@ test "written roots survive a power loss" (seed: u64) {
         let d = Directory.create(STORE_DIR)?
         defer Directory.close(move d)
         assert seen(d, roots) == .Missing
-        write_root(d, roots[0])?
+        write_root(mut d, roots[0])?
         Nemesis.power_loss()
         assert seen_in(STORE_DIR, roots)? == .First
         let again = Directory.open(STORE_DIR)?
         defer Directory.close(move again)
-        write_root(again, roots[1])?
+        write_root(mut again, roots[1])?
         Nemesis.power_loss()
         assert seen_in(STORE_DIR, roots)? == .Second
     }
@@ -103,7 +103,7 @@ priv layer SecondRoot: std.sim.CutSweepTarget needs { std.sys.Fs, xf.Operators }
             e => fail e
         }
         defer Directory.close(move d)
-        write_root(d, two_roots()[0])?
+        write_root(mut d, two_roots()[0])?
     }
     fn run() fails { std.sys.IoError } {
         let d = Directory.open(STORE_DIR) catch {
@@ -111,7 +111,7 @@ priv layer SecondRoot: std.sim.CutSweepTarget needs { std.sys.Fs, xf.Operators }
             e => fail e
         }
         defer Directory.close(move d)
-        write_root(d, two_roots()[1])?
+        write_root(mut d, two_roots()[1])?
     }
     fn verify() -> bool fails { std.sys.IoError } {
         let found = seen_in(STORE_DIR, two_roots()) catch {
@@ -140,9 +140,9 @@ test "a crash at any step leaves a whole root, which can be written again" (seed
         provide { Nemesis.Fresh(seed * 40 + step), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
             let d = Directory.create(STORE_DIR)?
             defer Directory.close(move d)
-            write_root(d, roots[0])?
+            write_root(mut d, roots[0])?
             Nemesis.inject(.Halts, step)
-            let is_whole = (try write_root(d, roots[1])) is .Ok(_)
+            let is_whole = (try write_root(mut d, roots[1])) is .Ok(_)
             // The halt would strike a later call instead.
             if is_whole { break }
             Nemesis.power_loss()
@@ -169,9 +169,9 @@ priv fn seen_after(fault: Fault, nth: u64, seed: u64, roots: Vec<RootFiles>) -> 
     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let d = Directory.create(STORE_DIR)?
         defer Directory.close(move d)
-        write_root(d, roots[0])?
+        write_root(mut d, roots[0])?
         if fault.point() == .Sync { Nemesis.inject(fault, nth) }
-        write_root(d, roots[1])?
+        write_root(mut d, roots[1])?
         if fault.point() == .Sync {
             Nemesis.power_loss()
         } else {
@@ -209,7 +209,7 @@ test "a failed read is not reported as corruption" {
     provide { Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         let d = Directory.create(STORE_DIR)?
         defer Directory.close(move d)
-        write_root(d, roots[0])?
+        write_root(mut d, roots[0])?
         let failed: u64 = 0
         loop {
             Nemesis.inject(.ReadFails, failed + 1)
@@ -230,11 +230,11 @@ test "a leftover table is replaced, however good it looks" {
         defer Directory.close(move d)
         // The table's contents are in the cache, and will never reach the disk.
         Nemesis.inject(.SyncFails, 1)
-        assert (try write_root(d, roots[0])) is .Err(_)
+        assert (try write_root(mut d, roots[0])) is .Err(_)
         Nemesis.restart()
         let again = Directory.open(STORE_DIR)?
         defer Directory.close(move again)
-        write_root(again, roots[0])?
+        write_root(mut again, roots[0])?
         Nemesis.power_loss()
         assert seen_in(STORE_DIR, roots)? == .First
     }
@@ -346,10 +346,10 @@ test "the same files work on a real file system" {
         {
             let d = Directory.create(path)?
             defer Directory.close(move d)
-            write_root(d, roots[0])?
+            write_root(mut d, roots[0])?
             assert seen(d, roots) == .First
             assert is_locked_out(path)?
-            write_root(d, roots[1])?
+            write_root(mut d, roots[1])?
         }
         assert seen_in(path, roots)? == .Second
     }
@@ -410,7 +410,7 @@ priv fn directory_before(roots: Vec<RootFiles>) -> Directory
 {
     let d = Directory.create(STORE_DIR)?
     errdefer Directory.close(move d)
-    write_root(d, roots[0])?
+    write_root(mut d, roots[0])?
     for table in roots[1].tables { d.permit.write_table(table.0.id, table.1)? }
     d
 }
@@ -447,4 +447,175 @@ test "a root counts as published only once it survives a power loss" {
     }
     // The names of the tables, the manifest, the reserve and the manifest's name.
     assert failures == 4
+}
+
+/// Counts the syncs that go through the disk.
+priv layer TableSyncs(count: std.sync.Shared<std.sync.Mutex<u64>>): std.sim.Disk
+    needs { std.sim.Disk }
+{
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        match op {
+            .Sync { .. } | .SyncAs { .. } => {
+                std.sync.Shared.with_mutex(count) { mut n => n += 1 }
+            }
+            _ => {}
+        }
+        std.sim.Disk.run(op)?
+    }
+    fn crash(seed: u64) { std.sim.Disk.crash(seed) }
+    fn crash_from(mut t: std.Tape) { std.sim.Disk.crash_from(mut t) }
+    fn faults(f: std.sim.SimFsFaults) { std.sim.Disk.faults(f) }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        std.sim.Disk.faults_from(mut t, max_eio_op, max_space)
+    }
+}
+
+priv fn syncs_of(count: std.sync.Shared<std.sync.Mutex<u64>>) -> u64 {
+    std.sync.Shared.with_mutex(count) { mut n => n }
+}
+
+/// How many open descriptors point at `path`.
+priv fn open_handles(path: str) -> u64 needs { Nemesis } {
+    let count: u64 = 0
+    for handle in Nemesis.state().handles {
+        if handle is .Some(h) {
+            if h.path == path { count += 1 }
+        }
+    }
+    count
+}
+
+test "a multi-piece table syncs once and survives a power loss" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let count = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move count)
+        let (d, turn) = Directory.share(Directory.create(STORE_DIR)?)
+        defer SharedDirectory.close(move d)
+        defer DiskTurn.release(move turn)
+        let files = OpenFiles.new(STORE_DIR, 0)
+        defer OpenFiles.release(move files)
+        let piece = [7u8; 8]
+        let bytes = Vec.filled(32, 7u8)
+        let id = xf.ContentId.of(bytes)
+        provide { TableSyncs(count), std.sys.SimFs } {
+            provide { SharedTables(STORE_DIR, files.held, turn.state) } {
+                let file = xf.TableFiles.start()?
+                for i in 0..4u64 { xf.TableFiles.add(file, i * piece.len(), piece)? }
+                xf.TableFiles.finish(file, id)?
+            }
+            assert syncs_of(count) == 1
+            // The root makes the name durable; here the test does it directly.
+            take_turn(turn.state) { permit => try permit.sync_names() }?
+        }
+        Nemesis.power_loss()
+        let opened = Directory.open(STORE_DIR)?
+        defer Directory.close(move opened)
+        assert std.sys.Fs.read(table_path(STORE_DIR, id))? == bytes
+        assert !std.sys.Fs.exists(std.path.join(STORE_DIR, FILE_NAME_NEW))?
+    }
+}
+
+/// Starts a table, writes one piece and fails the next write or sync. Checks that the descriptor
+/// is closed and the turn is poisoned.
+priv fn fail_mid_table(sync_fault: bool)
+    needs { DiskLock, Nemesis, std.sys.Fs }
+    fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
+{
+    let (d, turn) = Directory.share(Directory.create(STORE_DIR)?)
+    defer SharedDirectory.close(move d)
+    defer DiskTurn.release(move turn)
+    let files = OpenFiles.new(STORE_DIR, 0)
+    defer OpenFiles.release(move files)
+    let piece = [1u8, 2, 3, 4, 5, 6, 7, 8]
+    let id = xf.ContentId.of(piece)
+    let new_path = std.path.join(STORE_DIR, FILE_NAME_NEW)
+    let failed = false
+    provide { SharedTables(STORE_DIR, files.held, turn.state) } {
+        let file = xf.TableFiles.start()?
+        assert open_handles(new_path) == 1
+        xf.TableFiles.add(file, 0, piece)?
+        assert open_handles(new_path) == 1
+        if sync_fault {
+            Nemesis.inject(.SyncFails, 1)
+            failed = try { xf.TableFiles.finish(file, id)?; false } catch {
+                std.sys.IoError { .. } => true
+            }
+        } else {
+            Nemesis.inject(.WriteFails, 1)
+            failed = try { xf.TableFiles.add(file, piece.len(), piece)?; false } catch {
+                std.sys.IoError { .. } => true
+            }
+        }
+        assert failed
+        assert open_handles(new_path) == 0
+        let refused = try { xf.TableFiles.add(file, piece.len(), piece)?; false } catch {
+            std.sys.IoError { .. } => true
+        }
+        assert refused
+    }
+    let sync_refused = try {
+        take_turn(turn.state) { permit => try permit.sync_names() }?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    assert sync_refused
+    assert Nemesis.fired().len() == 1
+}
+
+test "a failed add or sync closes the open table file and stops the turn" {
+    for sync_fault in [false, true] {
+        provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            fail_mid_table(sync_fault)?
+        }
+    }
+}
+
+test "closing the store mid-table closes its file and reopen removes new" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let log = LogRange { trimmed: xf.Lsn { raw: 0 }, highest: xf.Lsn { raw: 0 } }
+        let new_path = std.path.join(STORE_DIR, FILE_NAME_NEW)
+        {
+            let s = Store.create(STORE_DIR, log, xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            provide { SharedTables(s.files.dir, s.files.held, s.turn.state) } {
+                let file = xf.TableFiles.start()?
+                xf.TableFiles.add(file, 0, [9, 8, 7, 6])?
+            }
+            take_turn(s.turn.state) { permit => try permit.sync_names() }?
+            assert open_handles(new_path) == 1
+        }
+        assert open_handles(new_path) == 0
+        Nemesis.power_loss()
+        assert std.sys.Fs.exists(new_path)?
+        let again = Store.open(STORE_DIR, log, xf.local())?
+        defer Store.close(move again)
+        assert !std.sys.Fs.exists(new_path)?
+    }
+}
+
+test "shares of a turn close one unfinished file on the last release" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let (d, turn) = Directory.share(Directory.create(STORE_DIR)?)
+        defer SharedDirectory.close(move d)
+        let other = turn.share()
+        let files = OpenFiles.new(STORE_DIR, 0)
+        defer OpenFiles.release(move files)
+        let new_path = std.path.join(STORE_DIR, FILE_NAME_NEW)
+        let made = try {
+            provide { SharedTables(STORE_DIR, files.held, turn.state) } {
+                let file = xf.TableFiles.start()?
+                xf.TableFiles.add(file, 0, [1, 2, 3, 4])?
+            }
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert made
+        assert open_handles(new_path) == 1
+        DiskTurn.release(move other)
+        assert open_handles(new_path) == 1
+        DiskTurn.release(move turn)
+        assert open_handles(new_path) == 0
+    }
 }

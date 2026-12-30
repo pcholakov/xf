@@ -1256,12 +1256,12 @@ try them in order. The first two leave the protocol alone:
 
 **What ordinary records wait for.** No record builds a whole table, or a cycle's memtable, any more:
 
-- A table is written and synced in four pieces while it is built, so a record waits for 2 MiB at a
-  time. The last piece also gives the file its name.
+- A table is written in four pieces while it is built, and synced once when it is whole. The last
+  piece also gives the file its name.
 - The memtable of a cycle becomes tables over the first sixteenth of the next one.
 - Files that nothing needs are deleted one per record, not all by `publish`.
 
-What is left is the sync of a piece, and the compaction that is due. Moving the syncs to `publish`
+What is left is the sync of a table file, and the compaction that is due. Moving it to `publish`
 would only move the pause there. A [loan](#lending-the-work-out) takes all of it off the thread that
 applies records.
 

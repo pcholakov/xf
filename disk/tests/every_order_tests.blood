@@ -55,7 +55,7 @@ priv fn go_on(mut s: Store) -> bool needs { DiskLock, std.sys.Fs, xf.Operators }
 
 /// The helper's thread.
 priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
-    needs { DiskLock, std.sim.Disk, Turns, xf.Operators }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Turns, xf.Operators }
 {
     Turns.begin(1)
     defer Turns.end()
@@ -72,7 +72,7 @@ priv fn help_once(lent: std.sync.Channel<Loan>, back: std.sync.Channel<Loan>)
 /// Both threads, from a root that waits until the loan is back. Returns whether the store has
 /// stopped.
 priv fn work_beside(mut s: Store) -> bool
-    needs { DiskLock, std.sim.Disk, Turns, xf.Operators, std.tasks.Tasks }
+    needs { DiskLock, std.sim.Disk, std.sys.Fs, Turns, xf.Operators, std.tasks.Tasks }
 {
     let turn = s.turn.share()
     defer DiskTurn.release(move turn)

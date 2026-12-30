@@ -313,13 +313,13 @@ pub layer Turns.By(habit: Habit, seed: u64, name: str): Turns needs { Alarm } {
 /// waits, and all others go on.
 pub layer Turns.Lock: DiskLock needs { Turns } {
     fn hold(
-        lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
+        lock: DiskTurnLock,
         f: |mut TurnState| -> (),
     ) {
         Turns.pass()
         // Nobody else runs, so the answer stays right until the lock is taken.
-        while lock.with({ m => m.is_locked() }) { Turns.block() }
-        std.sync.Shared.with_mutex(lock) { mut state =>
+        while lock.is_locked() { Turns.block() }
+        lock.hold { mut state =>
             Turns.pass()
             f(mut state)
             Turns.pass()
@@ -346,12 +346,17 @@ priv fn is_change(op: std.sim.SimOp) -> bool {
 /// Only a failed deletion stops nothing.
 ///
 /// Not for opening and closing a store, when no other thread has it.
+/// Whether this thread holds the lock.
+priv fn disk_turn_lock_held(l: DiskTurnLock) -> bool {
+    l.state.with { m => m.is_held_by_current_task() }
+}
+
 pub layer Turns.Owned(
-    lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
+    lock: DiskTurnLock,
     dir: str,
 ): std.sim.Disk needs { std.sim.Disk, Turns } {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
-        let is_owner = lock.with { m => m.is_held_by_current_task() }
+        let is_owner = disk_turn_lock_held(lock)
         if IS_CHECKING_OWNER && !is_owner && is_change(op) {
             Turns.stop("a thread changes files without the lock")
         }
@@ -485,7 +490,7 @@ priv fn add_slowly(sum: std.sync.Shared<std.sync.Mutex<u64>>) needs { Turns } {
 /// Adds to `sum` with the lock, many times.
 priv fn add_locked(
     who: u64,
-    lock: std.sync.Shared<std.sync.Mutex<TurnState>>,
+    lock: DiskTurnLock,
     sum: std.sync.Shared<std.sync.Mutex<u64>>,
 )
     needs { DiskLock, Turns }
@@ -497,8 +502,12 @@ priv fn add_locked(
 
 test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
-        let lock = std.sync.Shared.new_mutex(TurnState { dir: "", failure: .None })
-        defer std.sync.Shared.release_mutex(move lock)
+        let fresh = TurnState { dir: "", failure: .None, unfinished: unfinished_closed() }
+        let lock = DiskTurnLock { state: std.sync.Shared.new_mutex(fresh) }
+        defer {
+            let DiskTurnLock { state } = move lock
+            std.sync.Shared.release_mutex(move state)
+        }
         let sum = std.sync.Shared.new_mutex<u64>(0)
         defer std.sync.Shared.release_mutex(move sum)
         let turns_beside: u64 = 0
@@ -511,7 +520,7 @@ test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
                 errdefer std.tasks.Task.cancel(move b)
                 Turns.begin(2)
                 for _ in 0..100 {
-                    if lock.with({ m => m.is_locked() }) { turns_beside += 1 }
+                    if lock.is_locked() { turns_beside += 1 }
                     Turns.pass()
                 }
                 Turns.end()

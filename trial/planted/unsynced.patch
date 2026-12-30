@@ -1,15 +1,26 @@
-The last piece of a table is not synced if it has less than 4 KiB.
+A table shorter than 4 KiB is not synced before its file is closed.
 
-diff --git a/disk/directory.blood b/disk/directory.blood
-index 74cebe8..0a729d2 100644
---- a/disk/directory.blood
-+++ b/disk/directory.blood
-@@ -433,7 +433,7 @@ priv fn DiskPermit.add_to_table(p: DiskPermit, at: u64, bytes: [u8])
-     defer std.sys.Fs.close_quiet(move fd)
-     write_all_at(fd, at, bytes)?
+--- a/disk/table_file.blood
++++ b/disk/table_file.blood
+@@ -56,12 +56,20 @@
+     let .Some(raw) = std.mem.take(mut u.raw) else { assert false }
+     let fd = std.os.from_raw(raw)
      // Before closing, since Linux can forget a failed write after that (rule 2).
--    std.sys.Fs.sync(fd, .Stable)?
-+    if at == 0 || bytes.len() >= 4096 { std.sys.Fs.sync(fd, .Stable)? }
- }
- 
- /// Makes the unfinished file that of table `id`.
+-    std.sys.Fs.sync(fd, .Stable) catch {
++    let stat = std.sys.Fs.stat_fd(fd) catch {
+         e => {
+             std.sys.Fs.close_quiet(move fd)
+             fail e
+         }
+     }
++    if stat.len >= 4096 {
++        std.sys.Fs.sync(fd, .Stable) catch {
++            e => {
++                std.sys.Fs.close_quiet(move fd)
++                fail e
++            }
++        }
++    }
+     std.sys.Fs.close_quiet(move fd)
+     // This replaces a leftover, even one that would read back correctly (rule 4).
+     std.sys.Fs.rename(std.path.join(dir, FILE_NAME_NEW), table_path(dir, id))?

@@ -70,15 +70,21 @@ Blood provides compile-time restrictions, runtime contracts, and allocation-budg
 
 1. **Capability-enforced determinism (`caps: []` + `needs`).** The service boundary described above keeps the engine's dependencies explicit.
 2. **Effect layers (`SyncOnce`, `MemoryOnly`, and fault simulation).** Effect layers replace filesystem operations in tests and specialize sync behavior in production. `disk/sync_once.blood` overrides only `Fs.sync` in ten lines, forwarding the rest with `..`. It calls Linux `fsync` without retrying `EINTR`. In `disk/store.blood`, `get_in_memory` and `visit_in_memory` use a `MemoryOnly` layer that returns `WouldBlock` without requesting `std.sys.Fs`. Crash and fault tests run the same `xf.disk.Store` over `Turns.Disk` and `Nemesis`.
-3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Reader`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`). Only `take_turn` can then lend a write permit. Its runtime lock (`DiskLock`) serializes mutations, and `state.failure` rejects writes after the store fails:
+3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Reader`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`). Only `take_turn` can then lend a write permit. It carries the open unfinished table file across pieces, closes that file on a failure, and sets `state.failure` to reject all later writes. Its runtime lock (`DiskLock`) serializes mutations:
 
    ```blood
-   pub linear struct DiskPermit { priv dir: str }
+   pub linear struct DiskPermit {
+       priv dir: str,
+       priv unfinished: Unfinished,
+   }
 
-   pub fn Directory.share(move d: Directory) -> (SharedDirectory, DiskTurn) {
+   pub fn Directory.share(move d: Directory) -> (SharedDirectory, DiskTurn) needs { std.sys.Fs } {
        let Directory { path, lock, permit } = move d
-       DiskPermit.drop(move permit) // Exclusive startup permit gone for good.
-       (SharedDirectory { path, lock }, DiskTurn.new(path))
+       let p = permit
+       unfinished_close(mut p.unfinished)
+       DiskPermit.drop(move p) // Exclusive startup permit gone for good.
+       let turn = DiskTurn.new(path)
+       (SharedDirectory { path, lock }, turn)
    }
    ```
 
@@ -243,7 +249,7 @@ On Linux (ext4 and XFS), the kernel can mark dirty pages clean after a failed `f
 
 The ten store rules in `docs/FAULTS.md` address these failures. Four apply here:
 
-1. **Strict publish order (Rule 1):** Write and `fsync` table pieces to `new` → rename `new` to `<hash>.table` → `fsync(dir)` → write `manifest.new` and `fsync` → rename to `manifest` → `fsync(dir)` → only then advance `lsn_durable` and begin deleting old tables.
+1. **Strict publish order (Rule 1):** Write table pieces to `new` and `fsync` it once → rename `new` to `<hash>.table` → `fsync(dir)` → write `manifest.new` and `fsync` → rename to `manifest` → `fsync(dir)` → only then advance `lsn_durable` and begin deleting old tables.
 2. **Never retry a failed or interrupted `fsync` (Rule 2):** Every file mutation requires a non-copyable `DiskPermit` (`0a0b9a8`). `gate/rules.blood` forbids creating one outside `disk/directory.blood`. In a multi-threaded store, `take_turn` acquires `DiskLock`, checks `state.failure`, and lends a permit only if the store has not failed. A fatal I/O error sets `state.failure` and stops further file mutations by both writer and helper. Failed deletes are an exception: they leave a file for later cleanup. Blood's `std.os.sync` retries `EINTR` internally, so `disk/sync_once.blood` calls Linux `fsync` directly and stops the store on `EINTR`.
 3. **Never trust a visible manifest or leftover table on open (Rules 3 & 4):** `Store.open` validates the manifest against the caller's `LogRange` (`trimmed..=highest`) and checks every table's tail. It rewrites and re-syncs the manifest before deleting leftovers. Writes never reuse an existing table file.
 4. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. On a 100%-full disk, the store deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`.
