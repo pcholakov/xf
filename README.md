@@ -102,6 +102,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
 | [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 20 dependency layers, and how writes, reads, loans, and exports move through the code. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
+| [Goals](docs/GOALS.md) | Current scorecard, subsystem targets, measurement commands, and milestone order. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
 | [Survey](docs/SURVEY.md) | How `xf` fits twelve log-backed systems, and where it does not. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |

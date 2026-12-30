@@ -110,3 +110,93 @@ pub fn check_allocating(
     }
     removable
 }
+
+/// Minimum number of Blood tests `gate/run.sh` must execute across the workspace so a quiet filter
+/// or runner glitch cannot pass with zero work.
+pub const BLOOD_TESTS_MIN: u64 = 400
+
+priv fn parse_metric(line: str, key: str) -> Option<u64> {
+    let prefix = "$key="
+    for word in line.split(" ") {
+        if !word.starts_with(prefix) { continue }
+        let raw = word[prefix.len()..word.len()].clone()
+        let value = std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Reads what `blood test` printed, and fails if the summary line is missing, fewer than
+/// `min_passed` tests passed, or any test failed, was skipped, or was refused.
+pub fn check_blood_tests(output: str, min_passed: u64, mut out: Vec<Finding>) {
+    assert min_passed > 0
+    let summary = ""
+    for line in output.lines() {
+        if line.starts_with("ok listed=") || line.starts_with("listed=") {
+            summary = line.clone()
+        }
+    }
+    if summary.is_empty() {
+        let what = "blood test printed no summary line"
+        out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
+        return
+    }
+    let picked = parse_metric(summary, "picked") ?? 0
+    let passed = parse_metric(summary, "passed") ?? 0
+    let failed = parse_metric(summary, "failed") ?? 1
+    let skipped = parse_metric(summary, "skipped") ?? 1
+    let refused = parse_metric(summary, "refused") ?? 1
+    if passed < min_passed {
+        let what = "passed $passed tests, below floor $min_passed"
+        out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
+    }
+    if passed != picked || failed > 0 || skipped > 0 || refused > 0 {
+        let what = "expected all $picked tests to pass (summary: $summary)"
+        out.push(Finding { rule: "test-floor", path: "blood test", line: 0, item: "", what })
+    }
+}
+
+priv fn parse_rust_count(line: str, label: str) -> Option<u64> {
+    let tag = " $label"
+    if !line.contains(tag) { return .None }
+    let left = before(line, tag)
+    let words = left.split(" ")
+    if words.is_empty() { return .None }
+    let value = std.num.parse_u64(words[words.len() - 1]) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(value)
+}
+
+/// Reads what `cargo test` printed, and fails if no summary lines appeared, fewer than `min_passed`
+/// tests passed in total, or any test failed or was ignored.
+pub fn check_rust_tests(output: str, min_passed: u64, mut out: Vec<Finding>) {
+    assert min_passed > 0
+    let suites: u64 = 0
+    let passed_total: u64 = 0
+    let bad_total: u64 = 0
+    for line in output.lines() {
+        if !line.starts_with("test result: ") { continue }
+        suites += 1
+        passed_total += parse_rust_count(line, "passed;") ?? 0
+        bad_total += parse_rust_count(line, "failed;") ?? 1
+        bad_total += parse_rust_count(line, "ignored;") ?? 1
+    }
+    if suites == 0 {
+        let what = "cargo test printed no result summary"
+        out.push(Finding { rule: "test-floor", path: "cargo test", line: 0, item: "", what })
+        return
+    }
+    if passed_total < min_passed {
+        let what = "passed $passed_total Rust tests, below floor $min_passed"
+        out.push(Finding { rule: "test-floor", path: "cargo test", line: 0, item: "", what })
+    }
+    if bad_total > 0 {
+        let what = "$bad_total Rust tests failed or were ignored"
+        out.push(Finding { rule: "test-floor", path: "cargo test", line: 0, item: "", what })
+    }
+}

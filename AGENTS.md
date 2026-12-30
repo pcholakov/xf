@@ -15,10 +15,11 @@ clone that has it.
 
 ## Read first
 
-1. [DESIGN.md](docs/DESIGN.md): what we are building, why, and the milestones.
-2. [STYLE.md](docs/STYLE.md): how we design, write, verify and review. It applies to every change.
-3. [TOOLCHAIN.md](docs/TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
-4. [FAULTS.md](docs/FAULTS.md): what the store promises about files. Read it before touching
+1. [GOALS.md](docs/GOALS.md): current scorecard, subsystem targets, and milestone order.
+2. [DESIGN.md](docs/DESIGN.md): what we are building, why, and the milestones.
+3. [STYLE.md](docs/STYLE.md): how we design, write, verify and review. It applies to every change.
+4. [TOOLCHAIN.md](docs/TOOLCHAIN.md): the tools we use, and how each rule is written in Blood.
+5. [FAULTS.md](docs/FAULTS.md): what the store promises about files. Read it before touching
    storage.
 
 Then load the language guide with `blood guide`. Blood is new and changes quickly, so check syntax

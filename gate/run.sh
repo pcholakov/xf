@@ -170,6 +170,7 @@ test_blood() {
     # Other builds on this machine can make some cases take longer than 30 seconds.
     if BLOOD_TEST_TIMEOUT_MS=120000 blood test --slowest 5 . > "$scratch/tests"; then
         awk '/^(ok )?listed=/ { show = 1 } show' "$scratch/tests"
+        "$scratch/gate" blood-tests "$scratch/tests" || fail "blood test floor"
     else
         cat "$scratch/tests"
         fail "blood test"
@@ -201,8 +202,12 @@ rust_run() {
         cd rust &&
             cargo fmt --check &&
             cargo clippy --quiet --all-targets -- -D warnings &&
-            cargo test --quiet --release &&
-            cargo test --quiet --release --doc &&
+            (cargo test --quiet --release > "$scratch/rust-tests" ||
+                { cat "$scratch/rust-tests"; false; }) &&
+            "$scratch/gate" rust-tests 50 "$scratch/rust-tests" &&
+            (cargo test --quiet --release --doc > "$scratch/rust-doc" ||
+                { cat "$scratch/rust-doc"; false; }) &&
+            "$scratch/gate" rust-tests 2 "$scratch/rust-doc" &&
             RUSTDOCFLAGS="-D warnings" cargo doc --quiet --no-deps
     ) || fail rust
     examples

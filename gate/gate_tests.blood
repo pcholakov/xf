@@ -795,3 +795,51 @@ priv fn cache_resize(c: Cache, mut out: Vec<u8>) {
     check_lock_calls(callers, "xf.bytes_copy\n", sources, mut found)?
     assert found.is_empty()
 }
+
+test "blood test floor rejects silent skips and missing summaries" {
+    let ok_found: Vec<Finding> = []
+    let good = "ok listed=429 picked=429 executed=429 passed=429 failed=0 skipped=0 refused=0\n"
+    check_blood_tests(good, 400, mut ok_found)
+    assert ok_found.is_empty()
+
+    let cached_found: Vec<Finding> = []
+    let warm =
+        "ok listed=429 picked=429 executed=6 passed=429 failed=0 skipped=0 refused=0 cached=423\n"
+    check_blood_tests(warm, 400, mut cached_found)
+    assert cached_found.is_empty()
+
+    let missing: Vec<Finding> = []
+    check_blood_tests("nothing ran\n", 400, mut missing)
+    assert missing.len() == 1
+
+    let low: Vec<Finding> = []
+    let too_few = "ok listed=12 picked=12 executed=12 passed=12 failed=0 skipped=0 refused=0\n"
+    check_blood_tests(too_few, 400, mut low)
+    assert low.len() == 1
+
+    let skipped: Vec<Finding> = []
+    let has_skip = "ok listed=429 picked=429 executed=429 passed=428 failed=0 skipped=1 refused=0\n"
+    check_blood_tests(has_skip, 400, mut skipped)
+    assert skipped.len() == 1
+}
+
+test "rust test floor rejects zero-work runs and ignored tests" {
+    let ok_found: Vec<Finding> = []
+    let good = "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    check_rust_tests(good, 10, mut ok_found)
+    assert ok_found.is_empty()
+
+    let empty: Vec<Finding> = []
+    check_rust_tests("running 0 tests\n", 1, mut empty)
+    assert empty.len() == 1
+
+    let zero: Vec<Finding> = []
+    let zero_ran = "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    check_rust_tests(zero_ran, 1, mut zero)
+    assert zero.len() == 1
+
+    let ignored: Vec<Finding> = []
+    let with_ign = "test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+    check_rust_tests(with_ign, 10, mut ignored)
+    assert ignored.len() == 1
+}
