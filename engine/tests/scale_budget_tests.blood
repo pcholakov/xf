@@ -81,7 +81,7 @@ test "ten thousand tables report their metadata in O(1), not O(tables)" {
     defer ReadHandle.release(move h)
     let expected = SCALE_TABLES * TABLE_BYTES
     assert h.with { mut s => s.metadata_bytes } == expected
-    assert h.with { mut s => s.tables.len() } == SCALE_TABLES
+    assert h.with { mut s => held_tables_ids(s.tables).len() } == SCALE_TABLES
     assert report_metadata_many(h, 100) == expected
 }
 
@@ -90,7 +90,7 @@ test "dropping unused tables keeps the metadata sum exact" {
     defer ReadHandle.release(move h)
     h.with { mut s =>
         let _ = read_state_drop_unused(mut s, local_brief(), [], 0)
-        assert s.tables.len() == 0
+        assert held_tables_ids(s.tables).len() == 0
         assert s.metadata_bytes == 0
     }
     assert report_metadata_many(h, 10) == 0
@@ -101,12 +101,12 @@ test "the production drop path keeps ten thousand tables and reports their exact
     defer ReadHandle.release(move h)
     let expected = SCALE_TABLES * TABLE_BYTES
     h.with { mut s =>
-        let ids = s.tables.keys_view().to_vec()
+        let ids = held_tables_ids(s.tables).to_vec()
         assert read_state_hold_root(mut s, move ids)
     }
     let metadata = drop_unused_kept_many(h, 2)
     assert metadata == expected
-    assert h.with { mut s => s.tables.len() } == SCALE_TABLES
+    assert h.with { mut s => held_tables_ids(s.tables).len() } == SCALE_TABLES
     let reported = h.tenancy.with { t => t.env.stats().metadata_bytes }
     assert reported == expected
     assert report_metadata_many(h, 10) == expected

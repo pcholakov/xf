@@ -11,6 +11,8 @@ pub linear struct Loan {
     priv config: Config,
     priv state: ReadHandle,
     priv task: Task,
+    /// Of the tables that compaction reads, from one `advance` to the next.
+    priv shares: JobShares,
     /// The task's `work_done` when it was lent.
     priv work_before: u64,
     /// The store's `applied` LSN and lending flag when it was lent.
@@ -45,7 +47,7 @@ pub fn Loan.advance(mut l: Loan, bytes: u64)
             l.task = .Flush(flush)
         }
         .Compaction(job) => {
-            job.advance(l.config, l.state, job.work_done.saturating_add(bytes))?
+            job.advance(l.config, l.state, mut l.shares, job.work_done.saturating_add(bytes))?
             l.task = .Compaction(job)
         }
         .Lost => assert false
@@ -113,6 +115,7 @@ priv fn Store.loan(mut s: Store, move task: Task, work_before: u64) -> Loan {
         config: s.config,
         state: s.state.share(),
         task,
+        shares: job_shares_new(),
         work_before,
         applied_before: s.applied,
         was_lending,
@@ -132,7 +135,8 @@ pub fn Store.take_back(mut s: Store, move l: Loan) {
 pub fn Store.give_up(mut s: Store, move l: Loan) {
     assert store_is_lent(s)
     let is_done = l.is_done()
-    let Loan { state, task, work_before, applied_before, was_lending, .. } = move l
+    let Loan { state, task, shares, work_before, applied_before, was_lending, .. } = move l
+    job_shares_release(move shares)
     ReadHandle.release(move state)
     if (task is .Lost) || (!is_done && applied_before != s.applied) {
         s.phase = .Taken

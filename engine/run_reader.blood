@@ -7,7 +7,11 @@ priv enum Direction { Forward, Backward }
 
 /// Reads a sorted run of tables in key order, or in the opposite one. Holds one block.
 ///
-/// Every call takes the same `state`, which must hold each table of the run.
+/// Every call takes the same `state`, which must hold each table of the run, and the same `share`.
+/// That is of the table that the reader is in. It is taken under the lock of the state once for a
+/// table, and all blocks of that are then found without a lock. The caller has it, and not the
+/// reader, because whoever has one must give it back. A caller that stops for a while can do so
+/// early, with `table_share_end`. Then the reader takes another one when it goes on.
 pub struct RunReader {
     priv run: Vec<ContentId>,
     priv direction: Direction,
@@ -103,17 +107,17 @@ pub fn RunReader.between(
 
 /// Moves to the reader's next entry if it is not in memory yet. Reads a block if it has to. After a
 /// failure the reader is where it was.
-pub fn RunReader.load(mut r: RunReader, state: ReadHandle)
+pub fn RunReader.load(mut r: RunReader, state: ReadHandle, mut share: TableShare)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     // Bounded: each pass opens a table, or reads a block or passes it over.
     while r.position.is_end() {
         if r.blocks_low < r.blocks_high {
-            r.load_block(state)?
+            r.load_block(state, mut share)?
         } else if r.tables_low < r.tables_high {
-            let opened: Result<(), Corrupt> = state.with { mut s => try r.open_table(s) }
-            if opened is .Err(e) { fail e }
+            r.open_table(state, mut share)?
         } else {
+            table_share_end(mut share)
             return
         }
     }
@@ -124,11 +128,38 @@ pub fn RunReader.needs_block(r: RunReader) -> bool {
     r.position.is_end() && (r.blocks_low < r.blocks_high || r.tables_low < r.tables_high)
 }
 
+/// The table that the reader needs a share of to go on. `None` if `load` has nothing to do, or
+/// needs only the block that `next_blocks` has looked up.
+priv fn run_reader_wanted(r: RunReader) -> Option<ContentId> {
+    if !r.needs_block() || r.place is .Some(_) { return .None }
+    if r.blocks_low < r.blocks_high { return .Some(r.run[r.table]) }
+    .Some(r.run[if r.direction is .Forward { r.tables_low } else { r.tables_high - 1 }])
+}
+
+/// Makes `share` one of the table `id`. Takes the lock of the state only if it is not one already.
+priv fn run_reader_share(state: ReadHandle, id: ContentId, mut share: TableShare)
+    fails { Corrupt }
+{
+    if table_share_is_of(share, id) { return }
+    table_share_end(mut share)
+    state.with { mut s => table_share_take(mut share, s.tables, id) }
+    if !table_share_is_of(share, id) { fail Corrupt.Missing }
+}
+
+/// Where block number `block` of the table is.
+priv fn table_share_place(share: TableShare, block: u64) -> BlockPlace {
+    let found: Option<BlockPlace> = .None
+    table_share_with(share) { table => { found = .Some(table_place(table, block)) } }
+    let .Some(place) = found else { assert false }
+    place
+}
+
 /// Adds the blocks that `load` will read next to `out`, unless the reader has an entry in memory:
 /// at most `count`, all of one table and in the range.
 pub fn RunReader.next_blocks(
     mut r: RunReader,
-    state: ReadState,
+    state: ReadHandle,
+    mut share: TableShare,
     count: u64,
     mut out: Vec<BlockBytes>,
 )
@@ -136,12 +167,12 @@ pub fn RunReader.next_blocks(
 {
     r.place = .None
     if !r.needs_block() { return }
-    if r.blocks_low == r.blocks_high { r.open_table(state)? }
+    if r.blocks_low == r.blocks_high { r.open_table(state, mut share)? }
+    run_reader_share(state, r.run[r.table], mut share)?
     let is_forward = r.direction is .Forward
     for i in 0..std.num.min(count, r.blocks_high - r.blocks_low) {
         let next = if is_forward { r.blocks_low + i } else { r.blocks_high - 1 - i }
-        let found = read_state_place(state, r.run[r.table], next)
-        let .Some(place) = found else { fail Corrupt.Missing }
+        let place = table_share_place(share, next)
         let is_past = if r.to is .Some(to) { !is_key_before(place.block.lower, to) } else { false }
         if !is_past {
             let b = place.block
@@ -155,22 +186,25 @@ pub fn RunReader.next_blocks(
 }
 
 /// Finds which blocks of the next table may have keys in the range. Reads none of them.
-priv fn RunReader.open_table(mut r: RunReader, state: ReadState) fails { Corrupt } {
+priv fn RunReader.open_table(mut r: RunReader, state: ReadHandle, mut share: TableShare)
+    fails { Corrupt }
+{
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.tables_low } else { r.tables_high - 1 }
-    let id = r.run[next]
+    run_reader_share(state, r.run[next], mut share)?
     // Only the first table opened can have keys on the near side of the range. For the others, this
     // takes all blocks.
     if is_forward {
-        let .Some(start) = read_state_table_seek(state, id, r.from) else { fail Corrupt.Missing }
-        r.blocks_low = start.block
-        r.blocks_high = start.blocks
+        table_share_with(share) { table =>
+            r.blocks_low = table_block_for(table, r.from)
+            r.blocks_high = table_block_count(table)
+        }
         r.tables_low += 1
     } else {
-        let to = r.to ?? []
-        let .Some(start) = read_state_table_seek(state, id, to) else { fail Corrupt.Missing }
+        let blocks: u64 = 0
+        table_share_with(share) { table => { blocks = table_block_for(table, r.to ?? []) + 1 } }
         r.blocks_low = 0
-        r.blocks_high = start.block + 1
+        r.blocks_high = blocks
         r.tables_high -= 1
     }
     r.table = next
@@ -178,14 +212,17 @@ priv fn RunReader.open_table(mut r: RunReader, state: ReadState) fails { Corrupt
 
 /// Reads the next block of the table and finds the first position in it, unless the block's lower
 /// bound shows that it is outside the range.
-priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle)
+priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: TableShare)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.blocks_low } else { r.blocks_high - 1 }
     let found = std.mem.take(mut r.place)
-    if found is .None { found = read_handle_place(state, r.run[r.table], next) }
-    let .Some(place) = found else { fail Corrupt.Missing }
+    if found is .None {
+        run_reader_share(state, r.run[r.table], mut share)?
+        found = .Some(table_share_place(share, next))
+    }
+    let .Some(place) = found else { assert false }
     if r.to is .Some(to) && !is_key_before(place.block.lower, to) {
         // So are the blocks after it.
         r.blocks_high = next

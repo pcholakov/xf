@@ -22,8 +22,9 @@ xf.Memtable.push_pieces
 xf.ReadState.drop_all_but
 xf.ReadState.kept_only
 xf.Ring.new
-xf.Scan.expect_blocks$clos0
+xf.Scan.expect_blocks
 xf.Scan.next$clos0
+xf.Scan.source_entry
 xf.SlabBytes.add_slab
 xf.SlabPool.take_back
 xf.Snapshot.scan_towards$clos0
@@ -41,11 +42,13 @@ xf.choose
 xf.compressor_new
 xf.decompress
 xf.drop_unused_of
+xf.env_slots_new
 xf.env_take_slabs
 xf.filter_add
 xf.flush_shares_count
 xf.flush_shares_new
 xf.groups_of
+xf.held_tables_insert
 xf.level_run_ids
 xf.level_run_push_row
 xf.level_run_tables
@@ -64,7 +67,9 @@ xf.read_handle_expect$clos0
 xf.read_handle_write$clos0
 xf.read_state_drop_unused
 xf.read_state_find
+xf.read_state_find$clos0
 xf.read_state_kept_ids
+xf.read_state_of
 xf.read_state_relieve
 xf.read_state_table_set
 xf.sharded_cache_new

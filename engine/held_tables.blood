@@ -1,0 +1,104 @@
+/// The tables that a store holds, each counted, so that a reader can go through one without the
+/// lock of the store.
+///
+/// A table never changes. Its tail and the places of its blocks take some 50 KiB, so nobody copies
+/// them: a reader takes a share, which is one more count on the same memory. Whoever drops the last
+/// share frees it.
+namespace xf
+
+/// Tables by name. Its field makes it linear.
+priv struct HeldTables {
+    /// Where the table is in `shares`.
+    priv places: Map<ContentId, u64>,
+    priv shares: Vec<std.sync.Shared<Table>>,
+}
+
+priv fn held_tables_new() -> HeldTables {
+    HeldTables { places: Map.new(), shares: Vec.new_linear<std.sync.Shared<Table>>() }
+}
+
+/// The names, in no order that means anything.
+priv fn held_tables_ids(h: HeldTables) -> [ContentId] { h.places.keys_view() }
+
+priv fn held_tables_has(h: HeldTables, id: ContentId) -> bool { h.places.contains(id) }
+
+/// Runs `f` with the table `id`. Returns whether it is held.
+priv fn held_tables_with(h: HeldTables, id: ContentId, f: |Table| -> ()) -> bool {
+    let .Some(at) = h.places.get_cloned(id) else { return false }
+    h.shares[at].with(f)
+    true
+}
+
+/// Adds a table that is not held.
+priv fn held_tables_insert(mut h: HeldTables, move table: Table) {
+    assert !held_tables_has(h, table.info.id)
+    h.places.insert(table.info.id, h.shares.len_linear())
+    h.shares.push_linear(std.sync.Shared.new(move table))
+}
+
+/// Lets go of a table. Returns what `table_memory_bytes` says of it, or `None` if it is not held.
+/// The memory stays for as long as a reader has a share.
+priv fn held_tables_remove(mut h: HeldTables, id: ContentId) -> Option<u64> {
+    let .Some(at) = h.places.remove(id) else { return .None }
+    let last = h.shares.pop_linear() catch { std.NotFound => assert false }
+    let gone = if at < h.shares.len_linear() {
+        // The last one takes its place.
+        h.places.insert(last.with { table => table.info.id }, at)
+        std.mem.replace(mut h.shares[at], move last)
+    } else {
+        last
+    }
+    let bytes = gone.with { table => table_memory_bytes(table) }
+    std.sync.Shared.release(move gone)
+    .Some(bytes)
+}
+
+priv fn held_tables_release(move h: HeldTables) {
+    let HeldTables { shares, .. } = move h
+    Vec.drain_with(move shares) { move share => std.sync.Shared.release(move share) }
+}
+
+/// A reader's share of the table that it is in, if it is in one. Its field makes it linear.
+priv struct TableShare { priv table: Option<std.sync.Shared<Table>> }
+
+priv fn table_share_none() -> TableShare { TableShare { table: .None } }
+
+/// A list of `count` shares, none of which is there yet.
+priv fn table_shares_none(count: u64) -> Vec<TableShare> {
+    let shares = Vec.new_linear<TableShare>()
+    shares.reserve(count)
+    for _ in 0..count { shares.push_linear(table_share_none()) }
+    shares
+}
+
+/// Whether this is a share of the table `id`. A name says all that is in a table, so then it is
+/// the right one, however long ago the share was taken.
+priv fn table_share_is_of(t: TableShare, id: ContentId) -> bool {
+    let .Some(share) = t.table else { return false }
+    share.with { table => table.info.id == id }
+}
+
+/// Runs `f` with the table, which must be there.
+priv fn table_share_with(t: TableShare, f: |Table| -> ()) {
+    let .Some(share) = t.table else { assert false }
+    share.with(f)
+}
+
+/// Gives the share back, if there is one.
+priv fn table_share_end(mut t: TableShare) {
+    if std.mem.replace(mut t.table, .None) is .Some(share) { std.sync.Shared.release(move share) }
+}
+
+priv fn table_share_release(move t: TableShare) {
+    let TableShare { table } = move t
+    if move table is .Some(share) { std.sync.Shared.release(move share) }
+}
+
+/// Takes a share of the table `id`, unless it is not held. `t` must have none.
+priv fn table_share_take(mut t: TableShare, h: HeldTables, id: ContentId) {
+    let .Some(at) = h.places.get_cloned(id) else { return }
+    assert t.table is .None
+    if std.mem.replace(mut t.table, .Some(h.shares[at].share())) is .Some(old) {
+        std.sync.Shared.release(move old)
+    }
+}

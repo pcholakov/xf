@@ -129,12 +129,14 @@ priv fn flush_shares_read(c: Config, set: TableSet, state: ReadHandle) -> FlushS
 {
     let out = flush_shares_new(set.levels[0])
     let flush = RunReader.new(level_run_ids(set.flush))
+    let share = table_share_none()
+    defer table_share_release(move share)
     let entries = EntryList.new()
-    flush.load(state)?
+    flush.load(state, mut share)?
     while !flush.is_end() {
         entries.push(flush.key(), flush.kind(), flush.body())
         flush.skip()
-        flush.load(state)?
+        flush.load(state, mut share)?
         if entries.bytes_between(0, entries.len()) < c.block_bytes_target { continue }
         flush_shares_add(mut out, entries)
         entries.clear()

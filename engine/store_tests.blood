@@ -420,9 +420,9 @@ priv fn kept_bytes(s: Store) -> (u64, u64) {
     s.state.with { mut state =>
         let files: u64 = 0
         let memory: u64 = 0
-        for id in state.tables.keys_view().to_vec() {
+        for id in held_tables_ids(state.tables).to_vec() {
             if needed.contains(id) { continue }
-            if state.tables.get_view(id) is .Some(table) {
+            let _ = held_tables_with(state.tables, id) { table =>
                 files += table.info.file_bytes
                 memory += table.info.tail_bytes + 8 * table_block_count(table)
                 memory += table.info.key_first.len() + table.info.key_last.len()
@@ -672,7 +672,7 @@ test "closing the store ends its snapshots, which then keep nothing" {
             TooBusy {} => false
         }
         assert snapshot.state.with { mut state => state.memtables.len() } == 0
-        assert snapshot.state.with { mut state => state.tables.keys_view().to_vec().len() } == 0
+        assert snapshot.state.with { mut state => held_tables_ids(state.tables).len() } == 0
     }
 }
 
@@ -853,7 +853,9 @@ test "a scan takes the lock that apply needs for a block, not for a pair" {
         let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
         defer Scan.close(move scan)
         let state = s.state.shared.share()
-        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex_with(move state) { move last =>
+            read_state_release(move last)
+        }
         let turns = std.sync.Shared.new(Turns {
             may_lock: std.sync.Semaphore.new(0),
             has_locked: std.sync.Semaphore.new(0),

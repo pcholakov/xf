@@ -138,6 +138,20 @@ priv fn Cutter.end_table(mut cutter: Cutter, state: ReadHandle) -> Table {
     table_builder_end(mut cutter.buffers.builder)
 }
 
+/// Shares of the tables that a job's two readers are in. They are not in the job, because whoever
+/// has them must give them back, also after a failure, and a job that failed is just dropped.
+priv struct JobShares { priv source: TableShare, priv target: TableShare }
+
+priv fn job_shares_new() -> JobShares {
+    JobShares { source: table_share_none(), target: table_share_none() }
+}
+
+priv fn job_shares_release(move s: JobShares) {
+    let JobShares { source, target } = move s
+    table_share_release(move source)
+    table_share_release(move target)
+}
+
 /// The compaction of one half of a cycle.
 pub struct Job {
     pub parts: Vec<Part>,
@@ -180,10 +194,14 @@ pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
 
 /// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
 /// overshoot by the two entries it merges last. After a failure, the job is of no more use.
+///
+/// With the same `shares` in each call, all of them together take the lock of `state` once for
+/// each table that they read.
 pub fn Job.advance(
     mut j: Job,
     c: Config,
     state: ReadHandle,
+    mut shares: JobShares,
     work_wanted: u64,
 )
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
@@ -200,7 +218,7 @@ pub fn Job.advance(
             j.part_end += j.parts[j.part].work
             j.is_started = true
         }
-        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, state)?
+        let is_finished = j.parts[j.part].is_move || !j.merge_next(c, state, mut shares)?
         if is_finished {
             j.cutter.finish(c, state)?
             j.outputs.push(std.mem.take(mut j.cutter.tables))
@@ -223,11 +241,12 @@ priv fn Job.merge_next(
     mut j: Job,
     c: Config,
     state: ReadHandle,
+    mut shares: JobShares,
 ) -> bool
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
-    j.source.load(state)?
-    j.target.load(state)?
+    j.source.load(state, mut shares.source)?
+    j.target.load(state, mut shares.target)?
     let has_newer = !j.source.is_end()
     if has_newer && j.parts[j.part].until is .Some(until) {
         has_newer = !is_key_before(until, j.source.key())

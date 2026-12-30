@@ -813,7 +813,9 @@ test "a store that waits for its env keeps no reader waiting" {
         let s = Store.create_in(env, tiny(), local())?
         defer Store.close(move s)
         let state = s.state.shared.share()
-        defer std.sync.Shared.release_mutex(move state)
+        defer std.sync.Shared.release_mutex_with(move state) { move last =>
+            read_state_release(move last)
+        }
         let is_held = std.sync.Shared.new(std.sync.Semaphore.new(0))
         defer std.sync.Shared.release(move is_held)
         scope {
@@ -942,9 +944,10 @@ test "an env that has given out its last name lets no store in" {
     let env = env_of(4, 0, 0)
     defer Env.release(move env)
     env.shared.with { parts =>
-        std.sync.Shared.with_mutex(parts.book) { mut book => { book.store_next = std.u64.MAX - 1 } }
+        std.sync.Shared.with_mutex(parts.book) { mut book => { book.names_len = 1 } }
     }
-    assert let_in(env, tiny(), 0)?.raw == std.u64.MAX - 1
+    assert let_in(env, tiny(), 0)?.raw > 0
+    assert !env.has_room(tiny(), empty_manifest().tables)
     assert !is_admitted(env)
     assert !is_admitted(env)
     assert env.stats().stores_open == 1

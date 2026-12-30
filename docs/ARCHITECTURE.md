@@ -57,6 +57,7 @@ Pure data structures with no state-machine logic and no I/O services.
 | 2 | `engine/env_config.blood` | `EnvConfig`, `EnvStats`, and the errors `MemoryFull`, `TooBusy` and `StoreClosed` |
 | 2 | `engine/entry_list.blood` | Sorted entry buffer with version folding (`combine_versions`) |
 | 3 | `engine/cache.blood` | Fixed-budget S3-FIFO `BlockCache` |
+| 3 | `engine/env_slots.blood` | `EnvSlots`: the scans and snapshots that stores have, counted without a lock |
 | 3 | `engine/memtable.blood` | `Memtable`: one cycle's writes, sorted by a B+ tree in slabs |
 | 3 | `engine/record.blood` | `Batch` and `Record`: the writes of one log record |
 | 3 | `engine/table.blood` | `Table` (tail index + filter), `TableBuilder`, `TableInfo`, `BlockPlace` |
@@ -70,6 +71,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 | 4 | `engine/memtable_read.blood` | Reads of a `Memtable`: one key, scans in chunks both ways, and the slices of a flush |
 | 4 | `engine/manifest.blood` | `Manifest` encoding/decoding, `Root`, `TableSet`, level validation and growth |
 | 4 | `engine/table_files.blood` | `TableFiles` service, `table_open`, `table_file`, `block_place_read` |
+| 4 | `engine/held_tables.blood` | `HeldTables`: the tables a store holds, each counted, and `TableShare`, with which a reader goes through one without a lock |
 | 4 | `engine/cache_shards.blood` | The block cache that stores share: up to 64 `BlockCache`s, each with its own lock |
 | 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
 | 5 | `engine/read_state.blood` | `ReadState`: what reads need from one store (memtables, tables, snapshot pins) |

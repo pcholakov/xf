@@ -8,9 +8,11 @@ priv fn metadata_of(s: Store) -> u64 needs { std.test.Asserts } {
     let (bytes, counted): (u64, u64) = (0, 0)
     s.state.with { mut state =>
         counted = state.metadata_bytes
-        state.tables.for_each { _, t =>
-            bytes += t.info.tail_bytes + 8 * table_block_count(t)
-            bytes += t.info.key_first.len() + t.info.key_last.len()
+        for share in state.tables.shares {
+            share.with { t =>
+                bytes += t.info.tail_bytes + 8 * table_block_count(t)
+                bytes += t.info.key_first.len() + t.info.key_last.len()
+            }
         }
         state.runs.for_each { _, run => { bytes += level_run_memory_bytes(run) } }
     }

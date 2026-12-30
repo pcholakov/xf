@@ -18,12 +18,14 @@ engine/record.blood	3
 engine/table.blood	3
 # Tables in files, and roots.
 engine/manifest.blood	4
+engine/held_tables.blood	4
 engine/table_files.blood	4
 # The memory that stores share, and the state of one store. Neither uses the other, so that no
 # thread holds the locks of both.
 engine/oversize.blood	1
 engine/env_book.blood	2
 engine/env_config.blood	2
+engine/env_slots.blood	3
 engine/env.blood	5
 engine/read_state.blood	5
 engine/read_handle.blood	6

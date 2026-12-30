@@ -194,6 +194,10 @@ All stores in an `Env` share `EnvConfig.scans_max` reader scan slots (default 32
 `EnvConfig.snapshots_max` reader snapshot slots (default 1,024; each `Snapshot.share` counts as
 another). Both have a maximum of 65,536, and zero refuses every reader scan or snapshot.
 
+- Taking a slot and giving it back take no lock of `Env`:
+  [`engine/env_slots.blood`](../engine/env_slots.blood) counts them with atomic operations, and a
+  store that closes takes its own off the shared count exactly once. While another store closes, a reader can be told `TooBusy` a moment before the slot
+  is free. That changes no root, and the caller tries again as for any other `TooBusy`.
 - A scan takes a slot before locking the store's `ReadState` and returns it after releasing its pin,
   outside that lock. `Scan.close` returns it.
 - `Store.snapshot` uses the writer's reserved slot when free; a second writer snapshot, a reader
@@ -274,7 +278,10 @@ maximum, 64 TiB; a shared host sets its own limit).
 1. **Reclaim by store (`StoreId`).** Every store has a `StoreId` in its `Env`. A close or a host
    call after a trap returns its reservation, scan and snapshot slots, oversize turn, and metadata
    count. `Env.release_oversize(store_id)` ends a trapped large step immediately;
-   `Env.reclaim(store_id)` does the rest.
+   `Env.reclaim(store_id)` does the rest. No name comes back within an `Env`: each of its store
+   seats can be used 2^46 - 1 times, and is then left out. Once all seats are used up, opening a
+   store fails with `MemoryFull`. Each host counts its own openings, so of 24 replicas only the one
+   that gets there refuses. Opening its stores in a new `Env` clears it.
 2. **A trapped store cannot be used again, not even to read.** No thread may still be in a call on
    it, or waiting in one, before the host calls `Env.reclaim`. The host must also close its lock
    file to open the directory again. A trapped store's slabs and table indexes are not reused:
@@ -329,6 +336,11 @@ known limit of the current implementation.
   entries a flush has just copied. It does not count copied large keys, read slices, `get` results,
   scan batches, or blocks read while a store opens. A step that runs alone can use more real memory
   than the budget it reserved.
+- **Tables that a read or a compaction is in.** Compaction holds a counted share of one table for
+  each of its two inputs, and a scan holds one for each run during a call. A share copies nothing. A
+  scan gives its shares back before each call returns, so an idle one keeps no table that its
+  snapshot does not. If a snapshot expires during a call, the tables that its scan is in stay until
+  that call ends, though `metadata_bytes_max` no longer counts them.
 - **Read slices and results.** No budget counts the slices that reads copy under a lock, the merged
   entries of reads, or the result that `get` allocates. `Scan.next` allocates its batches; `Scan.visit`
   lends instead. Merge results are bounded by `record_bytes_max` and the operator laws.
@@ -345,10 +357,10 @@ known limit of the current implementation.
 - **Allocator and fixed structures.** Allocator overhead, `Vec` spare capacity, and fragmentation are
   outside all budgets (the 24-store measurements once showed about 1.4 GiB of this before Step 2;
   the copy shapes have changed since). The cache's 64 shards take about 42 KiB, and `Env`'s fixed
-  book arrays and oversize seats are allocated at `Env.new`; none of that is charged to a pool. Free
-  slabs are kept in the fixed free list up to its cap; slabs returned beyond the cap or beyond
-  `env_slabs_max` go back to the system outside the lock. No `madvise` or other page-return call is
-  used.
+  book arrays, oversize seats and slot seats (128 bytes for each store that fits, at most 512 KiB)
+  are allocated at `Env.new`; none of that is charged to a pool. Free slabs are
+  kept in the fixed free list up to its cap; slabs returned beyond the cap or beyond `env_slabs_max`
+  go back to the system outside the lock. No `madvise` or other page-return call is used.
 - **Snapshots on disk.** Table files kept by snapshots are governed by `snapshot_disk_bytes_max`, not
   by a node memory budget. A snapshot that keeps replaced tables counts its tables' metadata against
   `metadata_bytes_max` until the snapshot expires or its store drops them.
@@ -363,6 +375,8 @@ known limit of the current implementation.
 - [`engine/tests/env_tests.blood`](../engine/tests/env_tests.blood): reservations, admission, slab
   zeroing, shared cache, snapshot expiry order, quiet-store accounting, scan/pool limits and
   reclaim.
+- [`engine/env_slots_tests.blood`](../engine/env_slots_tests.blood): slots taken and returned without
+  the lock of `Env`, by many threads, while stores close and others get their seats.
 - [`engine/tests/metadata_budget_tests.blood`](../engine/tests/metadata_budget_tests.blood): metadata
   counting, cache borrowing, per-store snapshot expiry, global `MemoryFull` on `apply`, and root
   equality under repeated refusal.

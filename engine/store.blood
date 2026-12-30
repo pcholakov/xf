@@ -289,7 +289,9 @@ priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     let before = job.work_done
-    job.advance(s.config, s.state, work_wanted)?
+    let shares = job_shares_new()
+    defer job_shares_release(move shares)
+    job.advance(s.config, s.state, mut shares, work_wanted)?
     let done = job.work_done - before
     s.work.record += done
     s.work.cycle += done

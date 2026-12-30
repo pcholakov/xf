@@ -135,6 +135,9 @@ pub linear struct Scan {
     priv memtables: Vec<MemtableReader>,
     /// Newest first.
     priv runs: Vec<RunReader>,
+    /// For each of `runs`, a share of the table that it is in, but only during a call. Between
+    /// calls a scan keeps no table that its snapshot does not.
+    priv shares: Vec<TableShare>,
     priv from: Vec<u8>,
     priv to: Vec<u8>,
     /// Whether the disk was asked for the first blocks already.
@@ -192,6 +195,7 @@ priv fn Snapshot.scan_towards(
         })
     }
     let readers: Vec<RunReader> = []
+    let shares = table_shares_none(runs.len())
     for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
         state: s.state.share(),
@@ -201,6 +205,7 @@ priv fn Snapshot.scan_towards(
         direction,
         memtables,
         runs: readers,
+        shares,
         from: from.clone(),
         to: to.clone(),
         is_expected: false,
@@ -209,7 +214,8 @@ priv fn Snapshot.scan_towards(
 
 /// Gives the scan back, before or after its end.
 pub fn Scan.close(move s: Scan) {
-    let Scan { state, pin, holds_older, slot, .. } = move s
+    let Scan { state, pin, holds_older, slot, shares, .. } = move s
+    Vec.drain_with(move shares) { move share => table_share_release(move share) }
     read_handle_unpin_scan(state, pin, holds_older)
     read_handle_return_slot(state, .Scan, slot)
     ReadHandle.release(move state)
@@ -235,6 +241,7 @@ pub fn Scan.visit(mut s: Scan, bytes_max: u64, f: |[u8], [u8]| -> ()) -> u64
     needs { TableFiles, Operators } fails { SnapshotTooOld, std.sys.IoError, Corrupt }
 {
     check_age(s.state, s.pin)?
+    defer s.end_shares()
     let pairs: u64 = 0
     let bytes: u64 = 0
     while pairs == 0 || bytes < bytes_max {
@@ -325,6 +332,7 @@ priv const EXPECTED_BLOCKS: u64 = 2
 pub fn Scan.expect(mut s: Scan)
     needs { TableFiles } fails { SnapshotTooOld, Corrupt }
 {
+    defer s.end_shares()
     let found: Result<(), Corrupt> = try s.expect_blocks(1)
     // It may have failed because the snapshot has expired, or not have noticed.
     check_age(s.state, s.pin)?
@@ -338,18 +346,42 @@ priv fn Scan.needs_block(s: Scan) -> bool {
     false
 }
 
+/// Takes shares of the tables that the runs need next, all under one lock, or none if there are.
+/// A table that is not held any more is left out, and the run that needs it says so.
+priv fn Scan.take_shares(mut s: Scan) {
+    let is_missing = false
+    for i in 0..s.runs.len() {
+        let .Some(id) = run_reader_wanted(s.runs[i]) else { continue }
+        if table_share_is_of(s.shares[i], id) { continue }
+        table_share_end(mut s.shares[i])
+        is_missing = true
+    }
+    if !is_missing { return }
+    let shares = std.mem.replace(mut s.shares, Vec.new_linear<TableShare>())
+    s.state.with { mut state =>
+        for i in 0..s.runs.len() {
+            let .Some(id) = run_reader_wanted(s.runs[i]) else { continue }
+            if table_share_is_of(shares[i], id) { continue }
+            table_share_take(mut shares[i], state.tables, id)
+        }
+    }
+    let empty = std.mem.replace(mut s.shares, move shares)
+    Vec.drain_with(move empty) { move share => table_share_release(move share) }
+}
+
+/// Gives all shares back. The next call takes them again.
+priv fn Scan.end_shares(mut s: Scan) {
+    for i in 0..s.shares.len_linear() { table_share_end(mut s.shares[i]) }
+}
+
 /// Asks the disk for what `load` is about to read, if at least `missing_min` blocks are not in
 /// memory.
 priv fn Scan.expect_blocks(mut s: Scan, missing_min: u64) needs { TableFiles } fails { Corrupt } {
     let next: Vec<BlockBytes> = []
-    let runs = std.mem.take(mut s.runs)
-    let found: Result<(), Corrupt> = s.state.with { mut state =>
-        try {
-            for i in 0..runs.len() { runs[i].next_blocks(state, EXPECTED_BLOCKS, mut next)? }
-        }
+    s.take_shares()
+    for i in 0..s.runs.len() {
+        s.runs[i].next_blocks(s.state, mut s.shares[i], EXPECTED_BLOCKS, mut next)?
     }
-    s.runs = runs
-    if found is .Err(e) { fail e }
     read_handle_expect(s.state, next, missing_min)
 }
 
@@ -363,7 +395,7 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
         // `expect` has looked up these blocks already. One block alone is read just as soon without
         // asking.
         if !s.is_expected { s.expect_blocks(2)? }
-        for i in 0..s.runs.len() { s.runs[i].load(s.state)? }
+        for i in 0..s.runs.len() { s.runs[i].load(s.state, mut s.shares[i])? }
     }
     s.is_expected = false
 }

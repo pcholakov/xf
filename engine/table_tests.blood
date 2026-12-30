@@ -146,16 +146,18 @@ test "a reader finds its place in a run from any key" (seed: u64) {
                 let from = level_run_seek(level_run_of(run), key)
                 let reader = RunReader.new([info.id for info in run[from..run.len()]])
                 reader.from = key.clone()
+                let share = table_share_none()
+                defer table_share_release(move share)
                 for e in entries {
                     if e.key < key { continue }
-                    reader.load(state)?
+                    reader.load(state, mut share)?
                     let size = reader.bytes_len()
                     let seen = reader.take()
                     assert size == e.bytes_len()
                     assert seen.key == e.key
                     assert seen.body == e.body
                 }
-                reader.load(state)?
+                reader.load(state, mut share)?
                 assert reader.is_end()
             }
             for _ in 0..40 {
@@ -182,19 +184,19 @@ priv fn check_range(
     let directions: Vec<Direction> = [.Forward, .Backward]
     for direction in directions {
         let reader = RunReader.between([info.id for info in within], from, to, direction)
+        let share = table_share_none()
+        defer table_share_release(move share)
         for nth in 0..wanted.len() {
             // Whether it looks ahead makes no difference to what it finds.
             if nth % 3 != 0 {
                 let next: Vec<BlockBytes> = []
-                state.with { mut s => reader.next_blocks(s, nth % 4, mut next) catch {
-                    _ => assert false
-                } }
+                reader.next_blocks(state, mut share, nth % 4, mut next)?
             }
-            reader.load(state)?
+            reader.load(state, mut share)?
             assert std.bytes.eq(reader.key(), wanted[nth])
             reader.skip()
         }
-        reader.load(state)?
+        reader.load(state, mut share)?
         if !reader.is_end() {
             // What the caller has to stop at.
             let next = bytes_copy(reader.key())

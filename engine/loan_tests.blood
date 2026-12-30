@@ -54,7 +54,8 @@ pub fn Helper.close(move h: Helper, mut s: Store) {
 
 /// Drops a loan whose store is gone, which only a failed test leaves behind.
 pub fn Loan.drop_late(move l: Loan) {
-    let Loan { state, .. } = move l
+    let Loan { state, shares, .. } = move l
+    job_shares_release(move shares)
     ReadHandle.release(move state)
 }
 

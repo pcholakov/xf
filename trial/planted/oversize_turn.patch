@@ -15,4 +15,4 @@ diff --git a/engine/env.blood b/engine/env.blood
 +    }
  }
 
- /// See `env_book_take_slot`.
+ /// Ends the seat of the store, and what the book has of it. Both in one turn, so that every store

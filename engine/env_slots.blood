@@ -1,0 +1,201 @@
+/// The scans and snapshots that an `Env` gives out by number. Taking one and giving it back take no
+/// lock, since every reader of every store does both.
+///
+/// Each open store has a *seat* of its own. Its name says which, and which *generation* of that
+/// seat the store is: see `StoreId`. For each kind of slot, a seat has one word: the generation,
+/// and what the store has. So each change checks the store and counts in one step. One that comes
+/// after the store has gone finds another generation there, or none, and changes nothing. No
+/// generation comes back, so this holds however late it comes.
+///
+/// Readers of all stores also share a count of each kind. It is raised before a word is, and
+/// lowered after. So it is never below the sum of the words, and never above its limit. Whoever
+/// takes some away from a word, `env_slots_return` or `env_slots_close`, takes as many off the
+/// count, once. While a store closes, the count can be too high for a moment, and another store may
+/// be told that there is no slot left. It never is too low.
+///
+/// Loops here go on only if another thread has just changed the same word, so somebody always gets
+/// on. Nothing here fails or allocates, so opening and closing can run under the lock of `Env`.
+namespace xf
+
+/// What an `Env` gives out by number, because each one costs memory that no budget counts.
+@derive(Copy, Eq)
+priv enum SlotKind { Scan, Snapshot }
+
+/// Which slot somebody took, for giving it back: the one that each store keeps for its writer, or
+/// one of those that all readers share.
+@derive(Copy, Eq)
+priv enum Slot { Writer, Reader }
+
+/// What came of asking for a slot. `Closed` if the store is not in the `Env`.
+@derive(Copy, Eq)
+priv enum SlotTake { Taken(Slot), Closed, Full }
+
+/// The lowest bits of a word count what readers have, with room for `ENV_SLOTS_LIMIT`. The next bit
+/// says whether the writer has its own. The rest is the generation of the store, or zero for none.
+priv const SLOT_WRITER: u64 = 131_072
+priv const SLOT_GENERATION: u64 = 2 * SLOT_WRITER
+
+/// The words of one store.
+priv struct SlotSeat {
+    priv scans: std.sync.Atomic<u64>,
+    priv snapshots: std.sync.Atomic<u64>,
+}
+
+/// What the readers of all stores have of one kind, and the most that they may.
+priv struct SlotCount {
+    priv open: std.sync.CachePadded<std.sync.Atomic<u64>>,
+    priv open_max: u64,
+}
+
+/// Each seat and each count has a cache line of its own, so stores do not slow each other down.
+priv struct EnvSlots {
+    priv seats: Vec<std.sync.CachePadded<SlotSeat>>,
+    priv scans: SlotCount,
+    priv snapshots: SlotCount,
+}
+
+priv fn slot_count_new(open_max: u64) -> SlotCount {
+    SlotCount { open: std.sync.CachePadded.new(std.sync.Atomic.new(0)), open_max }
+}
+
+/// Seats for `stores_max` stores, at least one, none of which is taken.
+priv fn env_slots_new(stores_max: u64, scans_max: u64, snapshots_max: u64) -> EnvSlots {
+    assert stores_max > 0
+    assert GENERATION_MAX == std.u64.MAX / SLOT_GENERATION
+    assert scans_max < SLOT_WRITER
+    assert snapshots_max < SLOT_WRITER
+    let seats = Vec.with_capacity<std.sync.CachePadded<SlotSeat>>(stores_max)
+    for _ in 0..stores_max {
+        seats.push(std.sync.CachePadded.new(SlotSeat {
+            scans: std.sync.Atomic.new(0), snapshots: std.sync.Atomic.new(0),
+        }))
+    }
+    EnvSlots {
+        seats, scans: slot_count_new(scans_max), snapshots: slot_count_new(snapshots_max),
+    }
+}
+
+/// The word of the store `raw` while it has no slots. Zero if no store ever has that name.
+priv fn slot_word(s: EnvSlots, raw: u64) -> u64 {
+    let generation = raw / s.seats.len()
+    if generation > GENERATION_MAX { 0 } else { generation * SLOT_GENERATION }
+}
+
+/// Whether the store with the word `empty` has the seat with `word`.
+priv fn is_word_of(word: u64, empty: u64) -> bool {
+    empty != 0 && word - word % SLOT_GENERATION == empty
+}
+
+/// How many slots the readers of all stores have. Leaves out those that stores keep for writers.
+priv fn env_slots_open_count(s: EnvSlots, kind: SlotKind) -> u64 {
+    match kind {
+        .Scan => s.scans.open.value.load(.Acquire)
+        .Snapshot => s.snapshots.open.value.load(.Acquire)
+    }
+}
+
+/// Gives the store its seat. The one before it there must be closed. Only one thread at a time may
+/// call this: it needs the lock of `Env`.
+priv fn env_slots_open(s: EnvSlots, raw: u64) {
+    s.seats[raw % s.seats.len()].value.open(slot_word(s, raw))
+}
+
+priv fn SlotSeat.open(seat: SlotSeat, empty: u64) {
+    seat.scans.store(empty, .Release)
+    seat.snapshots.store(empty, .Release)
+}
+
+/// Ends the seat of a store, with all slots that it has. Does nothing if it has none, so doing it
+/// twice is safe.
+priv fn env_slots_close(s: EnvSlots, raw: u64) {
+    let at = raw % s.seats.len()
+    slot_close(s.seats[at].value.scans, s.scans, slot_word(s, raw))
+    slot_close(s.seats[at].value.snapshots, s.snapshots, slot_word(s, raw))
+}
+
+/// Takes the slot that the store keeps for its writer, if `is_writer` and it is free. Else takes
+/// one of those that all stores share.
+priv fn env_slots_take(s: EnvSlots, raw: u64, kind: SlotKind, is_writer: bool) -> SlotTake {
+    let (at, empty) = (raw % s.seats.len(), slot_word(s, raw))
+    match kind {
+        .Scan => slot_take(s.seats[at].value.scans, s.scans, empty, is_writer)
+        .Snapshot => slot_take(s.seats[at].value.snapshots, s.snapshots, empty, is_writer)
+    }
+}
+
+/// Gives back what `env_slots_take` took. Those of a store that is gone went with it.
+priv fn env_slots_return(s: EnvSlots, raw: u64, kind: SlotKind, slot: Slot) {
+    let at = raw % s.seats.len()
+    match kind {
+        .Scan => slot_return(s.seats[at].value.scans, s.scans, slot_word(s, raw), slot)
+        .Snapshot => slot_return(s.seats[at].value.snapshots, s.snapshots, slot_word(s, raw), slot)
+    }
+}
+
+/// The part of `env_slots_close` for one kind. `empty` is the store's `slot_word`, as below.
+priv fn slot_close(at: std.sync.Atomic<u64>, count: SlotCount, empty: u64) {
+    let word = at.load(.Acquire)
+    while is_word_of(word, empty) {
+        let (seen, is_done) = at.compare_exchange(word, 0, .AcqRel, .Acquire)
+        if is_done {
+            let _ = count.open.value.fetch_sub(word % SLOT_WRITER, .AcqRel)
+            return
+        }
+        word = seen
+    }
+}
+
+priv fn slot_take(
+    at: std.sync.Atomic<u64>,
+    count: SlotCount,
+    empty: u64,
+    is_writer: bool,
+) -> SlotTake {
+    let word = at.load(.Acquire)
+    while is_writer && is_word_of(word, empty) && word % SLOT_GENERATION < SLOT_WRITER {
+        let (seen, is_done) = at.compare_exchange(word, word + SLOT_WRITER, .AcqRel, .Acquire)
+        if is_done { return .Taken(.Writer) }
+        word = seen
+    }
+    if !is_word_of(word, empty) { return .Closed }
+    if !count.take() {
+        // A store that has closed meanwhile stays so, which says more than that there is none now.
+        return if is_word_of(at.load(.Acquire), empty) { .Full } else { .Closed }
+    }
+    while is_word_of(word, empty) {
+        let (seen, is_done) = at.compare_exchange(word, word + 1, .AcqRel, .Acquire)
+        if is_done { return .Taken(.Reader) }
+        word = seen
+    }
+    // The store closed before its word had this one, so nobody else takes it off the count.
+    let _ = count.open.value.fetch_sub(1, .AcqRel)
+    .Closed
+}
+
+/// Counts one more, unless that is too many.
+priv fn SlotCount.take(c: SlotCount) -> bool {
+    let open = c.open.value.load(.Acquire)
+    while open < c.open_max {
+        let (seen, is_done) = c.open.value.compare_exchange(open, open + 1, .AcqRel, .Acquire)
+        if is_done { return true }
+        open = seen
+    }
+    false
+}
+
+priv fn slot_return(at: std.sync.Atomic<u64>, count: SlotCount, empty: u64, slot: Slot) {
+    let word = at.load(.Acquire)
+    while is_word_of(word, empty) {
+        let (is_held, share): (bool, u64) = match slot {
+            .Writer => (word % SLOT_GENERATION >= SLOT_WRITER, SLOT_WRITER)
+            .Reader => (word % SLOT_WRITER > 0, 1)
+        }
+        if !is_held { return }
+        let (seen, is_done) = at.compare_exchange(word, word - share, .AcqRel, .Acquire)
+        if is_done {
+            if slot is .Reader { let _ = count.open.value.fetch_sub(1, .AcqRel) }
+            return
+        }
+        word = seen
+    }
+}

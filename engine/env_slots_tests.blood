@@ -1,0 +1,358 @@
+/// Slots that many threads take and give back at once, while stores close under them.
+namespace xf
+
+/// Runs `f` with the lock of the env, which nobody on this thread may then take again.
+priv fn with_env_locked(env: Env, f: || -> ()) {
+    env.shared.with { parts => std.sync.Shared.with_mutex(parts.book) { mut _book => f() } }
+}
+
+/// Takes slots of both kinds and gives them back, all while the caller has the lock of the env. If
+/// one of these calls took that lock again, it would trap.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn slots_under_lock(env: Env, store: StoreId) -> u64 {
+    let taken: u64 = 0
+    with_env_locked(env) {
+        for kind in [SlotKind.Scan, .Snapshot] {
+            for is_writer in [true, true, false] {
+                if env_take_slot(env, store, kind, is_writer) is .Taken(_) { taken += 1 }
+            }
+            env_return_slot(env, store, kind, .Writer)
+            for _ in 0..2 { env_return_slot(env, store, kind, .Reader) }
+        }
+    }
+    taken
+}
+
+test "slots take neither the lock of the env nor memory" {
+    let env = env_of_slots(2, 2, 2)
+    defer Env.release(move env)
+    let store = let_in(env, tiny(), 0)?
+    assert slots_under_lock(env, store) == 6
+    assert env.stats().scans_open == 0
+    assert env.stats().snapshots_open == 0
+}
+
+/// An env for `stores` stores with `tiny()`.
+priv fn env_of_slots(stores: u64, scans_max: u64, snapshots_max: u64) -> Env {
+    let one = EnvConfig.for_store(tiny(), local())
+    Env.new(EnvConfig {
+        memtable_bytes_max: stores * one.memtable_bytes_max, scans_max, snapshots_max, ..one
+    }) catch { _ => assert false }
+}
+
+/// Whether a snapshot, a share of it and a scan can be opened and closed.
+priv fn read_once(s: Store) -> bool {
+    try {
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        let other = snapshot.share()?
+        defer Snapshot.release(move other)
+        let scan = other.scan(key_of(0), key_of(9))?
+        Scan.close(move scan)
+        true
+    } catch {
+        TooBusy {} => false
+        SnapshotTooOld {} => false
+    }
+}
+
+test "a snapshot and a scan open and close while the env is locked" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_slots(1, 1, 1)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let is_read = false
+        with_env_locked(env) { is_read = read_once(s) }
+        assert is_read
+        assert env.stats().snapshots_open == 0
+        assert env.stats().scans_open == 0
+    }
+}
+
+test "a slot given back late does nothing to the store that has the seat now" {
+    let env = env_of_slots(1, 4, 4)
+    defer Env.release(move env)
+    let old = let_in(env, tiny(), 0)?
+    let seats = seats_of(env)
+    assert env_take_slot(env, old, .Scan, true) is .Taken(.Writer)
+    assert env_take_slot(env, old, .Scan, false) is .Taken(.Reader)
+    env.reclaim(old)
+    assert env.stats().scans_open == 0
+    let new = old
+    while new == old || new.raw % seats != old.raw % seats {
+        if new != old { env.reclaim(new) }
+        new = let_in(env, tiny(), 0)?
+    }
+    assert env_take_slot(env, new, .Scan, true) is .Taken(.Writer)
+    assert env_take_slot(env, new, .Scan, false) is .Taken(.Reader)
+    // Twice, as a store that is reclaimed and then closed would.
+    for _ in 0..2 {
+        env.reclaim(old)
+        env_return_slot(env, old, .Scan, .Reader)
+        env_return_slot(env, old, .Scan, .Writer)
+        assert env.stats().scans_open == 1
+    }
+    assert env_take_slot(env, old, .Scan, true) is .Closed
+    // The writer of the new one still has its own.
+    assert env_take_slot(env, new, .Scan, true) is .Taken(.Reader)
+    assert env.stats().scans_open == 2
+}
+
+test "reclaiming a number that names no store leaves the stores as they are" {
+    provide { MemoryTables, Tail } {
+        let env = env_of_slots(2, 4, 4)
+        defer Env.release(move env)
+        let s = Store.create_in(env, tiny(), local())?
+        defer Store.close(move s)
+        let kept = s.snapshot()?
+        defer Snapshot.release(move kept)
+        let shared = kept.share()?
+        defer Snapshot.release(move shared)
+        let before = env.stats().snapshots_open
+        let raw = s.id().raw
+        let seats = seats_of(env)
+        let others: Vec<u64> = [
+            0, 1, raw - 1, raw + 1, raw + seats, raw + (1 << 46), raw + seats * (1 << 46),
+            std.u64.MAX - 1, std.u64.MAX,
+        ]
+        for other in others {
+            env.reclaim(StoreId { raw: other })
+            assert env_take_slot(env, StoreId { raw: other }, .Snapshot, false) is .Closed
+            env_return_slot(env, StoreId { raw: other }, .Snapshot, .Reader)
+            assert env.stats().stores_open == 1
+            assert env.stats().snapshots_open == before
+            assert read_once(s)
+        }
+    }
+}
+
+priv fn seats_of(env: Env) -> u64 { env.shared.with { parts => parts.slots.seats.len() } }
+
+/// Takes every seat of an env that has no store yet. Returns the stores, in the order of seats.
+priv fn fill_seats(env: Env) -> Vec<StoreId> fails { MemoryFull } {
+    // These reserve no slabs, so seats are all that they need.
+    [env_begin_open(env, tiny(), 0)? for _ in 0..seats_of(env)]
+}
+
+priv fn has_free_seat(env: Env) -> bool {
+    try { let _ = env_begin_open(env, tiny(), 0)?; true } catch { MemoryFull {} => false }
+}
+
+/// Says that the seat `seat`, which must be free, has had all generations before `generation`.
+priv fn skip_to(env: Env, seat: u64, generation: u64) {
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            let seats = book.names.len()
+            for i in 0..book.names_len {
+                if book.names[i].raw % seats != seat { continue }
+                book.names[i] = StoreId { raw: generation * seats + seat }
+            }
+        }
+    }
+}
+
+test "a seat is used up to its last generation, and never after it" {
+    let env = env_of_slots(1, 4, 4)
+    defer Env.release(move env)
+    let first = fill_seats(env)?[0]
+    let (seats, others) = (seats_of(env), seats_of(env) - 1)
+    env.reclaim(first)
+    skip_to(env, 0, GENERATION_MAX - 1)
+    let old = env_begin_open(env, tiny(), 0)?
+    assert old.raw == seats * (GENERATION_MAX - 1)
+    for is_writer in [true, false] {
+        assert env_take_slot(env, old, .Snapshot, is_writer) is .Taken(_)
+    }
+    env.reclaim(old)
+    let last = env_begin_open(env, tiny(), 0)?
+    assert last.raw == seats * GENERATION_MAX
+    for is_writer in [true, false] {
+        assert env_take_slot(env, last, .Snapshot, is_writer) is .Taken(_)
+    }
+    // What comes late, from the store before or from the first of all, changes nothing.
+    for late in [old, first] {
+        env_return_slot(env, late, .Snapshot, .Writer)
+        env_return_slot(env, late, .Snapshot, .Reader)
+        env.reclaim(late)
+        assert env_take_slot(env, late, .Snapshot, true) is .Closed
+        assert word_at(env, last) == word_of(env, last) + SLOT_WRITER + 1
+        assert env.stats().snapshots_open == 1
+    }
+    env.reclaim(last)
+    env.reclaim(last)
+    assert env.stats().snapshots_open == 0
+    // Now this seat has had all its stores, and the others are taken.
+    assert env.stats().stores_open == others
+    assert !env.has_room(tiny(), empty_manifest().tables)
+    assert !has_free_seat(env)
+    env_return_slot(env, last, .Snapshot, .Reader)
+    assert env.stats().snapshots_open == 0
+}
+
+test "the one free seat is found, whatever generation it has come to" {
+    let env = env_of_slots(4, 4, 4)
+    defer Env.release(move env)
+    let stores = fill_seats(env)?
+    let seats = seats_of(env)
+    for seat in 0..seats { assert stores[seat].raw == seats + seat }
+    assert !has_free_seat(env)
+    env.reclaim(stores[0])
+    // A single count for all stores, cut to 46 bits, came to zero here and found no seat.
+    for generation in [1u64 << 44, GENERATION_MAX - 1, GENERATION_MAX] {
+        skip_to(env, 0, generation)
+        let store = env_begin_open(env, tiny(), 0)?
+        assert store.raw == seats * generation
+        assert env_take_slot(env, store, .Scan, false) is .Taken(.Reader)
+        env.reclaim(store)
+        assert env.stats().stores_open == seats - 1
+    }
+    // Seat 0 is used up. The others go on.
+    assert !has_free_seat(env)
+    env.reclaim(stores[2])
+    assert env_begin_open(env, tiny(), 0)?.raw == 2 * seats + 2
+}
+
+/// What the threads of a test share.
+priv struct Rush {
+    /// The stores that are open now. A thread can use one for a while after it has closed.
+    priv stores: [std.sync.Atomic<u64>; 2],
+    /// The readers that have a slot, each from after it took it until before it gives it back.
+    priv held: std.sync.Atomic<u64>,
+    /// How often somebody got a slot, and how often there was none, or no store.
+    priv taken: std.sync.Atomic<u64>,
+    priv refused: std.sync.Atomic<u64>,
+    priv wrong: std.sync.Atomic<u64>,
+}
+
+priv fn rush_new(a: StoreId, b: StoreId) -> Rush {
+    Rush {
+        stores: [std.sync.Atomic.new(a.raw), std.sync.Atomic.new(b.raw)],
+        held: std.sync.Atomic.new(0),
+        taken: std.sync.Atomic.new(0),
+        refused: std.sync.Atomic.new(0),
+        wrong: std.sync.Atomic.new(0),
+    }
+}
+
+/// Takes and gives back slots for `rounds` rounds. Nobody closes a store meanwhile if `is_steady`,
+/// so then no more than `max` can have one.
+priv fn rush(env: Env, r: Rush, seed: u64, rounds: u64, max: u64, is_steady: bool) {
+    let random = Random { state: seed }
+    for _ in 0..rounds {
+        let raw = r.stores[random.below(2)].load(.Acquire)
+        let store = StoreId { raw }
+        let is_writer = random.below(4) == 0
+        let mine: Vec<Slot> = []
+        for _ in 0..1 + random.below(4) {
+            match env_take_slot(env, store, .Snapshot, is_writer) {
+                .Taken(slot) => {
+                    let _ = r.taken.fetch_add(1, .AcqRel)
+                    if slot is .Reader {
+                        let held = r.held.fetch_add(1, .AcqRel) + 1
+                        if is_steady && held > max { let _ = r.wrong.fetch_add(1, .AcqRel) }
+                    }
+                    mine.push(slot)
+                }
+                .Closed => {
+                    if is_steady { let _ = r.wrong.fetch_add(1, .AcqRel) }
+                    let _ = r.refused.fetch_add(1, .AcqRel)
+                }
+                .Full => { let _ = r.refused.fetch_add(1, .AcqRel) }
+            }
+        }
+        let open = env.shared.with { parts => env_slots_open_count(parts.slots, .Snapshot) }
+        if open > max { let _ = r.wrong.fetch_add(1, .AcqRel) }
+        for slot in mine {
+            if slot is .Reader { let _ = r.held.fetch_sub(1, .AcqRel) }
+            env_return_slot(env, store, .Snapshot, slot)
+        }
+    }
+}
+
+priv fn snapshot_word(seat: SlotSeat) -> u64 { seat.snapshots.load(.Acquire) }
+
+/// The word of a store for snapshots.
+priv fn word_at(env: Env, store: StoreId) -> u64 {
+    let word: u64 = 0
+    env.shared.with { parts =>
+        let at = store.raw % parts.slots.seats.len()
+        word = snapshot_word(parts.slots.seats[at].value)
+    }
+    word
+}
+
+/// The word that a store has while it has no slots.
+priv fn word_of(env: Env, store: StoreId) -> u64 {
+    let word: u64 = 0
+    env.shared.with { parts => { word = slot_word(parts.slots, store.raw) } }
+    word
+}
+
+test "readers on many threads never have more slots than there are, and lose none" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let env = env_of_slots(2, 1, 3)
+        defer Env.release(move env)
+        let (a, b) = (let_in(env, tiny(), 0)?, let_in(env, tiny(), 0)?)
+        let r = rush_new(a, b)
+        let threads = [i for i in 0..8u64]
+        std.tasks.par_for(threads) { i => rush(env, r, seed.wrapping_add(i), 4000, 3, true) }
+        assert r.wrong.load(.Acquire) == 0
+        assert r.taken.load(.Acquire) > 0
+        assert r.refused.load(.Acquire) > 0
+        assert env.stats().snapshots_open == 0
+        assert word_at(env, a) == word_of(env, a)
+        assert word_at(env, b) == word_of(env, b)
+    }
+}
+
+/// Closes one of the stores after another, and opens the next in its place. Returns whether each
+/// was closed to everybody at once.
+priv fn replace_stores(env: Env, r: Rush, rounds: u64) -> bool {
+    for i in 0..rounds {
+        let old = StoreId { raw: r.stores[i % 2].load(.Acquire) }
+        // It traps with slots of its own.
+        let _ = env_take_slot(env, old, .Snapshot, true)
+        let _ = env_take_slot(env, old, .Snapshot, false)
+        env.reclaim(old)
+        if !(env_take_slot(env, old, .Snapshot, i % 3 == 0) is .Closed) { return false }
+        let new = let_in(env, tiny(), 0) catch { MemoryFull {} => return false }
+        swap_store(r.stores[i % 2], new)
+        env.reclaim(old)
+    }
+    true
+}
+
+priv fn swap_store(at: std.sync.Atomic<u64>, new: StoreId) { at.store(new.raw, .Release) }
+
+test "stores that close under their readers leave no slot taken, and give none twice" (seed: u64) {
+    provide { std.tasks.PoolTasks } {
+        let env = env_of_slots(3, 1, 5)
+        defer Env.release(move env)
+        // It keeps two all the while, which nobody may give back for it.
+        let still = let_in(env, tiny(), 0)?
+        for _ in 0..2 { assert env_take_slot(env, still, .Snapshot, false) is .Taken(.Reader) }
+        let (a, b) = (let_in(env, tiny(), 0)?, let_in(env, tiny(), 0)?)
+        let r = rush_new(a, b)
+        let threads = [i for i in 0..7u64]
+        let is_closed = std.tasks.par_map(threads) { i =>
+            if i == 0 { return replace_stores(env, r, 1500) }
+            rush(env, r, seed.wrapping_add(i), 6000, 5, false)
+            true
+        }
+        assert !is_closed.contains(false)
+        assert r.wrong.load(.Acquire) == 0
+        assert r.taken.load(.Acquire) > 0
+        // All that is left is what the quiet store has.
+        assert env.stats().snapshots_open == 2
+        assert word_at(env, still) == word_of(env, still) + 2
+        for i in 0..2 {
+            let last = StoreId { raw: r.stores[i].load(.Acquire) }
+            assert word_at(env, last) == word_of(env, last)
+            env.reclaim(last)
+        }
+        env.reclaim(still)
+        assert env.stats().snapshots_open == 0
+        assert env.stats().stores_open == 0
+    }
+}

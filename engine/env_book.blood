@@ -4,28 +4,21 @@
 /// known is ignored, and nothing allocates. The lists have a fixed capacity, set in `Env.new`.
 namespace xf
 
-/// Names a store within its `Env`. No other store there ever gets the same one.
+/// Names a store within its `Env`. No other store there ever gets the same one. Names have no
+/// order: a later store can have a lower one.
+///
+/// An `Env` has a seat for each store that fits, and `raw` is `generation * seats + seat`. Each
+/// store that gets a seat has a generation one higher than the last one there, starting at 1. So a
+/// name is never zero, and says exactly which store of which seat it means.
 @derive(Copy, Eq)
 pub struct StoreId { pub raw: u64 }
 
-/// What an `Env` gives out by number, because each one costs memory that no budget counts.
-@derive(Copy, Eq)
-priv enum SlotKind { Scan, Snapshot }
-
-/// Which slot somebody took, for giving it back: the one that each store keeps for its writer, or
-/// one of those that all readers share.
-@derive(Copy, Eq)
-priv enum Slot { Writer, Reader }
-
-/// What came of asking for a slot. `Closed` if the store is not in the `Env`.
-@derive(Copy, Eq)
-priv enum SlotTake { Taken(Slot), Closed, Full }
-
-/// The slots of one kind that a store has now.
-@derive(Copy)
-priv struct SlotUse { priv is_writer_taken: bool, priv readers: u64 }
+/// The last generation of a seat: 2^46 - 1, which is what a word of `SlotSeat` has room for. After
+/// that store, nobody gets the seat again, so no name ever comes back.
+priv const GENERATION_MAX: u64 = 70_368_744_177_663
 
 /// What a store has. Memtables count in slabs.
+@derive(Copy)
 priv struct StoreUse {
     priv store: StoreId,
     /// What its own memtables can need. 0 while it still opens.
@@ -38,8 +31,6 @@ priv struct StoreUse {
     priv relief: u64,
     /// The value of `EnvParts.samples` at its last record.
     priv sample: u64,
-    priv scans: SlotUse,
-    priv snapshots: SlotUse,
     /// What the indexes, filters and lists of its tables take. While it still opens, that is
     /// `table_set_metadata_min` and the rest of the tables that it has read.
     priv metadata_bytes: u64,
@@ -54,16 +45,18 @@ priv struct EnvBook {
     /// sized once in `Env.new`, and sums walk all of it.
     priv uses: Vec<StoreUse>,
     priv uses_len: u64,
-    priv store_next: u64,
+    /// For each seat that a store can get, the name that the store will have, in
+    /// `names[0..names_len]`. A seat that has had all its generations is not among them.
+    priv names: Vec<StoreId>,
+    priv names_len: u64,
     /// What the host wants to give to the metadata of tables and to the cache.
     priv metadata: MetadataBudget,
 }
 
 priv fn no_use() -> StoreUse {
-    let none = SlotUse { is_writer_taken: false, readers: 0 }
     StoreUse {
         store: StoreId { raw: 0 }, reserved: 0, held: 0, snapshot: 0, relief: 0, sample: 0,
-        scans: none, snapshots: none, metadata_bytes: 0,
+        metadata_bytes: 0,
     }
 }
 
@@ -79,8 +72,6 @@ priv fn env_book_total(b: EnvBook) -> StoreUse {
         all.reserved = all.reserved.saturating_add(u.reserved)
         all.held = all.held.saturating_add(u.held)
         all.snapshot = all.snapshot.saturating_add(u.snapshot)
-        all.scans.readers = all.scans.readers.saturating_add(u.scans.readers)
-        all.snapshots.readers = all.snapshots.readers.saturating_add(u.snapshots.readers)
         all.metadata_bytes = all.metadata_bytes.saturating_add(u.metadata_bytes)
     }
     all
@@ -92,8 +83,25 @@ priv fn env_book_find(b: EnvBook, store: StoreId) -> Option<u64> {
     .None
 }
 
+/// Lets a store in under the next free name, if there is one, and returns that. `use_` says what it
+/// has, except for its name.
+priv fn env_book_add(mut b: EnvBook, use_: StoreUse) -> Option<StoreId> {
+    if b.names_len == 0 || b.uses_len == b.uses.len() { return .None }
+    b.names_len -= 1
+    let store = b.names[b.names_len]
+    b.uses[b.uses_len] = StoreUse { store, ..use_ }
+    b.uses_len += 1
+    .Some(store)
+}
+
+/// Ends what a store has, and frees its seat for the next one, unless this was its last generation.
 priv fn env_book_forget(mut b: EnvBook, store: StoreId) {
     let .Some(i) = env_book_find(b, store) else { return }
+    let seats = b.names.len()
+    if store.raw / seats < GENERATION_MAX && b.names_len < seats {
+        b.names[b.names_len] = StoreId { raw: store.raw + seats }
+        b.names_len += 1
+    }
     b.uses_len -= 1
     let last = std.mem.replace(mut b.uses[b.uses_len], no_use())
     // Nothing is left of the store itself if it was the last one.
@@ -106,17 +114,17 @@ priv fn env_book_has_room(b: EnvBook, reserved: u64, max: u64, metadata_bytes: u
     let all = env_book_total(b)
     b.uses_len < b.uses.len()
         && all.reserved.saturating_add(reserved) <= max
-        && b.store_next < std.u64.MAX
+        && b.names_len > 0
         && metadata_admits(b.metadata, all.metadata_bytes, b.uses_len > 0, metadata_bytes)
 }
 
 /// Counts `metadata_bytes` for a store that opens, instead of what it said before, and reserves
-/// this many slabs. That is 0 until it has read all its tables. Returns false, and forgets the
-/// store, if there is no room.
+/// this many slabs. That is 0 until it has read all its tables. Returns false if there is no room.
+/// Then the caller must forget the store in the same turn, which leaves room for the next one that
+/// gets here. So two stores never refuse each other.
 ///
 /// That others have four fifths of the budget does not matter any more, since this one was there
-/// before they had. Forgetting it in the same turn leaves room for the next one that gets here. So
-/// two stores never refuse each other.
+/// before they had.
 priv fn env_book_admit(
     mut b: EnvBook,
     store: StoreId,
@@ -130,10 +138,7 @@ priv fn env_book_admit(
     let others = env_book_total(b)
     let has_room = others.reserved.saturating_add(reserved) <= max
         && metadata_admits(b.metadata, others.metadata_bytes, false, metadata_bytes)
-    if !has_room {
-        env_book_forget(mut b, store)
-        return false
-    }
+    if !has_room { return false }
     b.uses[i].reserved = reserved
     b.uses[i].metadata_bytes = metadata_bytes
     true
@@ -180,50 +185,4 @@ priv fn env_book_relief_after(b: EnvBook, watermark: u64) -> Option<u64> {
         next = .Some(std.num.min(next ?? u.relief, u.relief))
     }
     next
-}
-
-priv fn slots_of(u: StoreUse, kind: SlotKind) -> SlotUse {
-    match kind {
-        .Scan => u.scans
-        .Snapshot => u.snapshots
-    }
-}
-
-priv fn set_slots(mut u: StoreUse, kind: SlotKind, slots: SlotUse) {
-    match kind {
-        .Scan => { u.scans = slots }
-        .Snapshot => { u.snapshots = slots }
-    }
-}
-
-/// Takes the slot that the store keeps for its writer, if `is_writer` and it is free. Else takes
-/// one of the `readers_max` that all stores share.
-priv fn env_book_take_slot(
-    mut b: EnvBook,
-    store: StoreId,
-    kind: SlotKind,
-    is_writer: bool,
-    readers_max: u64,
-) -> SlotTake {
-    let .Some(i) = env_book_find(b, store) else { return .Closed }
-    let slots = slots_of(b.uses[i], kind)
-    if is_writer && !slots.is_writer_taken {
-        set_slots(mut b.uses[i], kind, SlotUse { is_writer_taken: true, ..slots })
-        return .Taken(.Writer)
-    }
-    if slots_of(env_book_total(b), kind).readers >= readers_max { return .Full }
-    let readers = slots.readers.saturating_add(1)
-    set_slots(mut b.uses[i], kind, SlotUse { readers, ..slots })
-    .Taken(.Reader)
-}
-
-/// Gives back what `env_book_take_slot` took. Those of a store that is gone went with it.
-priv fn env_book_return_slot(mut b: EnvBook, store: StoreId, kind: SlotKind, slot: Slot) {
-    let .Some(i) = env_book_find(b, store) else { return }
-    let slots = slots_of(b.uses[i], kind)
-    match slot {
-        .Writer => { slots.is_writer_taken = false }
-        .Reader => { slots.readers = slots.readers.saturating_sub(1) }
-    }
-    set_slots(mut b.uses[i], kind, slots)
 }

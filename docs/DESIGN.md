@@ -799,7 +799,9 @@ One thread applies records. Any number of others read, each through its own `Sna
 
 *Considered instead for the tables:* a counted reference to each table in every snapshot, so that
 readers need no lock to find a block. But a snapshot of a large store would count thousands of them,
-and the store would still have to ask which tables are in use before it deletes a file.
+and the store would still have to ask which tables are in use before it deletes a file. Only what is
+read now is counted: compaction takes one reference for each table that it reads, and a scan one for
+each level during a call. So neither takes the lock again for each block of a table.
 
 *Considered instead for how long a snapshot lives:* a number of cycles. It is simple, but says
 nothing about cost: the same number is a few seconds in a busy store and hours in a quiet one. With

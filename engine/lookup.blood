@@ -60,9 +60,12 @@ priv fn read_state_find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
         if at == level_run_len(run) { continue }
         let row = level_run_row(run, at)
         if is_key_before(key, level_run_key_first(run, row)) { continue }
-        let .Some(table) = s.tables.get_view(row.id) else { assert false }
-        if !filter_may_have(table_filter(table), hash) { continue }
-        l.blocks.push(table_place(table, table_block_for(table, key)))
+        let is_held = held_tables_with(s.tables, row.id) { table =>
+            if filter_may_have(table_filter(table), hash) {
+                l.blocks.push(table_place(table, table_block_for(table, key)))
+            }
+        }
+        assert is_held
     }
     l
 }

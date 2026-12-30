@@ -354,9 +354,11 @@ test "a reader lets go of a large block after its last entry, and uses small one
             let state = ReadHandle.new(empty_manifest(), tables, 0)
             defer ReadHandle.release(move state)
             let reader = RunReader.new([info.id])
+            let share = table_share_none()
+            defer table_share_release(move share)
             let (at, largest) = (0u64, 0u64)
             for i in 0..400u64 {
-                reader.load(state)?
+                reader.load(state, mut share)?
                 assert std.bytes.eq(reader.key()[0..key_of(i).len()], key_of(i))
                 assert reader.checked_key.cap() <= 65_536
                 largest = std.num.max(largest, reader_memory(reader))
@@ -365,7 +367,7 @@ test "a reader lets go of a large block after its last entry, and uses small one
                 if i >= 200 { assert reader_memory(reader) <= 65_536 }
                 at += 1
             }
-            reader.load(state)?
+            reader.load(state, mut share)?
             assert reader.is_end()
             assert at == 400
             assert largest < if kind == 2 { 9_100_000 } else { 3_100_000 }

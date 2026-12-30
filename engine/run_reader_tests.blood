@@ -1,0 +1,134 @@
+/// How often readers of tables take the lock of a store, and what they hold.
+namespace xf
+
+/// Entries for `count` keys, in blocks of about eight.
+priv fn many_entries(count: u64) -> Vec<Entry> {
+    // Fits: a remainder of 256.
+    [Entry { key: key_of(i), kind: .Value, body: [(i % 256).to_u8(); 8].to_vec() }
+        for i in 0..count]
+}
+
+/// The most shares that somebody has of one table, besides that of `state`.
+priv fn shares_out(state: ReadHandle) -> u64 {
+    let most: u64 = 0
+    state.with { mut s =>
+        for share in s.tables.shares {
+            most = std.num.max(most, std.sync.Shared.strong_count(share) - 1)
+        }
+    }
+    most
+}
+
+/// Reads the rest of the reader's table while the caller has the lock of the state. If finding a
+/// block took that lock again, this would trap. Returns how many entries there were, or `None` if
+/// one was not the next of `wanted`.
+priv fn read_under_lock(
+    state: ReadHandle,
+    mut reader: RunReader,
+    mut share: TableShare,
+    wanted: [Entry],
+) -> Option<u64>
+    needs { TableFiles }
+{
+    let seen: Option<u64> = .Some(0)
+    state.with { mut _s =>
+        for i in 0..wanted.len() {
+            let is_loaded = try { reader.load(state, mut share)?; true } catch {
+                std.sys.IoError { .. } => false
+                Corrupt.BadHash | Corrupt.BadFormat | Corrupt.Missing => false
+            }
+            if !is_loaded || reader.is_end() || !std.bytes.eq(reader.key(), wanted[i].key) {
+                seen = .None
+                break
+            }
+            if !std.bytes.eq(reader.body(), wanted[i].body) {
+                seen = .None
+                break
+            }
+            reader.skip()
+            seen = .Some(i + 1)
+        }
+    }
+    seen
+}
+
+test "a reader takes the lock of the store once for a table, not for each block" {
+    provide { MemoryTables } {
+        let entries = many_entries(400)
+        let tables: Map<ContentId, Table> = Map.new()
+        let run: Vec<ContentId> = []
+        for half in 0..2u64 {
+            let built = build_table(entries[200 * half..200 * (half + 1)], 128)
+            assert table_block_count(built.table) > 10
+            table_write(built.table.info.id, built.bytes)?
+            run.push(built.table.info.id)
+            tables.insert(built.table.info.id, built.table)
+        }
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+        let backward = [entries[399 - i].clone() for i in 0..400u64]
+        for how in 0..3u64 {
+            let reader = match how {
+                0 => RunReader.new(run.clone())
+                1 => RunReader.between(run.clone(), [], key_of(400), .Forward)
+                _ => RunReader.between(run.clone(), [], key_of(400), .Backward)
+            }
+            let wanted = if how == 2 { backward.view_of() } else { entries.view_of() }
+            let share = table_share_none()
+            defer table_share_release(move share)
+            for half in 0..2u64 {
+                // This opens the table.
+                reader.load(state, mut share)?
+                assert shares_out(state) == 1
+                let of_table = wanted[200 * half..200 * (half + 1)]
+                assert read_under_lock(state, mut reader, mut share, of_table) == .Some(200)
+            }
+            reader.load(state, mut share)?
+            assert reader.is_end()
+            // Nothing is kept once the run is over.
+            assert shares_out(state) == 0
+        }
+    }
+}
+
+/// One list, however long, and nothing for the shares themselves.
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn shares_for(runs: u64) -> Vec<TableShare> { table_shares_none(runs) }
+
+test "a scan allocates its list of shares once" {
+    let shares = shares_for(9)
+    assert shares.len_linear() == 9
+    Vec.drain_with(move shares) { move share => table_share_release(move share) }
+}
+
+test "a scan keeps no table between calls, and compaction one of each run at most" {
+    provide { MemoryTables, Tail } {
+        let s = Store.create(tiny(), local())?
+        defer Store.close(move s)
+        let log = log_of(3, KEYS_ALL[0], 1500)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        let (kept, scans) = (0u64, 0u64)
+        for (lsn, batch) in log {
+            // A step of less than a block, so that most do not open a table.
+            h.work(mut s, batch, 300)?
+            let out = shares_out(s.state)
+            if h.loan.len_linear() == 0 { assert out == 0 }
+            assert out <= 2 // The flush and level 1 can have the same table.
+            kept += out
+            apply(mut s, lsn, batch)?
+            if lsn.raw % 100 != 0 { continue }
+            let snapshot = s.snapshot()?
+            defer Snapshot.release(move snapshot)
+            let scan = snapshot.scan([], [255])?
+            defer Scan.close(move scan)
+            let before = shares_out(s.state)
+            while scan.next(500)?.len() > 0 {
+                assert shares_out(s.state) == before
+                scans += 1
+            }
+        }
+        assert kept > 0
+        assert scans > 0
+    }
+}
