@@ -60,6 +60,7 @@ xf.plan_flush
 xf.plan_level
 xf.push_level_part
 xf.push_row
+xf.push_varint
 xf.read_handle_clear
 xf.read_handle_expect$clos0
 xf.read_handle_write$clos0

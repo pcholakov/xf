@@ -124,6 +124,7 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle, mut share: TableShare
 }
 
 /// Whether `load` has anything to do: no entry is in memory, but the run may have more.
+@inline(always)
 pub fn RunReader.needs_block(r: RunReader) -> bool {
     r.position.is_end() && (r.blocks_low < r.blocks_high || r.tables_low < r.tables_high)
 }
@@ -272,15 +273,19 @@ priv fn RunReader.let_go(mut r: RunReader) {
 
 /// Whether the run has no more entries. `load` must have succeeded since the last `skip`. So it
 /// must for the calls below, which must not be made at the end.
+@inline(always)
 pub fn RunReader.is_end(r: RunReader) -> bool { r.position.is_end() }
 
 /// The key of the entry at the reader's position.
+@inline(always)
 pub fn RunReader.key(r: RunReader) -> [u8] { r.position.key() }
 
 /// The kind of the entry at the reader's position.
+@inline(always)
 pub fn RunReader.kind(r: RunReader) -> EntryKind { r.position.kind() }
 
 /// The body of the entry at the reader's position.
+@inline(always)
 pub fn RunReader.body(r: RunReader) -> [u8] {
     r.block.body(r.position)
 }

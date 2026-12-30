@@ -416,6 +416,7 @@ pub fn Scan.expect(mut s: Scan)
 }
 
 /// Whether `load` has to read a block for any of the runs.
+@inline(always)
 priv fn Scan.needs_block(s: Scan) -> bool {
     for run in s.runs { if run.needs_block() { return true } }
     false
@@ -476,6 +477,7 @@ priv fn Scan.load(mut s: Scan, bytes_max: u64)
 }
 
 /// Whether the scan comes to key `a` before key `b`.
+@inline(always)
 priv fn Scan.is_first(s: Scan, a: [u8], b: [u8]) -> bool {
     match s.direction {
         .Forward => is_key_before(a, b)
@@ -484,6 +486,7 @@ priv fn Scan.is_first(s: Scan, a: [u8], b: [u8]) -> bool {
 }
 
 /// Whether the scan ends before it comes to `key`.
+@inline(always)
 priv fn Scan.is_past_end(s: Scan, key: [u8]) -> bool {
     match s.direction {
         .Forward => !is_key_before(key, s.to)
@@ -494,6 +497,7 @@ priv fn Scan.is_past_end(s: Scan, key: [u8]) -> bool {
 /// Whether a source has no more entries in the range. `load` must have succeeded.
 ///
 /// The sources are the memtables and then the runs, so newer ones come first.
+@inline(always)
 priv fn Scan.is_source_over(s: Scan, source: u64) -> bool {
     if source < s.memtables.len() { return s.memtables[source].batch.len() == 0 }
     let run = source - s.memtables.len()
@@ -501,16 +505,19 @@ priv fn Scan.is_source_over(s: Scan, source: u64) -> bool {
 }
 
 /// The next key of a source that is not over. The same goes for the calls below.
+@inline(always)
 priv fn Scan.source_key(s: Scan, source: u64) -> [u8] {
     if source < s.memtables.len() { return s.memtables[source].batch.key(0) }
     s.runs[source - s.memtables.len()].key()
 }
 
+@inline(always)
 priv fn Scan.source_kind(s: Scan, source: u64) -> EntryKind {
     if source < s.memtables.len() { return s.memtables[source].batch.kind(0) }
     s.runs[source - s.memtables.len()].kind()
 }
 
+@inline(always)
 priv fn Scan.source_body(s: Scan, source: u64) -> [u8] {
     if source < s.memtables.len() { return s.memtables[source].batch.body(0) }
     s.runs[source - s.memtables.len()].body()

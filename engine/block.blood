@@ -432,6 +432,7 @@ priv fn block_seek_into(mut p: BlockPosition, b: Block, key: [u8]) {
 }
 
 /// Moves to the next entry. The position must not be at the end.
+@inline(always)
 pub fn Block.advance(b: Block, mut p: BlockPosition) {
     let .Some(e) = p.at else { assert false }
     b.enter(mut p, e.end)
@@ -474,15 +475,18 @@ priv fn Block.enter_before(b: Block, mut p: BlockPosition, end: u64) {
 pub fn BlockPosition.end() -> BlockPosition { BlockPosition { at: .None, key: [] } }
 
 /// Whether the position is past the last entry, or before the first one when going backwards.
+@inline(always)
 pub fn BlockPosition.is_end(p: BlockPosition) -> bool { p.at is .None }
 
 /// The key of the position's entry, which must not be at the end.
+@inline(always)
 pub fn BlockPosition.key(p: BlockPosition) -> [u8] {
     assert p.at is .Some(_)
     p.key
 }
 
 /// The kind of the position's entry, which must not be at the end.
+@inline(always)
 pub fn BlockPosition.kind(p: BlockPosition) -> EntryKind {
     let .Some(e) = p.at else { assert false }
     e.kind
@@ -495,6 +499,7 @@ priv fn block_position_bytes_len(p: BlockPosition) -> u64 {
 }
 
 /// The body of the position's entry, which must not be at the end.
+@inline(always)
 pub fn Block.body(b: Block, p: BlockPosition) -> [u8] {
     let .Some(e) = p.at else { assert false }
     b.bytes[e.body_start..e.end]
