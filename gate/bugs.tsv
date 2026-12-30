@@ -28,3 +28,9 @@ e4b8183	review	while a helper keeps up, applying a record deletes one file at mo
 5a5abe5	review	a scan takes the lock that apply needs for a block, not for a pair	Asking the disk ahead took the lock for every pair of a scan, although most need no block.
 5276846	review	a snapshot that may keep nothing lasts until the store moves on	`Scan.expect` looked at the age of its snapshot only after it had failed.
 13417bb	review	a snapshot counts with all that its tables have in memory	The index of a table became one buffer, and the list beside it of where entries start was not counted.
+2e05a6c	review	a manifest with a table twice in the flush or in one level is refused	Manifest.decode rejected a table named twice within a level but accepted the same table twice in the flush run.
+2648e12	review	a manifest with a table twice in the flush or in one level is refused	Manifest.decode did not reject a table named twice within a level.
+60a9a63	not recorded	a package keeps its share of assertions	check_density passed silently when gate/density.tsv had no rows, so a truncated empty table skipped every density floor.
+456ae55	not recorded	multibyte text in a multiline string does not break the rules	The source scanner treated a non-quote UTF-8 end byte of a multiline literal as code, corrupting line classification.
+456ae55	not recorded	a literal hash does not crash the number comparison	The commit checker matched number lists with different token counts when a changed line contained `#`.
+68cb33f	not recorded	a manifest that claims impossible sizes counts as damaged, not as a failed read	A table read past std.sys.MAX_FILE_LEN was sent to disk I/O instead of being refused as Corrupt.BadFormat.
