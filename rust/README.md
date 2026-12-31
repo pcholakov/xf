@@ -23,12 +23,15 @@ have a clone:
 
 ```toml
 [dependencies]
-xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.2" }
+xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.3" }
 
 # An operator that panics can only stop its store if panics unwind, which is the default.
 [profile.release]
 panic = "unwind"
 ```
+
+`Config::default()` has a smaller level 1 since 0.0.3: 64 MiB, and not 128. Stores that exist keep their
+own limit. Replicas need equal values, so agree on them when a store is created.
 
 ## Use
 
@@ -45,6 +48,11 @@ that another store is made from. `cargo doc --open` describes every call. In sho
 - **`Transaction`** reads writes that are not applied yet.
 - **`Operators`** is what the program defines: how to merge, and which values to drop. Results go
   straight into the store's memory.
+- **`Env`** is the memory that several stores share. By default, each store reserves what its memtables
+  can take at most. With `EnvConfig::shared_memtables` they reserve nothing and share one pool, and
+  `Store::apply` can fail with `MemoryFull`. Apply that same record again once other stores have given
+  memory back. `Store::memtable_bytes` says what a store has, and `Store::trim_free_slabs` gives back
+  what it keeps for its next memtable.
 - **`Store::export`** and **`Store::import`** copy a store to another process or machine.
 
 ## What a call costs

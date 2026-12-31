@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.2`, with formats `XFM6` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164` and `00b32c7` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; `v0.0.2` has not had one yet.*
+*`v0.0.3`, with formats `XFM6` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; neither `v0.0.2` nor `v0.0.3` has had one yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -40,7 +40,7 @@ The caller must accept six constraints:
 - **No local `flush()` or `checkpoint()`.** Ending a cycle on one node would give it a different root from its replicas. Checkpoints are log records.
 - **Deterministic, non-expanding merge operators.** Operators must be associative. A merge result must contain no more bytes than its inputs together.
 - **Fixed-version protocol.** Changes to stored bytes must take effect at an agreed LSN in the log, not at process restart. This includes changes to configuration limits, operator versions, and compression format.
-- **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts. In the single-store runs of `09c47fe` in Section 9, initial bulk fill takes 122 s versus RocksDB's 66 s on NVMe, and 174 s versus 71 s on EBS. In the runs of `4b6e164` on a faster EBS volume, it takes 83 s versus 48 s.
+- **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts. In the single-store runs of `09c47fe` in Section 9, initial bulk fill takes 122 s versus RocksDB's 66 s on NVMe, and 174 s versus 71 s on EBS. In the runs of `a91f37b` on a faster EBS volume, it takes 66 s versus 48 s.
 - **Pre-alpha compiler in the trusted computing base (TCB).** Blood (`0.0.23`) is pre-alpha. The store can rebuild if the caller retains sufficient log history or a usable export. Recovery still relies on Blood.
 
 ---
@@ -70,7 +70,7 @@ Blood provides compile-time restrictions, runtime contracts, and allocation-budg
 
 1. **Capability-enforced determinism (`caps: []` + `needs`).** The service boundary described above keeps the engine's dependencies explicit.
 2. **Effect layers (`SyncOnce`, `MemoryOnly`, and fault simulation).** Effect layers replace filesystem operations in tests and specialize sync behavior in production. `disk/sync_once.blood` overrides only `Fs.sync` in ten lines, forwarding the rest with `..`. It calls Linux `fsync` without retrying `EINTR`. In `disk/store.blood`, `get_in_memory` and `visit_in_memory` use a `MemoryOnly` layer that returns `WouldBlock` without requesting `std.sys.Fs`. Crash and fault tests run the same `xf.disk.Store` over `Turns.Disk` and `Nemesis`.
-3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Reader`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`). Only `take_turn` can then lend a write permit. It carries the open unfinished table file across pieces, closes that file on a failure, and sets `state.failure` to reject all later writes. Its runtime lock (`DiskLock`) serializes mutations:
+3. **Linear capabilities (`linear` types + `DiskPermit` + `errdefer`).** `Store`, `Reader`, `Snapshot`, `Scan`, `Loan`, `Export`, `Directory`, and `DiskPermit` are `linear`: forgetting to release a snapshot, close a store, or return a lent compaction job does not compile. When a store becomes multi-threaded, `Directory.share` consumes the initial `DiskPermit` linearly (`disk/directory.blood`). Only `take_turn` and `try_turn` can then lend a write permit. `take_turn` waits for its turn; `try_turn` returns `false` if another thread has it. Both carry the open unfinished table file from one piece to the next. On a failure, they close that file and set `state.failure` to reject all later writes. The runtime lock (`DiskLock`) serializes mutations:
 
    ```blood
    pub linear struct DiskPermit {
@@ -147,7 +147,7 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 ## 4. Storage Format, Reads, Filters, and Exports
 
-`v0.0.2` writes manifests in format `XFM6` and tables in format `XFT4`. `v0.0.1` writes `XFM5` and `XFT3`. Neither version opens a store of the other's format: it fails with `BadFormat`. Section 5 explains what `XFM6` changed. In `XFT4`, a block ends before it grows too large, and not after.
+`v0.0.2` and `v0.0.3` write manifests in format `XFM6` and tables in format `XFT4`. `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `BadFormat`. Section 5 explains what `XFM6` changed. In `XFT4`, a block ends before it grows too large, and not after.
 
 A table (`XFT4`, `engine/table.blood`) is one immutable file:
 
@@ -193,7 +193,7 @@ Since `v0.0.2`, an `Env` gives its stores one set of budgets to share. The host 
 
 | Budget in `EnvConfig` | What it covers | When it runs out |
 |---|---|---|
-| `memtable_bytes_max` | Active and flushing memtables, in fixed 1 MiB slabs. Each store reserves its share when it opens. | `open` fails with `MemoryFull`. An open store holds its reservation, so `apply` never waits for a slab. With `shared_memtables`, stores reserve nothing, and `apply` returns a retryable `MemoryFull` before it writes any of the record. |
+| `memtable_bytes_max` | Active and flushing memtables, in fixed 1 MiB slabs. Each store reserves its share when it opens. | `open` fails with `MemoryFull`. An open store holds its reservation, so `apply` never waits for a slab. With `shared_memtables` (see below), stores reserve nothing, and `apply` can return a retryable `MemoryFull`. |
 | `snapshot_slab_bytes_max` | Memtables that only snapshots still need | The oldest snapshots across stores expire with `SnapshotTooOld`. A store without records cannot respond, so those of other stores go in their place. |
 | `cache_bytes_max` | One S3-FIFO block cache for all stores, in up to 64 shards | The cache evicts blocks. |
 | `scans_max`, `snapshots_max` | Scans and snapshots that readers hold open | The reader gets a retryable `TooBusy`. Each writer has one reserved slot of each kind, so readers cannot starve `apply`. The one-store preset allows 32 scans and 1,024 snapshots. One store holds at most `snapshots_max + scans_max + 2` pins on its state. |
@@ -202,7 +202,9 @@ Since `v0.0.2`, an `Env` gives its stores one set of budgets to share. The host 
 
 **Memtable reservations.** With `Config.default()`, a store reserves 67 MiB: room for one full memtable, for the first 1/16 of the next cycle, and for a record of maximum size in each. For 24 stores that is 1.57 GiB. This is the most their memtables may take, not what they always hold: stores take slabs as they need them, unless the host sets `prefault`. The number is small because the end of a cycle counts nearly what an entry takes in memory: 26 bytes beyond its key and body. Before format `XFM6` it counted 9, and tiny entries took over three times what was counted. The reservation was then 139 MiB, or 3.3 GiB for 24 stores.
 
-This has a cost. Entries count for more, so cycles end sooner, and the store flushes and compacts more often. In Section 9, write amplification rose from 4.28 to 4.59 with one store. The smaller blocks of `XFT4` contribute too. In the small soak, we measured the two apart by what a checkpoint writes. Shorter cycles caused 37% of the increase there, and smaller blocks 63%: the same tables take 2.8% more bytes in files ([`limits.tsv`](../trial/soak/limits.tsv)).
+**Shared memtables (`v0.0.3`).** The reservation grows with the largest record. A store that accepts records of 68 MiB, with a memtable limit of 68 MiB, reserves 525 MiB and rarely uses more than a few. With `EnvConfig.shared_memtables`, stores reserve nothing and take slabs from one pool. The option is off by default and changes no stored byte. Before writing a record, a store takes every slab that the whole record could need, or none. If the pool has too few, `apply` returns `MemoryFull`, and no LSN or root changes. The caller must apply the same record again once memory is free, and never skip it. `Store.memtable_bytes` reports how much each store holds. `Store.trim_free_slabs` returns the slabs that a store keeps for its next memtable. A pool smaller than one store's worst case can refuse a record for good; [STATIC_MEMORY.md](STATIC_MEMORY.md#23-memtables-that-stores-share) says how to size it and how to clear a refusal. We have not benchmarked this mode.
+
+This has a cost. Entries count for more, so cycles end sooner, and the store flushes and compacts more often. In Section 9, write amplification rose from 4.28 at `752be7c` to 4.59 at `4b6e164` with one store. The smaller level 1 of `v0.0.3` more than made up for that: it is 3.73 at `a91f37b`. The smaller blocks of `XFT4` contribute too. In the small soak, we measured the two apart by what a checkpoint writes. Shorter cycles caused 37% of the increase there, and smaller blocks 63%: the same tables take 2.8% more bytes in files ([`limits.tsv`](../trial/soak/limits.tsv)).
 
 **Frozen memtables go early.** The flush of a frozen memtable finishes by the first 1/16 of the next cycle, or sooner if a checkpoint ends that cycle early. Snapshots taken since the cycle boundary then move to the flushed table and stop holding the memtable. Scans already open keep it until they close. So does a `Snapshot.get` that needs several locks to read a long key, until it returns. When slabs come back, `Env` keeps only the free ones that the stores' own memtables can still need. It returns the rest to the operating system, so a burst of snapshots does not keep its memory (`e0ee6e1`). With `prefault`, it keeps the slabs of the snapshot budget too.
 
@@ -242,7 +244,7 @@ Work buffers, read results, scan batches, new tables not yet handed over, alloca
 
 ### Measured effect
 
-In a run of 24 stores at 24,000 records/s, `xf` at `4b6e164` peaked at **2,876 MiB** of process memory with a shared cache of 768 MiB. RocksDB with a database per partition peaked at 3,233 MiB. At full speed, `xf` at `00b32c7` peaked at **3,149 MiB** with the same cache, and RocksDB at 3,235 MiB. Section 9 has both runs.
+In a run of 24 stores at 24,000 records/s, `xf` at `a91f37b` peaked at **2,838 MiB** of process memory with a shared cache of 768 MiB. RocksDB with a database per partition peaked at 3,233 MiB. At full speed, `xf` at `00b32c7` peaked at **3,149 MiB** with the same cache, and RocksDB at 3,235 MiB. Section 9 has both runs.
 
 Three smaller measurements come from a microbenchmark and the soak harness:
 
@@ -258,12 +260,13 @@ Three smaller measurements come from a microbenchmark and the soak harness:
 
 On Linux (ext4 and XFS), the kernel can mark dirty pages clean after a failed `fsync` (Rebello et al., USENIX ATC 2020). A second `fsync` can return `0` without writing the lost data. After a process restart, the unsynced manifest can still be visible in the page cache. The process may then mistake it for durable data.
 
-The ten store rules in `docs/FAULTS.md` address these failures. Four apply here:
+The ten store rules in `docs/FAULTS.md` address these failures. Five points matter here:
 
 1. **Strict publish order (Rule 1):** Write table pieces to `new` and `fsync` it once → rename `new` to `<hash>.table` → `fsync(dir)` → write `manifest.new` and `fsync` → rename to `manifest` → `fsync(dir)` → only then advance `lsn_durable` and begin deleting old tables.
 2. **Never retry a failed or interrupted `fsync` (Rule 2):** Every file mutation requires a non-copyable `DiskPermit` (`0a0b9a8`). `gate/rules.blood` forbids creating one outside `disk/directory.blood`. In a multi-threaded store, `take_turn` acquires `DiskLock`, checks `state.failure`, and lends a permit only if the store has not failed. A fatal I/O error sets `state.failure` and stops further file mutations by both writer and helper. Failed deletes are an exception: they leave a file for later cleanup. Blood's `std.os.sync` retries `EINTR` internally, so `disk/sync_once.blood` calls Linux `fsync` directly and stops the store on `EINTR`.
 3. **Never trust a visible manifest or leftover table on open (Rules 3 & 4):** `Store.open` validates the manifest against the caller's `LogRange` (`trimmed..=highest`) and checks every table's tail. It rewrites and re-syncs the manifest before deleting leftovers. Writes never reuse an existing table file.
-4. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. On a 100%-full disk, the store deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`.
+4. **Delete replaced tables without blocking (Rule 1):** Publishing a root queues the tables that it replaced. Each later record deletes one file. Since `v0.0.3`, a `publish` call with no new root to publish deletes the rest of the queue, so a store that goes idle does not keep it. Both take the disk turn through one atomic step, `DiskLock.try_hold`. If another thread is changing files, they leave the rest for a later call. A table that a snapshot held when the root was published is not queued; it waits for the next root.
+5. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. On a 100%-full disk, the store deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`.
 
 ### Six verification methods
 
@@ -275,7 +278,7 @@ The six methods check different failure modes:
 | 2. Deductive proof | Lean 4 (`proof/budget.lean`) + 12,000-case conformance | Model: compaction backlog stability and the per-record work bound (`config_record_work_max`) for all valid configurations. Implementation: agreement on the tested cases. |
 | 3. Bounded models + conformance | `pkg/verify` (`publish_order`, `export_order`, `log_contract`, `root_lifecycle`, `adoption`) + code replay | Protocol state machines (223–11,111 states) and agreement between code and model within the checked bounds |
 | 4. Deterministic simulation | Seeded single-thread turn scheduler with a different mix of work per seed (`Turns.Lock`, `Turns.Disk`, `Nemesis` with `fsync` amnesia, too many open files (`EMFILE`), a read-only filesystem (`EROFS`), interrupted calls (`EINTR`), short reads/writes, random `readdir` order, zeroed/swapped/truncated files, and hung syncs) + bounded exhaustive `every_order_tests` | 60,000+ multi-thread fault/crash/export seeds; linearizable reader histories; in-memory reads during hung `fsync` |
-| 5. Mutation, fuzzing + runtime budgets | `gate/mutate.sh` plants 1,695 mutants in 36 of the 44 production files of `engine/` and `disk/`, those that hold data or decide where it goes (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 C-boundary seeds under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite gaps, untrusted input decoding, hot-path regressions, FFI safety |
+| 5. Mutation, fuzzing + runtime budgets | `gate/mutate.sh` plants 1,782 mutants in 40 of the 47 production files of `engine/` and `disk/`, those that hold data or decide where it goes (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 C-boundary seeds under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite gaps, untrusted input decoding, hot-path regressions, FFI safety |
 | 6. Real Linux filesystems | LazyFS kills (180 process lifetimes, 842 exports); `dm-log-writes` replay at each flush and with torn sectors on stores and imports (`9e75691`) across ext4/XFS/Btrfs; `dm-flakey` failed syncs (270 failures across ext4/XFS/Btrfs); multi-day two-replica soak (`trial/soak/`) | Kernel page-cache, journal, and I/O-error (`EIO`) behavior |
 
 ### Real bugs caught along the way (`gate/bugs.tsv`)
@@ -354,11 +357,11 @@ The gates check only specified rules. Lean proves properties of a mathematical m
 
 We replay a recorded log-backed workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`). Restate is a reference workload; this comparison implies neither adoption nor endorsement. Each log record is ~900 bytes. The store retains 200,000 completed requests (~10 KiB each, ~1.1–1.2 GiB compressed). The workload mixes point lookups, range scans, merge operators, and transactions that read their own writes.
 
-There are two main sets of runs, on different machines and disks. **Do not compare figures across them.** The older set measures `09c47fe` on NVMe and EBS. The newer set measures `4b6e164` and `00b32c7`, shortly before `v0.0.2`, on one faster EBS volume, and has [its own section](#v002-on-a-faster-ebs-volume-4b6e164-and-00b32c7).
+There are two main sets of runs, on different machines and disks. **Do not compare figures across them.** The older set measures `09c47fe` on NVMe and EBS. The newer set uses one faster EBS volume. It measures [`a91f37b`](#v003-on-a-faster-ebs-volume-a91f37b), which has the engine of `v0.0.3`, and [`4b6e164` and `00b32c7`](#v002-on-the-same-volume-4b6e164-and-00b32c7), shortly before `v0.0.2`.
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
-Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` and `0.0.2` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Both releases also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
+Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases since `0.0.1` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). They also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -403,9 +406,50 @@ To model a node with multiple shards, 24 stores start at staggered times and sha
 - **EBS (91k vs. 164k raw / 136k with deferred compaction):** `xf` saturates the EBS volume (93% disk busy). Two factors account for this. Under the 24 GiB total memory limit, process memory and Linux page cache compete for space. `xf`'s process RSS peaks at 6.0 GiB versus 3.2 GiB for split RocksDB, and its LZ4-only files occupy 26 GiB versus 19.5 GiB for RocksDB with bottom-level Zstd. This leaves less page-cache space for `xf`'s files, spilling more reads onto gp3 EBS. Also, over 1M records per partition, RocksDB still defers deeper compaction: its write amplification is 3.3× versus `xf`'s steady-state 4.2×.
 - **Lockstep cycles:** When all 24 stores run in lockstep, their cycles end together. On EBS, this raises `xf` p99.9 to 88–134 ms (`55f17e2`).
 
-### `v0.0.2` on a faster EBS volume (`4b6e164` and `00b32c7`)
+### `v0.0.3` on a faster EBS volume (`a91f37b`)
 
-These runs measure two commits shortly before `v0.0.2`, with `Env`, the 67 MiB reservation, and the faster codec and reads. The runs at full speed with 24 stores measure `00b32c7`, and the others `4b6e164`. Neither commit has the memory changes of `e0ee6e1` (Section 5). All ran on another machine: an AMD EPYC 9R45 with 16 cores and 61 GiB of RAM. Its gp3 EBS volume is reportedly configured for 600 MiB/s, and wrote 667 MiB/s and read 601 MiB/s in a test. Blood `0.0.23` compiled `xf`. RocksDB is again `11.14.0`. The [findings](../compare/FINDINGS.md#002-on-a-faster-ebs-volume) have the details.
+`v0.0.3` halves the default limit of level 1, from 128 to 64 MiB. In an experiment with one store, 2.78 of the 4.53 bytes written per byte received went to level 1: each cycle rewrote nearly all of it to merge a flush of about 14 MiB. The smaller limit reduced write amplification to 3.68×, without a format change. We chose it before a stronger codec for the deepest level. On this workload, RocksDB's codec and block size explain only about 62 of the 293 MiB by which `xf`'s files are larger ([findings](../compare/FINDINGS.md#why-level-1-became-smaller)).
+
+The runs of `a91f37b` use the machine, volume, and settings of the `v0.0.2` runs in the next section. Each `a91f37b` figure is from one run. RocksDB did not run again; its figures are the same as in that section. The gains over `4b6e164` come from every change since that commit, including a faster scan (`2ff750b`), and not only from the smaller level 1.
+
+Settled write amplification also counts the deferred compaction that a store finishes after the last record. For RocksDB with 24 stores, it is 5.81×, versus 5.21× while records arrive. `xf` defers none.
+
+**One store, 1 GiB of memory, 2 records/tx.** The 400,000-record columns for `4b6e164` and RocksDB show medians of three runs:
+
+| Metric | 400k: `4b6e164` | 400k: `a91f37b` | 400k: RocksDB | 2M: `4b6e164` | 2M: `a91f37b` | 2M: RocksDB |
+|---|---:|---:|---:|---:|---:|---:|
+| Throughput (rec/s) | 26,364 | **33,436** | 16,842 | 25,353 | **33,601** | 14,119 |
+| CPU time after fill, all threads (s) | 12.1 | **10.4** | 20.0 | 64.5 | **54.0** | 105.5 |
+| Disk reads after fill (MiB) | 347 | **243** | 1,635 | 1,640 | **1,451** | 9,655 |
+| Settled write amplification | 4.59× | **3.73×** | 5.58× | 4.56× | **3.70×** | 6.33× |
+| Files at end (MiB) | 1,009 | 1,029 | **788** | 1,110 | 1,077 | **785** |
+| Peak process RSS (MiB) | **181** | 183 | 265 | 185 | **181** | 266 |
+| Transaction p99.9 (ms) | 2.88 | **1.90** | 3.41 | 4.59 | **1.70** | 2.82 |
+| Initial store fill time (s) | 83 | 66 | **48** | 83 | 66 | **50** |
+
+`xf` processes 27% more records/s than at `4b6e164` in the short run and 33% more in the long one. Other programs used 2.7 cores during the long run of `4b6e164` and 0.07 during that of `a91f37b`, so part of the 33% may be noise. In the long run, the slowest transaction still takes longer than in RocksDB: 11.1 ms versus 7.7 ms.
+
+At 4,000 rec/s, arrival-to-commit latency (p99 / p99.9 / max) is **0.79 / 1.31 / 2.94 ms**, versus 1.15 / 2.36 / 5.89 ms at `4b6e164` and 2.23 / 51.38 / 62.01 ms in RocksDB.
+
+**24 stores at 24,000 rec/s in total, 24 GiB of memory, staggered.** One run each. The `xf` stores share a 768 MiB cache:
+
+| Metric | `4b6e164` | `a91f37b` | RocksDB (split DBs) |
+|---|---:|---:|---:|
+| Fill time (s) | 605 | 499 | **305** |
+| CPU time, fill / after fill (s) | 1,990 / 197 | **1,729 / 188** | 1,784 / 266 |
+| Settled write amplification | 4.62× | **3.73×** | 5.81× |
+| Disk reads after fill (MiB) | 2,508 | 6,643 | **529** |
+| Files at end (MiB) | 24,565 | 23,807 | **19,323** |
+| Peak process RSS (MiB) | 2,876 | **2,838** | 3,233 |
+| Arrival-to-commit latency (p99 / p99.9 / max, ms) | 0.77 / 1.28 / 10.72 | 1.18 / 1.93 / 8.49 | **0.28 / 0.37 / 6.60** |
+
+**This is a trade-off.** `xf` fills the stores 17% faster and writes 19% less per byte received. But it reads 2.6 times as much after filling, and p99 rises by 53%. We do not know why it reads more. One hypothesis is compaction: with a smaller level 1, data reaches level 3 sooner. In the one-store experiment, tables first moved into level 3 in cycle 51 instead of 104, and compaction first read existing level 3 tables in cycle 59 instead of 119. After filling, compaction into levels 2 and 3 took in 31% more logical bytes. The other hypothesis is pressure on Linux's page cache, which depends on what else the machine runs. We did not record free memory for `4b6e164`. To settle the cause, both commits must run in turn on an idle machine, with equal free memory at the start.
+
+**Not measured yet at `a91f37b`:** 24 stores at full speed, `shared_memtables`, and everything on NVMe. Other programs disturbed both attempts at the full-speed run, so we do not report them. The [findings](../compare/FINDINGS.md#003-with-a-smaller-level-1) have the details.
+
+### `v0.0.2` on the same volume (`4b6e164` and `00b32c7`)
+
+These runs measure two commits shortly before `v0.0.2`, with `Env`, the 67 MiB reservation, and the faster codec and reads. Level 1 still had a limit of 128 MiB. The runs at full speed with 24 stores measure `00b32c7`, and the others `4b6e164`. Neither commit has the memory changes of `e0ee6e1` (Section 5). All ran on another machine: an AMD EPYC 9R45 with 16 cores and 61 GiB of RAM. Its gp3 EBS volume is reportedly configured for 600 MiB/s, and wrote 667 MiB/s and read 601 MiB/s in a test. Blood `0.0.23` compiled `xf`. RocksDB is again `11.14.0`. The [findings](../compare/FINDINGS.md#002-on-a-faster-ebs-volume) have the details.
 
 **One store, 1 GiB of memory, 2 records/tx.** The 400,000-record columns show the median of three runs, except for `752be7c`. That is the commit before the changes, and it ran once. The 2,000,000-record columns show one run each:
 
@@ -434,14 +478,14 @@ These runs measure two commits shortly before `v0.0.2`, with `Env`, the 67 MiB r
 |---|---:|---:|
 | Peak process RSS (MiB) | **2,876** | 3,233 |
 | CPU time after fill, all threads (s) | **197** | 266 |
-| Write amplification | **4.62×** | 5.81× |
+| Settled write amplification | **4.62×** | 5.81× |
 | Arrival-to-commit latency (p99 / p99.9 / max, ms) | 0.77 / 1.28 / 10.72 | **0.28 / 0.37 / 6.60** |
 | Files at end (MiB) | 24,565 | **19,323** |
 | Fill time (s) | 605 | **305** |
 
 `xf` takes less memory than split RocksDB here, and 26% less CPU time after filling. Including the fill, it takes 7% more CPU time: 2,187.5 s versus 2,050.8 s. RocksDB still has shorter waits, smaller files, and a faster fill. At `09c47fe`, the same workload took 5,880 MiB on the older machine. Part of that change is the smaller cache. On the newer machine, before its volume was upgraded, `752be7c` took 4,023 MiB with a 1,536 MiB cache and 3,004 MiB with a 768 MiB cache.
 
-**24 stores at full speed, 24 GiB of memory, staggered (`00b32c7`).** One run each, with 1,000,000 records per store and 2 records/tx. The machine was otherwise idle: other programs used 0.05 to 0.07 cores. RocksDB has a database per partition:
+**24 stores at full speed, 24 GiB of memory, staggered (`00b32c7`, level 1 of 128 MiB).** One run each, with 1,000,000 records per store and 2 records/tx. The machine was otherwise idle: other programs used 0.05 to 0.07 cores. RocksDB has a database per partition:
 
 | Metric | `xf`, 768 MiB cache | `xf`, 1,536 MiB cache | RocksDB (split DBs) |
 |---|---:|---:|---:|
@@ -460,11 +504,11 @@ RocksDB processes 1.57 times as many records/s as `xf`, with its deferred compac
 
 RocksDB's settled write amplification of 2.76× (1.91× during the 78-second steady phase alone, plus 40.2 seconds of deferred compaction) belongs to this short run. At the fixed rate above it was 5.81×. A longer run at full speed may favor `xf`, but we have not measured one.
 
-With a 768 MiB cache, `xf` peaks 86 MiB below RocksDB and uses 4% less CPU time after filling. Including the fill, it uses 8% more: 2,863.6 s versus 2,652.3 s. RocksDB's deferred compaction takes another 105.9 s, which brings the difference to 4%. The larger cache did not raise throughput. [DESIGN.md](DESIGN.md#speed) records the direction for `v0.0.3`: write fewer bytes, with stronger compression and tuned cycles and levels.
+With a 768 MiB cache, `xf` peaks 86 MiB below RocksDB and uses 4% less CPU time after filling. Including the fill, it uses 8% more: 2,863.6 s versus 2,652.3 s. RocksDB's deferred compaction takes another 105.9 s, which brings the difference to 4%. The larger cache did not raise throughput. [DESIGN.md](DESIGN.md#speed) records the direction since `v0.0.3`: write fewer bytes. The smaller level 1 is the first step. Tuned cycles and level growth remain open, and a stronger codec is deferred.
 
-**Scans after `4b6e164`.** A scan of 20,000 pairs in memory took 779 µs at `752be7c` and 1,278 µs at `4b6e164`. One of the changes had stopped the compiler from inlining 17 small functions across files. `2ff750b` marks them `@inline(always)`, and the scan takes 600 µs. Of the tables above, only the one for 24 stores at full speed includes that fix.
+**Scans after `4b6e164`.** A scan of 20,000 pairs in memory took 779 µs at `752be7c` and 1,278 µs at `4b6e164`. One of the changes had stopped the compiler from inlining 17 small functions across files. `2ff750b` marks them `@inline(always)`, and the scan takes 600 µs. Of the `v0.0.2` runs above, only those of 24 stores at full speed (`00b32c7`) include that fix; those of `4b6e164` do not. `a91f37b` includes it too.
 
-**Not measured yet:** the full comparison on NVMe at `4b6e164` or later, and any of these workloads on `v0.0.2` itself. The [findings](../compare/FINDINGS.md#scans-from-disk) have shorter NVMe runs of some commits after `09c47fe`.
+**Not measured yet:** the full comparison on NVMe at `4b6e164` or later, and these workloads on `v0.0.2` itself. The [findings](../compare/FINDINGS.md#scans-from-disk) have shorter NVMe runs of some commits after `09c47fe`.
 
 ### Large store (>RAM: 8–9 GiB on disk, 1 GiB cgroup RAM)
 
@@ -489,7 +533,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). Both releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. **`v0.0.2` has not had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, and file deletion by `publish` on an idle store. **Neither `v0.0.2` nor `v0.0.3` has had a 24-hour soak yet.**
 
 ---
 
@@ -510,7 +554,7 @@ The first run had similar results: 48.7 million records and 13,747 equal roots (
 | The current format's bytes match its golden files on x86-64 and ARM64 | `blood test disk/tests/golden_tests.blood` & `.github/workflows/gate.yml` |
 | Rust FFI boundary passes the exercised panic and fuzz cases under sanitizers | `trial/boundary.sh` (ASan + UBSan) & `cd rust && cargo test --release` |
 | The benchmark figures of Section 9 | `compare/summary.tsv` has a line for each run in the tables of Section 9; `trial cost` repeats the timings of single calls |
-| Mutation analysis covers the 36 production files of `engine/` and `disk/`, of 44, that hold data or decide where it goes, and records surviving mutants | `gate/mutants.blood` (`MUTATED`), `gate/mutate.sh` + `gate/survivors.tsv` |
+| Mutation analysis covers the 40 production files of `engine/` and `disk/`, of 47, that hold data or decide where it goes, and records surviving mutants | `gate/mutants.blood` (`MUTATED`), `gate/mutate.sh` + `gate/survivors.tsv` |
 
 ### Trusted Computing Base
 

@@ -1,6 +1,6 @@
 # `xf`: design note
 
-This is the design of 0.0.2. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
+This is the design of 0.0.3. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
 engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
 binding](#from-rust), with transactions. Object storage is not built.
 
@@ -1462,7 +1462,8 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
    in [FINDINGS.md](../compare/FINDINGS.md#compression-and-filters).
 
 **The first two targets after 0.0.1,** in this order. 0.0.2 has steps 0–6 of target 4: `Env`, the
-shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. Step 7 is optional: see
+shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. 0.0.3 adds
+[memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share). Step 7 is optional: see
 [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0
@@ -1494,25 +1495,38 @@ shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. Step 7 
    They change stored bytes, so they need a new format version, and every replica has to take the
    same prefix of a key. They also stay in memory, which works against target 4.
 
-**The direction for 0.0.3: write fewer bytes.** Nothing of this is built, and its order beside target 5
-is not decided. With 24 stores at full speed on EBS, `xf` [probably waits for the
-disk](../compare/FINDINGS.md#24-stores-at-full-speed) and not for the CPU: it moves 4.6 KiB for each
-record, and RocksDB 2.0 before it catches up. Its files are also a third larger, 26,600 MiB against
-19,874. RocksDB uses Zstd for the deepest level, and `xf` has only LZ4. There are two parts:
+**The direction since 0.0.3: write fewer bytes.** Its order beside target 5 is not decided. With 24
+stores at full speed on EBS, `xf` at `00b32c7` [probably waited for the
+disk](../compare/FINDINGS.md#24-stores-at-full-speed) and not for the CPU: it moved 4.6 KiB for each
+record, and RocksDB 2.0 before it caught up. Its files were also a third larger, 26,600 MiB against
+19,874. There are three parts:
 
-- **Compress harder where data stays longest,** with a codec such as Zstd for the deepest level, or
-  with one chosen for each level. Smaller files need less write bandwidth, disk and page cache.
-  Exports and snapshots in cloud storage get smaller too. The cost is CPU time, of which these runs
-  had some to spare.
+- **Done in 0.0.3: a smaller level 1.** Its default limit is 64 MiB, and was 128: see
+  [Sizing](#sizing). `xf` writes [19% less](../compare/FINDINGS.md#003-with-a-smaller-level-1) for
+  each byte received, in one store and in 24 at a fixed rate. But those 24 stores also read more,
+  and 99% of their waits end within 1.18 ms, against 0.77. The cause is not known yet: earlier
+  compaction into level 3 and page-cache pressure are untested hypotheses, pending controlled
+  reruns. 24 stores at full speed are not measured yet.
+- **Deferred: compress harder where data stays longest,** with a codec such as Zstd for the deepest
+  level, or with one chosen for each level. An experiment showed that on the data of `compare/` the
+  codec and block size of RocksDB explain only [about 62 of the 293
+  MiB](../compare/FINDINGS.md#why-level-1-became-smaller) by which the files of `xf` are larger. A
+  value there that is longer than 16 bytes is half random bytes and half a run of `x`. Shorter
+  values are all random bytes, and merge operands are stored as the workload gives them. Take this
+  up again if values from a real deployment compress much better with it than with LZ4. Then smaller
+  files would save write bandwidth, disk, page cache, and space for exports and snapshots in cloud
+  storage. The cost is CPU time.
   - *It must be deterministic.* Replicas store what the compressor makes, so it has to give the same
     bytes on x86-64 and ARM64, and with every build. If Zstd cannot promise that, we do not use it.
   - *It changes stored bytes.* So it needs a new format version, and golden files. The codec of each
     level belongs in the configuration that all replicas share, and in the job key of an [adopted
     result](#object-storage-and-sharing).
-- **Tune the length of a cycle and the growth of the levels** (`memtable_bytes_max` and `level_growth`)
-  for fewer bytes written. A longer cycle flushes and compacts less often, but each store then
-  reserves more memory. A smaller growth rewrites less at each level, but may need more levels. Both
-  change roots, so all replicas must use the same values.
+- **Open: tune the length of a cycle and the growth of the levels** (`memtable_bytes_max` and
+  `level_growth`) for fewer bytes written. A longer cycle flushes and compacts less often, but each
+  store then reserves more memory. A smaller growth rewrites less at each level, but may need more
+  levels. Both change roots, so all replicas must use the same values. In the runs of one store under
+  [Sizing](#sizing), a memtable of 64 MiB beside the smaller level 1 brought 3.68 bytes written for each
+  byte received down to 2.95. The process took about 37 MiB more memory.
 
 Measure each part alone, with one store and with 24, on NVMe and EBS.
 

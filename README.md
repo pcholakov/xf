@@ -64,49 +64,72 @@ implied.
   disk for more at once. In shorter runs of `xf` alone, the two together did [13% more records a
   second on NVMe and 38% on EBS](compare/FINDINGS.md#scans-from-disk), with a fifth less memory.
 - **24 of these stores took 6.2 GiB,** and RocksDB, with a database for each, 3.1. On EBS that memory
-  is missing for Linux's cache of files. 0.0.2 changes this: see below.
+  is missing for Linux's cache of files. Since 0.0.2, stores can share a cache: see below.
 
-Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions 0.0.1
-and 0.0.2 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
+Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions since
+0.0.1 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
-**In 0.0.2, one store is faster, and many stores can share one memory budget.** We measured two commits
-shortly before it, on another machine, with 16 cores and a faster EBS volume. The runs at full speed
-with 24 stores are of `00b32c7`, and the others of `4b6e164`. Do not compare these figures with those
-above:
+**0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the
+engine of 0.0.3, on another machine, with 16 cores and a faster EBS volume. Do not compare these figures
+with those above. The runs of `xf` before it are of `4b6e164`, shortly before 0.0.2:
 
-| | `xf` | RocksDB |
+| | `xf`, `a91f37b` | `xf`, `4b6e164` | RocksDB |
+|---|---|---|---|
+| one store, 2,000,000 records, records a second | 33,601 | 25,353 | 14,119 |
+| CPU seconds for that, after filling | 54.0 | 64.5 | 105.5 |
+| written for each byte received, settled | 3.70 | 4.56 | 6.33 |
+| filling one store, seconds | 66 | 83 | 50 |
+| 99.9% wait at 4,000 records a second | 1.31 ms | 2.36 ms | 51.38 ms |
+| 24 stores at 24,000 records a second, memory at most | 2,838 MiB | 2,876 MiB | 3,233 MiB |
+| filling those 24 stores, seconds | 499 | 605 | 305 |
+| 99% wait in that run of 24 stores | 1.18 ms | 0.77 ms | 0.28 ms |
+| 99.9% wait in that run | 1.93 ms | 1.28 ms | 0.37 ms |
+
+*Settled* also counts the compaction that a store finishes after the last record.
+
+Each figure is from one run. Other programs used 2.7 cores during the run of `4b6e164` with 2,000,000
+records, so part of that gain may be noise.
+
+- **Level 1 is half as large by default,** 64 MiB and not 128, so each cycle rewrites less.
+- **24 stores at a fixed rate now fill sooner, but the slowest 1% of records wait longer.** After
+  filling, the stores read 2.6 times as much from the disk. The [cause is not known
+  yet](compare/FINDINGS.md#24-stores-at-a-fixed-rate-a91f37b): earlier compaction into level 3
+  and page-cache pressure are untested hypotheses, pending controlled reruns.
+- **Many stores can share one pool of memtables.** By default, each store reserves 67 MiB in its `Env`,
+  the memory budget that stores share. With `EnvConfig.shared_memtables` they reserve nothing, so more
+  stores with large records fit. `apply` can then refuse a record with `MemoryFull`, and the caller
+  applies it again later. `Store.memtable_bytes` shows what a store holds, and
+  `Store.trim_free_slabs` gives back what it keeps for its next memtable. See [Bounded memory](docs/STATIC_MEMORY.md#23-memtables-that-stores-share).
+- **An idle store can delete its old files.** A call of `publish` with nothing new to publish
+  deletes the files that are queued, unless another thread is changing files.
+- **The file formats are those of 0.0.2,** `XFM6` and `XFT4`. A store keeps the configuration that it was
+  created with. Replicas must use equal ones, so do not create one with the default of 0.0.2 and another
+  with that of 0.0.3. 0.0.1 has older formats, and cannot share stores with later versions.
+
+**At full speed, 24 stores of RocksDB did more than those of `xf`.** We have only measured that at
+`00b32c7`, before 0.0.2, when level 1 had 128 MiB:
+
+| | `xf`, `00b32c7` | RocksDB |
 |---|---|---|
-| one store, 2,000,000 records, records a second | 25,353 | 14,119 |
-| CPU seconds for that, after filling | 64.5 | 105.5 |
-| filling one store, seconds | 83 | 50 |
-| 99.9% wait at 4,000 records a second | 2.36 ms | 51.38 ms |
-| 24 stores at 24,000 records a second, memory at most | 2,876 MiB | 3,233 MiB |
-| 99.9% wait in that run of 24 stores | 1.28 ms | 0.37 ms |
 | 24 stores at full speed, records a second | 129,411 | 309,207 |
 | the same, with the compaction that is then left | 129,411 | 203,700 |
-| memory at most in that run | 3,149 MiB | 3,235 MiB |
+| written for each byte received, settled | 4.57 | 2.76 |
+| memory at most | 3,149 MiB | 3,235 MiB |
 | CPU seconds for that, after filling | 885 | 922 |
 
-- **One store does 32% more records a second** than at `752be7c`, the commit before these changes:
-  26,364, from 19,948, over 400,000 records.
-- **At full speed, 24 stores of RocksDB do more:** 1.57 times as many records a second, with the 40
-  seconds counted that it then needs to finish its compaction. Both engines moved about as much as
-  this disk allows. `xf` writes 4.6 bytes for each byte received there, and RocksDB 2.8.
-- **An `Env` is the memory budget that stores share.** By default, each store reserves 67 MiB for its
-  memtables. It was 139 MiB before format `XFM6`. See [Bounded memory](docs/STATIC_MEMORY.md).
-- **The files have new formats, `XFM6` and `XFT4`.** 0.0.1 and 0.0.2 cannot open each other's stores.
-- **`Reader::get` usually needs no snapshot if the answer is in memory.** That saves 26% of the time for
-  a cached block, and 33% for a memtable. A key with more versions than fit in one slice still needs a
-  snapshot, so that read can fail with `TooBusy` or `SnapshotTooOld`.
-- **Not measured yet:** the full comparison on NVMe at `4b6e164` or later. The
-  [findings](compare/FINDINGS.md#002-on-a-faster-ebs-volume) have the rest.
+RocksDB did 1.57 times as many records a second, with the 40 seconds counted that it then needed to
+finish its compaction. Both engines moved about as much as this disk allows.
+
+**Not measured yet:** 24 stores at full speed at `a91f37b`, `shared_memtables`, and the full comparison
+on NVMe at `4b6e164` or later. The [findings](compare/FINDINGS.md#003-with-a-smaller-level-1) have the
+rest.
 
 The store also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
 million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
 equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
 new table indexes in memory. None of them changes the files, and 0.0.1 passed a 16-minute
-[soak](trial/soak/README.md) at 1/64 of the size. 0.0.2 has not had a 24-hour soak yet.
+[soak](trial/soak/README.md) at 1/64 of the size. Neither 0.0.2 nor 0.0.3 has had a 24-hour soak yet.
 
 ## Find your way
 

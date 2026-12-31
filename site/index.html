@@ -155,7 +155,7 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">v0.0.2 · XFM6 / XFT4 · Experimental · Apache 2.0</span>
+    <span class="eyebrow">v0.0.3 · XFM6 / XFT4 · Experimental · Apache 2.0</span>
     <h1>A deterministic key-value store<br />for replicated systems.</h1>
     <p class="lead">
       <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
@@ -212,13 +212,17 @@
       A node with a store per partition or actor may hold 24 to 100 of them or more, and limits set per store multiply.
       Stores that share an <code>Env</code> share its budgets instead. When a budget fills, <code>xf</code> shrinks the cache,
       expires old snapshots, makes a large step wait, or returns a typed error. It never changes a root hash.
-      <code>Env</code> is new in <code>v0.0.2</code>. With 24 stores at 24,000 records a second in total, the process
-      took at most 2.81 GiB, and split RocksDB 3.16 GiB. At full speed it took 3.08 GiB, and RocksDB 3.16 GiB (<a href="#main-ebs">measured on EBS</a>).
+      With 24 stores at 24,000 records a second in total, the process
+      took at most 2.77 GiB, and split RocksDB 3.16 GiB. At full speed, <code>00b32c7</code> took 3.08 GiB, and RocksDB 3.16 GiB (<a href="#main-ebs">measured on EBS</a>).
     </p>
     <div class="grid-3">
       <div class="feat">
         <strong>Memtables reserved at open</strong>
         <p>Memtables use fixed 1 MiB slabs. A store reserves 67 MiB by default when it opens, or is refused, so <code>apply</code> never waits for a slab. Before format <code>XFM6</code> it was 139 MiB.</p>
+      </div>
+      <div class="feat">
+        <strong>Or one pool of memtables</strong>
+        <p>With <code>shared_memtables</code>, new in <code>v0.0.3</code> and off by default, stores reserve nothing and take slabs from one pool. If the pool is too full for a whole record, <code>apply</code> returns a retryable <code>MemoryFull</code> and no LSN or root changes. <code>Store.memtable_bytes</code> shows what a store holds, and <code>Store.trim_free_slabs</code> gives back what it keeps for its next memtable.</p>
       </div>
       <div class="feat">
         <strong>One block cache</strong>
@@ -287,7 +291,7 @@
       </div>
       <div class="feat">
         <strong>Linear <code>DiskPermit</code></strong>
-        <p>Only <code>take_turn</code> can lend a write permit. Its lock serializes file changes, and the first fatal I/O error blocks all later writes.</p>
+        <p>Only <code>take_turn</code> and <code>try_turn</code> can lend a write permit. Their lock serializes file changes, and the first fatal I/O error blocks all later writes.</p>
       </div>
       <div class="feat">
         <strong>Refinement Types &amp; Trapping Math</strong>
@@ -373,34 +377,44 @@
 
     <div class="chart-wrap" id="main-ebs" style="margin-top: 14px;">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-        <strong style="font-size:13px;"><code>v0.0.2</code>, with <code>Env</code>, on a faster EBS volume</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">4b6e164, 24 stores at full speed 00b32c7 · Blood 0.0.23 · EPYC 9R45, 16 cores · gp3, 667 MiB/s write</span>
+        <strong style="font-size:13px;"><code>v0.0.3</code>, with a smaller level 1, on a faster EBS volume</strong>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">a91f37b, 24 stores at full speed 00b32c7 · Blood 0.0.23 · EPYC 9R45, 16 cores · gp3, 667 MiB/s write in a test</span>
       </div>
       <div class="grid-4" style="margin-bottom: 0;">
         <div class="metric">
-          <div class="k">1 Store, 2M records (EBS)</div>
-          <div class="v" style="color: var(--green);">25.4k rec/s</div>
-          <div class="d">RocksDB: 14.1k rec/s · 64% more CPU after fill</div>
+          <div class="k">1 Store, 2M records (a91f37b)</div>
+          <div class="v" style="color: var(--green);">33.6k rec/s</div>
+          <div class="d">4b6e164: 25.4k · RocksDB: 14.1k rec/s, 95% more CPU after fill</div>
         </div>
         <div class="metric">
-          <div class="k">1 Store at 4,000 rec/s (p99 / p99.9)</div>
-          <div class="v" style="color: var(--green);">1.15 / 2.36 ms</div>
-          <div class="d">RocksDB: 2.23 / 51.38 ms</div>
+          <div class="k">1 Store, settled write amplification (a91f37b)</div>
+          <div class="v" style="color: var(--green);">3.70×</div>
+          <div class="d">4b6e164: 4.56× · RocksDB: 6.33× · counts deferred compaction</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at 24k rec/s, Peak RSS</div>
-          <div class="v" style="color: var(--green);">2.81 GiB</div>
-          <div class="d">RocksDB split: 3.16 GiB · 35% more CPU after fill</div>
+          <div class="k">1 Store at 4,000 rec/s, p99 / p99.9 (a91f37b)</div>
+          <div class="v" style="color: var(--green);">0.79 / 1.31 ms</div>
+          <div class="d">4b6e164: 1.15 / 2.36 ms · RocksDB: 2.23 / 51.38 ms</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at 24k rec/s (p99 / p99.9)</div>
-          <div class="v" style="color: var(--amber);">0.77 / 1.28 ms</div>
-          <div class="d">RocksDB split: 0.28 / 0.37 ms</div>
+          <div class="k">24 Stores at 24k rec/s, Peak RSS (a91f37b)</div>
+          <div class="v" style="color: var(--green);">2.77 GiB</div>
+          <div class="d">4b6e164: 2.81 GiB · RocksDB split: 3.16 GiB, 42% more CPU after fill</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at full speed (EBS)</div>
+          <div class="k">24 Stores at 24k rec/s, p99 / p99.9 (a91f37b)</div>
+          <div class="v" style="color: var(--amber);">1.18 / 1.93 ms</div>
+          <div class="d">4b6e164: 0.77 / 1.28 ms · RocksDB split: 0.28 / 0.37 ms</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores at full speed (00b32c7, 128 MiB level 1)</div>
           <div class="v" style="color: var(--amber);">129k rec/s</div>
           <div class="d">RocksDB split: 204k w/ comp (309k raw) · Peak RSS: <code>xf</code> 3.08 GiB, RocksDB 3.16 GiB</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores at full speed (a91f37b)</div>
+          <div class="v" style="color: var(--muted);">pending</div>
+          <div class="d">needs a rerun on an idle machine</div>
         </div>
         <div class="metric">
           <div class="k">1 and 24 Stores (NVMe)</div>
@@ -409,13 +423,15 @@
         </div>
       </div>
       <div class="chart-note">
-        These two commits came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
-        In a shorter run of 400,000 records (median of three), <code>xf</code> does 26,364 rec/s and RocksDB 16,842. The commit before these changes, <code>752be7c</code>, does 19,948 in one run.
-        RocksDB still fills one store faster (50 s vs. 83 s) and has shorter waits with 24 stores.
+        <code>a91f37b</code> has the engine of <code>v0.0.3</code>. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
+        <code>v0.0.3</code> cuts the default limit of level 1 from 128 to 64 MiB. <code>xf</code> then writes 19% less, and 24 stores fill 17% faster (499 s vs. 605 s).
+        <strong>Open question:</strong> after filling, those 24 stores read 2.6 times as much from the disk and their p99 wait rose to 1.18 ms (vs. 0.77 ms at 4b6e164). The cause is not known yet: earlier compaction into level 3 and page-cache pressure are untested hypotheses, pending controlled reruns.
+        Other programs used 2.7 cores during the 2M-record run of <code>4b6e164</code>, so part of that gain may be noise.
+        RocksDB still fills one store faster (50 s vs. 66 s) and has shorter waits with 24 stores.
         The 24 <code>xf</code> stores share a 768 MiB cache; RocksDB has 2,048 MiB for cache and memtables.
-        At full speed, both engines move 571 to 600 MiB/s, about what the volume allows, so the disk is probably the limit. <code>xf</code> writes 4.57 bytes for each byte received, and RocksDB 2.76 in this short run.
-        After the runs of <code>4b6e164</code>, <code>2ff750b</code> cut a scan of 20,000 pairs in memory from 1,278 to 600 µs.
-        Details are in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#002-on-a-faster-ebs-volume">compare/FINDINGS.md</a>.
+        At full speed, both engines moved 571 to 600 MiB/s, about what the volume allows, so the disk was probably the limit. <code>xf</code> at <code>00b32c7</code> wrote 4.57 bytes for each byte received, and RocksDB 2.76 in this short run, with deferred compaction counted.
+        <code>shared_memtables</code> has not been measured.
+        Details are in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#003-with-a-smaller-level-1">compare/FINDINGS.md</a>.
       </div>
     </div>
   </section>
@@ -467,7 +483,7 @@
   </section>
 
   <footer>
-    <span><code>xf</code> v0.0.2 · writes XFM6 / XFT4, which v0.0.1 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
+    <span><code>xf</code> v0.0.3 · writes XFM6 / XFT4, which v0.0.1 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
     <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
   </footer>
 </div>

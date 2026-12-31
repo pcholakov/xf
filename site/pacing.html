@@ -141,7 +141,7 @@
 
       <div class="levels" id="levels"></div>
       <p class="note">
-        White vertical ticks mark each level's target limit. Because odd and even levels alternate halves, no level is both source and target at once. In <code>proof/budget.lean</code>, grouping small neighbors to ≥ <code>table_bytes_max / 2</code> bounds shared-boundary overlap to <code>2 × level_bytes</code> so every level drains faster than cycles fill it.
+        White vertical ticks mark each level's limit in <code>Config.default()</code>: 64 MiB for level 1, and 8 times as much for each next level. The five levels are planned for 293 GiB. Until the deepest level outgrows its planned size, compaction reads at most 3,908 MiB in a cycle. Because odd and even levels alternate halves, no level is both source and target at once. In <code>proof/budget.lean</code>, grouping small neighbors to ≥ <code>table_bytes_max / 2</code> bounds shared-boundary overlap to <code>2 × level_bytes</code> so every level drains faster than cycles fill it.
       </p>
     </div>
 
@@ -168,7 +168,7 @@
       <div class="metric">
         <div class="k">Worst full-speed tx (4M tx, NVMe / EBS)</div>
         <div class="v" style="color: var(--accent);">6.9 ms / 18 ms</div>
-        <div class="d">RocksDB: 3.1 ms / 19 ms · fill max 45 ms</div>
+        <div class="d">RocksDB: 3.1 ms / 19 ms<br /><code>xf</code> while filling on EBS: 33.8 ms, or 45 ms with incompressible values</div>
       </div>
       <div class="metric">
         <div class="k">24 Stores NVMe / EBS (with comp.)</div>
@@ -182,7 +182,7 @@
       </div>
     </div>
     <p class="note">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB led (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores held 6.0 vs. 3.2 GiB of process memory and 26 vs. 19.5 GiB of files, leaving less page-cache room for <code>xf</code>'s files. Each store had its own block cache in these runs. Stores can now <a href="index.html#memory">share memory budgets</a>; <code>compare/</code> has not measured that yet. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB led (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores held 6.0 vs. 3.2 GiB of process memory and 26 vs. 19.5 GiB of files, leaving less page-cache room for <code>xf</code>'s files. Each store had its own block cache in these runs. Stores can now <a href="index.html#memory">share memory budgets</a>, and level 1 is 64 MiB instead of 128: see the <a href="index.html#main-ebs">newer runs on EBS</a>. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
     </p>
   </div>
 </div>
@@ -192,6 +192,8 @@ const PROGRESS_FULL = 65536;
 const PROGRESS_FLUSH = 4096;
 const PROGRESS_HALF = 32768;
 const STEP_PROGRESS = 1024;
+// Limits of levels 1 to 4 in MiB, as in Config.default().
+const LEVEL_LIMITS = [64, 512, 4096, 32768];
 
 let state = {};
 let timer = null;
@@ -204,8 +206,7 @@ function reset() {
     memActive: 0,
     memFrozen: 16,
     flushTable: 16,
-    levels: [72, 420, 2100, 9600],
-    limits: [128, 1024, 8192, 65536],
+    levels: [44, 420, 2100, 9600],
     xfPauses: [],
     rocksPauses: [],
     ckpts: [],
@@ -231,7 +232,7 @@ function step(isCheckpoint = false) {
   } else if (state.progress <= PROGRESS_HALF) {
     const drain = (delta / (PROGRESS_HALF - PROGRESS_FLUSH));
     state.flushTable = Math.max(0, state.flushTable - 32 * drain);
-    state.levels[0] = Math.min(148, state.levels[0] + 18 * drain);
+    state.levels[0] = Math.min(84, state.levels[0] + 18 * drain);
     if (state.levels[1] > 400) {
       state.levels[1] -= 24 * drain;
       state.levels[2] += 22 * drain;
@@ -239,7 +240,7 @@ function step(isCheckpoint = false) {
     if (!helper) xfMs += 0.6;
   } else {
     const drain = (delta / (PROGRESS_FULL - PROGRESS_HALF));
-    if (state.levels[0] > 64) {
+    if (state.levels[0] > 44) {
       const moved = 26 * drain;
       state.levels[0] -= moved;
       state.levels[1] += moved * 0.92;
@@ -311,10 +312,10 @@ function render() {
     { name: 'Active mem', val: state.memActive, max: 40, limit: 32, color: '#58a6ff', tag: 'writes' },
     { name: 'Frozen mem', val: state.memFrozen, max: 40, limit: 32, color: '#388bfd', tag: activeArrows.frozen || '' },
     { name: 'Flush tbl', val: state.flushTable, max: 40, limit: 32, color: '#bc8cff', tag: '' },
-    { name: 'Level 1', val: state.levels[0], max: 180, limit: 128, color: '#3fb950', tag: activeArrows.l1 || '' },
-    { name: 'Level 2', val: state.levels[1], max: 1280, limit: 1024, color: '#2ea043', tag: activeArrows.l2 || '' },
-    { name: 'Level 3', val: state.levels[2], max: 10240, limit: 8192, color: '#238636', tag: activeArrows.l3 || '' },
-    { name: 'Level 4', val: state.levels[3], max: 20000, limit: 16384, color: '#196c2e', tag: activeArrows.l4 || '' },
+    { name: 'Level 1', val: state.levels[0], max: 90, limit: LEVEL_LIMITS[0], color: '#3fb950', tag: activeArrows.l1 || '' },
+    { name: 'Level 2', val: state.levels[1], max: 640, limit: LEVEL_LIMITS[1], color: '#2ea043', tag: activeArrows.l2 || '' },
+    { name: 'Level 3', val: state.levels[2], max: 5120, limit: LEVEL_LIMITS[2], color: '#238636', tag: activeArrows.l3 || '' },
+    { name: 'Level 4', val: state.levels[3], max: 40960, limit: LEVEL_LIMITS[3], color: '#196c2e', tag: activeArrows.l4 || '' },
   ];
 
   const container = document.getElementById('levels');

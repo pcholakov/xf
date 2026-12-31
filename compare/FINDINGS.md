@@ -35,7 +35,129 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   memory, and RocksDB 3.2. See [the runs](#002-on-a-faster-ebs-volume). The figures above are older.
 - **At full speed on that volume, RocksDB does more with 24 stores:** 204,000 records a second with the
   rest of its compaction counted, against 129,000. The disk is probably the limit for both, and `xf`
-  [writes more for each record](#24-stores-at-full-speed).
+  [writes more for each record](#24-stores-at-full-speed). That is `00b32c7`, before level 1 became
+  smaller.
+- **0.0.3 writes 19% less, because level 1 is half as large.** On the same machine as 0.0.2, one store
+  does 27 to 33% more records a second. 24 stores at a fixed rate fill 17% faster, but one record in a
+  hundred waits 1.18 ms or more, against 0.77. See [the runs](#003-with-a-smaller-level-1).
+
+## 0.0.3, with a smaller level 1
+
+*Measured* on 2026-12-31, on `a91f37b`, which has the engine of 0.0.3. The machine, volume, workload,
+settings and formats are those of [0.0.2 below](#002-on-a-faster-ebs-volume). Blood 0.0.23 compiled
+`xf`. RocksDB did not run again: its figures are those of 0.0.2.
+
+**Each figure of `a91f37b` is from one run,** and so is each of `4b6e164` and RocksDB, except in
+`typical`, where they are medians of 3. `a91f37b` has all changes since `4b6e164`, and not only the
+smaller level 1. One is `2ff750b`, which made [scans in memory](#calls-in-memory) twice as fast.
+
+### Why level 1 became smaller
+
+`Config.default()` now gives level 1 a limit of 64 MiB, and not 128. We had planned a stronger codec
+for the deepest level first. Two experiments on 2026-12-31 changed that order. Both used one store with
+the settings of `p24-full`: 200,000 requests retained and 1,000,000 records.
+
+- **A codec gains little on this data.** The files of `xf` took 293 MiB more than those of RocksDB.
+  RocksDB's Zstd and its blocks of 64 KiB explain only about 62 of them. In `compare/`, a value longer
+  than 16 bytes is half random bytes and half a run of `x`. Shorter values are all random bytes, and
+  merge operands are stored as the workload gives them. So a stronger codec can save little more. Real
+  values may compress better: that is *not measured*.
+- **Level 1 caused most of the writes.** Of the 4.53 bytes written for each byte received, 2.78 went
+  to level 1. A cycle flushes about 14 MiB of entries, and merging them rewrote nearly all of level 1.
+- **With 64 MiB, the store wrote 3.68 bytes for each byte received,** which is 19% less. No format
+  changes. [DESIGN.md](../docs/DESIGN.md#sizing) has the other limits that we tried.
+
+The limit is part of the configuration, so it changes roots. A store keeps the one that it was created
+with. Replicas need the same one: a store made with the default of 0.0.2 and one made with that of 0.0.3
+have different roots.
+
+### One store, `a91f37b`
+
+With 1 GiB of memory and 2 records a transaction. In these tables, *settled* also counts what a store
+writes after the last record, to finish the compaction that it put off:
+
+| | `typical`, `4b6e164` | `typical`, `a91f37b` | `typical`, RocksDB | `long`, `4b6e164` | `long`, `a91f37b` | `long`, RocksDB |
+|---|---|---|---|---|---|---|
+| records a second | 26,364 | 33,436 | 16,842 | 25,353 | 33,601 | 14,119 |
+| the same, with the rest | 26,364 | 33,436 | 14,793 | 25,353 | 33,601 | 13,214 |
+| seconds to fill the store | 82.7 | 65.6 | 47.6 | 82.6 | 65.6 | 49.7 |
+| CPU seconds after that, all threads | 12.1 | 10.4 | 20.0 | 64.5 | 54.0 | 105.5 |
+| read from the disk after that, MiB | 347 | 243 | 1,635 | 1,640 | 1,451 | 9,655 |
+| written for each byte received, settled | 4.59 | 3.73 | 5.58 | 4.56 | 3.70 | 6.33 |
+| files at the end, MiB | 1,009 | 1,029 | 788 | 1,110 | 1,077 | 785 |
+| memory of the process at most, MiB | 181 | 183 | 265 | 185 | 181 | 266 |
+| 99% of transactions, ms | 1.02 | 0.79 | 1.61 | 0.90 | 0.77 | 1.57 |
+| 99.9% of transactions, ms | 2.88 | 1.90 | 3.41 | 4.59 | 1.70 | 2.82 |
+| the slowest transaction, ms | 14.7 | 11.7 | 14.0 | 20.9 | 11.1 | 7.7 |
+
+- **`xf` does 27% more records a second than at `4b6e164` in `typical`, and 33% more in `long`.** Part
+  of the 33% may be noise. During that run of `4b6e164`, other programs used 2.7 cores and 25 MiB/s of
+  the disk. During this one they used 0.07 cores and 2 MiB/s.
+- **It fills a store 21% faster.** RocksDB is still ahead there, with 48 to 50 seconds against 66.
+- **The slowest transaction of `long` still takes longer than in RocksDB,** 11.1 ms against 7.7. The
+  99.9% time is now lower than in RocksDB, 1.70 ms against 2.82.
+
+`paced` has 4,000 records a second and up to 32 in a transaction:
+
+| | `4b6e164` | `a91f37b` | RocksDB |
+|---|---|---|---|
+| from arrival to commit, 99% / 99.9% / worst, ms | 1.15 / 2.36 / 5.89 | 0.79 / 1.31 / 2.94 | 2.23 / 51.38 / 62.01 |
+| CPU seconds after filling, all threads | 13.7 | 12.7 | 16.3 |
+| written for each byte received, settled | 4.59 | 3.73 | 3.73 |
+| memory of the process at most, MiB | 179 | 178 | 275 |
+
+### 24 stores at a fixed rate, `a91f37b`
+
+`p24-1000-stagger`, with 24,000 records a second in all, 24 GiB of memory and a shared cache of 768 MiB:
+
+| | `4b6e164` | `a91f37b` | RocksDB, split |
+|---|---|---|---|
+| seconds to fill the stores | 605 | 499 | 305 |
+| CPU seconds, filling / after | 1,990 / 197 | 1,729 / 188 | 1,784 / 266 |
+| written, filling / at the fixed rate, MiB | 355,032 / 19,308 | 283,331 / 15,583 | 157,269 / 21,737 |
+| written for each byte received, settled | 4.62 | 3.73 | 5.81 |
+| read, filling / after, MiB | 1,571 / 2,508 | 9,932 / 6,643 | 2,948 / 529 |
+| files at the end, MiB | 24,565 | 23,807 | 19,323 |
+| memory of the process at most, MiB | 2,876 | 2,838 | 3,233 |
+| from arrival to commit, 99% / 99.9% / worst, ms | 0.77 / 1.28 / 10.72 | 1.18 / 1.93 / 8.49 | 0.28 / 0.37 / 6.60 |
+
+- **RocksDB puts off some of its writes.** It wrote 5.21 bytes for each byte received while records
+  arrived, and 5.81 settled. `xf` had nothing left to write.
+- **It writes less and fills sooner.** Filling takes 17% less time and 13% less CPU time. `xf` writes
+  20% less while filling and 19% less after. After filling it takes 5% less CPU time. The files are 758
+  MiB smaller.
+- **It reads more, and the slowest 1% of records wait longer.** After filling it reads 6,643 MiB,
+  against 2,508. The 99% wait is 53% longer and the 99.9% wait 51%. Half of the records still wait 0.07
+  ms or less, and the worst wait is shorter. RocksDB still has the shorter waits.
+- **We do not know why it reads more.** Two causes are possible, and we have tested neither:
+  - *Hypothesis: compaction reads more.* With a smaller level 1, data reaches level 3 sooner. In the
+    experiment with one store, tables first moved into level 3 in cycle 51, and with the old limit in
+    cycle 104. Compaction first read tables already there in cycles 59 and 119. After filling,
+    compaction into levels 2 and 3 took in 31% more bytes. Those are bytes that it asked for, and not
+    reads from the disk.
+  - *Hypothesis: Linux's cache of files had less room.* That depends on what else runs. A first try of
+    the same program read 62,825 MiB while filling, against 9,932 in this one. We do not know how much
+    memory was free when `4b6e164` ran.
+
+  To settle it, both commits have to run in turn on an idle machine, with the same free memory at the
+  start of each run.
+
+That first try has no line in `summary.tsv`. Other programs used 2.2 cores while it took its records at
+the fixed rate.
+
+### What is still to be measured for 0.0.3
+
+- **24 stores at full speed.** Other programs used the disk and the CPU in both tries of
+  `p24-full-stagger`, so neither counts. The [figures below](#24-stores-at-full-speed) are of `00b32c7`,
+  with 128 MiB for level 1.
+- **`shared_memtables`.** It is off by default, and no run of `compare/` turns it on.
+- **Everything on NVMe.**
+- **The two commits in turn** for `p24-1000-stagger`, as above.
+
+In each workload, `xf` read the same and ended with the same contents as `4b6e164` and RocksDB. Other
+programs used 0.07 cores on average in `typical` and `long`, 0.44 in `paced` and 0.16 in
+`p24-1000-stagger`, and at most 8 MiB/s of the disk. [`summary.tsv`](summary.tsv) has the four lines,
+under `a91f37b/devbox-ebs`. What the runs printed is not on `bench-results` yet.
 
 ## 0.0.2 on a faster EBS volume
 
@@ -109,7 +231,7 @@ RocksDB has a database for each partition. The stores of `xf` share an `Env` wit
 |---|---|---|
 | memory of the process at most, MiB | 2,876 | 3,233 |
 | CPU seconds after filling, all threads | 197.3 | 266.4 |
-| written for each byte received | 4.62 | 5.81 |
+| written for each byte received, settled | 4.62 | 5.81 |
 | seconds to fill the stores | 605 | 305 |
 | files at the end, MiB | 24,565 | 19,323 |
 | from arrival to commit, 99% / 99.9% / worst, ms | 0.77 / 1.28 / 10.72 | 0.28 / 0.37 / 6.60 |
@@ -192,8 +314,9 @@ turns, in nanoseconds a call:
 
 - **Scans had become slower, and are now faster than before.** `5dc6a4b` added two files, and the
   compiler then stopped copying 17 small functions into the loop of a scan. `2ff750b` makes it copy
-  them. A scan takes 53% less time than at `4b6e164`, and 23% less than at `752be7c`. **Of the
-  runs of `compare/` above, only those of 24 stores at full speed have that change.**
+  them. A scan takes 53% less time than at `4b6e164`, and 23% less than at `752be7c`. **Of the 0.0.2
+  runs above, only those of 24 stores at full speed (`00b32c7`) have that change, and those of
+  `4b6e164` do not.** `a91f37b` has it too.
 - **`Reader.get` saves 26% for a cached block and 33% for the memtable** at `2ff750b`, because it takes
   no snapshot.
 - **`apply` takes 16% less time than at `752be7c`, but the runs overlap.** The six of `2ff750b` took from
