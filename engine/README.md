@@ -15,6 +15,7 @@ outside in:
 | Writes in memory | `memtable.blood`, `memtable_read.blood`, `slabs.blood`, `entry.blood`, `entry_list.blood` |
 | Tables, from the file down to the bytes | `table_files.blood`, `table.blood`, `block.blood`, `filter.blood`, `compress.blood`, `bytes.blood` |
 
-A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, the tests
+A file's own tests are beside it, in `*_tests.blood`. `regressions_tests.blood` has bugs that were
+found, each as the shortest case that shows it. [`tests/`](tests) has the models, the tests
 that are about more than one file, and [`layout_tests.blood`](tests/layout_tests.blood), which pins
 struct sizes and the relationships between constants.

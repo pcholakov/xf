@@ -152,3 +152,26 @@ test "a table moves unread, unless that would leave deletes or operands at the b
         }
     }
 }
+
+/// Only the first table below a level may lower its goal, which is its limit until then.
+test "more bytes in one level never lower the goal of a level above it" {
+    let r = Random { state: 1 }
+    let compared: u64 = 0
+    for _ in 0..1000 {
+        let c = random_config(mut r)
+        let held: Vec<u64> = [
+            if r.below(3) == 0 { 0 } else { r.below(2 * config_level_bytes_max(c, level)) }
+            for level in 1..c.levels + 1
+        ]
+        let added = r.below(held.len())
+        let more = held.clone()
+        more[added] += 1 + r.below(c.table_bytes_target)
+        for level in 1..added + 1 {
+            if [bytes for bytes in held[level..held.len()] if bytes > 0].is_empty() { continue }
+            let at = level.to_u8() // Fits: at most 8 levels.
+            assert level_bytes_goal(c, set_of(more), at) >= level_bytes_goal(c, set_of(held), at)
+            compared += 1
+        }
+    }
+    assert compared > 1000
+}

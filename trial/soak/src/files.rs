@@ -32,7 +32,7 @@ fn table_named(name: &str) -> Option<TableId> {
 fn tables_of(file: &[u8]) -> HashSet<TableId> {
     // The hash of the rest comes first.
     let mut rest = Bytes(&file[32..]);
-    assert_eq!(rest.take(4), b"XFM6", "the format that this can read");
+    assert_eq!(rest.take(4), b"XFM7", "the format that this can read");
     // Seven numbers of the configuration.
     rest.take(7 * 8);
     let levels = rest.take(1)[0];

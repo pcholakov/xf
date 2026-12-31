@@ -187,12 +187,16 @@ both a source and a target in the same half, so the jobs in a half are independe
   receives.
 - **Limits** apply to a level's bytes and to its table count, so many small tables cannot build up.
   The deepest level has no limit.
-- **A level's share.** A level should hold no more than its share of the deepest level that has
-  tables: that level's bytes, divided by the growth factor once for each level between. The share is
-  never below level 1's limit or above the level's own. Without it, a store of 2 GiB may keep 1 GiB
-  of deletes and new values in level 2, and everything they hide in level 3. A level far above its
-  share gets there over several cycles, each of which aims to move `config_shed_bytes_max` out of
-  it.
+- **A level's share.** A level should hold no more than its share of the levels below it. Each of
+  those gives a share: its bytes, divided by the growth factor once for each level that it is
+  further down. The largest one counts. It is never below level 1's limit or above the level's own.
+  Without it, a store of 2 GiB may keep 1 GiB of deletes and new values in level 2, and everything
+  they hide in level 3. A level far above its share gets there over several cycles, each of which
+  aims to move `config_shed_bytes_max` out of it.
+- **Why not only the deepest level's share.** That was the rule through format `XFM6`. When a store
+  put its first small table into a new deepest level, the share of every level above fell to level
+  1's limit. Compaction then emptied levels that were the right size for the data. In the small
+  soak, a checkpoint wrote 27% more for it.
 - **Budget:** one job stops choosing tables before it would exceed `config_level_work_max`.
 - **A store that outgrows its levels** is planned with a larger growth factor: the smallest one that
   gives the deepest level room for what it holds (`config_grown_for`). The limits of the levels
@@ -1463,7 +1467,8 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 
 **The first two targets after 0.0.1,** in this order. 0.0.2 has steps 0–6 of target 4: `Env`, the
 shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. 0.0.3 adds
-[memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share). Step 7 is optional: see
+[memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share), and format `XFM7` for
+a fix to [what a level should hold](#choosing-what-to-compact). Step 7 is optional: see
 [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0

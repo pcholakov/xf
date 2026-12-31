@@ -1,0 +1,12 @@
+/// Bugs of the engine that a soak, a random test or a review found, each as the shortest case that
+/// shows it. `gate/bugs.tsv` lists every bug, and a bug that already has a short test of its own is
+/// only on that list. Those that need a disk are in `disk/tests/regressions_tests.blood`.
+namespace xf
+
+test "regression: the first table of a deeper level leaves the goals above alone" {
+    let c = Config.default()
+    let full = config_level_bytes_max(c, 4)
+    let share = full / c.level_growth
+    assert level_bytes_goal(c, set_of([0, 0, 0, full, 0]), 3) == share
+    assert level_bytes_goal(c, set_of([0, 0, 0, full, 1]), 3) == share
+}

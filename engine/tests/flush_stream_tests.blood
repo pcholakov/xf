@@ -114,14 +114,14 @@ priv fn hot_root(seed: u64, step_max: u64, is_lent: bool) -> str
 
 /// The roots of `hot_log` for the seeds 1 to 3, in this version of the format.
 priv const ROOTS_LONG_TAIL: [str; 3] = [
-    "db6e84037154ee1d2c1fe7e686c7bc2aea4263cd94911438af0f1cdf6eb5f134",
-    "5729977f27eda166e0fb5ca0510aabf676f0fef2dded176ec3854cef6aea0c9d",
-    "c09867678653baea5569b62d31cfa4a3bbea14cfeb996d31516eedf07658f953",
+    "59fd68368808c33b906b4946961b5bd3e6f0ab7e9548a30da9ded1784e9f1b4e",
+    "58859718f4e54bc09a28b2ba8f6ef56218af6cfc5dfc05fd5af31242c129bc65",
+    "c0da1422634a8df3245c4f9d687ab8fa61438f79fdeb511beff45e283d5fbae5",
 ]
 priv const ROOTS_TAIL: [str; 3] = [
-    "29f005600f4fccfbec40626f2e9301c857f79b721b53a4205093219eacd5f632",
-    "cb06757628afa4f40f8943bddefd08a92700c5a1189454e4ff69cec94f01bcf2",
-    "ed4a4c2cfb28bb2176152c4d9d5ec709177a1af043c473ed78be0164598ede5f",
+    "7f14b5b868ff0d71151c3dec80a81bf92b645adf98d82396ead66eaef7526e5b",
+    "66020561465d1138dcd9a6eda40da62b7f837e105fdf978a73d41b0bf6504644",
+    "9397b9abc9a71b1daf252e1555a39c10154502d32cf5ef97ac73e858b88019c3",
 ]
 
 test "the hot keys have the versions that the log promises" {

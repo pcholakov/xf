@@ -14,7 +14,13 @@
 # stop growing: it is 5.58 MB after twice as many records, and 5.50 after four times as many. That
 # leaves 0.25 MB for a leak. One of 1 KiB for each cycle comes to 1 MB: see `planted/kept.patch`.
 #
-# `checkpoint` was between 7386 and 7408 in three soaks. The limit was 7400, and went up by 4 % with
+# `checkpoint` was 7695 in a soak that had the machine to itself, and 7866 beside other work, when
+# the helper gets less done ahead. With the fault in `planted/checkpoints.patch` it was 8912 and
+# 8891. The limit is 4 to 7 % above the first two, and 8 % below the others. It was 7700 until level
+# 1 went from 128 to 64 MiB, and `level_bytes_goal` began to count every level below, and not only
+# the deepest. With the smaller level 1 but without that fix it was 9762.
+#
+# Before that, it was between 7386 and 7408 in three soaks. The limit was 7400, and went up by 4 % with
 # the format `XFM6` and `XFT4`. Which records ask for a checkpoint depends only on their LSN, so
 # there are as many as before, and each writes more. If nothing is done ahead, the mean went from
 # 8808 to 9148. We measured the two causes apart:
@@ -31,4 +37,4 @@ open_deleted	0
 open_tables	65
 heap	1050
 slabs	1024
-checkpoint	7700
+checkpoint	8200

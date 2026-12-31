@@ -43,8 +43,9 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 
 ## 0.0.3, with a smaller level 1
 
-*Measured* on 2026-12-31, on `a91f37b`, which has the engine of 0.0.3. The machine, volume, workload,
-settings and formats are those of [0.0.2 below](#002-on-a-faster-ebs-volume). Blood 0.0.23 compiled
+*Measured* on 2026-12-31, on `a91f37b`, which has the engine of 0.0.3 without its last fix, to
+[a level's share](../docs/DESIGN.md#choosing-what-to-compact). The machine, volume, workload, settings
+and formats are those of [0.0.2 below](#002-on-a-faster-ebs-volume). Blood 0.0.23 compiled
 `xf`. RocksDB did not run again: its figures are those of 0.0.2.
 
 **Each figure of `a91f37b` is from one run,** and so is each of `4b6e164` and RocksDB, except in

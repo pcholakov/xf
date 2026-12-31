@@ -155,7 +155,7 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">v0.0.3 · XFM6 / XFT4 · Experimental · Apache 2.0</span>
+    <span class="eyebrow">v0.0.3 · XFM7 / XFT4 · Experimental · Apache 2.0</span>
     <h1>A deterministic key-value store<br />for replicated systems.</h1>
     <p class="lead">
       <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
@@ -423,7 +423,7 @@
         </div>
       </div>
       <div class="chart-note">
-        <code>a91f37b</code> has the engine of <code>v0.0.3</code>. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
+        <code>a91f37b</code> has the engine of <code>v0.0.3</code> without its last fix, to how much each level should hold. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
         <code>v0.0.3</code> cuts the default limit of level 1 from 128 to 64 MiB. <code>xf</code> then writes 19% less, and 24 stores fill 17% faster (499 s vs. 605 s).
         <strong>Open question:</strong> after filling, those 24 stores read 2.6 times as much from the disk and their p99 wait rose to 1.18 ms (vs. 0.77 ms at 4b6e164). The cause is not known yet: earlier compaction into level 3 and page-cache pressure are untested hypotheses, pending controlled reruns.
         Other programs used 2.7 cores during the 2M-record run of <code>4b6e164</code>, so part of that gain may be noise.
@@ -483,7 +483,7 @@
   </section>
 
   <footer>
-    <span><code>xf</code> v0.0.3 · writes XFM6 / XFT4, which v0.0.1 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
+    <span><code>xf</code> v0.0.3 · writes XFM7 / XFT4, which earlier versions cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
     <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
   </footer>
 </div>

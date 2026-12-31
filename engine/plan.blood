@@ -231,7 +231,11 @@ priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && 
 
 /// The bytes that `level` should hold at the end of a cycle, at most its limit. While the store is
 /// small, the limit alone would let `level` hold as many entries as the deepest, which would then
-/// keep everything that those delete or replace.
+/// keep everything that those delete or replace. So it holds at most its share of the levels below,
+/// or level 1's limit if that is more.
+///
+/// The share is the largest that any level below gives, and not only the deepest. That one may have
+/// just got its first table, which says nothing about how much the levels above it hold.
 ///
 /// A level far above its share gets there over several cycles, each moving at most what a level may
 /// receive in one. That happens when a level below it holds its first table.
@@ -240,8 +244,12 @@ priv fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
     let deepest = c.levels
     while deepest > level && level_run_empty(set.levels[deepest.to_u64() - 1]) { deepest -= 1 }
     if deepest == level { return limit }
-    let share = level_run_entry_bytes(set.levels[deepest.to_u64() - 1])
-    for _ in level..deepest { share /= c.level_growth }
+    let share: u64 = 0
+    while deepest > level {
+        let below = level_run_entry_bytes(set.levels[deepest.to_u64() - 1])
+        share = std.num.max(share, below) / c.level_growth
+        deepest -= 1
+    }
     let goal = std.num.max(share, c.level_1_bytes_max)
     let bytes = level_run_entry_bytes(set.levels[level.to_u64() - 1])
     let shed = config_shed_bytes_max(c)

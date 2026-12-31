@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.3`, with formats `XFM6` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; neither `v0.0.2` nor `v0.0.3` has had one yet.*
+*`v0.0.3`, with formats `XFM7` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; neither `v0.0.2` nor `v0.0.3` has had one yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -127,7 +127,7 @@ To move flush or compaction work from the apply thread, a caller can lend the cu
 
 **The proof bounds logical compaction work, not elapsed wall-clock time.** A fixed work budget avoids rate-limiter tuning only if each cycle can complete the necessary compaction. If a level repeatedly receives more than the budget lets it remove, its backlog grows without bound.
 
-`engine/plan.blood` selects tables to move down when a level exceeds its limit or its dynamic share of the deepest populated level. The dynamic share prevents deletion markers (tombstones) from accumulating in upper levels:
+`engine/plan.blood` selects tables to move down when a level exceeds its limit or its dynamic share of the levels below. Each lower level gives a share, its bytes divided by the growth factor once per level of distance, and the largest counts. So a first small table in a new deepest level does not shrink the levels that already had data below them. The dynamic share prevents deletion markers (tombstones) from accumulating in upper levels:
 
 1. Group adjacent tables until each group (except possibly the last) holds at least half of `config_table_bytes_max`.
 2. Repeatedly pick the group with the lowest overlap-to-size ratio in the level below. Break ties by lowest key. Stop when the level meets its goal or the next group would exceed `config_level_work_max`.
@@ -147,7 +147,7 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 ## 4. Storage Format, Reads, Filters, and Exports
 
-`v0.0.2` and `v0.0.3` write manifests in format `XFM6` and tables in format `XFT4`. `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `BadFormat`. Section 5 explains what `XFM6` changed. In `XFT4`, a block ends before it grows too large, and not after.
+`v0.0.3` writes manifests in format `XFM7` and tables in format `XFT4`. `v0.0.2` writes `XFM6` and `XFT4`, and `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `StoreRefused.Corrupt` (internally `BadFormat`). Section 5 explains what `XFM6` changed. `XFM7` has the same layout, but compaction chooses other tables for the same log, so the roots differ. In `XFT4`, a block ends before it grows too large, and not after.
 
 A table (`XFT4`, `engine/table.blood`) is one immutable file:
 
@@ -167,7 +167,7 @@ flowchart LR
 - **Tables shared by count.** Each open table is held as a counted `Shared<Table>` (`engine/held_tables.blood`). A reader takes the store's lock to get a share of a table, then reuses that share for the table's other blocks within a call. A scan gives its shares back at the end of each call, and the next call takes them again.
 - **Bottom-only compaction filters.** Compaction drops values rejected by `Operators.keep` only at the bottom level, so an older value from a deeper level can never resurface. Reads apply `keep` too, so compaction timing does not change read results.
 - **Exports and imports.** Roots, exports, and new replicas use the same content-addressed representation (`disk/export.blood`). `Store.export` places a non-expiring hold on the published root (at most one active hold per store) and copies only the tables the destination lacks, followed by the manifest. `Store.import` verifies every byte against the trusted root hash; the caller then replays the rest of the log.
-- **Format regression tests.** `disk/golden/` holds reference stores and exports for each format version (`XFM3-XFT2` through `XFM6-XFT4`). Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
+- **Format regression tests.** `disk/golden/` holds reference stores and exports for each format version (`XFM3-XFT2` through `XFM7-XFT4`). Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
 
 ### Key design choices and alternatives considered
 
@@ -357,7 +357,7 @@ The gates check only specified rules. Lean proves properties of a mathematical m
 
 We replay a recorded log-backed workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`). Restate is a reference workload; this comparison implies neither adoption nor endorsement. Each log record is ~900 bytes. The store retains 200,000 completed requests (~10 KiB each, ~1.1–1.2 GiB compressed). The workload mixes point lookups, range scans, merge operators, and transactions that read their own writes.
 
-There are two main sets of runs, on different machines and disks. **Do not compare figures across them.** The older set measures `09c47fe` on NVMe and EBS. The newer set uses one faster EBS volume. It measures [`a91f37b`](#v003-on-a-faster-ebs-volume-a91f37b), which has the engine of `v0.0.3`, and [`4b6e164` and `00b32c7`](#v002-on-the-same-volume-4b6e164-and-00b32c7), shortly before `v0.0.2`.
+There are two main sets of runs, on different machines and disks. **Do not compare figures across them.** The older set measures `09c47fe` on NVMe and EBS. The newer set uses one faster EBS volume. It measures [`a91f37b`](#v003-on-a-faster-ebs-volume-a91f37b), which has the engine of `v0.0.3` except for a later fix to the levels' shares (Section 3), and [`4b6e164` and `00b32c7`](#v002-on-the-same-volume-4b6e164-and-00b32c7), shortly before `v0.0.2`.
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
@@ -533,7 +533,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, and file deletion by `publish` on an idle store. **Neither `v0.0.2` nor `v0.0.3` has had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. **Neither `v0.0.2` nor `v0.0.3` has had a 24-hour soak yet.**
 
 ---
 

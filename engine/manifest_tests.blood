@@ -113,8 +113,8 @@ test "a manifest of an older format is refused" {
     let bytes = provide { Tail } { manifest_empty(tiny()) }.encode()
     assert std.bytes.load_u32_le(bytes, 0) == MANIFEST_MAGIC
     assert !is_format_refused(bytes)
-    // Cycles ended at other records there.
-    let old = std.bytes.of_str("XFM5")
+    // Compaction chose other tables there.
+    let old = std.bytes.of_str("XFM6")
     old.push_bytes(bytes[old.len()..bytes.len()])
     assert is_format_refused(old)
 }

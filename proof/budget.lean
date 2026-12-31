@@ -915,8 +915,8 @@ def goalOf (c : Config) (growth level : Nat) (held : List Nat) : Nat :=
   let deeper := (held.drop level).reverse.dropWhile (· == 0)
   match deeper with
   | [] => limit
-  | deepest :: _ =>
-    let share := deepest / growth ^ deeper.length
+  | _ =>
+    let share := deeper.foldl (fun share bytes => max share bytes / growth) 0
     let bytes := held.getD (level - 1) 0
     min limit (max (max share c.level1) (bytes - c.shed))
 

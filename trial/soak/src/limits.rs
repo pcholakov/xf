@@ -212,7 +212,7 @@ mod tests {
         assert_eq!(soak(30, 700, usual).wrong.len(), 1);
         assert_eq!(soak(60, 700, usual).wrong.len(), 2);
         assert_eq!(soak(10, most("slabs") + 1, usual).wrong.len(), 1);
-        assert_eq!(soak(10, 700, 8 * MEMTABLE_BYTES).wrong.len(), 1);
+        assert_eq!(soak(10, 700, 9 * MEMTABLE_BYTES).wrong.len(), 1);
         // Nothing to judge is no success.
         assert_eq!(judge_these(&[], &[]).wrong.len(), 2);
     }

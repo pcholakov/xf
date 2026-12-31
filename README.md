@@ -71,8 +71,9 @@ Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the
-engine of 0.0.3, on another machine, with 16 cores and a faster EBS volume. Do not compare these figures
-with those above. The runs of `xf` before it are of `4b6e164`, shortly before 0.0.2:
+engine of 0.0.3 without its last fix, on another machine, with 16 cores and a faster EBS volume. Do
+not compare these figures with those above. The runs of `xf` before it are of `4b6e164`, shortly
+before 0.0.2:
 
 | | `xf`, `a91f37b` | `xf`, `4b6e164` | RocksDB |
 |---|---|---|---|
@@ -103,9 +104,11 @@ records, so part of that gain may be noise.
   `Store.trim_free_slabs` gives back what it keeps for its next memtable. See [Bounded memory](docs/STATIC_MEMORY.md#23-memtables-that-stores-share).
 - **An idle store can delete its old files.** A call of `publish` with nothing new to publish
   deletes the files that are queued, unless another thread is changing files.
-- **The file formats are those of 0.0.2,** `XFM6` and `XFT4`. A store keeps the configuration that it was
-  created with. Replicas must use equal ones, so do not create one with the default of 0.0.2 and another
-  with that of 0.0.3. 0.0.1 has older formats, and cannot share stores with later versions.
+- **Stores of 0.0.2 cannot be opened.** 0.0.3 writes formats `XFM7` and `XFT4`, and refuses stores and
+  exports of any other. The tables have the same format as before, but compaction now chooses others for
+  the same log, so roots differ. All replicas of a store must run versions with the same formats.
+- **A store that reaches a new level no longer does extra compaction.** The first table there made the
+  levels above it shrink too far. The figures above are from before this fix.
 
 **At full speed, 24 stores of RocksDB did more than those of `xf`.** We have only measured that at
 `00b32c7`, before 0.0.2, when level 1 had 128 MiB:
