@@ -27,7 +27,7 @@ flowchart TD
 | [`engine/`](../engine/README.md) (`xf`) | 0–11 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
 | [`disk/`](../disk/README.md) (`xf.disk`) | 11–16 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
 | [`embed/`](../embed/README.md) (`xf.embed`) | 17–19 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
-| [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked zero-copy reads, `Transaction` buffering, background `Helper` thread, panic containment |
+| [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked reads lent from Blood's memory, `Transaction` buffering, background `Helper` thread, panic containment |
 
 Because `engine/` declares `caps: []`, the Blood compiler rejects any direct clock read, random source, or filesystem call inside `engine/` (layers 0–11). Code in `engine/` reaches external state only through `TableFiles` and `Operators`.
 
@@ -120,7 +120,8 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 |---:|---|---|
 | 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
 | 17 | `embed/status.blood` | The `XF_*` status constants of the C ABI |
-| 18 | `embed/store.blood` | Store and loan `c_*` C ABI functions, boxed handles |
+| 18 | `embed/store.blood` | Store `c_*` C ABI functions, boxed handles |
+| 19 | `embed/loan.blood` | Loan `c_*` C ABI functions; each store takes back only its own loan |
 | 19 | `embed/export.blood` | Export `c_*` C ABI functions |
 | 19 | `embed/read.blood` | Reader, snapshot and scan `c_*` C ABI functions, `xf_host_lend` zero-copy buffers |
 | 19 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
@@ -147,7 +148,7 @@ With a helper, `Store.try_apply_record` (`engine/loan.blood`) applies a record o
 3. Every file mutation by either thread requires a linear `DiskPermit` lent only inside `take_turn` or `try_turn` under `DiskTurn` (`disk/directory.blood`; `gate/rules.blood` forbids creating permits elsewhere). A fatal I/O error poisons `TurnState.failure` so neither thread mutates files again (Rule 2).
 4. `Store.take_back` installs finished outputs only at the deterministic cycle boundary (`PROGRESS_FLUSH`, `PROGRESS_HALF`, or cycle end), so root hashes match a single-threaded store byte-for-byte.
 
-### Zero-copy read path
+### Read path
 
 1. Any thread takes a `Snapshot` from a `Reader` (`engine/snapshot.blood`), pinning a `ReadPoint` in `ReadState`.
 2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`block_place_read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.

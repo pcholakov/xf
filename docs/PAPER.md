@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.3`, with formats `XFM7` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; neither `v0.0.2` nor `v0.0.3` has had one yet.*
+*`v0.0.5`, with formats `XFM7` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -147,7 +147,7 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 ## 4. Storage Format, Reads, Filters, and Exports
 
-`v0.0.3` writes manifests in format `XFM7` and tables in format `XFT4`. `v0.0.2` writes `XFM6` and `XFT4`, and `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `StoreRefused.Corrupt` (internally `BadFormat`). Section 5 explains what `XFM6` changed. `XFM7` has the same layout, but compaction chooses other tables for the same log, so the roots differ. In `XFT4`, a block ends before it grows too large, and not after.
+Since `v0.0.3`, `xf` writes manifests in format `XFM7` and tables in format `XFT4`. `v0.0.2` writes `XFM6` and `XFT4`, and `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `StoreRefused.Corrupt` (internally `BadFormat`). Section 5 explains what `XFM6` changed. `XFM7` has the same layout, but compaction chooses other tables for the same log, so the roots differ. In `XFT4`, a block ends before it grows too large, and not after.
 
 A table (`XFT4`, `engine/table.blood`) is one immutable file:
 
@@ -266,7 +266,7 @@ The ten store rules in `docs/FAULTS.md` address these failures. Five points matt
 2. **Never retry a failed or interrupted `fsync` (Rule 2):** Every file mutation requires a non-copyable `DiskPermit` (`0a0b9a8`). `gate/rules.blood` forbids creating one outside `disk/directory.blood`. In a multi-threaded store, `take_turn` acquires `DiskLock`, checks `state.failure`, and lends a permit only if the store has not failed. A fatal I/O error sets `state.failure` and stops further file mutations by both writer and helper. Failed deletes are an exception: they leave a file for later cleanup. Blood's `std.os.sync` retries `EINTR` internally, so `disk/sync_once.blood` calls Linux `fsync` directly and stops the store on `EINTR`.
 3. **Never trust a visible manifest or leftover table on open (Rules 3 & 4):** `Store.open` validates the manifest against the caller's `LogRange` (`trimmed..=highest`) and checks every table's tail. It rewrites and re-syncs the manifest before deleting leftovers. Writes never reuse an existing table file.
 4. **Delete replaced tables without blocking (Rule 1):** Publishing a root queues the tables that it replaced. Each later record deletes one file. Since `v0.0.3`, a `publish` call with no new root to publish deletes the rest of the queue, so a store that goes idle does not keep it. Both take the disk turn through one atomic step, `DiskLock.try_hold`. If another thread is changing files, they leave the rest for a later call. A table that a snapshot held when the root was published is not queued; it waits for the next root.
-5. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. On a 100%-full disk, the store deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`.
+5. **Recover from a full disk (Rule 10):** A pre-allocated, zero-filled `reserve` file matches the manifest size. On a 100%-full disk, the store deletes `reserve`, republishes the manifest into that space, deletes leftovers, and recreates `reserve`. This works only if the freed space stays free. If the process dies while `reserve` is deleted and another program on the same file system fills the disk, the store does not open until there is room again. No data is lost. A file system that never writes in place may also need space to delete a file ([FAULTS.md](FAULTS.md#known-gaps)).
 
 ### Six verification methods
 
@@ -283,7 +283,7 @@ The six methods check different failure modes:
 
 ### Real bugs caught along the way (`gate/bugs.tsv`)
 
-`gate/bugs.tsv` links every bug found after its commit to a permanent regression test. It has 37 entries. Selected examples:
+`gate/bugs.tsv` links every bug found after its commit to a permanent regression test. It has 38 entries. Selected examples:
 
 | Found by | Bug | Root cause |
 |---|---|---|
@@ -332,7 +332,7 @@ The list of exceptions to the source rules, `gate/exceptions.tsv`, is empty. The
 | Structural & safety rules | `gate/rules.blood`, `gate/run.sh` | Functions over 70 executable lines (tests included), recursion of any cycle length (`blood show --callers`), unchecked narrowing casts, missing visibility declarations, or creating a `DiskPermit` outside `disk/directory.blood` |
 | Dead code and work under shared locks | `gate/ratchets.blood`, `gate/api.tsv` | Code that only tests use, `pub` items that only their own package uses, and allocation, parsing, or decompression under a lock that stores share in an `Env` |
 | Anti-weakening commit check | `gate/commit.blood` | Removing or relaxing an assertion, lowering a test count/threshold, or adding a mutation survivor without an explicit `Checks:` explanation in the commit message |
-| Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (37 entries) or letting a documented mutation that tests did not catch drift from its source line |
+| Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (38 entries) or letting a documented mutation that tests did not catch drift from its source line |
 | Accelerated soak & allocation ratchet | `trial/soak/limits.tsv`, `trial/soak/small.sh`, `trial/soak/planted.sh` | Memory growth, orphan files, file-descriptor leaks, or checkpoint write regressions across 17 hours' worth of cycles. The run takes 19 minutes, 3 of them on many small stores. Planted faults check that the soak detects these problems. Maintainers run the soak before each release. |
 
 ### Independent review and limits
@@ -361,7 +361,7 @@ There are two main sets of runs, on different machines and disks. **Do not compa
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
-Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` to `0.0.3` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). They also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
+Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` and `0.0.2` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Releases since `0.0.3` pin `0.0.28`, and we have not repeated any run of this section with it. All releases also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -533,7 +533,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. **Neither `v0.0.2` nor `v0.0.3` has had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, and `try_seal` in `0.0.5`. **No release has had a 24-hour soak yet.**
 
 ---
 

@@ -4,7 +4,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
-use crate::{Error, Shared, Stop, ffi, message_of};
+use crate::ffi::{self, LoanId};
+use crate::{Error, Shared, Stop, message_of};
 
 /// How much the thread does before it says so, and looks whether the store is being closed.
 const SLICE_BYTES: u64 = 256 << 10;
@@ -41,9 +42,9 @@ enum Loan {
     #[default]
     None,
     /// The thread has it.
-    Out(u64),
+    Out(LoanId),
     /// The thread is done with it.
-    Back(u64),
+    Back(LoanId),
 }
 
 impl Desk {
@@ -57,7 +58,7 @@ impl Desk {
     }
 
     /// For the store. Gives the thread its next loan.
-    fn lend(&self, loan: u64) {
+    fn lend(&self, loan: LoanId) {
         let mut state = self.lock();
         assert_eq!(state.loan, Loan::None, "one loan at a time");
         state.loan = Loan::Out(loan);
@@ -87,7 +88,7 @@ impl Desk {
 
     /// For the thread. Works on every loan until the desk closes. `advance` does a slice, and
     /// returns whether some is left.
-    fn serve(&self, mut advance: impl FnMut(u64) -> bool) {
+    fn serve(&self, mut advance: impl FnMut(LoanId) -> bool) {
         let mut state = self.lock();
         loop {
             match state.loan {
@@ -110,7 +111,7 @@ impl Desk {
 
     /// For the thread. The same as `serve`, but if that panics, the store stops and gets its loan
     /// back, instead of waiting for it for ever.
-    fn serve_or_stop(&self, shared: &Shared, advance: impl FnMut(u64) -> bool) {
+    fn serve_or_stop(&self, shared: &Shared, advance: impl FnMut(LoanId) -> bool) {
         let served = catch_unwind(AssertUnwindSafe(|| self.serve(advance)));
         if let Err(payload) = served {
             // Before the loan is back, so that the store cannot go on with it.
@@ -147,18 +148,16 @@ impl Helper {
     }
 
     /// Takes finished work back, and lends out what comes next. If `must_wait`, waits until the
-    /// thread has done something since the last call.
+    /// thread has done something since the last call. Only the first call can fail with
+    /// [`Error::TooMany`], since the store keeps the slot of its loans.
     pub fn turn(&mut self, shared: &Shared, store: u64, must_wait: bool) -> Result<(), Error> {
         match self.desk.take(&mut self.slices_seen, must_wait) {
             Loan::Out(_) => return Ok(()),
             Loan::Back(loan) => ffi::take_back(shared, store, loan, true)?,
             Loan::None => {}
         }
-        match ffi::lend(shared, store) {
-            Ok(Some(loan)) => self.desk.lend(loan),
-            // If the handle table is full, the store keeps the work until room frees up.
-            Ok(None) | Err(Error::TooMany) => {}
-            Err(err) => return Err(err),
+        if let Some(loan) = ffi::lend(shared, store)? {
+            self.desk.lend(loan);
         }
         Ok(())
     }
@@ -186,6 +185,10 @@ mod tests {
     use super::*;
     use crate::{Operators, Output};
 
+    const fn loan(serial: u64) -> LoanId {
+        LoanId { slot: 7, serial }
+    }
+
     /// Fails the test, instead of hanging it, if `f` waits forever.
     fn in_time(f: impl FnOnce() + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
@@ -208,16 +211,16 @@ mod tests {
                 scope.spawn(|| {
                     let mut left = None;
                     desk.serve(|loan| {
-                        let slices = left.unwrap_or(loan % 5);
+                        let slices = left.unwrap_or(loan.serial % 5);
                         done.fetch_add(1, Ordering::Relaxed);
                         left = (slices > 0).then(|| slices - 1);
                         left.is_some()
                     });
                 });
                 let mut seen = 0;
-                for loan in 0..50_000 {
-                    desk.lend(loan);
-                    let mut turn = loan;
+                for serial in 0..50_000 {
+                    desk.lend(loan(serial));
+                    let mut turn = serial;
                     let back = loop {
                         // Sometimes long enough that the thread is done before the wait.
                         (0..turn * 7919 % 301).for_each(|_| std::hint::spin_loop());
@@ -227,7 +230,7 @@ mod tests {
                             other => break other,
                         }
                     };
-                    assert_eq!(back, Loan::Back(loan));
+                    assert_eq!(back, Loan::Back(loan(serial)));
                     assert_eq!(desk.take(&mut seen, true), Loan::None);
                 }
                 assert_eq!(seen, done.load(Ordering::Relaxed));
@@ -251,14 +254,14 @@ mod tests {
                         slices == 1 || wait_is_over.recv().is_err()
                     });
                 });
-                desk.lend(1);
+                desk.lend(loan(1));
                 while desk.lock().slices == 0 {
                     thread::yield_now();
                 }
                 let mut seen = 0;
-                assert_eq!(desk.take(&mut seen, true), Loan::Out(1));
+                assert_eq!(desk.take(&mut seen, true), Loan::Out(loan(1)));
                 go_on.send(()).unwrap();
-                assert_eq!(desk.take(&mut seen, true), Loan::Back(1));
+                assert_eq!(desk.take(&mut seen, true), Loan::Back(loan(1)));
                 desk.close();
             });
         });
@@ -269,18 +272,18 @@ mod tests {
     fn a_loan_that_is_out_comes_back_when_the_desk_closes() {
         in_time(|| {
             let desk = Desk::default();
-            desk.lend(1);
+            desk.lend(loan(1));
             desk.close();
             desk.serve(|_| panic!("no more work after the desk closes"));
-            assert_eq!(desk.take(&mut 0, true), Loan::Back(1));
+            assert_eq!(desk.take(&mut 0, true), Loan::Back(loan(1)));
 
             let desk = Desk::default();
-            desk.lend(2);
+            desk.lend(loan(2));
             desk.serve(|_| {
                 desk.close();
                 true
             });
-            assert_eq!(desk.take(&mut 0, true), Loan::Back(2));
+            assert_eq!(desk.take(&mut 0, true), Loan::Back(loan(2)));
         });
     }
 
@@ -303,8 +306,8 @@ mod tests {
             let (desk, shared) = (Desk::default(), Shared::new(Nothing));
             thread::scope(|scope| {
                 scope.spawn(|| desk.serve_or_stop(&shared, |_| panic!("by surprise")));
-                desk.lend(1);
-                assert_eq!(desk.take(&mut 0, true), Loan::Back(1));
+                desk.lend(loan(1));
+                assert_eq!(desk.take(&mut 0, true), Loan::Back(loan(1)));
             });
             let message = "the helper thread panicked: by surprise".to_string();
             assert_eq!(shared.stop.get(), Some(&Stop::Trapped(message)));

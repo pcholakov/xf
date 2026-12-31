@@ -268,6 +268,81 @@ fn emfile_in_a_child_does_not_corrupt_the_store() {
     }
 }
 
+const MOVING_CHILD_PATH: &str = "XF_OS_FAULTS_CHDIR";
+
+/// Writes to three stores that it found by a relative path, but from another directory, where the
+/// same paths lead to other stores. In a process of its own, since all threads share the directory.
+#[test]
+fn child_changes_directory_under_its_stores() {
+    let Some(dir) = std::env::var_os(MOVING_CHILD_PATH) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let (log, tail) = (log_to(1000), Tail::default);
+    std::env::set_current_dir(dir.join("here")).unwrap();
+    let created = Path::new("created");
+    let created = Store::create(created, log, CONFIG, options(), tail()).unwrap();
+    let mut opened = Store::open(Path::new("opened"), log, options(), tail()).unwrap();
+    let exports = Path::new("exports");
+    let mut export = opened.export().unwrap();
+    let root = export.root();
+    export.copy_to(exports).unwrap();
+    let imported = Path::new("imported");
+    let imported = Store::import(exports, root, imported, log, options(), tail()).unwrap();
+    std::env::set_current_dir(dir.join("there")).unwrap();
+    for mut store in [created, opened, imported] {
+        for lsn in 101..=400 {
+            put_record(&mut store, lsn, lsn % 10 == 0).unwrap();
+        }
+        store.publish().unwrap();
+    }
+}
+
+/// The names and contents of all files in the directories of `dir`.
+fn files_in(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    for store in std::fs::read_dir(dir).unwrap() {
+        for file in std::fs::read_dir(store.unwrap().path()).unwrap() {
+            let path = file.unwrap().path();
+            files.push((path.clone(), std::fs::read(path).unwrap()));
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn a_store_keeps_its_directory_when_the_process_changes_its_own() {
+    let dir = Dir::new("os-faults-chdir");
+    let (here, there, log) = (dir.0.join("here"), dir.0.join("there"), log_to(1000));
+    let at = [
+        here.join("opened"),
+        there.join("created"),
+        there.join("opened"),
+        there.join("imported"),
+    ];
+    for (n, path) in (0..).zip(&at) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut store = Store::create(path, log, CONFIG, options(), Tail::default()).unwrap();
+        for lsn in 1..=10 + n {
+            put_record(&mut store, lsn, lsn == 10 + n).unwrap();
+        }
+        store.publish().unwrap();
+    }
+    let before = files_in(&there);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_changes_directory_under_its_stores"])
+        .env(MOVING_CHILD_PATH, &dir.0)
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child failed: {status:?}");
+    assert!(files_in(&there) == before, "it changed another store");
+    for name in ["created", "opened", "imported"] {
+        let mut store = Store::open(&here.join(name), log, options(), Tail::default()).unwrap();
+        assert_eq!(store.progress().unwrap().durable, 400, "{name}");
+    }
+}
+
 #[test]
 fn dropping_store_and_env_with_live_handles_is_clean() {
     let dir = Dir::new("os-faults-drop");

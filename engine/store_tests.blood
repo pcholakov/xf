@@ -559,12 +559,12 @@ priv fn replace_kept_tables(limit: u64) -> (bool, u64)
         publish(mut s)
         if i > 1 { continue }
         held.push_linear(s.snapshot()?)
-        named = tables_visible(s).all().len()
+        for t in tables_visible(s).all() { named += 256 + t.key_first.len() + t.key_last.len() }
     }
     let (files, memory) = kept_bytes(s)
     assert (files > 0) == !is_too_old(held.items[0])?
-    // A set takes about 256 bytes for each table that it names.
-    (is_too_old(held.items[0])?, memory + 256 * named)
+    // A set takes about 256 bytes for each table that it names, and has its first and last key.
+    (is_too_old(held.items[0])?, memory + named)
 }
 
 test "a snapshot counts with all that its tables have in memory" {

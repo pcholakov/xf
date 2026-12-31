@@ -28,7 +28,8 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
     if s.stopped is .Some(_) { return .None }
     // `apply` may not have noticed yet what the last loan published.
     s.notice_published()
-    let .Some(inner) = s.engine.lend(s.engine.unpublished() is .Some(_)) else { return .None }
+    let is_waiting = s.engine.root_published() != s.engine.root_defined()
+    let .Some(inner) = s.engine.lend(is_waiting) else { return .None }
     // Only now, since `lend` can define a root that a declined record needs.
     let root = s.engine.root_defined()
     let waiting: Option<(xf.Root, xf.Manifest)> = .None
@@ -41,9 +42,13 @@ pub fn Store.lend(mut s: Store) -> Option<Loan> {
     .Some(Loan { inner, waiting, leftovers, files, turn, failure: .None })
 }
 
-/// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether that was the last
-/// of it, or it has met a failure. Either way, give it back. Publishing a root takes a call of its
-/// own, whatever `bytes` is.
+/// Whether `advance` is done with it, or it has met a failure. `Store.take_back` needs that.
+pub fn Loan.is_over(l: Loan) -> bool {
+    l.failure is .Some(_) || (l.waiting is .None && l.inner.is_done())
+}
+
+/// Does about `bytes` of the work, or all of it for `u64.MAX`. Returns whether it is over: if so,
+/// give it back. Publishing a root takes a call of its own, whatever `bytes` is.
 pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.Fs, xf.Operators } {
     if l.failure is .Some(_) { return true }
     try {
@@ -61,7 +66,7 @@ pub fn Loan.advance(mut l: Loan, bytes: u64) -> bool needs { DiskLock, std.sys.F
         xf.Corrupt.BadFormat => { l.failure = .Some(.Damaged { how: .BadFormat }) }
         error => { l.failure = .Some(StopCause.of(error)) }
     }
-    l.failure is .Some(_) || l.inner.is_done()
+    l.is_over()
 }
 
 /// Deletes the files that the store had queued. A failure costs only space.

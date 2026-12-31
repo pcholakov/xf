@@ -155,7 +155,7 @@
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">v0.0.3 · XFM7 / XFT4 · Experimental · Apache 2.0</span>
+    <span class="eyebrow">v0.0.5 · XFM7 / XFT4 · Experimental · Apache 2.0</span>
     <h1>A deterministic key-value store<br />for replicated systems.</h1>
     <p class="lead">
       <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
@@ -262,7 +262,7 @@
       <div class="arch-arrow">↓ Blood callers call disk/ directly; other languages call embed/ or rust/</div>
       <div class="arch-box">
         <strong>embed/ (C ABI) &amp; rust/ (thin binding)</strong>
-        <span>Boxed handles · Trap containment · Zero-copy read lending · Optional helper thread</span>
+        <span>Boxed handles · Trap containment · Reads lent to Rust and C without a copy · Optional helper thread</span>
       </div>
       <div class="arch-arrow">↓ apply(lsn, writes, is_checkpoint)</div>
       <div class="arch-box accent">
@@ -327,7 +327,7 @@
       </div>
       <div class="feat">
         <strong>Commit checks and bug list</strong>
-        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every logged bug (37 so far) and surviving mutant to code. <code>gate/exceptions.tsv</code> is empty.</p>
+        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every logged bug (38 so far) and surviving mutant to code. <code>gate/exceptions.tsv</code> is empty.</p>
       </div>
     </div>
   </section>
@@ -372,7 +372,7 @@
     </div>
 
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated on that machine. Releases <code>v0.0.1</code> to <code>v0.0.3</code> pin Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory). Since <code>v0.0.1</code>, <code>xf</code> has a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
+      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated on that machine. Releases <code>v0.0.1</code> and <code>v0.0.2</code> pin Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory). Later releases pin <code>0.0.28</code>, which no run on this page uses. Since <code>v0.0.1</code>, <code>xf</code> has a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
     </p>
 
     <div class="chart-wrap" id="main-ebs" style="margin-top: 14px;">
@@ -423,7 +423,7 @@
         </div>
       </div>
       <div class="chart-note">
-        <code>a91f37b</code> has the engine of <code>v0.0.3</code> without its last fix, to how much each level should hold. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. One run each, on another machine and disk than the runs above, so do not compare the two sets.
+        <code>a91f37b</code> has the engine of <code>v0.0.3</code> without its last fix, to how much each level should hold. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. <code>v0.0.4</code> and <code>v0.0.5</code> are not measured here. One run each, on another machine and disk than the runs above, so do not compare the two sets.
         <code>v0.0.3</code> cuts the default limit of level 1 from 128 to 64 MiB. <code>xf</code> then writes 19% less, and 24 stores fill 17% faster (499 s vs. 605 s).
         <strong>Open question:</strong> after filling, those 24 stores read 2.6 times as much from the disk and their p99 wait rose to 1.18 ms (vs. 0.77 ms at 4b6e164). The cause is not known yet: earlier compaction into level 3 and page-cache pressure are untested hypotheses, pending controlled reruns.
         Other programs used 2.7 cores during the 2M-record run of <code>4b6e164</code>, so part of that gain may be noise.
@@ -449,7 +449,7 @@
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">
         <strong>Rust Tutorial</strong>
-        <span>Embedding from Rust: LSN replay, zero-copy scans, merge operators, and live exports.</span>
+        <span>Embedding from Rust: LSN replay, scans, merge operators, and live exports.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/INTEGRATING.md">
         <strong>Integration Contract</strong>
@@ -461,7 +461,7 @@
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/C_API.md">
         <strong>C ABI Reference</strong>
-        <span>Opaque handles, status codes, host callbacks, and zero-copy lending rules.</span>
+        <span>Opaque handles, status codes, host callbacks, and how long lent bytes stay valid.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/ARCHITECTURE.md">
         <strong>Architecture</strong>
@@ -483,7 +483,7 @@
   </section>
 
   <footer>
-    <span><code>xf</code> v0.0.3 · writes XFM7 / XFT4, which earlier versions cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
+    <span><code>xf</code> v0.0.5 · writes XFM7 / XFT4, which versions before v0.0.3 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
     <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
   </footer>
 </div>

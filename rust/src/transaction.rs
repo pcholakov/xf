@@ -10,17 +10,23 @@ use std::collections::BTreeMap;
 use std::collections::btree_map;
 use std::iter::Peekable;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ffi::Mode;
 use crate::operators::Output;
 use crate::{BUFFER_KEPT_BYTES, Error, PairRef, Scan, Shared, Snapshot, Store, Write, ffi};
 
+/// The `id` of the next transaction, of any store.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
 /// Writes that are not in the store yet, over the state of the store when the transaction began.
 ///
 /// Writes belong to the record that the next [`Transaction::end_record`] ends. Reads see all of
 /// them, whichever record they belong to. Dropping the transaction gives them up.
 pub struct Transaction {
+    /// Tells it from every other transaction of the process.
+    id: u64,
     /// Reads of the snapshot take turns.
     snapshot: Mutex<Snapshot>,
     shared: Arc<Shared>,
@@ -33,7 +39,13 @@ pub struct Transaction {
 /// A place in the writes of one record: see [`Transaction::roll_back_to`].
 #[derive(Clone, Copy, Debug)]
 pub struct SavePoint {
+    /// The `id` of its transaction.
+    transaction: u64,
+    /// How many records had ended.
+    records: usize,
     writes: usize,
+    /// The `serial` of the write before it.
+    serial: u64,
 }
 
 /// The pairs of a range in key order, with the transaction's writes among them.
@@ -68,6 +80,8 @@ pub(crate) struct Buffer {
     /// The position in `writes` of the newest write to each key.
     newest: BTreeMap<Box<[u8]>, u32>,
     ended: Vec<Record>,
+    /// How many writes there ever were, with those that were given up.
+    pushed: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,6 +92,9 @@ enum Kind {
 }
 
 /// One write. Its key and then its body end at `end` in `Buffer.encoded`.
+///
+/// Once a record is too large, its writes are only counted: `end` is then where they would end,
+/// which is beyond `encoded`, and `newest` does not have them.
 struct Written {
     kind: Kind,
     key_len: u32,
@@ -85,6 +102,8 @@ struct Written {
     /// The write to the same key before this one.
     previous: Option<u32>,
     end: usize,
+    /// Tells it from another write that was at the same position before: no two are the same.
+    serial: u64,
 }
 
 struct Record {
@@ -98,6 +117,7 @@ impl Transaction {
     pub(crate) fn new(snapshot: Snapshot, record_bytes_max: u64, buffer: Buffer) -> Transaction {
         assert!(buffer.is_empty());
         Transaction {
+            id: NEXT_ID.fetch_add(1, Relaxed),
             shared: snapshot.shared.clone(),
             snapshot: Mutex::new(snapshot),
             record_bytes_max,
@@ -107,18 +127,34 @@ impl Transaction {
     }
 
     /// Sets the value of `key`.
+    ///
+    /// This, `delete` and `merge` never fail. A write with which the record would exceed
+    /// `Config::record_bytes_max` is not copied, only counted. Until the record is ended or that
+    /// write is given up, all reads fail with [`Error::RecordTooLarge`].
     pub fn put(&mut self, key: &[u8], value: &[u8]) {
-        self.buffer.push(Write::Put { key, value });
+        self.push(Write::Put { key, value });
     }
 
     /// Removes `key`, if it is there.
     pub fn delete(&mut self, key: &[u8]) {
-        self.buffer.push(Write::Delete { key });
+        self.push(Write::Delete { key });
     }
 
     /// Calls no operator. A read does, once for each operand that it finds.
     pub fn merge(&mut self, key: &[u8], operand: &[u8]) {
-        self.buffer.push(Write::Merge { key, operand });
+        self.push(Write::Merge { key, operand });
+    }
+
+    fn push(&mut self, write: Write) {
+        self.buffer.push(write, self.record_bytes_max);
+    }
+
+    /// Fails if some writes were only counted, since a read would miss them.
+    fn check_readable(&self) -> Result<(), Error> {
+        if self.buffer.is_over() {
+            return Err(Error::RecordTooLarge);
+        }
+        Ok(())
     }
 
     /// Ends the record at `lsn`. The writes since the last call are its writes. It may have none,
@@ -132,10 +168,8 @@ impl Transaction {
         if lsn <= self.lsn() {
             return Err(Error::OutOfOrder);
         }
-        let (encoded_start, writes_start) = self.buffer.record_start();
-        // `encode` adds as much to each write as the store counts for it: `XF_WRITE_HEADER_BYTES`.
-        let bytes = self.buffer.encoded.len() - encoded_start;
-        if bytes as u64 > self.record_bytes_max {
+        if self.buffer.is_over() {
+            let (_, writes_start) = self.buffer.record_start();
             self.buffer.truncate(writes_start);
             return Err(Error::RecordTooLarge);
         }
@@ -155,7 +189,7 @@ impl Transaction {
 
     /// Bytes of all writes so far, as `Config.record_bytes_max` counts them.
     pub fn bytes_len(&self) -> usize {
-        self.buffer.encoded.len()
+        self.buffer.encoded_end(self.buffer.writes.len())
     }
 
     /// Whether there are no writes. There may be records.
@@ -165,25 +199,34 @@ impl Transaction {
 
     /// Marks this place, to give up only the writes that follow.
     pub fn save_point(&self) -> SavePoint {
+        let writes = self.buffer.writes.len();
         SavePoint {
-            writes: self.buffer.writes.len(),
+            transaction: self.id,
+            records: self.buffer.ended.len(),
+            writes,
+            serial: self.buffer.serial_before(writes),
         }
     }
 
     /// Gives up the writes since `point`. It may be used again.
     ///
-    /// Panics if the record that `point` was taken in has ended, or if an earlier place was rolled
-    /// back to since.
+    /// Panics if `point` is another transaction's, if the record that it was taken in has ended, or
+    /// if an earlier place was rolled back to since.
     pub fn roll_back_to(&mut self, point: SavePoint) {
-        let (_, writes_start) = self.buffer.record_start();
-        assert!(point.writes >= writes_start, "the record has ended");
-        assert!(point.writes <= self.buffer.writes.len(), "it was given up");
-        self.buffer.truncate(point.writes);
+        assert_eq!(point.transaction, self.id, "another transaction's");
+        let buffer = &mut self.buffer;
+        assert_eq!(point.records, buffer.ended.len(), "the record has ended");
+        // Other writes may have come to the same place.
+        let is_there = point.writes <= buffer.writes.len()
+            && point.serial == buffer.serial_before(point.writes);
+        assert!(is_there, "it was given up");
+        buffer.truncate(point.writes);
     }
 
     /// The value of `key` with the writes of this transaction. Copies a value that is not in these
     /// writes, because other threads may read at the same time. [`Transaction::get_ref`] does not.
     pub fn get(&self, key: &[u8]) -> Result<Option<Cow<'_, [u8]>>, Error> {
+        self.check_readable()?;
         let Some(newest) = self.buffer.newest.get(key) else {
             return Ok(self.snapshot().get(key)?.map(|v| Cow::Owned(v.to_vec())));
         };
@@ -199,6 +242,7 @@ impl Transaction {
 
     /// The same as `get`, but lends the value until the next call instead of copying it.
     pub fn get_ref(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
+        self.check_readable()?;
         let snapshot = self.snapshot.get_mut();
         let snapshot = snapshot.unwrap_or_else(PoisonError::into_inner);
         let Some(newest) = self.buffer.newest.get(key) else {
@@ -219,6 +263,7 @@ impl Transaction {
 
     /// The keys in `from..to`, starting before the first pair.
     pub fn scan(&self, from: &[u8], to: &[u8]) -> Result<TransactionScan<'_>, Error> {
+        self.check_readable()?;
         let to = to.max(from); // `BTreeMap::range` panics on a range that ends before it starts.
         let range = (Bound::Included(from), Bound::Excluded(to));
         Ok(TransactionScan {
@@ -389,6 +434,16 @@ impl Buffer {
         self.ended.clear();
     }
 
+    /// Whether the last writes are only counted.
+    fn is_over(&self) -> bool {
+        self.encoded_end(self.writes.len()) > self.encoded.len()
+    }
+
+    /// The `serial` of the last of the first `writes` writes, or 0 if there is none.
+    fn serial_before(&self, writes: usize) -> u64 {
+        writes.checked_sub(1).map_or(0, |at| self.writes[at].serial)
+    }
+
     /// Where a record ending at `writes_end` ends in `encoded`.
     fn encoded_end(&self, writes_end: usize) -> usize {
         if writes_end == 0 {
@@ -404,13 +459,31 @@ impl Buffer {
         (self.encoded_end(writes_end), writes_end)
     }
 
-    fn push(&mut self, write: Write) {
+    /// Adds a write to the record that has not ended, which may have `record_bytes_max` bytes.
+    fn push(&mut self, write: Write, record_bytes_max: u64) {
+        self.pushed += 1;
+        let serial = self.pushed;
         let (kind, key) = match write {
             Write::Put { key, .. } => (Kind::Put, key),
             Write::Delete { key } => (Kind::Delete, key),
             Write::Merge { key, .. } => (Kind::Merge, key),
         };
         let position = u32::try_from(self.writes.len()).expect("fewer than 2^32 writes");
+        let start = self.encoded_end(self.writes.len());
+        let len = usize::try_from(ffi::encoded_len(&write)).expect("64 bits");
+        let end = start.saturating_add(len);
+        let (record_start, _) = self.record_start();
+        if (end - record_start) as u64 > record_bytes_max {
+            self.writes.push(Written {
+                kind,
+                key_len: 0,
+                body_len: 0,
+                previous: None,
+                end,
+                serial,
+            });
+            return;
+        }
         let [key_len, body_len] = ffi::encode(&write, &mut self.encoded);
         let previous = match self.newest.get_mut(key) {
             Some(newest) => Some(std::mem::replace(newest, position)),
@@ -424,7 +497,8 @@ impl Buffer {
             key_len,
             body_len,
             previous,
-            end: self.encoded.len(),
+            end,
+            serial,
         });
     }
 
@@ -454,6 +528,9 @@ impl Buffer {
     fn truncate(&mut self, len: usize) {
         while self.writes.len() > len {
             let write = self.writes.pop().expect("there are more than `len`");
+            if write.end > self.encoded.len() {
+                continue; // It was only counted.
+            }
             let key_end = write.end - write.body_len as usize;
             let key = &self.encoded[key_end - write.key_len as usize..key_end];
             match write.previous {
@@ -463,7 +540,6 @@ impl Buffer {
                 None => drop(self.newest.remove(key)),
             }
         }
-        self.encoded
-            .truncate(self.writes.last().map_or(0, |write| write.end));
+        self.encoded.truncate(self.encoded_end(len));
     }
 }

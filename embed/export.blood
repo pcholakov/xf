@@ -6,7 +6,7 @@ priv const EXPORT: std.hot.BoxKey<xf.disk.Export> = std.hot.box_key<xf.disk.Expo
 /// Begins an export of the published root. The host has to release it.
 @export("xf_export")
 pub fn c_export(store: u64, mut made: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         let begun = try held.export()
         let own = match move begun {
             .Ok(e) => move e

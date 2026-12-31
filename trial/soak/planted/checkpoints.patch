@@ -15,4 +15,4 @@ diff --git a/engine/loan.blood b/engine/loan.blood
 +            .None
          }
          .Second { job, halfway } => {
-             if job.is_done() && !is_wanted && !is_new {
+             if job_is_done(job) && !is_wanted && !is_new {

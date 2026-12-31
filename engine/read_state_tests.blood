@@ -18,7 +18,7 @@ test "readers see a record that takes several locks only when all of it is there
     for n in 0..10 { record.push(key_of(n), .Value, body) }
     let seen: Vec<u64> = []
     h.with { mut s =>
-        s.slabs = slab_pool_growable() // Nobody gives it any.
+        s.slabs = slab_pool_of(4) // Nobody gives it any.
         let next: Option<u64> = .Some(0)
         while next is .Some(first) {
             next = read_state_write(mut s, Lsn { raw: 1 }, record, first)

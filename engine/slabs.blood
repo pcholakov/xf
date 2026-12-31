@@ -39,9 +39,6 @@ priv fn slab_hand_over(mut slab: OwnedSlab, owner: u64) {
 /// last, so whoever takes one writes each byte before reading it.
 pub struct SlabPool {
     priv free: Vec<OwnedSlab>,
-    /// Whether `take` may ask the system for a slab when none is free. A store fills its pool from
-    /// `Env` before it writes, so that each slab was counted, and its pool never grows.
-    priv is_growable: bool,
     /// How many slabs the last memtable had that came back, and the one before it. As many as the
     /// larger one had are kept for the next. With only the last one, a small memtable, as after an
     /// early checkpoint, would give the memory away that a full one needs right after.
@@ -53,18 +50,13 @@ pub struct SlabPool {
 /// somebody put there, so whoever writes more than was reserved for it traps at that write.
 priv fn slab_pool_reserved(count: u64) -> SlabPool {
     SlabPool {
-        free: Vec.with_capacity<OwnedSlab>(count), is_growable: false, last: 0, before_last: 0,
+        free: Vec.with_capacity<OwnedSlab>(count), last: 0, before_last: 0,
     }
 }
 
-/// A free slab: see `is_growable` for when there is none.
+/// A free slab. There is one: a store fills its pool from `Env` before it writes.
 priv fn SlabPool.take(mut p: SlabPool) -> OwnedSlab {
-    p.free.pop() catch {
-        std.NotFound => {
-            assert p.is_growable
-            slab_new(0)
-        }
-    }
+    p.free.pop() catch { std.NotFound => assert false }
 }
 
 /// Takes back all slabs of a memtable that nobody reads any more: those of its entries and of its

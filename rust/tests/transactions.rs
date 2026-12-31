@@ -159,6 +159,106 @@ fn a_record_is_refused_before_later_ones_can_read_it() {
     assert_eq!(store.progress().unwrap().applied, 3);
 }
 
+/// The most memory that the process has had, in bytes.
+#[cfg(target_os = "linux")]
+fn memory_peak() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    let kib: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kib * 1024
+}
+
+/// The length of the second value does not even fit into the 32 bits that it has in a record. The
+/// system gives these values no memory, because nobody writes to them or copies them.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_huge_write_is_refused_before_it_is_copied() {
+    let dir = Dir::new("huge");
+    let mut store = create(&dir, &Tail::default());
+    let small = Write::Put {
+        key: b"a",
+        value: b"kept",
+    };
+    store.apply(1, &[small], false).unwrap();
+    for len in [3 << 30, (1 << 32) + 1] {
+        let value = &vec![0; len];
+        let huge = [small, Write::Put { key: b"b", value }];
+        let too_large = Error::RecordTooLarge;
+        assert_eq!(store.apply(2, &huge, false), Err(too_large.clone()));
+        assert_eq!(store.seal(2, &huge), Err(too_large.clone()));
+        assert_eq!(store.try_apply(2, &huge), Err(too_large.clone()));
+        assert_eq!(store.try_seal(2, &huge), Err(too_large.clone()));
+        // The reason that a caller hears first is still the same.
+        assert_eq!(store.apply(1, &huge, false), Err(Error::OutOfOrder));
+
+        let mut transaction = store.begin().unwrap();
+        transaction.put(b"b", b"before");
+        let point = transaction.save_point();
+        let bytes = transaction.bytes_len();
+        transaction.merge(b"b", value);
+        transaction.delete(b"a");
+        assert_eq!(transaction.bytes_len(), bytes + 9 + 1 + len + 9 + 1);
+        assert_eq!(transaction.get(b"b"), Err(too_large.clone()));
+        assert_eq!(transaction.get_ref(b"a"), Err(too_large.clone()));
+        assert_eq!(transaction.scan(b"", b"c").err(), Some(too_large.clone()));
+        transaction.roll_back_to(point);
+        assert_eq!(transaction.get_ref(b"b").unwrap(), Some(&b"before"[..]));
+        assert_eq!(transaction.get_ref(b"a").unwrap(), Some(&b"kept"[..]));
+        transaction.put(b"b", value);
+        assert_eq!(transaction.end_record(2, false), Err(too_large));
+        assert_eq!((transaction.bytes_len(), transaction.is_empty()), (0, true));
+        assert_eq!(transaction.get(b"b").unwrap(), None);
+    }
+    assert!(memory_peak() < 1 << 30);
+    assert_eq!(store.progress().unwrap().applied, 1);
+}
+
+/// The point is where the next record starts, so its place alone does not tell them apart.
+#[test]
+#[should_panic(expected = "the record has ended")]
+fn a_save_point_of_an_earlier_record_panics() {
+    let dir = Dir::new("ended");
+    let mut store = create(&dir, &Tail::default());
+    let mut transaction = store.begin().unwrap();
+    transaction.put(b"a", b"1");
+    let point = transaction.save_point();
+    transaction.end_record(1, false).unwrap();
+    transaction.put(b"b", b"2");
+    transaction.roll_back_to(point);
+}
+
+/// Both transactions start without writes, so the place alone does not tell them apart.
+#[test]
+#[should_panic(expected = "another transaction's")]
+fn a_save_point_of_an_earlier_transaction_panics() {
+    let dir = Dir::new("other-transaction");
+    let mut store = create(&dir, &Tail::default());
+    let mut first = store.begin().unwrap();
+    let point = first.save_point();
+    first.put(b"a", b"1");
+    first.end_record(1, false).unwrap();
+    first.commit(&mut store).unwrap();
+    let mut second = store.begin().unwrap();
+    second.put(b"b", b"2");
+    second.roll_back_to(point);
+}
+
+/// Another write has taken the place that was given up.
+#[test]
+#[should_panic(expected = "it was given up")]
+fn a_save_point_that_was_given_up_panics() {
+    let dir = Dir::new("given-up");
+    let mut store = create(&dir, &Tail::default());
+    let mut transaction = store.begin().unwrap();
+    let outer = transaction.save_point();
+    transaction.put(b"a", b"1");
+    let inner = transaction.save_point();
+    transaction.roll_back_to(outer);
+    transaction.put(b"b", b"2");
+    transaction.put(b"c", b"3");
+    transaction.roll_back_to(inner);
+}
+
 #[test]
 fn a_transaction_does_not_commit_over_records_that_it_did_not_see() {
     let dir = Dir::new("outdated");

@@ -1,6 +1,6 @@
 # `xf` Tutorial in Rust
 
-This five-step guide walks through embedding `xf` from Rust, from crash recovery to zero-copy scans, merge operators, background helpers, and verified live exports. (For Blood callers, see the [Blood Tutorial](BLOOD_TUTORIAL.md).)
+This five-step guide walks through embedding `xf` from Rust, from crash recovery to scans, merge operators, background helpers, and verified live exports. (For Blood callers, see the [Blood Tutorial](BLOOD_TUTORIAL.md).)
 
 `xf` is built for distributed databases and replicated systems, where correctness and predictability come first.
 
@@ -59,11 +59,11 @@ fn step_one(dir: &Path) -> Result<(), Error> {
 
 ---
 
-## Step 2: Zero-Copy Snapshots, Scans, and Concurrent Readers
+## Step 2: Snapshots, Scans, and Concurrent Readers
 
 One thread writes through `&mut Store`. Any number of threads read through a cloned `Reader`, which creates immutable `Snapshot` handles pinned to the latest applied LSN. For a single key, `reader.get(key)` costs less: it returns a copy of the newest value, and takes no snapshot slot when the key's complete in-memory versions (base value and operands) fit in one slice (up to 4,096 versions or 256 KiB, or a single larger entry) and cached blocks. Use a `Snapshot` when several reads must see the same state.
 
-Reads lend memory owned by the store instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
+Snapshots and scans lend memory that the store owns, instead of copying it into a `Vec<u8>`. Rust enforces the borrow lifetime at compile time: you cannot call `get` a second time on the same `Snapshot` while still holding the first `&[u8]`.
 
 ```rust
 use std::thread;
@@ -87,7 +87,7 @@ fn step_two(store: &mut Store) -> Result<(), Error> {
     let handle = thread::spawn(move || -> Result<(), Error> {
         assert_eq!(snap.lsn(), 1);
 
-        // Zero-copy point read: copy only if the bytes must outlive the next call.
+        // The value is lent: copy it only if the bytes must outlive the next call.
         let name: Vec<u8> = snap.get(b"user:2")?.expect("present").to_vec();
         assert_eq!(name, b"grace");
 

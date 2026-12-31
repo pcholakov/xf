@@ -128,9 +128,10 @@ priv fn read_table(dir: str, info: xf.TableInfo) -> Vec<u8>
 }
 
 /// Locks the directory for exports at `path`, and makes it if there is none.
-priv fn open_exports(path: str) -> Directory
+priv fn open_exports(to: str) -> Directory
     needs { std.sys.Fs } fails { std.sys.IoError, ExportRefused }
 {
+    let path = std.sys.Fs.resolve(to)? // First, so that a `chdir` cannot lead it astray half way.
     try {
         if std.sys.Fs.exists(path)? && exports_in(path)?.len() > 0 {
             // Before locking, so that a stranger's directory does not even gain a lock file.
@@ -138,7 +139,7 @@ priv fn open_exports(path: str) -> Directory
             // The first export made the directory's name durable before it wrote anything.
             let d = Directory.open(path)?
             errdefer Directory.close(move d)
-            if !has_only_exports(path)? { fail ExportRefused.Taken }
+            if !has_only_exports(d.path)? { fail ExportRefused.Taken }
             return d
         }
         Directory.create_to_fill(path)?
@@ -232,6 +233,20 @@ priv fn read_export(path: str, root: xf.Root) -> xf.Manifest
     manifest
 }
 
+/// Two paths of the host, both absolute and without symlinks. If the process changes its directory
+/// meanwhile, both still start from the same one.
+priv fn resolve_both(a: str, b: str) -> (str, str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    // Then at most one starts from there. An empty path is refused, and must not become `here`.
+    let is_any_absolute = std.path.is_abs(a) || std.path.is_abs(b)
+    if is_any_absolute || a.is_empty() || b.is_empty() {
+        return (std.sys.Fs.resolve(a)?, std.sys.Fs.resolve(b)?)
+    }
+    let here = std.sys.Fs.resolve(".")?
+    (std.sys.Fs.resolve(std.path.join(here, a))?, std.sys.Fs.resolve(std.path.join(here, b))?)
+}
+
 /// Checks the log and reads the manifest of an export. Changes no file (rule 5).
 priv fn Store.import_manifest(from: str, root: xf.Root, log: LogRange) -> xf.Manifest
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
@@ -280,19 +295,20 @@ pub fn Store.import_in(
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
     defer release_env_option(move env)
-    let manifest = Store.import_manifest(from, root, log)?
+    let (source, target) = resolve_both(from, path)?
+    let manifest = Store.import_manifest(source, root, log)?
     if env is .Some(shared) {
         if !shared.has_room(manifest.config, manifest.tables) { fail StoreRefused.MemoryFull }
     }
-    let directory = Directory.create_to_fill(path) catch {
+    let directory = Directory.create_to_fill(target) catch {
         DirectoryLocked {} => fail StoreRefused.Locked
         DirectoryTaken {} => fail StoreRefused.Exists
         e => fail e
     }
     errdefer Directory.close(move directory)
     let engine = try {
-        copy_import_tables(from, mut directory, manifest)?
-        provide { TablesToRead(path) } {
+        copy_import_tables(source, mut directory, manifest)?
+        provide { TablesToRead(directory.path) } {
             if env is .Some(shared) {
                 xf.Store.open_in(shared, manifest.clone(), options)?
             } else {
@@ -308,7 +324,7 @@ pub fn Store.import_in(
     errdefer xf.Store.close(move engine)
     finish_import(directory, engine, manifest)?
     assert engine.root_published() == root
-    Store.at_root(move engine, move directory, options)
+    store_at_root(move engine, move directory, options)
 }
 
 /// Makes a store in `path` from the export of `root` in the directory `from`. The caller then

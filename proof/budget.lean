@@ -754,7 +754,7 @@ falls due from `start` on, over `steps`. -/
 def dueOf (start steps work progress : Nat) : Nat :=
   (work * min (progress - start) steps + steps - 1) / steps
 
-/-- `Job.advance`, from `done` to `after`. It merges whole entries, so it can go beyond `wanted`, but
+/-- `job_advance`, from `done` to `after`. It merges whole entries, so it can go beyond `wanted`, but
 by less than the two of `entries` bytes that it takes last. -/
 structure Advance (work entries wanted done after : Nat) : Prop where
   within : after ≤ work

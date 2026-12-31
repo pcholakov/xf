@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::os::fd::FromRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -161,6 +161,164 @@ fn apply_refuses_modes_that_mean_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Another store's loan would put that one's tables in the place of the writes here.
+#[test]
+fn a_store_does_not_take_the_loan_of_another() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-loan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let finish = |loan| while loan_advance(&shared, loan, u64::MAX).unwrap() {};
+    let log = LogRange {
+        trimmed: 0,
+        highest: 1,
+    };
+    let (config, options) = (Config::default(), LocalOptions::default());
+    let stores = ["a", "b"].map(|name| {
+        let (store, _lock, _) = create(0, &shared, &dir.join(name), log, config, options).unwrap();
+        // A new store has nothing to do, but goes on so far that it can take a seal.
+        assert_eq!(lend(&shared, store), Ok(None));
+        let mut writes = Vec::new();
+        let (key, value) = (name.as_bytes(), name.as_bytes());
+        encode(&Write::Put { key, value }, &mut writes);
+        apply(&shared, store, 1, &writes, Mode::Seal).unwrap();
+        let loan = lend(&shared, store).unwrap().unwrap();
+        finish(loan);
+        (store, loan)
+    });
+    let [(a, loan_a), (b, loan_b)] = stores;
+    let (own, none) = (LoanId { slot: a, ..loan_a }, LoanId { slot: 0, ..loan_a });
+    for (store, loan) in [(a, loan_b), (b, loan_a), (a, own), (a, none)] {
+        for is_over in [true, false] {
+            let refused = take_back(&shared, store, loan, is_over);
+            assert_eq!(refused, Err(Error::Unexpected(INVALID)));
+        }
+    }
+    for (name, store, loan) in [("a", a, loan_a), ("b", b, loan_b)] {
+        take_back(&shared, store, loan, true).unwrap();
+        // The next loan publishes the root of the seal.
+        let loan = lend(&shared, store).unwrap().unwrap();
+        finish(loan);
+        take_back(&shared, store, loan, true).unwrap();
+        assert!(close(&shared, store));
+        let (store, _lock, _) = open(0, &shared, &dir.join(name), log, options).unwrap();
+        let (snapshot, lsn) = snapshot(&shared, store).unwrap();
+        assert_eq!(lsn, 1);
+        let value = snapshot_get(&shared, snapshot, name.as_bytes(), Wait::ForDisk);
+        // SAFETY: Blood lends the value until the next call on `snapshot`.
+        let value = unsafe { value.unwrap().unwrap().bytes() };
+        assert_eq!(value, name.as_bytes());
+        snapshot_release(&shared, snapshot);
+        assert!(close(&shared, store));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A new store in a directory of its own, which has a table to make.
+fn sealed_store(name: &str) -> (PathBuf, Arc<Shared>, u64) {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let (log, config, options) = (
+        LogRange::default(),
+        Config::default(),
+        LocalOptions::default(),
+    );
+    let (store, _lock, _) = create(0, &shared, &dir.join("s"), log, config, options).unwrap();
+    assert_eq!(lend(&shared, store), Ok(None));
+    let mut writes = Vec::new();
+    let (key, value) = (b"key", b"value");
+    encode(&Write::Put { key, value }, &mut writes);
+    apply(&shared, store, 1, &writes, Mode::Seal).unwrap();
+    (dir, shared, store)
+}
+
+/// A host that repeats a call, or gives a loan back too early, harms neither the store nor the loan
+/// that is out.
+#[test]
+fn only_a_loan_that_is_out_and_over_can_be_taken_back() {
+    let (dir, shared, store) = sealed_store("late-loan");
+    let refused = Err(Error::Unexpected(INVALID));
+    let refuses = |loan: LoanId| {
+        for is_over in [true, false] {
+            assert_eq!(take_back(&shared, store, loan, is_over), refused);
+        }
+        assert_eq!(
+            loan_advance(&shared, loan, 1),
+            Err(Error::Unexpected(INVALID))
+        );
+    };
+    let finish = |loan| while loan_advance(&shared, loan, u64::MAX).unwrap() {};
+
+    // The first makes the table, and the second publishes the root.
+    let first = lend(&shared, store).unwrap().unwrap();
+    assert_eq!(take_back(&shared, store, first, true), refused);
+    finish(first);
+    take_back(&shared, store, first, true).unwrap();
+    refuses(first);
+    let second = lend(&shared, store).unwrap().unwrap();
+    assert_eq!(second.slot, first.slot);
+    assert_eq!(second.serial, first.serial + 1);
+    refuses(first);
+    assert_eq!(take_back(&shared, store, second, true), refused);
+    assert_eq!(progress(&shared, store).unwrap().durable, 0);
+    finish(second);
+    refuses(first);
+    refuses(LoanId {
+        serial: second.serial + 1,
+        ..second
+    });
+    take_back(&shared, store, second, true).unwrap();
+    refuses(second);
+    assert_eq!(progress(&shared, store).unwrap().durable, 1);
+    apply(&shared, store, 2, &[], Mode::Checkpoint).unwrap();
+    assert!(close(&shared, store));
+    refuses(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Threads ask for work while the store closes. All of it is lent, so none may get any: not even
+/// between the moment that `close` drops the loan and the end of the store.
+#[test]
+fn a_store_that_closes_lends_nothing() {
+    for round in 0..CLOSE_ROUNDS {
+        let (dir, shared, store) = sealed_store(&format!("close-{round}"));
+        let loan = lend(&shared, store).unwrap().unwrap();
+        let began = Barrier::new(4);
+        let lent = thread::scope(|scope| {
+            let ask = || {
+                began.wait();
+                loop {
+                    match lend(&shared, store) {
+                        Ok(None) | Err(Error::Unexpected(BUSY)) => {}
+                        Err(Error::Unexpected(INVALID)) => return None, // It is closed.
+                        other => return Some(other),
+                    }
+                }
+            };
+            let threads = [(); 3].map(|()| scope.spawn(ask));
+            began.wait();
+            while !close(&shared, store) && shared.stop.get().is_none() {
+                std::hint::spin_loop();
+            }
+            threads.map(|thread| thread.join().unwrap())
+        });
+        assert_eq!(lent, [None, None, None], "round {round}");
+        assert_eq!(shared.stop.get(), None, "round {round}");
+        let orphan = loan_advance(&shared, loan, 1);
+        assert_eq!(orphan, Err(Error::Unexpected(INVALID)), "round {round}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+const CLOSE_ROUNDS: u64 = 200;
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 
@@ -250,6 +408,8 @@ struct World {
     shared: Arc<Shared>,
     numbers: Mutex<Vec<u64>>,
     lsn: AtomicU64,
+    /// The `serial` of the newest loan.
+    serial: AtomicU64,
     is_closed: AtomicBool,
     /// Where exports go.
     exports: PathBuf,
@@ -350,7 +510,7 @@ type Answer = (Result<i32, Error>, &'static [Error]);
 /// One call of any kind, on any number.
 fn step(w: &World, r: &mut Random) -> Answer {
     let number = w.number(r);
-    match r.below(23) {
+    match r.below(26) {
         0..7 => apply_anything(w, r, number),
         // SAFETY: takes no pointers.
         7 => (call(&w.shared, || unsafe { xf_publish(number) }), &[]),
@@ -360,6 +520,7 @@ fn step(w: &World, r: &mut Random) -> Answer {
         15 => scan_anything(w, r, number),
         16 | 17 => next_anywhere(w, r, number),
         18..21 => export_anything(w, r, number),
+        21..24 => lend_anything(w, r, number),
         _ => give_back(w, r, number),
     }
 }
@@ -550,6 +711,43 @@ fn export_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     }
 }
 
+/// Lends work, does some of a loan, or gives one back: the newest, one before it, or none at all.
+fn lend_anything(w: &World, r: &mut Random, number: u64) -> Answer {
+    let serial = w
+        .serial
+        .load(Ordering::Relaxed)
+        .wrapping_sub(r.below(8) / 6);
+    let context = context_of(&w.shared);
+    let store = w.numbers.lock().unwrap()[0];
+    let result = match r.below(4) {
+        0 => {
+            let mut loan = LoanId::default();
+            // SAFETY: the pointers go to separate fields of `loan`.
+            let result = call(&w.shared, || unsafe {
+                xf_lend(number, &mut loan.slot, &mut loan.serial)
+            });
+            if result == Ok(OK) {
+                w.serial.store(loan.serial, Ordering::Relaxed);
+                w.add(loan.slot);
+            }
+            result
+        }
+        1 | 2 => {
+            let bytes = r.below(20_000);
+            // SAFETY: takes no pointers, except `context`, which belongs to `shared`.
+            call(&w.shared, || unsafe {
+                xf_loan_advance(number, serial, context, bytes)
+            })
+        }
+        // Always as if it were over, since a store that drops work can only be closed.
+        // SAFETY: takes no pointers.
+        _ => call(&w.shared, || unsafe {
+            xf_take_back(store, number, serial, 1)
+        }),
+    };
+    (result, &[])
+}
+
 fn give_back(w: &World, r: &mut Random, number: u64) -> Answer {
     let is_store = number == w.numbers.lock().unwrap()[0];
     let kind = r.below(if is_store { 40 } else { 5 });
@@ -625,6 +823,7 @@ fn run(seed: u64) {
         shared,
         numbers: Mutex::new(vec![store]),
         lsn: AtomicU64::new(1),
+        serial: AtomicU64::new(0),
         is_closed: AtomicBool::new(false),
         exports: dir.join("exports"),
     });

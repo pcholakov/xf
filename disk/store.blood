@@ -155,7 +155,7 @@ pub fn Store.create_in(
     let directory = Store.new_directory(path)?
     errdefer Directory.close(move directory)
     let engine = try {
-        provide { TablesToRead(path) } {
+        provide { TablesToRead(directory.path) } {
             if env is .Some(shared) {
                 xf.Store.create_in(shared, config, options)?
             } else {
@@ -171,7 +171,7 @@ pub fn Store.create_in(
     assert engine.applied().raw == 0
     assert engine.config().levels == config.levels
     write_first_root(engine, directory)?
-    Store.at_root(move engine, move directory, options)
+    store_at_root(move engine, move directory, options)
 }
 
 /// Makes a store in `path`, and its empty root durable. The directory above must exist and be
@@ -190,7 +190,7 @@ pub fn Store.create(
 }
 
 /// A store whose defined root is durable, and which has no records after it.
-pub fn Store.at_root(
+priv fn store_at_root(
     move engine: xf.Store,
     move directory: Directory,
     options: xf.LocalOptions,
@@ -208,9 +208,10 @@ pub fn Store.at_root(
 priv fn Store.find_root(path: str, log: LogRange) -> (Directory, xf.Manifest)
     needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
 {
+    let full = std.sys.Fs.resolve(path)? // First, so that a `chdir` leads both calls to one place.
     // Also when there is no directory.
-    if !has_manifest(path)? { fail StoreRefused.NoManifest }
-    let directory = Directory.open(path) catch {
+    if !has_manifest(full)? { fail StoreRefused.NoManifest }
+    let directory = Directory.open(full) catch {
         DirectoryLocked {} => fail StoreRefused.Locked
         e => fail e
     }
@@ -228,7 +229,6 @@ priv fn Store.find_root(path: str, log: LogRange) -> (Directory, xf.Manifest)
 
 /// Makes the visible root durable, then removes what no root needs (rules 3 and 4).
 priv fn Store.rewrite_root_on_open(
-    path: str,
     engine: xf.Store,
     directory: Directory,
     manifest: xf.Manifest,
@@ -238,8 +238,8 @@ priv fn Store.rewrite_root_on_open(
     directory.permit.write_manifest_again(manifest)?
     directory.permit.unmark()?
     // Leftovers may be what filled the disk, so they go before the reserve needs room.
-    directory.permit.delete_unfinished()?
-    for id in leftovers_in(path, engine.held())? { directory.permit.delete_table(id)? }
+    delete_unfinished_files(directory.permit)?
+    for id in leftovers_in(directory.path, engine.held())? { directory.permit.delete_table(id)? }
     directory.permit.reserve_again(manifest)?
     assert engine.root_published().lsn == manifest.lsn
 }
@@ -258,7 +258,7 @@ pub fn Store.open_in(
     errdefer Directory.close(move directory)
     let engine = try {
         // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
-        provide { TablesToRead(path) } {
+        provide { TablesToRead(directory.path) } {
             if env is .Some(shared) {
                 xf.Store.open_in(shared, manifest.clone(), options)?
             } else {
@@ -272,8 +272,8 @@ pub fn Store.open_in(
         e => fail e
     }
     errdefer xf.Store.close(move engine)
-    Store.rewrite_root_on_open(path, engine, directory, manifest)?
-    Store.at_root(move engine, move directory, options)
+    Store.rewrite_root_on_open(engine, directory, manifest)?
+    store_at_root(move engine, move directory, options)
 }
 
 /// Opens the store in `path` at the newest root it can see. The caller then replays the records
@@ -429,8 +429,8 @@ pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stoppe
 /// it to see how far `lsn_durable` has got. It asks nothing of the disk, and waits for nobody who
 /// does: files that nothing needs any more are only queued.
 pub fn Store.notice_published(mut s: Store) {
-    if s.engine.unpublished() is .None { return }
     let root = s.engine.root_defined()
+    if s.engine.root_published() == root { return }
     if s.turn.published() != .Some(root) { return }
     assert root.lsn >= s.lsn_durable()
     s.engine.mark_published(root)
@@ -447,12 +447,12 @@ priv fn queue_leftovers(mut s: Store, ids: Vec<xf.ContentId>) {
 /// The same as `notice_published`, and deletes what was queued before. Without that, files would
 /// build up in a store that never lends, if its cycles have few records.
 priv fn Store.let_go_of_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
-    let (root, before) = (s.lsn_durable(), s.leftovers.clone())
+    let (root, before) = (s.lsn_durable(), s.leftovers.len())
     s.notice_published()
     if s.lsn_durable() == root { return }
     assert s.lsn_durable() > root
-    let newer = [id for id in s.leftovers if !before.contains(id)]
-    s.leftovers = before
+    let newer = s.leftovers[before..s.leftovers.len()].to_vec() // Those just queued.
+    s.leftovers.truncate(before)
     while s.delete_leftover() {}
     queue_leftovers(mut s, newer)
 }

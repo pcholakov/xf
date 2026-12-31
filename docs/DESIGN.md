@@ -1,6 +1,6 @@
 # `xf`: design note
 
-This is the design of 0.0.3. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
+This is the design of 0.0.5. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
 engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
 binding](#from-rust), with transactions. Object storage is not built.
 
@@ -319,8 +319,16 @@ to apply a record.
 
 **A seal is a checkpoint that does not wait for its tables.** `Record.is_sealing` ends the cycle, and
 leaves the frozen memtable to the next loan. Once that is back, the next `lend` defines the root, and
-the loan that it gives publishes it. No other record has to come, so a log that goes quiet
-after a seal becomes durable by itself.
+the loan that it gives publishes it.
+
+**A log that goes quiet after a seal needs no other record, but it does need calls.** The helper
+cannot start the next loan itself. So the root becomes durable only if the caller keeps calling
+`lend`, or in Rust `Store::progress`, which takes back what the helper has finished and lends what
+comes next. It takes at least two such calls: one after the tables are made, and one after the root
+is published. If nobody lends, as in Rust without a helper, `progress` alone never makes a seal
+durable. Later records then do the work. `Store::seal` avoids that: without a helper, it applies a
+checkpoint that makes its own tables, and `Store::publish` then makes the root durable.
+`Store::try_seal` does not, so start a helper before you use it.
 
 - **It changes no root.** The log says that the record is a checkpoint, and that alone ends the
   cycle. Each replica may seal or not. The flush reads only the frozen memtable, so records that come
@@ -1051,12 +1059,16 @@ The crate [`xf`](../rust/README.md) is a Rust program's way to a store: `Store`,
 `Transaction`, `Export` and the trait `Operators`. Under it is a C interface (`embed/`). A call
 through it should cost what the same call costs inside Blood, so:
 
-- **Reads lend.** `Snapshot::get` returns `&[u8]` in the store's own memory. `Scan` gets many pairs
-  in one call and goes through them without another. The borrow ends at the next call on the same
-  snapshot or scan, and Rust's compiler enforces that. Neither copies nor allocates in Rust.
+- **Snapshots and scans lend.** `Snapshot::get` returns `&[u8]` in memory that Blood owns. `Scan`
+  gets many pairs in one call and goes through them without another. The borrow ends at the next
+  call on the same snapshot or scan, and Rust's compiler enforces that. Neither copies nor allocates
+  in Rust. Blood still does its own work first: it unpacks blocks, merges operands, and copies the
+  result into the buffer that it lends. `Reader::get` copies the value once more, into a `Vec` of
+  the caller.
 - **Operators write into the store's memory.** They get an `Output` with as much room as a result may
   take. The store fills it with zeros first, so an operator never sees other bytes.
-- **Writes are encoded once,** into a buffer that the store keeps, and read from there in place.
+- **Writes are encoded once.** That copies them into a buffer that the store keeps. Blood reads them
+  there, and copies them into its memtable.
 - **Failures stay on their side.** A panic never crosses into Blood, and a trap never into Rust: each
   becomes `Error::Stopped`.
 
@@ -1547,7 +1559,8 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 **The first two targets after 0.0.1,** in this order. 0.0.2 has steps 0–6 of target 4: `Env`, the
 shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. 0.0.3 adds
 [memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share), and format `XFM7` for
-a fix to [what a level should hold](#choosing-what-to-compact). Step 7 is optional: see
+a fix to [what a level should hold](#choosing-what-to-compact). 0.0.4 and 0.0.5 add [records that do
+not wait](#records-that-do-not-wait), and change no format. Step 7 is optional: see
 [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0

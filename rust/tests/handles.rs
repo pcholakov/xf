@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Barrier, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use xf::{
     Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Reader, Snapshot,
@@ -220,6 +220,43 @@ fn a_store_starts_with_the_last_handle() {
     }
     assert_eq!(take_all(&mut store).len(), 2);
     assert_eq!(env.stats().unwrap().stores_open, 1);
+}
+
+/// The helper has its handle from the start. If there is none, it does not start.
+#[test]
+fn a_helper_makes_a_root_durable_after_another_store_took_all_handles() {
+    let alone = Alone::new("helper");
+    let config = Config::default();
+    let env = env_for(2, config);
+    let mut filler = create(&env, &alone.dir.join("filler"), config, Failing::default()).unwrap();
+    let mut store = create(&env, &alone.dir.join("a"), config, Failing::default()).unwrap();
+    let mut snapshots = take_all(&mut filler);
+    let refused = store.start_helper().unwrap_err();
+    assert_eq!(refused.to_string(), Error::TooMany.to_string());
+
+    drop(snapshots.pop().unwrap());
+    store.start_helper().unwrap();
+    assert_eq!(take_all(&mut filler).len(), 0);
+    let put = Write::Put {
+        key: KEY,
+        value: b"1",
+    };
+    // More than one cycle, so that it needs its handle again after it gave work back.
+    for lsn in 1..=3 {
+        store.seal(lsn, &[put]).unwrap();
+        let start = Instant::now();
+        while store.progress().unwrap().durable < lsn {
+            assert!(start.elapsed() < Duration::from_secs(60), "it has stalled");
+            thread::yield_now();
+        }
+    }
+    drop(store);
+    assert_eq!(
+        take_all(&mut filler).len(),
+        2,
+        "the store's and its helper's"
+    );
+    drop(snapshots);
 }
 
 /// Threads that use one reader at once, so that it wants more than one handle.

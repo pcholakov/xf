@@ -305,7 +305,10 @@ priv fn ReadState.kept_only(s: ReadState, needed: Needed, pin: Pin) -> KeptOnly 
         let id = run_set_at(set, depth)
         if id == 0 { continue }
         let .Some(run) = s.runs.get_view(id) else { assert false }
-        if !needed.runs.contains(id) { out.metadata_bytes += level_run_memory_bytes(run) }
+        if !needed.runs.contains(id) {
+            out.metadata_bytes += level_run_memory_bytes(run)
+            out.memory_bytes += run.keys.len() // `SET_TABLE_BYTES` has room for the rest.
+        }
         for i in 0..level_run_len(run) {
             let row = level_run_row(run, i)
             if !seen.insert(row.id) { continue }

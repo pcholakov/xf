@@ -258,7 +258,7 @@ priv fn compact_until(mut s: Store, progress: Progress, lead: Progress, total_ma
     if s.phase is .First(_) {
         let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
         s.advance_due(mut job, .First, progress, lead, total_max)?
-        if !job.is_done() {
+        if !job_is_done(job) {
             s.phase = .First(job)
             return
         }
@@ -291,7 +291,7 @@ priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
     let before = job.work_done
     let shares = job_shares_new()
     defer job_shares_release(move shares)
-    job.advance(s.config, s.state, mut shares, work_wanted)?
+    job_advance(mut job, s.config, s.state, mut shares, work_wanted)?
     let done = job.work_done - before
     s.work.record += done
     s.work.cycle += done
@@ -300,17 +300,18 @@ priv fn Store.advance(mut s: Store, mut job: Job, work_wanted: u64)
 
 /// Plans the second half on the finished first one, whose outputs stay invisible for now.
 priv fn store_start_second(mut s: Store, move first: Job) {
-    s.traffic.written += tables_bytes(first.outputs())
-    let (added, changed, buffers) = first.install(mut s.visible)
+    s.traffic.written += first.written
+    let (added, changed, buffers) = job_install(move first, mut s.visible)
     s.visible.flush = level_run_new() // The first half has merged it into level 1.
     assert table_set_is_valid(s.visible, s.config)
     // The second half reads these tables.
     s.state.with { mut state => read_state_hold(mut state, std.mem.take(mut added)) }
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, changed | 1) }
     read_handle_note_metadata(s.state)
-    let job = Job.new(plan(s.config, .Second, s.visible, []), move buffers)
-    let planned = table_set_grown(s.visible, s.config)
-    if s.planned.level_growth < planned.level_growth { s.planned = planned }
+    let job = job_new(plan(s.config, .Second, s.visible, []), move buffers)
+    // Nothing else can differ between the two, and the larger growth allows the work of both.
+    let growth = table_set_grown(s.visible, s.config).level_growth
+    s.planned.level_growth = std.num.max(s.planned.level_growth, growth)
     assert job.work <= config_cycle_work_max(s.planned)
     s.phase = .Second { job, halfway: .Some(set) }
 }
@@ -351,8 +352,8 @@ priv fn Store.show_second(mut s: Store) -> WorkBuffers
         assert false
     }
     s.advance(mut job, job.work)?
-    s.traffic.written += tables_bytes(job.outputs())
-    let (added, changed, buffers) = job.install(mut s.visible)
+    s.traffic.written += job.written
+    let (added, changed, buffers) = job_install(move job, mut s.visible)
     assert table_set_is_valid(s.visible, s.config)
     s.state.with { mut state =>
         let set = read_state_intern_set(mut state, s.visible, changed)
@@ -370,7 +371,7 @@ priv fn Store.end_cycle(mut s: Store)
     let buffers = s.show_second()?
     assert level_run_len(s.visible.flush) == 0
     let level_1 = s.visible.levels[0]
-    let flush = Flush.new(level_1, s.applied, s.cycle, s.cycle_bytes, move buffers)
+    let flush = flush_new(level_1, s.applied, s.cycle, s.cycle_bytes, move buffers)
     s.phase = .Flush(flush)
     s.state.with { mut state => read_state_next_cycle(mut state) }
     s.cycle += 1
@@ -391,7 +392,7 @@ priv fn flush_until(mut s: Store, work_wanted: u64)
     if !(s.phase is .Flush(_)) { return }
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let before = flush.work_done
-    flush.advance(s.config, s.state, work_wanted)?
+    flush_advance(mut flush, s.config, s.state, work_wanted)?
     s.work.record_flush += flush.work_done - before
     s.phase = .Flush(flush)
 }
@@ -408,7 +409,8 @@ priv fn Store.finish_flush(mut s: Store)
 
 /// Defines a root that is due once its flush is here and done, even if no record follows.
 priv fn store_settle_root(mut s: Store) {
-    if s.is_root_due && s.phase is .Flush(flush) && flush.is_done() { store_define_root(mut s) }
+    let is_due = s.is_root_due && s.phase is .Flush(flush) && flush_is_done(flush)
+    if is_due { store_define_root(mut s) }
 }
 
 /// Defines the root of a flush that is done. Reads and writes no file.
@@ -417,7 +419,7 @@ priv fn store_define_root(mut s: Store) {
     s.lead_from = progress_at(s.config, s.cycle_cost, s.cycle_records)
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
-    let (added, shares, buffers) = Flush.finish(move flush)
+    let (added, shares, buffers) = flush_finish(move flush)
     let infos: Vec<TableInfo> = []
     for table in added {
         s.traffic.written += table.row.entry_bytes
@@ -430,7 +432,7 @@ priv fn store_define_root(mut s: Store) {
     s.defined = root_meta_new(s.config, s.defined.operators_id, lsn, cycle, set.clone(), s.visible)
     s.state.with { mut state => read_state_show_flush_set(mut state, set, std.mem.take(mut added)) }
     drop_unused_of(mut s)
-    let job = Job.new(plan(s.config, .First, s.visible, shares), move buffers)
+    let job = job_new(plan(s.config, .First, s.visible, shares), move buffers)
     s.planned = table_set_grown(s.visible, s.config)
     assert job.work <= config_cycle_work_max(s.planned)
     s.phase = .First(job)

@@ -25,14 +25,19 @@ pub linear struct DiskPermit {
     priv unfinished: Unfinished,
 }
 
-priv fn DiskPermit.drop(move p: DiskPermit) {
+/// Gives up the permit, and closes the unfinished file, if there is one.
+priv fn DiskPermit.close(move p: DiskPermit) needs { std.sys.Fs } {
     let DiskPermit { dir: _, unfinished } = move p
-    assert unfinished_is_closed(unfinished)
+    let last = unfinished
+    unfinished_close(mut last)
+    assert unfinished_is_closed(last)
 }
 
 /// A store's directory, locked against every other user until it is closed. Whoever has it is the
 /// only one to change files there.
 pub linear struct Directory {
+    /// Absolute and without symlinks, so that it still names this directory after a `chdir`.
+    /// Whoever has the `Directory` uses this, and no longer the path that the host gave.
     priv path: str,
     priv lock: std.os.Fd,
     priv permit: DiskPermit,
@@ -44,9 +49,7 @@ pub linear struct SharedDirectory { priv path: str, priv lock: std.os.Fd }
 /// Gives up being alone. From now on, only `take_turn` and `try_turn` let anybody change files.
 pub fn Directory.share(move d: Directory) -> (SharedDirectory, DiskTurn) needs { std.sys.Fs } {
     let Directory { path, lock, permit } = move d
-    let p = permit
-    unfinished_close(mut p.unfinished)
-    DiskPermit.drop(move p)
+    DiskPermit.close(move permit)
     let turn = DiskTurn.new(path)
     (SharedDirectory { path, lock }, turn)
 }
@@ -74,25 +77,26 @@ pub struct DirectoryTaken {}
 pub fn Directory.create(path: str) -> Directory
     needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked, DirectoryTaken }
 {
-    let above = std.path.parent(path) ?? ""
-    let parent = if above == "" { "." } else { above }
+    let full = std.sys.Fs.resolve(path)?
+    let above = std.path.parent(full) ?? full // Only the root has no parent.
+    let parent = if above == "" { "." } else { above } // `SimFs` resolves "a" to itself.
     // Until the name is durable. If two of us changed names here at the same time, a failed sync of
     // one could lose the name of the other, whose own sync would then succeed.
     let names: std.os.Fd = std.sys.Fs.open(parent, .Read)?
     defer std.sys.Fs.close_quiet(move names)
     std.sys.Fs.lock(names, .Exclusive)?
-    if std.sys.Fs.exists(path)? {
+    if std.sys.Fs.exists(full)? {
         // Before locking, so that a stranger's directory does not even gain a lock file.
-        if use_of(path)? == .Taken { fail DirectoryTaken {} }
-        if Directory.reclaim(path)? is .Some(d) { return d }
+        if use_of(full)? == .Taken { fail DirectoryTaken {} }
+        if Directory.reclaim(full)? is .Some(d) { return d }
         // Fails if there is anything else, such as files of somebody who came in between.
-        std.sys.Fs.remove(path)?
+        std.sys.Fs.remove(full)?
     }
-    std.sys.Fs.create_dir(path)?
-    let d = Directory.open(path)?
+    std.sys.Fs.create_dir(full)?
+    let d = Directory.open(full)?
     errdefer Directory.close(move d)
     // Before we had this lock, a program that does not take the one above may have used it.
-    for entry in std.sys.Fs.list(path)? { if entry.name != LOCK_NAME { fail DirectoryLocked {} } }
+    for entry in std.sys.Fs.list(full)? { if entry.name != LOCK_NAME { fail DirectoryLocked {} } }
     Directory.sync_names(parent)?
     d
 }
@@ -160,7 +164,8 @@ priv fn DiskPermit.clear_unfinished(p: DiskPermit)
 pub fn Directory.open(path: str) -> Directory
     needs { std.sys.Fs } fails { std.sys.IoError, DirectoryLocked }
 {
-    let lock_path = std.path.join(path, LOCK_NAME)
+    let full = std.sys.Fs.resolve(path)?
+    let lock_path = std.path.join(full, LOCK_NAME)
     let lock: std.os.Fd = std.sys.Fs.open(lock_path, .ReadWriteCreate)?
     errdefer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch {
@@ -172,16 +177,14 @@ pub fn Directory.open(path: str) -> Directory
         e => if e.kind is .NotFound { fail DirectoryLocked {} } else { fail e }
     }
     if named.inode != std.sys.Fs.stat_fd(lock)?.inode { fail DirectoryLocked {} }
-    let permit = DiskPermit { dir: path.clone(), unfinished: unfinished_closed() }
-    Directory { path: path.clone(), lock, permit }
+    let permit = DiskPermit { dir: full.clone(), unfinished: unfinished_closed() }
+    Directory { path: full, lock, permit }
 }
 
 /// Releases the lock.
 pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
     let Directory { path: _, lock, permit } = move d
-    let p = permit
-    unfinished_close(mut p.unfinished)
-    DiskPermit.drop(move p)
+    DiskPermit.close(move permit)
     std.sys.Fs.close_quiet(move lock)
 }
 
@@ -302,10 +305,7 @@ pub layer DiskLock.Real: DiskLock {
 /// does every later call.
 ///
 /// `turn` is the `state` of a `DiskTurn`.
-priv fn take_turn(
-    turn: DiskTurnLock,
-    f: |mut DiskPermit| -> std.Result<(), std.sys.IoError>,
-)
+priv fn take_turn(turn: DiskTurnLock, f: |mut DiskPermit| -> std.Result<(), std.sys.IoError>)
     needs { DiskLock, std.sys.Fs } fails { std.sys.IoError }
 {
     let failed: Option<std.sys.IoError> = .None
@@ -314,10 +314,7 @@ priv fn take_turn(
 }
 
 /// The same as `take_turn`, but if another thread has the turn, does not wait and returns `false`.
-priv fn try_turn(
-    turn: DiskTurnLock,
-    f: |mut DiskPermit| -> std.Result<(), std.sys.IoError>,
-) -> bool
+priv fn try_turn(turn: DiskTurnLock, f: |mut DiskPermit| -> std.Result<(), std.sys.IoError>) -> bool
     needs { DiskLock, std.sys.Fs } fails { std.sys.IoError }
 {
     let failed: Option<std.sys.IoError> = .None
@@ -339,12 +336,11 @@ priv fn lend_permit(
             unfinished: std.mem.replace(mut state.unfinished, unfinished_closed()),
         }
         if f(mut permit) is .Err(e) {
-            unfinished_close(mut permit.unfinished)
             state.failure = .Some(e)
         } else {
             state.unfinished = std.mem.replace(mut permit.unfinished, unfinished_closed())
         }
-        DiskPermit.drop(move permit)
+        DiskPermit.close(move permit)
     }
     state.failure.clone()
 }
@@ -523,7 +519,7 @@ pub fn Directory.read_manifest(d: Directory) -> xf.Manifest
 
 /// Deletes the files that an earlier run of the process did not finish. Call it before the store
 /// writes a table.
-pub fn DiskPermit.delete_unfinished(p: DiskPermit)
+priv fn delete_unfinished_files(p: DiskPermit)
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
     for name in [FILE_NAME_NEW, MANIFEST_NAME_NEW, UNFINISHED_NAME_NEW] {

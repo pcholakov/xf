@@ -1,5 +1,5 @@
-/// The C interface of a store. `rust/src/ffi.rs` is the other side of it, and `read.blood` has the
-/// calls that read, and `export.blood` those that export.
+/// The C interface of a store. `rust/src/ffi.rs` is the other side of it. The calls that lend work
+/// are in `loan.blood`, those that read in `read.blood`, and those that export in `export.blood`.
 ///
 /// A store, a snapshot or a scan is a number the host passes back. Calls on different ones may run
 /// at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
@@ -12,10 +12,19 @@
 /// directory locked until the process ends.
 namespace xf.embed
 
-/// What tells the kinds of numbers apart, here and in `read.blood`. Each takes a hash to make, so
-/// that is done only once.
-priv const STORE: std.hot.BoxKey<xf.disk.Store> = std.hot.box_key<xf.disk.Store>()
-priv const LOAN: std.hot.BoxKey<xf.disk.Loan> = std.hot.box_key<xf.disk.Loan>()
+/// A store, and the slot of its loans: the number of its `HostLoan`. The first `xf_lend` makes
+/// that, and the store keeps it until it is closed. So snapshots can never leave it without a slot
+/// to lend with, and it can tell its own loan from another store's.
+priv linear struct HostStore { priv store: xf.disk.Store, priv loan: Option<u64> }
+
+/// What a store has lent out, or `None` between two loans, and how many loans there were. That
+/// tells the one that is out from those before it, since all have one slot.
+priv linear struct HostLoan { priv work: Option<xf.disk.Loan>, priv serial: u64 }
+
+/// What tells the kinds of numbers apart, here and in the other files. Each takes a hash to make,
+/// so that is done only once.
+priv const STORE: std.hot.BoxKey<HostStore> = std.hot.box_key<HostStore>()
+priv const LOAN: std.hot.BoxKey<HostLoan> = std.hot.box_key<HostLoan>()
 
 /// Calls `f` with what the host calls `raw`. Nobody else can use it meanwhile.
 @inline
@@ -51,6 +60,12 @@ priv fn retire_box<T: std.Storable + ?Discard>(
     std.hot.box_retire(move lease)
     f(move held)
     OK
+}
+
+/// Calls `f` with the store that the host calls `raw`.
+@inline
+priv fn with_store(raw: u64, f: (mut xf.disk.Store) -> i32) -> i32 {
+    with_box<HostStore>(raw, STORE) { held => f(mut held.store) }
 }
 
 priv fn log_range(trimmed: u64, highest: u64) -> xf.disk.LogRange {
@@ -100,12 +115,42 @@ pub fn c_defaults(mut config: [u64], mut options: [u64]) -> i32 {
     OK
 }
 
-/// Closes a store. Its snapshots and scans expire, but still have to be released.
+/// Closes a store. Its snapshots and scans expire, but still have to be released. `BUSY` while a
+/// thread works on its loan. If that is out, but nobody works on it, its work is dropped.
 @export("xf_close")
 pub fn c_close(store: u64) -> i32 {
-    retire_box<xf.disk.Store>(store, STORE) { move held =>
-        provide { xf.disk.RealFiles } { xf.disk.Store.close(move held) }
+    let ticket = match std.hot.try_box_ticket<HostStore>(store, STORE) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
     }
+    // One lease for both steps. Between two, another thread could lend the work out again.
+    let (lease, held) = std.hot.box_open<HostStore>(move ticket)
+    let status = close_loan(mut held)
+    if status != OK {
+        std.hot.box_restore(move lease, move held)
+        return status
+    }
+    std.hot.box_retire(move lease)
+    let HostStore { store: own, .. } = move held
+    provide { xf.disk.RealFiles } { xf.disk.Store.close(move own) }
+    OK
+}
+
+/// Gives up the slot of the store's loans, and drops the work if that is still out. `BUSY` while
+/// another thread is at it.
+priv fn close_loan(mut held: HostStore) -> i32 {
+    let .Some(raw) = held.loan else { return OK }
+    let status = retire_box<HostLoan>(raw, LOAN) { move slot =>
+        drop_work(mut held.store, move slot)
+    }
+    if status == OK { held.loan = .None }
+    status
+}
+
+priv fn drop_work(mut store: xf.disk.Store, move slot: HostLoan) {
+    let HostLoan { work, .. } = move slot
+    if move work is .Some(own) { store.give_up(move own) }
 }
 
 /// What comes before each write's key and body: its kind and two lengths, as wide as an entry.
@@ -164,7 +209,7 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], mode: i32) -> i
     let record = record_of(writes, mode) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
     }
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         if !is_tried && held.is_record_waiting(record) {
             return WAITING
         }
@@ -187,60 +232,11 @@ pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], mode: i32) -> i
     }
 }
 
-/// Lends the store's next work on tables. `NONE` if none or already lent. Return it to close.
-@export("xf_lend")
-pub fn c_lend(store: u64, mut loan: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
-        let next = held.lend()
-        let status = NONE
-        if move next is .Some(own) {
-            match std.hot.try_box_new_shared_with_key<xf.disk.Loan>(move own, LOAN) {
-                .Ok(raw) => {
-                    loan = raw
-                    status = OK
-                }
-                .Err(extra) => {
-                    held.give_up(move extra)
-                    status = TOO_MANY
-                }
-            }
-        }
-        status
-    }
-}
-
-/// Does about `bytes` of the work that was lent. `NONE` once `xf_take_back` can have it back.
-@export("xf_loan_advance")
-pub fn c_loan_advance(loan: u64, context: u64, bytes: u64) -> i32 {
-    with_box<xf.disk.Loan>(loan, LOAN) { held =>
-        let is_over = provide {
-            xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context),
-        } { held.advance(bytes) }
-        if is_over { NONE } else { OK }
-    }
-}
-
-/// Gives a loan back. If `is_over` is zero the work is dropped and the store can only be closed.
-@export("xf_take_back")
-pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
-        match std.hot.try_box_into_inner<xf.disk.Loan>(loan) {
-            .Some(own) => if is_over == 0 {
-                held.give_up(move own)
-                OK
-            } else {
-                try { held.take_back(move own)?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
-            }
-            .None => INVALID
-        }
-    }
-}
-
 /// Makes the last root that was defined durable, if it is not yet. Otherwise deletes the queued
 /// files, unless the helper is changing files: see `xf.disk.Store.publish`.
 @export("xf_publish")
 pub fn c_publish(store: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         provide { xf.disk.DiskLock.Real, xf.disk.RealFiles } {
             try { held.publish()?; OK } catch { xf.disk.Stopped { .. } => STOPPED }
         }
@@ -250,7 +246,7 @@ pub fn c_publish(store: u64) -> i32 {
 /// Why the store returned `STOPPED`: `kind` is one of the three below and `out` gets a text.
 @export("xf_stop_cause")
 pub fn c_stop_cause(store: u64, mut kind: i32, mut out: [u8], mut len: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         if held.stop_cause() is .Some(cause) {
             give(std.bytes.of_str(describe(cause, mut kind)), mut out, mut len)
         } else {
@@ -319,7 +315,7 @@ pub fn c_progress(
     mut root: [u8],
 ) -> i32 {
     if root.len != 32 { return INVALID }
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         held.notice_published()
         applied = held.applied().raw
         durable = held.lsn_durable().raw
@@ -333,7 +329,7 @@ pub fn c_progress(
 /// The most that a record may write: `Config.record_bytes_max`.
 @export("xf_record_bytes_max")
 pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         bytes = held.config().record_bytes_max
         OK
     }
@@ -342,7 +338,7 @@ pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
 /// The memory that the store's own memtables take now: see `xf.Store.memtable_bytes`.
 @export("xf_store_memtable_bytes")
 pub fn c_store_memtable_bytes(store: u64, mut bytes: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         bytes = held.memtable_bytes()
         OK
     }
@@ -351,7 +347,7 @@ pub fn c_store_memtable_bytes(store: u64, mut bytes: u64) -> i32 {
 /// Gives slabs that no memtable has back to the environment: see `xf.Store.trim_free_slabs`.
 @export("xf_store_trim_free_slabs")
 pub fn c_store_trim_free_slabs(store: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         held.trim_free_slabs()
         OK
     }

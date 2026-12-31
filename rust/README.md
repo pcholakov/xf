@@ -23,7 +23,7 @@ have a clone:
 
 ```toml
 [dependencies]
-xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.3" }
+xf = { git = "https://github.com/pcholakov/xf", tag = "v0.0.5" }
 
 # An operator that panics can only stop its store if panics unwind, which is the default.
 [profile.release]
@@ -32,7 +32,7 @@ panic = "unwind"
 
 `Config::default()` has a smaller level 1 since 0.0.3: 64 MiB, and not 128. A store keeps
 the limit that it was created with. Replicas need equal values, so agree on them when a store is
-created. 0.0.3 cannot open stores of 0.0.2, because the format changed.
+created. Versions since 0.0.3 cannot open stores of 0.0.2, because the format changed.
 
 ## Use
 

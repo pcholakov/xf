@@ -8,6 +8,7 @@ xf.Block.enter
 xf.BlockBuilder.end_block
 xf.BlockBuilder.new
 xf.BlockBuilder.push
+xf.BlockBuilder.take_finished
 xf.BlockTable.new
 xf.ByteReader.content_id
 xf.Cutter.finish
@@ -15,9 +16,8 @@ xf.EntryList.drop_front
 xf.EntryList.extend_body
 xf.EntryList.push
 xf.Env.new
-xf.Job.advance
-xf.Job.install
-xf.Job.outputs
+xf.job_advance
+xf.job_install
 xf.KeyTable.new
 xf.Manifest.decode
 xf.Memtable.push_held
@@ -94,3 +94,4 @@ xf.slab_pool_trim
 xf.store_define_root
 xf.table_new
 xf.table_of_tail
+xf.table_row_info

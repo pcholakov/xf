@@ -11,7 +11,7 @@ priv struct Part {
     /// Zero for the flush.
     pub source_level: u8,
     pub target_level: u8,
-    /// Newer inputs. For the flush, every flush table, of which the part reads only a key range.
+    /// Newer inputs. The parts of a flush share one reader, so only the first lists its tables.
     pub sources: Vec<TableInfo>,
     /// Older inputs: neighbours in `target_level`.
     pub targets: Vec<TableInfo>,
@@ -39,15 +39,15 @@ priv fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> V
     parts
 }
 
-priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>) -> bool {
+/// Whether no level below `target_level` has a table with keys between `first` and `last`.
+priv fn is_bottom(set: TableSet, target_level: u8, first: [u8], last: [u8]) -> bool {
     for level in target_level + 1..set.levels.len().to_u8() + 1 { // Fits: at most 8 levels.
         let run = set.levels[level.to_u64() - 1]
-        for i in 0..level_run_len(run) {
-            let row = level_run_row(run, i)
-            let starts_before = !is_key_before(last, level_run_key_first(run, row))
-            let ends_after = !is_key_before(level_run_key_last(run, row), first)
-            if starts_before && ends_after { return false }
-        }
+        // The first table that ends at or after `first`. All later ones start even later.
+        let at = level_run_seek(run, first)
+        if at == level_run_len(run) { continue }
+        let row = level_run_row(run, at)
+        if !is_key_before(last, level_run_key_first(run, row)) { return false }
     }
     true
 }
@@ -150,9 +150,8 @@ priv fn flush_shares_read(c: Config, set: TableSet, state: ReadHandle) -> FlushS
 
 /// A level 1 table is rewritten only if it owns an entry of the flush.
 priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<FlushShare>) {
+    assert parts.is_empty()
     let level_1 = set.levels[0]
-    let flush_tables = level_run_tables(set.flush)
-    let work_before = parts_work(parts)
     let bytes: u64 = 0
     for share in shares {
         let owner = share.owner
@@ -173,19 +172,20 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
             let row = level_run_row(level_1, owner)
             .Some(bytes_copy(level_run_key_last(level_1, row)))
         }
+        let work = share.bytes + tables_bytes(targets)
         parts.push(Part {
             source_level: 0,
             target_level: 1,
-            sources: flush_tables.clone(),
-            targets: targets.clone(),
+            sources: if parts.is_empty() { level_run_tables(set.flush) } else { [] },
+            targets,
             until,
             is_bottom: is_bottom(set, 1, first, last),
             is_move: false,
-            work: share.bytes + tables_bytes(targets),
+            work,
         })
     }
     assert bytes == level_run_entry_bytes(set.flush)
-    assert parts_work(parts) - work_before <= config_flush_work_max(c)
+    assert parts_work(parts) <= config_flush_work_max(c)
 }
 
 /// The input bytes that the parts read together.

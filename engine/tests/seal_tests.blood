@@ -386,7 +386,7 @@ test "a record that needs the slabs of the last memtable is never declined for g
     }
 }
 
-priv fn is_flush_done(s: Store) -> bool { s.phase is .Flush(flush) && flush.is_done() }
+priv fn is_flush_done(s: Store) -> bool { s.phase is .Flush(flush) && flush_is_done(flush) }
 
 test "a flush that is done gives its slabs to the record that is tried, without a file" {
     provide { MemoryTables, Tail } {
@@ -475,11 +475,11 @@ priv fn seal_of(is_empty: bool) -> Record {
 /// Where the work on the last cycle stands.
 priv fn stage_of(s: Store) -> str {
     match s.phase {
-        .Flush(flush) => if flush.is_done() { "flushed" } else { "flush" }
+        .Flush(flush) => if flush_is_done(flush) { "flushed" } else { "flush" }
         .FlushLent { .. } => "flush lent"
-        .First(job) => if job.is_done() { "first done" } else { "first" }
+        .First(job) => if job_is_done(job) { "first done" } else { "first" }
         .FirstLent { .. } => "first lent"
-        .Second { job, .. } => if job.is_done() { "second done" } else { "second" }
+        .Second { job, .. } => if job_is_done(job) { "second done" } else { "second" }
         .SecondLent { .. } => "second lent"
         .Taken => "taken"
     }

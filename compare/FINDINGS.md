@@ -347,7 +347,7 @@ below](#what-was-compared). One run for each figure, with both disks in use at t
 10 pairs of runs, both engines read the same and ended with the same contents. The output is in
 [`compare/results/09c47fe`][09c47fe].
 
-Blood 0.0.22 compiled `xf` for these runs. Releases 0.0.1 to 0.0.3 use 0.0.23, which needs 1.9% more
+Blood 0.0.22 compiled `xf` for these runs. Releases 0.0.1 and 0.0.2 use 0.0.23, which needs 1.9% more
 instructions a record on one thread, and took 3.5% longer on a store that fits in memory.
 [TOOLCHAIN.md](../docs/TOOLCHAIN.md#blessed-tools) says why. They also have a [memtable in
 slabs](../docs/DESIGN.md#concurrent-readers), which needs less memory and time for each write, and

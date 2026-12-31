@@ -153,7 +153,7 @@ priv fn job_shares_release(move s: JobShares) {
 }
 
 /// The compaction of one half of a cycle.
-pub struct Job {
+priv struct Job {
     pub parts: Vec<Part>,
     /// Input bytes to read in total, and read so far.
     pub work: u64,
@@ -165,12 +165,13 @@ pub struct Job {
     priv source: RunReader,
     priv target: RunReader,
     priv cutter: Cutter,
-    /// Finished tables of each finished part.
+    /// Finished tables of each finished part, and the sum of `Entry.bytes_len` over all of them.
     priv outputs: Vec<Vec<Table>>,
+    pub written: u64,
 }
 
 /// A job that has read nothing yet.
-pub fn Job.new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
+priv fn job_new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
     let work = parts_work(parts)
     let (source, target) = (RunReader.new([]), RunReader.new([]))
     run_reader_adopt(mut source, std.mem.replace(mut buffers.source, run_buffers_new()))
@@ -186,18 +187,19 @@ pub fn Job.new(move parts: Vec<Part>, move buffers: WorkBuffers) -> Job {
         target,
         cutter: Cutter.new(move buffers),
         outputs: [],
+        written: 0,
     }
 }
 
 /// Whether every part is finished, so that there is no work left.
-pub fn Job.is_done(j: Job) -> bool { j.part == j.parts.len() }
+priv fn job_is_done(j: Job) -> bool { j.part == j.parts.len() }
 
 /// Does compaction work until `work_done` reaches `work_wanted` or the job is done. It may
 /// overshoot by the two entries it merges last. After a failure, the job is of no more use.
 ///
 /// With the same `shares` in each call, all of them together take the lock of `state` once for
 /// each table that they read.
-pub fn Job.advance(
+priv fn job_advance(
     mut j: Job,
     c: Config,
     state: ReadHandle,
@@ -207,7 +209,7 @@ pub fn Job.advance(
     needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
 {
     // Bounded: each pass reads an entry, starts a part or finishes one.
-    while !j.is_done() && (j.work_done < work_wanted || work_wanted >= j.work) {
+    while !job_is_done(j) && (j.work_done < work_wanted || work_wanted >= j.work) {
         if !j.is_started {
             // The parts of a flush share one reader, so that each block is read once. It is where
             // the part before stopped.
@@ -221,12 +223,13 @@ pub fn Job.advance(
         let is_finished = j.parts[j.part].is_move || !j.merge_next(c, state, mut shares)?
         if is_finished {
             j.cutter.finish(c, state)?
+            for table in j.cutter.tables { j.written += table.row.entry_bytes }
             j.outputs.push(std.mem.take(mut j.cutter.tables))
             j.part += 1
             j.is_started = false
         }
     }
-    if j.is_done() { assert j.work_done == j.work }
+    if job_is_done(j) { assert j.work_done == j.work }
 }
 
 /// Starts on another run with the same memory.
@@ -323,8 +326,8 @@ priv fn Cutter.push_merged(mut cutter: Cutter, move entry: Entry, is_bottom: boo
 
 /// Puts a finished job's outputs in the place of its inputs in `set`, but leaves the flush tables
 /// there. Returns the new tables, the depths whose runs changed, and the buffers for other work.
-pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuffers) {
-    assert j.is_done()
+priv fn job_install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuffers) {
+    assert job_is_done(j)
     let Job { parts, outputs, cutter, source, target, .. } = move j
     let Cutter { buffers, .. } = move cutter
     buffers.source = run_reader_take_buffers(mut source)
@@ -361,17 +364,9 @@ pub fn Job.install(move j: Job, mut set: TableSet) -> (Vec<Table>, u64, WorkBuff
     (new, changed, buffers)
 }
 
-/// The tables that a finished job has written. None is visible before `install`.
-pub fn Job.outputs(j: Job) -> Vec<TableInfo> {
-    assert j.is_done()
-    let out: Vec<TableInfo> = []
-    for tables in j.outputs { for table in tables { out.push(table_info(table)) } }
-    out
-}
-
 /// Writes the memtable of a finished cycle as tables, in slices, cut the way compaction does. The
 /// next cycle merges them into level 1.
-pub struct Flush {
+priv struct Flush {
     /// The last record of the cycle.
     pub lsn: Lsn,
     pub cycle: u64,
@@ -388,7 +383,7 @@ pub struct Flush {
 }
 
 /// A flush of the cycle that ended at `lsn`, before any of its `work` is done.
-pub fn Flush.new(
+priv fn flush_new(
     level_1: LevelRun,
     lsn: Lsn,
     cycle: u64,
@@ -408,12 +403,12 @@ pub fn Flush.new(
 }
 
 /// Whether every entry is in a finished table.
-pub fn Flush.is_done(f: Flush) -> bool { f.rest is .None }
+priv fn flush_is_done(f: Flush) -> bool { f.rest is .None }
 
 /// Goes on until `work_done` reaches `work_wanted` or the flush is done. It may overshoot by the
 /// writes to one key that a later one replaced, and by one more. After a failure, the flush is of
 /// no more use.
-pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u64)
+priv fn flush_advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u64)
     needs { TableFiles, Operators } fails { std.sys.IoError }
 {
     // Bounded: each pass copies a version, or searches `FLUSH_SEARCH_MAX` of them for the first.
@@ -431,7 +426,7 @@ pub fn Flush.advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u6
         f.cutter.buffers.entries = entries
         if f.rest is .None { f.cutter.finish(c, state)? }
     }
-    if f.is_done() {
+    if flush_is_done(f) {
         assert f.work_done == f.work
         assert f.pending is .None
     }
@@ -510,8 +505,8 @@ priv fn Flush.write_combined(mut f: Flush, entries: EntryList, c: Config, state:
 }
 
 /// The tables of a flush that is done, how level 1 divides them, and the buffers for other work.
-pub fn Flush.finish(move f: Flush) -> (Vec<Table>, Vec<FlushShare>, WorkBuffers) {
-    assert f.is_done()
+priv fn flush_finish(move f: Flush) -> (Vec<Table>, Vec<FlushShare>, WorkBuffers) {
+    assert flush_is_done(f)
     let Flush { cutter, divided, .. } = move f
     let Cutter { tables, buffers, .. } = move cutter
     let FlushShares { shares, .. } = move divided

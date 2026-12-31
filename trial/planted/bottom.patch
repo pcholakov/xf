@@ -6,11 +6,11 @@ index 9872622..3f7a761 100644
 --- a/engine/plan.blood
 +++ b/engine/plan.blood
 @@ -40,7 +40,7 @@ priv fn plan(c: Config, half: Half, set: TableSet, shares: Vec<FlushShare>) -> V
- }
  
- priv fn is_bottom(set: TableSet, target_level: u8, first: Vec<u8>, last: Vec<u8>) -> bool {
+ /// Whether no level below `target_level` has a table with keys between `first` and `last`.
+ priv fn is_bottom(set: TableSet, target_level: u8, first: [u8], last: [u8]) -> bool {
 -    for level in target_level + 1..set.levels.len().to_u8() + 1 { // Fits: at most 8 levels.
 +    for level in target_level + 1..set.levels.len().to_u8() { // Fits: at most 8 levels.
          let run = set.levels[level.to_u64() - 1]
-         for i in 0..level_run_len(run) {
-             let row = level_run_row(run, i)
+         // The first table that ends at or after `first`. All later ones start even later.
+         let at = level_run_seek(run, first)

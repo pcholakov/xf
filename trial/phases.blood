@@ -18,7 +18,8 @@ priv fn claims() -> Vec<Claim> {
         ("sync", "sys_fsync sys_fdatasync"),
         ("memtable", "xf_xf.Memtable. xf_xf.SlabBytes. xf_xf.SlabPool."),
         ("read for compaction", "xf_xf.RunReader."),
-        ("merge", "xf_xf.Cutter.push_from xf_xf.Cutter.push_merged xf_xf.Job. xf_xf.Flush."),
+        ("merge", "xf_xf.Cutter.push_from xf_xf.Cutter.push_merged"),
+        ("merge", "xf_xf.Job. xf_xf.job_ xf_xf.Flush. xf_xf.flush_"),
         ("merge", "xf_xf.EntryList.combine_versions"),
         ("encode blocks and tables", "xf_xf.Cutter. xf_xf.BlockBuilder. xf_xf.TableBuilder."),
         // With the copy of the batch that comes from the host.

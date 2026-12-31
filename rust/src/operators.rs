@@ -5,6 +5,12 @@
 /// - `apply(apply(v, a), b) == apply(v, combine(a, b))`, and `combine` is associative.
 /// - If `keep` rejects `v`, then `apply(v, a) == apply(none, a)`.
 /// - No result is longer than the value and operand it was made from together.
+/// - No key with its result takes more bytes than a record may write:
+///   `9 + key.len() + result.len() <= record_bytes_max`. The 9 bytes are what each entry counts for
+///   besides its key and value: see [`Config::record_bytes_max`](crate::Config::record_bytes_max).
+///   Many small operands can add up to more than one record, so an operator that appends needs a
+///   limit of its own. Compaction stops the store at a result that is too large, and every replica
+///   does the same.
 ///
 /// Every replica must get the same bytes, so a result may depend on nothing but the arguments. The
 /// compiler does not check that.

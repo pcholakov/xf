@@ -1,12 +1,12 @@
 # `xf` C Interface Reference
 
-`embed/store.blood`, `embed/export.blood`, `embed/read.blood`, `embed/env.blood`, `embed/status.blood`, and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
+`embed/store.blood`, `embed/loan.blood`, `embed/export.blood`, `embed/read.blood`, `embed/env.blood`, `embed/status.blood`, and `embed/operators.blood` export a C ABI, which `blood` compiles into a static library. It can change with any version. The Rust crate (`rust/`) builds directly on this interface; any other language with C FFI can call it under the same rules.
 
 ---
 
 ## 1. Handles and Concurrency
 
-Every live object is an opaque `u64` handle: **environment**, **store**, **loan**, **reader**, **snapshot**, **scan**, or **export**.
+Every live object is an opaque `u64` handle: **environment**, **store**, **loan**, **reader**, **snapshot**, **scan**, or **export**. A loan has a second number, its `serial`: see [Lending work](#lending-work).
 
 - **Cross-handle concurrency is safe.** Calls on *different* handles may run concurrently on any OS threads.
 - **Same-handle concurrency is refused while a lease is held.** Two calls on the same handle do not race; if one overlaps another's box lease, the second immediately returns `XF_BUSY` (`-1`). This holds for environment handles too, although a call leases one only for the moment that it takes to make a counted share: see [Environment calls](#environment-calls) for how several threads use one environment.
@@ -22,11 +22,11 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | Constant | Value | Meaning |
 |---|---:|---|
 | `XF_OK` | `1` | Call succeeded. |
-| `XF_NONE` | `2` | Key absent (`xf_snapshot_get`, `xf_reader_get`), scan ended (`xf_scan_next`), no loan available (`xf_lend`), or loan finished (`xf_loan_advance`). |
+| `XF_NONE` | `2` | Key absent (`xf_snapshot_get`, `xf_reader_get`), scan ended (`xf_scan_next`), no work to lend now, or some is lent already (`xf_lend`), or loan finished (`xf_loan_advance`). |
 | `XF_TOO_SMALL` | `3` | Caller buffer too small; `*len` holds required byte count. Retry with a larger buffer. |
 | `XF_TRAPPED` | `0` | Blood assertion or runtime trap fired. Call `blood_last_trap_msg()` on the same thread for details. |
 | `XF_BUSY` | `-1` | Handle is in use on another thread or was lost to a trap. |
-| `XF_INVALID` | `-2` | Unknown, closed, or wrong-type handle, or malformed argument/encoding. |
+| `XF_INVALID` | `-2` | Unknown, closed, or wrong-type handle, a loan that is back already, not over yet or another store's, or malformed argument/encoding. |
 | `XF_IO` | `-3` | Disk read/stat error; safe to retry. |
 | `XF_CORRUPT` | `-4` | Checksum mismatch, malformed format, or missing table file. |
 | `XF_CONFIG` | `-5` | `Config` failed validation. |
@@ -106,7 +106,16 @@ Any other `mode` returns `XF_INVALID`. No replica needs to know which of modes 1
 
 The call returns `XF_WAITING` if it needs a loan back, and has applied nothing. Finish the loan, call `xf_take_back`, and apply the record again. With `XF_APPLY_TRY` and `XF_APPLY_TRY_SEAL`, it returns `XF_WAITING` also when the store has work of its own to do first. Then lend that out and try again, or apply the record with mode 0, or a checkpoint with mode 1 or 2. The applied and durable LSNs and all roots are then as before the call, but snapshots can have expired if tables exceed their budgets. Call `xf_lend` between two tries: it also notices what the last loan has published, and can define the root that the record needs. A seal goes in once the last cycle's root is published and its compaction is done, which can take several loans.
 
-After a seal in mode 2 or 4, call `xf_lend`. That loan makes the tables. Once it is back, the next `xf_lend` defines the root, and that loan publishes it. If nobody takes loans, use mode 1.
+### Lending work
+
+- **`xf_lend(store, *loan, *serial)`** names a loan by two numbers, and the calls below take both. `loan` is the handle that the store keeps for all its loans. `serial` tells them apart, and is one higher for each.
+- **A store reserves one handle for its loans.** The first `xf_lend` takes it, whether or not there is work, and the store keeps it until `xf_close`. So only the first call can return `XF_TOO_MANY`: make it when the store opens, and later snapshots can never leave the store without a loan. Nothing is lent after that error, and the call can be repeated once a handle is free.
+- **`xf_loan_advance(loan, serial, context, bytes)`** does part of the work, and returns `XF_NONE` once the loan can go back.
+- **`xf_take_back(store, loan, serial, is_over)`** takes only the loan of that store. If `is_over` is zero, the work is dropped and the store can only be closed. If not, the loan must be over: `xf_loan_advance` has returned `XF_NONE` for it.
+- **A call that is late, repeated or too early changes nothing.** Both calls return `XF_INVALID` for a loan that is back already, also while the store has lent another. `xf_take_back` does so too for another store's loan, and for one that is not over unless `is_over` is zero. The loan that is out, and all stores, are then as before.
+- **`xf_close`** drops what is still lent, and no other call on the store comes in between. It returns `XF_BUSY`, and leaves the store open and its loan out, while a thread is in `xf_loan_advance` on its loan, or if such a call trapped.
+
+After a seal in mode 2 or 4, call `xf_lend`. That loan makes the tables. Once it is back, the next `xf_lend` defines the root, and that loan publishes it. The store cannot do this without the calls, so keep making them if no more records come. If nobody takes loans, use mode 1.
 
 `xf_progress` never waits for the disk or for a loan. It deletes no files, so call it as often as needed. It returns `XF_OK` also after the disk has stopped the store, so ask `xf_stop_cause` if the durable LSN does not rise.
 

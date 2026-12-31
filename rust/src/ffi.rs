@@ -95,9 +95,9 @@ unsafe extern "C" {
         writes_len: usize,
         mode: i32,
     ) -> i32;
-    fn xf_lend(store: u64, loan: *mut u64) -> i32;
-    fn xf_loan_advance(loan: u64, context: u64, bytes: u64) -> i32;
-    fn xf_take_back(store: u64, loan: u64, is_over: u32) -> i32;
+    fn xf_lend(store: u64, loan: *mut u64, serial: *mut u64) -> i32;
+    fn xf_loan_advance(loan: u64, serial: u64, context: u64, bytes: u64) -> i32;
+    fn xf_take_back(store: u64, loan: u64, serial: u64, is_over: u32) -> i32;
     fn xf_publish(store: u64) -> i32;
     fn xf_stop_cause(
         store: u64,
@@ -769,18 +769,29 @@ pub fn apply(
     Ok(())
 }
 
-/// Adds one write: its kind, the lengths of its key and body as little-endian `u32`, then both.
-/// Returns the two lengths.
-pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
-    const { assert!(WRITE_HEADER_BYTES as usize == size_of::<u8>() + 2 * size_of::<u32>()) };
-    let (kind, key, body): (u8, &[u8], &[u8]) = match *write {
+/// The kind, key and body of a write.
+fn parts<'a>(write: &Write<'a>) -> (u8, &'a [u8], &'a [u8]) {
+    match *write {
         Write::Put { key, value } => (0, key, value),
         Write::Delete { key } => (1, key, &[]),
         Write::Merge { key, operand } => (2, key, operand),
-    };
+    }
+}
+
+/// What `encode` adds for `write`, which is also what `Config::record_bytes_max` counts.
+pub fn encoded_len(write: &Write) -> u64 {
+    let (_, key, body) = parts(write);
+    WRITE_HEADER_BYTES as u64 + key.len() as u64 + body.len() as u64
+}
+
+/// Adds one write: its kind, the lengths of its key and body as little-endian `u32`, then both.
+/// Returns the two lengths. The caller has checked `encoded_len`.
+pub fn encode(write: &Write, out: &mut Vec<u8>) -> [u32; 2] {
+    const { assert!(WRITE_HEADER_BYTES as usize == size_of::<u8>() + 2 * size_of::<u32>()) };
+    let (kind, key, body) = parts(write);
     out.push(kind);
     let lengths =
-        [key, body].map(|part| u32::try_from(part.len()).expect("keys and values are below 4 GiB"));
+        [key, body].map(|part| u32::try_from(part.len()).expect("a record is far below 4 GiB"));
     for len in lengths {
         out.extend_from_slice(&len.to_le_bytes());
     }
@@ -801,28 +812,38 @@ pub fn is_waiting(error: &Error) -> bool {
     *error == Error::Unexpected(WAITING)
 }
 
+/// What a store has lent. All its loans have one `slot`, and `serial` tells them apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoanId {
+    pub slot: u64,
+    pub serial: u64,
+}
+
 /// Lends out the store's next work, if there is any and none is lent already.
-pub fn lend(shared: &Shared, store: u64) -> Result<Option<u64>, Error> {
-    let mut loan = 0;
-    // SAFETY: the pointer goes to `loan`.
-    let status = work(shared, || unsafe { xf_lend(store, &mut loan) })?;
+pub fn lend(shared: &Shared, store: u64) -> Result<Option<LoanId>, Error> {
+    let mut loan = LoanId::default();
+    // SAFETY: the pointers go to separate fields of `loan`.
+    let status = work(shared, || unsafe {
+        xf_lend(store, &mut loan.slot, &mut loan.serial)
+    })?;
     Ok((status == OK).then_some(loan))
 }
 
 /// Does about `bytes` of the work. Returns whether some is left.
-pub fn loan_advance(shared: &Shared, loan: u64, bytes: u64) -> Result<bool, Error> {
+pub fn loan_advance(shared: &Shared, loan: LoanId, bytes: u64) -> Result<bool, Error> {
     // SAFETY: takes no pointers, except `context`, whose `shared` outlives the call.
     let status = work(shared, || unsafe {
-        xf_loan_advance(loan, context_of(shared), bytes)
+        xf_loan_advance(loan.slot, loan.serial, context_of(shared), bytes)
     })?;
     Ok(status == OK)
 }
 
-/// Gives a loan back. If it is not over, the store can only be closed after this.
-pub fn take_back(shared: &Shared, store: u64, loan: u64, is_over: bool) -> Result<(), Error> {
+/// Gives a loan back. Without `is_over`, the store can only be closed after this. With it, but
+/// before `loan_advance` has said so, this fails and changes nothing.
+pub fn take_back(shared: &Shared, store: u64, loan: LoanId, is_over: bool) -> Result<(), Error> {
     // SAFETY: takes no pointers.
     work(shared, || unsafe {
-        xf_take_back(store, loan, is_over.into())
+        xf_take_back(store, loan.slot, loan.serial, is_over.into())
     })
     .map_err(|e| explained(shared, store, e))?;
     Ok(())

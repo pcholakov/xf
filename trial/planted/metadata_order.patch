@@ -19,4 +19,4 @@ diff --git a/engine/loan.blood b/engine/loan.blood
 -    if read_handle_slabs_for(s.state, size) == .TooFew { fail ApplyError.MemoryFull }
      if is_waiting || has_excess || store_has_to_work(s, record) {
          // Only a record that needs the root of a flush that is done gets here with one.
-         if s.phase is .Flush(flush) && flush.is_done() { s.is_root_due = true }
+         if s.phase is .Flush(flush) && flush_is_done(flush) { s.is_root_due = true }

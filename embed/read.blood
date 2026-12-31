@@ -18,7 +18,7 @@ priv const SCAN: std.hot.BoxKey<HostScan> = std.hot.box_key<HostScan>()
 /// Takes a snapshot after the last applied record, whose LSN goes to `lsn`.
 @export("xf_snapshot")
 pub fn c_snapshot(store: u64, mut snapshot: u64, mut lsn: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
+    with_store(store) { held =>
         let taken = held.snapshot() catch { xf.TooBusy {} => return TOO_BUSY }
         lsn = taken.lsn().raw
         box_snapshot(move taken, mut snapshot)
@@ -43,7 +43,7 @@ priv fn box_snapshot(move taken: xf.disk.Snapshot, mut snapshot: u64) -> i32 {
 /// Something that reads while another thread uses the store, one thread at a time.
 @export("xf_reader")
 pub fn c_reader(store: u64, mut reader: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held => box_reader(held.reader(), mut reader) }
+    with_store(store) { held => box_reader(held.reader(), mut reader) }
 }
 
 priv fn box_reader(move made: xf.disk.Reader, mut reader: u64) -> i32 {

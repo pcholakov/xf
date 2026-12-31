@@ -11,9 +11,16 @@ test "the default configuration reserves 67 MiB of memtable slabs" {
     assert memtable_slabs_reserved(c, SLAB_BYTES) == 67
 }
 
-/// A pool that gets each slab it lacks from the system, for memtables that no store reserved for.
-priv fn slab_pool_growable() -> SlabPool {
-    SlabPool { free: [], is_growable: true, last: 0, before_last: 0 }
+/// A pool with `count` slabs, for memtables that no store reserved for.
+priv fn slab_pool_of(count: u64) -> SlabPool {
+    let pool = slab_pool_reserved(count)
+    slab_pool_fill(mut pool, count)
+    pool
+}
+
+/// Adds slabs until `count` are free.
+priv fn slab_pool_fill(mut pool: SlabPool, count: u64) {
+    while pool.free.len() < count { pool.free.push(slab_new(0)) }
 }
 
 /// The slabs that `entries` entries can take which cost `cost` together.
@@ -148,7 +155,7 @@ priv fn fill_boundary_keys(mut pool: SlabPool, bytes: u64) -> Memtable {
 }
 
 test "reserved slabs cover tiny-key memtables that split leaves and inner nodes" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(8)
     let c = tiny()
     c.memtable_bytes_max = 32_768
     let previous = fill_one_byte_descending(mut pool, c.memtable_bytes_max)
@@ -164,7 +171,7 @@ test "reserved slabs cover tiny-key memtables that split leaves and inner nodes"
 }
 
 test "reserved slabs cover empty-key and 4 KiB slab-boundary memtables" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(16)
     let c = tiny()
     c.memtable_bytes_max = 2048
     let empty_prev = fill_empty_keys(mut pool, c.memtable_bytes_max)

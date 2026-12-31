@@ -100,7 +100,7 @@ priv fn hot_root(seed: u64, step_max: u64, is_lent: bool) -> str
         }
         s.take_back(move loan)
     } else {
-        while s.phase is .Flush(f) && !f.is_done() { s.compact_ahead(1 + r.below(step_max))? }
+        while s.phase is .Flush(f) && !flush_is_done(f) { s.compact_ahead(1 + r.below(step_max))? }
     }
     // The root is defined at a fixed record of the next cycle.
     let lsn = last.raw

@@ -9,5 +9,5 @@ diff --git a/engine/loan.blood b/engine/loan.blood
      let before = s.defined.root
 -    store_settle_root(mut s)
      let is_new = s.defined.root != before
-     if s.phase is .First(first) && first.is_done() {
+     if s.phase is .First(first) && job_is_done(first) {
          let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }

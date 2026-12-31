@@ -5,7 +5,8 @@ on it.
 
 | part | file |
 |---|---|
-| Store and loan calls | `store.blood` |
+| Store calls | `store.blood` |
+| Loan calls | `loan.blood` |
 | Export calls | `export.blood` |
 | Reader, snapshot and scan calls | `read.blood` |
 | Status codes | `status.blood` |

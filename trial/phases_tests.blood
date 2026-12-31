@@ -4,7 +4,7 @@ namespace xf.trial
 test "a sample counts for the innermost function that a phase claims" {
     let hash = "0123456789abcdef"
     let apply = "\t 55d0 blood$$xf.disk_xf.disk.Store.apply_$hash\n\t 55d1 main\n"
-    let load = "\t 55d2 xf_xf.RunReader.load\n\t 55d3 blood$$xf_xf.Job.advance_$hash\n$apply"
+    let load = "\t 55d2 xf_xf.RunReader.load\n\t 55d3 blood$$xf_xf.job_advance_$hash\n$apply"
     let script = "
 xf-compare
 \t 55d4 std.hash.compress_8chunks_x8_blocks

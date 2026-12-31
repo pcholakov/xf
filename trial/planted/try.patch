@@ -7,8 +7,8 @@ diff --git a/engine/loan.blood b/engine/loan.blood
      let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
      if is_ending && s.published.root != s.defined.root { return true }
      match s.phase {
--        .Flush(flush) => !flush.is_done() || is_ending || store_compacts_at(s, progress)
+-        .Flush(flush) => !flush_is_done(flush) || is_ending || store_compacts_at(s, progress)
 +        .Flush(_) => is_ending || store_compacts_at(s, progress)
          .First(_) => true
-         .Second { job, .. } => !job.is_done()
+         .Second { job, .. } => !job_is_done(job)
          _ => false

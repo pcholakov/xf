@@ -318,7 +318,7 @@ impl Store {
     /// again once there is room: see [`EnvConfig::metadata_bytes_max`] and
     /// [`EnvConfig::shared_memtables`].
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
-        self.with_encoded(writes, |store, encoded| {
+        self.with_encoded(lsn, writes, |store, encoded| {
             store.apply_encoded(lsn, encoded, Mode::of(is_checkpoint))
         })
     }
@@ -329,21 +329,25 @@ impl Store {
     /// This is the same record as [`Store::apply`] with `is_checkpoint`, and gives the same root.
     /// Replicas must agree on which records end a cycle, but each may choose either call for one.
     ///
-    /// The root becomes durable without another record, as long as someone calls
-    /// [`Store::progress`] now and then, or applies records. It takes two such calls at least: one
-    /// after the helper has made the tables, and one after it has published the root.
+    /// With a helper, the root becomes durable without another record, but not without another
+    /// call. If no more records come, call [`Store::progress`] until [`Progress::durable`] has
+    /// reached `lsn`. It takes at least two calls: one after the helper has made the tables, and
+    /// one after it has published the root.
     ///
     /// The cycle's compaction still has to be over, as before every end of a cycle. The helper is
     /// usually done with it long before. If not, as when cycles end in quick succession, this waits
-    /// for the helper, and [`Store::try_seal`] does not. Without a helper, this is [`Store::apply`]
-    /// with `is_checkpoint`, since nobody else would make the tables.
+    /// for the helper, and [`Store::try_seal`] does not.
+    ///
+    /// Without a helper, this is [`Store::apply`] with `is_checkpoint`, since nobody else would
+    /// make the tables. [`Store::progress`] then only says how far the store got, however often it
+    /// is called. Call [`Store::publish`] to make the root durable.
     pub fn seal(&mut self, lsn: u64, writes: &[Write]) -> Result<(), Error> {
         let mode = if self.helper.is_some() {
             Mode::Seal
         } else {
             Mode::Checkpoint
         };
-        self.with_encoded(writes, |store, encoded| {
+        self.with_encoded(lsn, writes, |store, encoded| {
             store.apply_encoded(lsn, encoded, mode)
         })
     }
@@ -384,8 +388,10 @@ impl Store {
     /// `seal`: call [`Store::progress`] until [`Progress::durable`] has reached `lsn`.
     ///
     /// Start the helper first. Without one, nobody else does the work that this would wait for, so
-    /// it can decline for good, and even after `Ok(true)` calling [`Store::progress`] alone will
-    /// not flush or publish the seal. Use `seal` then, which is a checkpoint.
+    /// it can decline for good. It can also return `Ok(true)`, and then [`Store::progress`] alone
+    /// never makes the seal durable, and nor does [`Store::publish`], since the root has no tables
+    /// yet: only later records do. Without a helper, use `seal`, which is then a checkpoint, and
+    /// then `publish`.
     ///
     /// It fails as `try_apply` does.
     pub fn try_seal(&mut self, lsn: u64, writes: &[Write]) -> Result<bool, Error> {
@@ -396,7 +402,7 @@ impl Store {
     fn try_as(&mut self, lsn: u64, writes: &[Write], mode: Mode) -> Result<bool, Error> {
         // Otherwise a record could be declined for work that is done.
         self.turn(false)?;
-        let applied = self.with_encoded(writes, |store, encoded| {
+        let applied = self.with_encoded(lsn, writes, |store, encoded| {
             ffi::apply(&store.shared, store.raw, lsn, encoded, mode)
         });
         match applied {
@@ -406,12 +412,18 @@ impl Store {
         }
     }
 
-    /// Lends `f` the writes as Blood reads them, in memory that is kept for the next record.
+    /// Lends `f` the writes as Blood reads them, in memory that is kept for the next record. Copies
+    /// nothing of a record that is too large.
     fn with_encoded(
         &mut self,
+        lsn: u64,
         writes: &[Write],
         f: impl FnOnce(&mut Store, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let lengths = writes.iter().map(ffi::encoded_len);
+        if lengths.fold(0, u64::saturating_add) > self.record_bytes_max {
+            return Err(self.refuse_too_large(lsn));
+        }
         let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {
             ffi::encode(write, &mut encoded);
@@ -422,6 +434,22 @@ impl Store {
             self.encoded = encoded;
         }
         result
+    }
+
+    /// Why the store does not take a record that is too large. Another reason comes first, as it
+    /// does in Blood.
+    #[cold]
+    fn refuse_too_large(&self, lsn: u64) -> Error {
+        match ffi::stop_cause(&self.shared, self.raw) {
+            Ok(None) => {}
+            Ok(Some(stop)) => return Error::Stopped(stop),
+            Err(error) => return error,
+        }
+        match ffi::progress(&self.shared, self.raw) {
+            Ok(progress) if lsn <= progress.applied => Error::OutOfOrder,
+            Ok(_) => Error::RecordTooLarge,
+            Err(error) => error,
+        }
     }
 
     fn apply_encoded(&mut self, lsn: u64, writes: &[u8], mode: Mode) -> Result<(), Error> {
@@ -444,11 +472,20 @@ impl Store {
 
     /// Starts a thread that does the store's compaction, makes its tables and publishes its roots
     /// from now on. `apply` then only waits for it if it falls behind. This never changes a root.
+    ///
+    /// It takes a place among the stores, snapshots and scans that the process can have, and keeps
+    /// it until the store closes, so that none of those can hold it up later. If no place is free,
+    /// or no thread, this fails and the store goes on without a helper.
     pub fn start_helper(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            self.helper = Some(Helper::start(&self.shared)?);
-            // A root may wait already. If this fails, the store has stopped, as the next call says.
-            let _ = self.turn(false);
+            let mut helper = Helper::start(&self.shared)?;
+            // A root may wait already.
+            if let Err(Error::TooMany) = helper.turn(&self.shared, self.raw, false) {
+                helper.stop(&self.shared, self.raw);
+                return Err(std::io::Error::other(Error::TooMany));
+            }
+            // After any other failure the store has stopped, as the next call says.
+            self.helper = Some(helper);
         }
         Ok(())
     }
@@ -477,7 +514,8 @@ impl Store {
     /// What was applied, and what is durable. Never waits for the helper or the disk.
     ///
     /// With a helper, this also takes back what it has finished and gives it what comes next. So
-    /// the root of a [`Store::seal`] becomes durable while nothing but this is called.
+    /// the root of a [`Store::seal`] becomes durable while nothing but this is called. Without a
+    /// helper, this makes nothing durable: call [`Store::publish`].
     ///
     /// If the helper met a failure of the disk, the store stops, but this goes on to say how far it
     /// got. `durable` then never rises again. So if you wait for that, also ask

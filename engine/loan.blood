@@ -30,8 +30,8 @@ priv enum Task {
 /// Whether there is nothing left to do. Only then can the store take the loan back.
 pub fn Loan.is_done(l: Loan) -> bool {
     match l.task {
-        .Flush(flush) => flush.is_done()
-        .Compaction(job) => job.is_done()
+        .Flush(flush) => flush_is_done(flush)
+        .Compaction(job) => job_is_done(job)
         .Lost => false
     }
 }
@@ -43,11 +43,12 @@ pub fn Loan.advance(mut l: Loan, bytes: u64)
 {
     match std.mem.replace(mut l.task, Task.Lost) {
         .Flush(flush) => {
-            flush.advance(l.config, l.state, flush.work_done.saturating_add(bytes))?
+            flush_advance(mut flush, l.config, l.state, flush.work_done.saturating_add(bytes))?
             l.task = .Flush(flush)
         }
         .Compaction(job) => {
-            job.advance(l.config, l.state, mut l.shares, job.work_done.saturating_add(bytes))?
+            let wanted = job.work_done.saturating_add(bytes)
+            job_advance(mut job, l.config, l.state, mut l.shares, wanted)?
             l.task = .Compaction(job)
         }
         .Lost => assert false
@@ -82,14 +83,14 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
     let before = s.defined.root
     store_settle_root(mut s)
     let is_new = s.defined.root != before
-    if s.phase is .First(first) && first.is_done() {
+    if s.phase is .First(first) && job_is_done(first) {
         let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
         store_start_second(mut s, move job)
     }
     match std.mem.replace(mut s.phase, Phase.Taken) {
         .Flush(flush) => {
             // Unless it is due, a record defines the root, and compaction can start only then.
-            if flush.is_done() {
+            if flush_is_done(flush) {
                 s.phase = .Flush(flush)
                 return .None
             }
@@ -103,7 +104,7 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
             .Some(s.loan(.Compaction(job), work_before))
         }
         .Second { job, halfway } => {
-            if job.is_done() && !is_wanted && !is_new {
+            if job_is_done(job) && !is_wanted && !is_new {
                 s.phase = .Second { job, halfway }
                 return .None
             }
@@ -231,7 +232,7 @@ pub fn Store.try_apply_record(mut s: Store, lsn: Lsn, mut record: Record) -> boo
     if read_handle_slabs_for(s.state, size) == .TooFew { fail ApplyError.MemoryFull }
     if is_waiting || has_excess || store_has_to_work(s, record) {
         // Only a record that needs the root of a flush that is done gets here with one.
-        if s.phase is .Flush(flush) && flush.is_done() { s.is_root_due = true }
+        if s.phase is .Flush(flush) && flush_is_done(flush) { s.is_root_due = true }
         return false
     }
     // A flush that is still here is done, so its memtable gives the slabs back without a file.
@@ -248,9 +249,9 @@ priv fn store_has_to_work(s: Store, record: Record) -> bool {
     let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
     if is_ending && s.published.root != s.defined.root { return true }
     match s.phase {
-        .Flush(flush) => !flush.is_done() || is_ending || store_compacts_at(s, progress)
+        .Flush(flush) => !flush_is_done(flush) || is_ending || store_compacts_at(s, progress)
         .First(_) => true
-        .Second { job, .. } => !job.is_done()
+        .Second { job, .. } => !job_is_done(job)
         _ => false
     }
 }

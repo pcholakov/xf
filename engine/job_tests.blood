@@ -199,9 +199,9 @@ priv fn check_flush(f: Frozen, step: u64, is_small: bool, move buffers: WorkBuff
 {
     let c = frozen_config()
     let (ids, shares) = tables_wanted(f, c, some_level_1())
-    let flush = Flush.new(some_level_1(), f.lsn, 1, f.bytes, move buffers)
-    while !flush.is_done() {
-        flush.advance(c, f.state, flush.work_done.saturating_add(step))?
+    let flush = flush_new(some_level_1(), f.lsn, 1, f.bytes, move buffers)
+    while !flush_is_done(flush) {
+        flush_advance(mut flush, c, f.state, flush.work_done.saturating_add(step))?
         let entries = flush.cutter.buffers.entries.bytes.cap()
         assert entries <= WORK_BUF_KEPT_BYTES
         // A slice that was larger than that would have left no memory at all. A buffer doubles.
@@ -210,7 +210,7 @@ priv fn check_flush(f: Frozen, step: u64, is_small: bool, move buffers: WorkBuff
             assert entries <= 2 * (LOCK_SLICE_BYTES + f.largest)
         }
     }
-    let (tables, divided, left) = Flush.finish(move flush)
+    let (tables, divided, left) = flush_finish(move flush)
     assert [t.row.id for t in tables] == ids
     assert [share.bytes for share in divided] == shares
     left
@@ -278,9 +278,9 @@ test "a flush that waits within a table does not hold on to what a large block t
     let f = Frozen.of([l])
     defer Frozen.close(move f)
     provide { MemoryTables, Tail } {
-        let flush = Flush.new(level_run_new(), f.lsn, 1, f.bytes, work_buffers_new(c))
-        flush.advance(c, f.state, 1)?
-        assert !flush.is_done()
+        let flush = flush_new(level_run_new(), f.lsn, 1, f.bytes, work_buffers_new(c))
+        flush_advance(mut flush, c, f.state, 1)?
+        assert !flush_is_done(flush)
         let table = flush.cutter.buffers.builder
         assert table.entry_bytes() > 3_000_000
         assert table.builder.packed.cap() <= WORK_BUF_KEPT_BYTES
@@ -288,8 +288,8 @@ test "a flush that waits within a table does not hold on to what a large block t
         assert table.builder.bytes.cap() <= finished_kept_max(c)
         // The values of a paused flush are in its table, and nowhere else.
         assert memory_of(flush.cutter.buffers) < WORK_BUF_KEPT_BYTES
-        flush.advance(c, f.state, std.u64.MAX)?
-        let _ = Flush.finish(move flush)
+        flush_advance(mut flush, c, f.state, std.u64.MAX)?
+        let _ = flush_finish(move flush)
     }
 }
 
@@ -330,9 +330,9 @@ test "work buffers keep what ordinary tables need, and let go of what one large 
     provide { MemoryTables, Tail } {
         let ordinary = Frozen.of(records)
         defer Frozen.close(move ordinary)
-        let first = Flush.new(level_run_new(), ordinary.lsn, 1, ordinary.bytes, work_buffers_new(c))
-        first.advance(c, ordinary.state, std.u64.MAX)?
-        let (tables, _, buffers) = Flush.finish(move first)
+        let first = flush_new(level_run_new(), ordinary.lsn, 1, ordinary.bytes, work_buffers_new(c))
+        flush_advance(mut first, c, ordinary.state, std.u64.MAX)?
+        let (tables, _, buffers) = flush_finish(move first)
         assert tables.len() == 2
         // No buffer that such tables need was too large to keep.
         assert buffers.builder.builder.bytes.cap() > c.table_bytes_target / TABLE_PIECES
@@ -350,9 +350,9 @@ test "work buffers keep what ordinary tables need, and let go of what one large 
         large.push(key_of(1), .Value, body)
         let rare = Frozen.of([large])
         defer Frozen.close(move rare)
-        let second = Flush.new(level_run_new(), rare.lsn, 1, rare.bytes, move buffers)
-        second.advance(c, rare.state, std.u64.MAX)?
-        let (_, _, left) = Flush.finish(move second)
+        let second = flush_new(level_run_new(), rare.lsn, 1, rare.bytes, move buffers)
+        flush_advance(mut second, c, rare.state, std.u64.MAX)?
+        let (_, _, left) = flush_finish(move second)
         assert memory_of(left) <= kept
         assert left.builder.builder.bytes.cap() <= finished_kept_max(c)
         assert left.builder.builder.packed.cap() <= WORK_BUF_KEPT_BYTES
@@ -384,7 +384,7 @@ test "compaction reads with the memory that it gets, and gives it back" {
     let buffers = work_buffers_new(frozen_config())
     buffers.source.block = Vec.with_capacity_u8(50_000)
     buffers.target.block = Vec.with_capacity_u8(60_000)
-    let job = Job.new([], move buffers)
+    let job = job_new([], move buffers)
     for _ in 0..2 {
         assert job.source.block.bytes.cap() >= 50_000
         assert job.target.block.bytes.cap() >= 60_000
@@ -392,14 +392,14 @@ test "compaction reads with the memory that it gets, and gives it back" {
         next_run(mut job.target, [])
     }
     let set = TableSet.new(3)
-    let (_, _, back) = Job.install(move job, mut set)
+    let (_, _, back) = job_install(move job, mut set)
     assert back.source.block.cap() >= 50_000
     assert back.target.block.cap() >= 60_000
 }
 
 test "a merge counts what goes in, what comes out, and the block that takes it" {
     let c = frozen_config()
-    let cutter = Job.new([], work_buffers_new(c)).cutter
+    let cutter = job_new([], work_buffers_new(c)).cutter
     assert cutter_merge_oversize(cutter, 1_000_000, c) == 0
     // Alone it would not count, but its block is a little larger.
     assert cutter_merge_oversize(cutter, OVERSIZE_STEP_BYTES, c) > 3 * OVERSIZE_STEP_BYTES
@@ -415,7 +415,7 @@ test "the budget for one store has room for its largest step" {
         let base = frozen_config()
         let c = Config { record_bytes_max: record, block_bytes_target: block, ..base }
         c.validate()?
-        let job = Job.new([], work_buffers_new(c))
+        let job = job_new([], work_buffers_new(c))
         let i: u64 = 0
         while block_builder_bytes_with(job.cutter.buffers.builder.builder, key_of(i), []) < block {
             job.cutter.buffers.builder.push(key_of(i), .Value, [])

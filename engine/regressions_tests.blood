@@ -10,3 +10,87 @@ test "regression: the first table of a deeper level leaves the goals above alone
     assert level_bytes_goal(c, set_of([0, 0, 0, full, 0]), 3) == share
     assert level_bytes_goal(c, set_of([0, 0, 0, full, 1]), 3) == share
 }
+
+/// A key of 4 KiB that sorts as `n` does.
+priv fn wide_key(n: u64) -> Vec<u8> {
+    let key = key_of(n)
+    key.resize_u8(4096, 0)
+    key
+}
+
+priv const WIDE_KEYS: u64 = 300
+
+/// Each part gets its own target, three keys and what lists take. The first also gets the flush.
+@budget(max_heap_allocs: 6000, max_buffer_copies: 6000, max_steps: 2_000_000)
+priv fn plan_wide(c: Config, set: TableSet, shares: Vec<FlushShare>) -> Vec<Part> {
+    plan(c, .First, set, shares)
+}
+
+test "regression: the parts of a flush do not each copy the keys of all its tables" {
+    let c = Config {
+        memtable_bytes_max: 2_097_152,
+        cycle_records_max: 1024,
+        record_bytes_max: 8192,
+        table_bytes_target: 4096,
+        block_bytes_target: 4096,
+        level_1_bytes_max: 8_388_608,
+        level_growth: 4,
+        levels: 3,
+    }
+    provide { MemoryTables, Tail } {
+        let s = Store.create(c, local())?
+        defer Store.close(move s)
+        for round in 0..2u64 {
+            for i in 0..WIDE_KEYS {
+                let write: Write = .Put { key: wide_key(2 * i + 1 - round), value: [1] }
+                let is_checkpoint = i + 1 == WIDE_KEYS
+                let lsn = Lsn { raw: round * WIDE_KEYS + i + 1 }
+                apply(mut s, lsn, Batch { writes: [write], is_checkpoint })?
+            }
+            publish(mut s)
+        }
+        let set = tables_visible(s)
+        let shares = flush_shares_read(c, set, s.state)?.shares
+        assert shares.len() == WIDE_KEYS
+        let parts = plan_wide(c, set, shares)
+        assert parts[0].sources == level_run_tables(set.flush)
+        assert parts[0].sources.len() == WIDE_KEYS
+        // The root of the same log before the fix.
+        apply(mut s, Lsn { raw: 1000 }, Batch { writes: [], is_checkpoint: true })?
+        let pinned = "b7845496c6028aea1afd2f45328adfc97a4d6a004c09d1dac135b49b90bf0cda"
+        assert hex(s.root_defined().id) == pinned
+    }
+}
+
+test "regression: a snapshot counts with the keys of a run that only it still has" {
+    let c = Config {
+        memtable_bytes_max: 4_194_304,
+        cycle_records_max: 1024,
+        record_bytes_max: 2_097_152,
+        table_bytes_target: 131_072,
+        block_bytes_target: 4096,
+        level_1_bytes_max: 8_388_608,
+        level_growth: 4,
+        levels: 3,
+    }
+    let options = LocalOptions { snapshot_memory_bytes_max: 1024, ..local() }
+    provide { MemoryTables, Tail } {
+        let s = Store.create(c, options)?
+        defer Store.close(move s)
+        let key = Vec.zeroed_u8(1_048_576)
+        let write: Write = .Put { key, value: [1] }
+        apply(mut s, Lsn { raw: 1 }, Batch { writes: [write], is_checkpoint: true })?
+        publish(mut s)
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        assert !is_too_old(snapshot)?
+        let before = tables_visible(s)
+        assert level_run_len(before.flush) == 1
+        // The table goes to level 1 as it is. Only the snapshot still has the run that it was in.
+        apply(mut s, Lsn { raw: 2 }, Batch { writes: [], is_checkpoint: true })?
+        publish(mut s)
+        let after = tables_visible(s)
+        assert level_run_ids(after.levels[0]) == level_run_ids(before.flush)
+        assert is_too_old(snapshot)?
+    }
+}

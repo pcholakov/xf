@@ -1,0 +1,100 @@
+/// The calls of the C interface that lend a store's work to another thread. `store.blood` says what
+/// goes for all calls.
+///
+/// The host names a loan by two numbers. `loan` is the slot that the store keeps for all its loans,
+/// and `serial` tells them apart: it is one higher for each. So a call that comes late, with a loan
+/// that is back, never reaches the one that is out now.
+namespace xf.embed
+
+/// Gives `f` what is lent in the slot `raw`, and the serial of the last loan. Keeps what `f`
+/// returns.
+@inline
+priv fn with_loan(
+    raw: u64,
+    f: (move Option<xf.disk.Loan>, mut u64) -> (Option<xf.disk.Loan>, i32),
+) -> i32 {
+    let ticket = match std.hot.try_box_ticket<HostLoan>(raw, LOAN) {
+        .Claimed(t) => move t
+        .Busy => return BUSY
+        .Invalid => return INVALID
+    }
+    let (lease, slot) = std.hot.box_open<HostLoan>(move ticket)
+    let HostLoan { work, serial } = move slot
+    let last = serial
+    let (left, status) = f(move work, mut last)
+    std.hot.box_restore(move lease, HostLoan { work: move left, serial: last })
+    status
+}
+
+/// Lends the store's next work on tables. `NONE` if there is none now, or some is lent already.
+/// Only the first call takes a slot, so only it can return `TOO_MANY`. It does so whether or not
+/// there is any work.
+@export("xf_lend")
+pub fn c_lend(store: u64, mut loan: u64, mut serial: u64) -> i32 {
+    with_box<HostStore>(store, STORE) { held =>
+        let .Some(raw) = loan_slot(mut held) else { return TOO_MANY }
+        let status = with_loan(raw) { move work, mut last =>
+            if move work is .Some(own) { return (.Some(move own), NONE) }
+            let .Some(own) = held.store.lend() else { return (.None, NONE) }
+            last += 1
+            serial = last
+            (.Some(move own), OK)
+        }
+        if status == OK {
+            loan = raw
+            return OK
+        }
+        // The loan is out, perhaps in use, and may have published a root.
+        held.store.notice_published()
+        NONE
+    }
+}
+
+/// The slot of the store's loans. `None` if it has none yet, and there is none left.
+priv fn loan_slot(mut held: HostStore) -> Option<u64> {
+    if held.loan is .None {
+        let empty = HostLoan { work: .None, serial: 0 }
+        match std.hot.try_box_new_shared_with_key<HostLoan>(move empty, LOAN) {
+            .Ok(raw) => { held.loan = .Some(raw) }
+            .Err(extra) => drop_work(mut held.store, move extra)
+        }
+    }
+    held.loan
+}
+
+/// Does about `bytes` of the work that was lent. `NONE` once `xf_take_back` can have it back, and
+/// `INVALID` if it is back already, also if the store has lent something else since.
+@export("xf_loan_advance")
+pub fn c_loan_advance(loan: u64, serial: u64, context: u64, bytes: u64) -> i32 {
+    with_loan(loan) { move work, last =>
+        if last != serial { return (move work, INVALID) }
+        let .Some(own) = move work else { return (.None, INVALID) }
+        let is_over = provide {
+            xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context),
+        } { own.advance(bytes) }
+        (.Some(move own), if is_over { NONE } else { OK })
+    }
+}
+
+/// Gives a loan back. If `is_over` is zero the work is dropped and the store can only be closed.
+/// `INVALID` if this store has not lent it, or if it is back already. Also if `is_over` is not zero
+/// but `xf_loan_advance` has not returned `NONE` yet. The loan and all stores are then as before.
+@export("xf_take_back")
+pub fn c_take_back(store: u64, loan: u64, serial: u64, is_over: u32) -> i32 {
+    with_box<HostStore>(store, STORE) { held =>
+        if held.loan != .Some(loan) { return INVALID }
+        with_loan(loan) { move work, last =>
+            if last != serial { return (move work, INVALID) }
+            let .Some(own) = move work else { return (.None, INVALID) }
+            if is_over == 0 {
+                held.store.give_up(move own)
+                return (.None, OK)
+            }
+            if !own.is_over() { return (.Some(move own), INVALID) }
+            let is_running = try { held.store.take_back(move own)?; true } catch {
+                xf.disk.Stopped { .. } => false
+            }
+            (.None, if is_running { OK } else { STOPPED })
+        }
+    }
+}

@@ -193,7 +193,7 @@ priv fn check_steps(m: Memtable, w: Written, mut r: Random, keys: u64, is_long: 
 }
 
 test "a memtable reads like a list of its writes, in steps of the size that was asked for" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(32)
     for seed in 0..40u64 {
         let r = Random { state: seed + 1 }
         let is_long = seed % 4 == 0
@@ -201,6 +201,7 @@ test "a memtable reads like a list of its writes, in steps of the size that was 
         let keys = [1u64, 30, 3000][seed % 3]
         // Enough for several leaves, also with long keys between them.
         let writes = if is_long { 130 } else { 1 + r.below(500) }
+        slab_pool_fill(mut pool, 32)
         let m = Memtable.new()
         let w = Written { entries: [], lsns: [] }
         let none: Vec<Entry> = []
@@ -246,7 +247,7 @@ priv fn read_both_ways(m: Memtable, from: [u8], to: [u8], mut out: EntryList, mu
 }
 
 test "the versions of a key in several pieces are found without taking memory" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(32)
     let m = Memtable.new()
     let w = Written { entries: [], lsns: [] }
     // Longer than what stays together. They differ only in length, or in the last four bytes. Some
@@ -320,7 +321,7 @@ priv fn find_64_versions(m: Memtable, key: [u8]) -> Vec<Entry> {
 }
 
 test "a key with many operands is found without growing the list of them" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(2)
     let m = Memtable.new()
     for i in 0..64u64 { m.write(mut pool, Lsn { raw: i + 1 }, [1], .Operand, [2]) }
     assert find_64_versions(m, [1]).len() == 64
@@ -328,7 +329,7 @@ test "a key with many operands is found without growing the list of them" {
 }
 
 test "a memtable finds many small writes, and takes little more memory than they need" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(10)
     for is_rising in [false, true] {
         let m = Memtable.new()
         // Enough for more than one slab of nodes.
@@ -385,10 +386,11 @@ test "a memtable finds many small writes, and takes little more memory than they
 }
 
 test "slabs are kept for the next memtable until two in a row were small" {
-    let pool = slab_pool_growable()
+    let pool = slab_pool_of(0)
     // The slabs of each memtable, and how many are free once the pool has given back the others.
     for (count, free) in [(5u64, 5u64), (1, 5), (6, 6), (1, 6), (2, 2), (0, 2), (0, 0)] {
         let bytes = SlabBytes.new()
+        slab_pool_fill(mut pool, count)
         for _ in 0..count { let _ = bytes.add_room(mut pool, SLAB_BYTES) }
         pool.give_back(move bytes, SlabBytes.new())
         for _ in 0..8u64 { pool.shrink() }

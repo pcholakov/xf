@@ -53,7 +53,7 @@ priv fn Store.start(
     let defined = published.clone()
     let divided = flush_shares_read(config, visible, state)?
     let parts = plan(config, .First, visible, divided.shares)
-    let job = Job.new(move parts, work_buffers_new(config))
+    let job = job_new(move parts, work_buffers_new(config))
     let planned = table_set_grown(visible, config)
     assert job.work <= config_cycle_work_max(planned)
     read_handle_admit(state, store, config)?

@@ -571,7 +571,8 @@ fn trying_again_is_enough_for_seals_in_quick_succession() {
     assert_eq!((progress.root_lsn, progress.root), (30, wanted.root));
 }
 
-/// Without a helper nobody else makes the tables, so a seal is a checkpoint.
+/// Without a helper nobody else makes the tables, so a seal is a checkpoint. Nor does anybody else
+/// make its root durable.
 #[test]
 fn a_seal_without_a_helper_is_a_checkpoint() {
     let dir = Dir::new("alone");
@@ -581,6 +582,9 @@ fn a_seal_without_a_helper_is_a_checkpoint() {
     let progress = store.progress().unwrap();
     let wanted = wanted(&dir, CONFIG, &[1, 2], &[1], 1);
     assert_eq!((progress.root_lsn, progress.root), (1, wanted.root));
+    assert_eq!(store.progress().unwrap().durable, 0);
+    store.publish().unwrap();
+    assert_eq!(store.progress().unwrap().durable, 1);
 }
 
 /// Applies `records` with nothing but `progress` and `try_apply`, so a record that the store

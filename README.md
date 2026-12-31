@@ -2,7 +2,8 @@
 
 An embedded, ordered key-value store for distributed databases and replicated systems that already
 have a log. It puts correctness and predictability first. Written in
-[Blood](https://github.com/anomalyco/blood), with a C interface and a zero-copy Rust crate.
+[Blood](https://github.com/anomalyco/blood), with a C interface and a Rust crate. Snapshots and
+scans lend Rust the bytes that they find, so nothing is copied on the way from Blood to Rust.
 
 - **Replicas build identical bytes and one root hash.** Each finished cycle flushes immutable
   tables and writes a short manifest naming them by content hash. The manifest's BLAKE3 hash is
@@ -67,13 +68,14 @@ implied.
   is missing for Linux's cache of files. Since 0.0.2, stores can share a cache: see below.
 
 Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions
-0.0.1 to 0.0.3 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
+0.0.1 and 0.0.2 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. Later ones
+use 0.0.28, and [we have not repeated these runs with it](docs/TOOLCHAIN.md#blessed-tools). The
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the
 engine of 0.0.3 without its last fix, on another machine, with 16 cores and a faster EBS volume. Do
 not compare these figures with those above. The runs of `xf` before it are of `4b6e164`, shortly
-before 0.0.2:
+before 0.0.2. We have not measured 0.0.4 or 0.0.5 like this:
 
 | | `xf`, `a91f37b` | `xf`, `4b6e164` | RocksDB |
 |---|---|---|---|
@@ -104,9 +106,10 @@ records, so part of that gain may be noise.
   `Store.trim_free_slabs` gives back what it keeps for its next memtable. See [Bounded memory](docs/STATIC_MEMORY.md#23-memtables-that-stores-share).
 - **An idle store can delete its old files.** A call of `publish` with nothing new to publish
   deletes the files that are queued, unless another thread is changing files.
-- **Stores of 0.0.2 cannot be opened.** 0.0.3 writes formats `XFM7` and `XFT4`, and refuses stores and
-  exports of any other. The tables have the same format as before, but compaction now chooses others for
-  the same log, so roots differ. All replicas of a store must run versions with the same formats.
+- **Stores of 0.0.2 cannot be opened.** Since 0.0.3, `xf` writes formats `XFM7` and `XFT4`, and
+  refuses stores and exports of any other. The tables have the same format as before, but compaction
+  now chooses others for the same log, so roots differ. All replicas of a store must run versions
+  with the same formats.
 - **A store that reaches a new level no longer does extra compaction.** The first table there made the
   levels above it shrink too far. The figures above are from before this fix.
 
@@ -132,7 +135,7 @@ The store also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memor
 million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
 equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
 new table indexes in memory. None of them changes the files, and 0.0.1 passed a 16-minute
-[soak](trial/soak/README.md) at 1/64 of the size. Neither 0.0.2 nor 0.0.3 has had a 24-hour soak yet.
+[soak](trial/soak/README.md) at 1/64 of the size. No release has had a 24-hour soak yet.
 
 ## Find your way
 
@@ -155,14 +158,14 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 |---|---|
 | [Paper](docs/PAPER.md) | Start here: design, determinism, Lean proof, fault tests, automated gates, and benchmarks. |
 | [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
-| [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to zero-copy scans, merge operators, and live exports. |
+| [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to scans, merge operators, and live exports. |
 | [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 20 dependency layers, and how writes, reads, loans, and exports move through the code. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Goals](docs/GOALS.md) | Current scorecard, subsystem targets, measurement commands, and milestone order. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |
 | [Survey](docs/SURVEY.md) | How `xf` fits twelve log-backed systems, and where it does not. |
 | [Faults](docs/FAULTS.md) | What the store promises about files, and how we test that. |
-| [C API](docs/C_API.md) | Handles, status codes, host callbacks, and zero-copy lending rules. |
+| [C API](docs/C_API.md) | Handles, status codes, host callbacks, and how long lent bytes stay valid. |
 | [Tenants](docs/TENANTS.md) | How tenants and large values could come later. |
 | [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the one optional step that is left. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
