@@ -265,6 +265,7 @@ priv fn io_reason(kind: std.sys.IoKind) -> str {
     match kind {
         .NotFound => "not found"
         .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
         .Exists => "it exists already"
         .NotDir => "not a directory"
         .IsDir => "a directory"

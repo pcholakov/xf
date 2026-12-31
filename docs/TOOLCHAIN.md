@@ -8,7 +8,7 @@ technique, or a stronger one, for every claim it covers.
 
 | tool | use it for | status |
 |---|---|---|
-| Blood 0.0.23 | the whole system | chosen |
+| Blood 0.0.28 | the whole system | chosen |
 | `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
 | Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |
@@ -22,6 +22,26 @@ thread needs 1.9% more instructions a record, and takes 3.5% longer when the sto
 With `--lto thin`, `blood build` copies them again: the same run was then 1.7% faster than with
 0.0.22. We do not use that yet. `blood test` has no such option, so neither the simulator nor the
 fuzzers can check that code, and without `ld.lld` the option does nothing and does not say so.
+
+**0.0.28 makes scans slower for some Blood callers.** `trial cost`, medians of 5 runs in turns on a
+busy machine, in nanoseconds a call:
+
+| call | 0.0.23 | 0.0.28 | 0.0.28, `--lto thin` |
+|---|---|---|---|
+| `apply` | 1,672 | 1,478 | 1,422 |
+| `table` | 654 | 642 | 625 |
+| `memtable` | 391 | 380 | 402 |
+| `merge` | 2,388 | 2,433 | 2,546 |
+| `scan`, 20,000 pairs | 635,000 | 828,000 | 659,000 |
+
+- **A scan takes 30% longer when another Blood package calls it,** as `trial` does. The loop of
+  `Scan.visit` is then compiled in that package, and 0.0.28 no longer copies `BlockPosition.key`,
+  `BlockPosition.kind`, `BlockPosition.is_end` and `Block.body` into it, although they are
+  `@inline(always)`. Scans from Rust, which go through `xf.embed`, did not get slower.
+- **BLAKE3 is still slow for short inputs,** and slower than before at two of the sizes we tried: 1.0
+  GB/s for 4 KiB, from 1.9, and 1.3 for 15 KiB, from 1.5. Below 4 KiB it does about 0.6, as before.
+
+We have not repeated the runs of `compare/` with 0.0.28.
 
 ### Choosing a verification tool
 

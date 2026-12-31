@@ -6,8 +6,8 @@
 namespace xf
 
 test "pooled and high-count structs keep their exact layout" {
-    // ContentId (32), an optional pointer (16), the uses (1), and seven bytes of padding.
-    assert std.mem.size_of<CacheSlot>() == 56
+    // ContentId (32), an optional pointer (8), the uses (1), and seven bytes of padding.
+    assert std.mem.size_of<CacheSlot>() == 48
     // The same without the name, on its way from one place in the cache to another.
     assert std.mem.size_of<CachedBlock>() == 16
     // TableRow (104) and two Vec fields (48). One for each table that is held.

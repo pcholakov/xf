@@ -1,6 +1,6 @@
 # `xf` Tutorial in Blood
 
-`xf` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.23`) for distributed databases and replicated systems, putting correctness and predictability first.
+`xf` is written in [Blood](https://github.com/anomalyco/blood) (`0.0.28`) for distributed databases and replicated systems, putting correctness and predictability first.
 
 This five-step guide walks through embedding `xf` directly from Blood, from a pure in-memory state machine to a crash-safe disk store with merge operators, helper loans, and verified live exports. (For Rust callers, see the [Rust Tutorial](TUTORIAL.md).)
 

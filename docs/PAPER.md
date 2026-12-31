@@ -41,7 +41,7 @@ The caller must accept six constraints:
 - **Deterministic, non-expanding merge operators.** Operators must be associative. A merge result must contain no more bytes than its inputs together.
 - **Fixed-version protocol.** Changes to stored bytes must take effect at an agreed LSN in the log, not at process restart. This includes changes to configuration limits, operator versions, and compression format.
 - **No burst debt.** Because `xf` pays each cycle's compaction on schedule instead of accumulating debt, it applies back-pressure sooner rather than absorbing long bursts. In the single-store runs of `09c47fe` in Section 9, initial bulk fill takes 122 s versus RocksDB's 66 s on NVMe, and 174 s versus 71 s on EBS. In the runs of `a91f37b` on a faster EBS volume, it takes 66 s versus 48 s.
-- **Pre-alpha compiler in the trusted computing base (TCB).** Blood (`0.0.23`) is pre-alpha. The store can rebuild if the caller retains sufficient log history or a usable export. Recovery still relies on Blood.
+- **Pre-alpha compiler in the trusted computing base (TCB).** Blood (`0.0.28`) is pre-alpha. The store can rebuild if the caller retains sufficient log history or a usable export. Recovery still relies on Blood.
 
 ---
 
@@ -361,7 +361,7 @@ There are two main sets of runs, on different machines and disks. **Do not compa
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
-Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases since `0.0.1` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). They also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
+Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` to `0.0.3` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). They also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 
@@ -560,7 +560,7 @@ The first run had similar results: 48.7 million records and 13,747 equal roots (
 
 The trusted computing base and caller obligations fall into five groups:
 
-1. **The Blood compiler and runtime (`0.0.23`).** Both are pre-alpha. We run native tests and sanitizer builds, compare reference format bytes across x86-64/ARM64, and keep the external log authoritative.
+1. **The Blood compiler and runtime (`0.0.28`).** Both are pre-alpha. We run native tests and sanitizer builds, compare reference format bytes across x86-64/ARM64, and keep the external log authoritative.
 2. **`pkg/verify` and Lean 4.35.** We trust them to check the models and proofs.
 3. **BLAKE3 collision resistance** for table naming and integrity.
 4. **Atomic `rename` and durable completed `fsync`.** If a sync reports success without making data durable, the store refuses to open or rolls back within `LogRange` (given surviving files and retained log history); it never silently serves a gap.

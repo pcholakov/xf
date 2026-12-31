@@ -190,7 +190,9 @@ pub fn check_dead_code(
         }
         if has_caller { continue }
         let what = "has no non-test caller; delete it or list it in gate/api.tsv"
-        out.push(Finding { rule: "dead-code", path: d.file.clone(), line: 0, item: d.name, what })
+        out.push(Finding {
+            rule: "dead-code", path: d.file.clone(), line: 0, item: d.name.clone(), what,
+        })
     }
 }
 
@@ -230,7 +232,7 @@ pub fn check_internal_pub(
             "is a `pub` function never used outside engine/; make it `priv` or list it in api.tsv"
         }
         out.push(Finding {
-            rule: "internal-pub", path: d.file.clone(), line: 0, item: d.name, what,
+            rule: "internal-pub", path: d.file.clone(), line: 0, item: d.name.clone(), what,
         })
     }
 }

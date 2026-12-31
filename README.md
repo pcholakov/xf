@@ -66,8 +66,8 @@ implied.
 - **24 of these stores took 6.2 GiB,** and RocksDB, with a database for each, 3.1. On EBS that memory
   is missing for Linux's cache of files. Since 0.0.2, stores can share a cache: see below.
 
-Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions since
-0.0.1 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
+Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions
+0.0.1 to 0.0.3 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. The
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the

@@ -758,7 +758,7 @@ priv fn claim_sizes(path: str, bytes: u64)
     let claimed = xf.TableSet.new(manifest.config.levels)
     for level in 1..=manifest.config.levels {
         for info in manifest.tables.level(level) {
-            let damaged = xf.TableInfo { file_bytes: bytes, tail_bytes: bytes, ..info }
+            let damaged = xf.TableInfo { file_bytes: bytes, tail_bytes: bytes, ..info.clone() }
             claimed.levels[level.to_u64() - 1].push(damaged)
         }
     }
