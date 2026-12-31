@@ -41,17 +41,19 @@ priv const NOT_CALLS: [str; 18] = [
 ]
 
 /// The files that hold data, or decide where it goes.
-pub const MUTATED: [str; 36] = [
+pub const MUTATED: [str; 39] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
-    "disk/open_files.blood", "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
-    "engine/snapshot.blood", "engine/loan.blood", "engine/table.blood", "engine/block.blood",
-    "engine/compress.blood", "engine/filter.blood", "engine/store.blood", "engine/read_state.blood",
-    "engine/job.blood", "engine/memtable.blood", "engine/slabs.blood", "engine/entry_list.blood",
-    "engine/table_files.blood", "engine/entry.blood", "engine/cache.blood", "engine/config.blood",
-    "engine/run_reader.blood", "engine/env.blood", "engine/read_handle.blood",
-    "engine/record.blood", "engine/open.blood", "engine/cache_shards.blood",
-    "engine/memtable_read.blood", "engine/lookup.blood", "engine/oversize.blood",
-    "engine/metadata.blood", "engine/env_book.blood", "engine/env_config.blood",
+    "disk/open_files.blood", "disk/read_views.blood", "disk/table_file.blood",
+    "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
+    "engine/scan.blood", "engine/snapshot.blood", "engine/loan.blood", "engine/table.blood",
+    "engine/block.blood", "engine/compress.blood", "engine/filter.blood", "engine/store.blood",
+    "engine/read_state.blood", "engine/job.blood", "engine/memtable.blood", "engine/slabs.blood",
+    "engine/entry_list.blood", "engine/table_files.blood", "engine/entry.blood",
+    "engine/cache.blood", "engine/config.blood", "engine/run_reader.blood", "engine/env.blood",
+    "engine/read_handle.blood", "engine/record.blood", "engine/open.blood",
+    "engine/cache_shards.blood", "engine/memtable_read.blood", "engine/lookup.blood",
+    "engine/oversize.blood", "engine/metadata.blood", "engine/env_book.blood",
+    "engine/env_config.blood",
 ]
 
 /// All mutants of a file's functions, in the order of its lines.

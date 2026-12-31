@@ -1,8 +1,47 @@
 /// Keeps the files of tables open between reads, since a compaction reads a file block by block.
 ///
 /// A file that is deleted takes up space until it is closed, so `forget` closes it. One that a
-/// reader is using at that moment is closed when the reader is done with it.
+/// reader is using at that moment is closed when the reader is done with it. It also provides the
+/// table file layers that read through this pool, or directly.
 namespace xf.disk
+
+/// The table files of the directory `dir`, to read only: whoever has no permit can do no more.
+///
+/// The directory must stay locked while this is in use, or hold exports.
+pub layer TablesToRead(dir: str): xf.TableFiles needs { std.sys.Fs } {
+    fn start() -> u64 fails { std.sys.IoError } { assert false }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } { assert false }
+    fn finish(_file: u64, _id: xf.ContentId) fails { std.sys.IoError } { assert false }
+    fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let fd: std.os.Fd = std.sys.Fs.open(table_path(dir, id), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, start, end - start)?
+    }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
+}
+
+/// The same as `TablesToRead`, but keeps files open between reads.
+pub layer OpenTables(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+): xf.TableFiles needs { std.sys.Fs } {
+    fn start() -> u64 fails { std.sys.IoError } { assert false }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } { assert false }
+    fn finish(_file: u64, _id: xf.ContentId) fails { std.sys.IoError } { assert false }
+    fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        read_file(dir, held, id, start, end)?
+    }
+    fn expect(_id: xf.ContentId, _start: u64, _end: u64) {}
+}
+
+/// Adds to `OpenTables` that the disk may start on the blocks which a scan will need.
+pub layer TablesAhead(
+    dir: str,
+    held: std.sync.Shared<std.sync.Mutex<HeldFiles>>,
+): xf.TableFiles needs { ReadAhead, std.sys.Fs, xf.TableFiles } {
+    fn expect(id: xf.ContentId, start: u64, end: u64) { expect_read(dir, held, id, start, end) }
+    ..
+}
 
 /// The table files in a directory, some of them open. Each thread has its own share.
 pub linear struct OpenFiles {

@@ -16,8 +16,7 @@
 /// bounds and assertions depend on names and sizes alone, and frees.
 namespace xf
 
-/// Roughly what the cache needs for a block besides its bytes: its place in a map and a queue, and
-/// a name that is remembered after a block has gone.
+/// Roughly what the cache needs per block besides bytes: its map and queue place, and its name.
 priv const CACHE_BLOCK_OVERHEAD: u64 = 256
 
 /// New blocks may take one part in this many of the budget before they have to prove their worth.
@@ -26,8 +25,7 @@ priv const CACHE_NEW_SHARE: u64 = 10
 /// Further uses do not count. It bounds how often a block can go round before it leaves.
 priv const CACHE_USES_MAX: u8 = 3
 
-/// Small budgets size their tables from the minimum block cost, capped so entries never drop when
-/// the budget grows into the realistic range (at 256 KiB both branches equal 32).
+/// Small budgets size tables from the minimum block cost, capped at 32 entries up to 256 KiB.
 priv const CACHE_SMALL_BUDGET_MAX: u64 = 16_384
 priv const CACHE_SMALL_ENTRIES_MAX: u64 = 32
 /// Realistic budgets expect blocks of at least this many bytes on average.
@@ -309,8 +307,7 @@ priv fn next_power_of_two(n: u64) -> u64 {
     out
 }
 
-/// How many blocks the tables have room for if the cache is to keep `entries`: one more, since one
-/// is added before another one leaves.
+/// How many blocks the tables need room for to keep `entries`: one more, added before one leaves.
 priv fn cache_room_for(entries: u64) -> u64 { if entries == 0 { 0 } else { entries + 1 } }
 
 /// Fixed overhead per shard outside its slot arrays (mutex, cache padding, and struct fields).
@@ -328,16 +325,14 @@ priv fn cache_metadata_bytes(entries: u64) -> u64 {
     CACHE_SHARD_OVERHEAD + blocks_bytes + keys_bytes + id_rings + ghost_ring
 }
 
-/// Bytes left for cached blocks after accounting for fixed table metadata on realistic budgets.
-/// Monotonically non-decreasing in `bytes_max`; for budgets >= 64 KiB (and every realistic shard
-/// >= 256 KiB), `data_bytes_max + metadata <= bytes_max` holds strictly.
+/// Bytes left for cached blocks after fixed table metadata, on realistic budgets: non-decreasing
+/// in `bytes_max`; `data_bytes_max + metadata <= bytes_max` for them holds strictly.
 priv fn cache_data_bytes_max(bytes_max: u64, entries: u64) -> u64 {
     if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max }
     std.num.max(CACHE_SMALL_BUDGET_MAX, bytes_max.saturating_sub(cache_metadata_bytes(entries)))
 }
 
-/// Blocks that were read before, up to a budget of bytes. A block that is used again stays longer
-/// than one that a scan passed once.
+/// Blocks read before, up to a byte budget. One used again stays longer than one a scan passed.
 priv struct BlockCache {
     priv bytes_max: u64,
     priv data_bytes_max: u64,
@@ -402,8 +397,7 @@ priv fn blockcache_contains(c: BlockCache, id: ContentId) -> bool {
     c.blocks.find_slot(id) is .Some(_)
 }
 
-/// A share of the block, if it is held. This counts as a use. The caller reads it and releases it
-/// without the lock.
+/// A share of the block, if held. Counts as a use; the caller reads and releases it without lock.
 priv fn blockcache_find(mut c: BlockCache, id: ContentId) -> Option<std.sync.Shared<Block>> {
     let .Some(at) = c.blocks.find_slot(id) else { return .None }
     let uses = c.blocks.slots[at].uses
@@ -416,8 +410,7 @@ priv fn cached_size(block: std.sync.Shared<Block>) -> u64 {
     block.with { b => b.bytes_len() } + CACHE_BLOCK_OVERHEAD
 }
 
-/// Takes a share of a block, and lets go of others to stay within the budget. `id` is the hash of
-/// its bytes.
+/// Takes a share of a block and lets go of others to fit the budget. `id` is the hash of its bytes.
 priv fn blockcache_add(mut c: BlockCache, id: ContentId, block: std.sync.Shared<Block>) {
     if c.entries_max == 0 { return }
     // Two readers can miss the same block at once.
@@ -466,8 +459,7 @@ priv fn BlockCache.shrink_proven(mut c: BlockCache) {
     c.proven.push_back(id)
 }
 
-/// What the tables and rings take as they are. After a resize they can have more room than
-/// `entries_max` needs.
+/// What the tables and rings take now, which after a resize can exceed what `entries_max` needs.
 priv fn blockcache_metadata_bytes(c: BlockCache) -> u64 {
     if c.entries_max == 0 { return 0 }
     let id_slots = c.new.slots.len() + c.proven.slots.len()
@@ -491,8 +483,7 @@ priv fn BlockCache.shrink_to_fit(mut c: BlockCache) {
     }
 }
 
-/// Whether `blockcache_resize` to this budget needs other tables: these have too little room, or
-/// at least twice what it takes.
+/// Whether `blockcache_resize` to this budget needs new tables: too little room, or twice too much.
 priv fn blockcache_needs_tables(c: BlockCache, bytes_max: u64) -> bool {
     let wanted = cache_room_for(cache_entries_max(bytes_max))
     let room = c.new.slots.len()

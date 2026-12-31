@@ -88,7 +88,8 @@ The deterministic state machine that turns log records into roots.
 | Layer | File | Offers |
 |---:|---|---|
 | 8 | `engine/plan.blood` | `plan`, `FlushShares`, `level_bytes_goal`: mirrors `proof/budget.lean` |
-| 8 | `engine/snapshot.blood` | `Reader`, `Snapshot`, `Scan`: concurrent reads outside the write path |
+| 8 | `engine/scan.blood` | `Scan`: streaming reads of a snapshot across memtables and sorted runs |
+| 9 | `engine/snapshot.blood` | `Reader`, `Snapshot`: concurrent reads outside the write path |
 | 9 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
 | 10 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
 | 11 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
@@ -103,10 +104,11 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | 11 | `disk/read_ahead.blood` | `ReadAhead` and `AheadOfReads`: ask the OS to start reading upcoming scan blocks (hint only) |
 | 12 | `disk/sync_once.blood` | `SyncCall` FFI to `fsync` without `EINTR` retry; `SyncOnce` and `RealFiles` layers |
 | 12 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
-| 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors |
-| 13 | `disk/table_file.blood` | The file under `new` while a table is built, table listings, and manifest file helpers |
+| 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors, and the `TablesToRead`, `OpenTables` and `TablesAhead` layers |
+| 13 | `disk/table_file.blood` | The file under `new` while a table is built, table and manifest names, and which files a directory holds |
 | 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
-| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop`, `Reader`, `Snapshot`, `Scan` |
+| 14 | `disk/read_views.blood` | `Reader`, `Snapshot` and `Scan` with the files of their tables |
+| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop` |
 | 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
 | 16 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
 

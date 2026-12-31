@@ -221,6 +221,99 @@ priv fn read_handle_find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -
     found
 }
 
+/// The slabs in memtables that only pins need. The oldest of those memtables goes once all pins
+/// expire that are not newer than the stamp `relief`. Both are 0 if there are none.
+@derive(Copy)
+priv struct PinnedOnly { priv slabs: u64, priv relief: u64 }
+
+/// Finds what only pins need. Memtables that nothing needs must be gone: see `drop_unused`.
+priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
+    let out = PinnedOnly { slabs: 0, relief: 0 }
+    let oldest = s.now.cycle_oldest
+    s.memtables.for_each { cycle, m =>
+        let slabs = m.memory_bytes() / SLAB_BYTES // Exact.
+        if cycle < s.now.cycle_oldest && slabs > 0 {
+            out.slabs += slabs
+            oldest = std.num.min(oldest, cycle)
+        }
+    }
+    if out.slabs == 0 { return out }
+    s.pins.for_each { _, pin =>
+        if pin_oldest_cycle(pin) <= oldest && oldest <= pin.point.cycle {
+            out.relief = std.num.max(out.relief, pin.stamp)
+        }
+    }
+    out
+}
+
+/// Whether `Env` wants the pin gone: it is older than `watermark`, and keeps a memtable that the
+/// store does not need itself.
+priv fn pin_is_pressed(p: Pin, now: ReadPoint, watermark: u64) -> bool {
+    p.stamp < watermark && pin_oldest_cycle(p) < now.cycle_oldest
+}
+
+/// Whether there is a pin that `read_state_relieve` would find.
+priv fn read_state_is_pressed(s: ReadState, watermark: u64) -> bool {
+    let is_pressed = false
+    s.pins.for_each { _, pin =>
+        is_pressed = is_pressed || pin_is_pressed(pin, s.now, watermark)
+    }
+    is_pressed
+}
+
+/// Expires the pins that `Env` wants gone. What only they needed goes with the next `drop_unused`.
+priv fn read_state_relieve(mut s: ReadState, watermark: u64) {
+    if watermark == 0 { return }
+    for id in s.pins.keys_view().to_vec() {
+        if s.pins.get_view(id) is .Some(pin) && pin_is_pressed(pin, s.now, watermark) {
+            let _ = s.pins.remove(id)
+        }
+    }
+}
+
+/// Holds on to the state after the last applied record. Returns the pin's number.
+priv fn read_state_pin(mut s: ReadState, stamp: u64) -> u64 {
+    let id = s.pin_next
+    s.pin_next += 1
+    s.pins.insert(id, Pin { point: s.now, holders: 1, old_scans: 0, stamp })
+    id
+}
+
+/// Counts one more holder of a pin. Returns false if it has expired.
+priv fn read_state_pin_again(mut s: ReadState, id: u64) -> bool {
+    s.pins.modify(id) { mut pin => { pin.holders += 1 } }
+}
+
+/// Counts a read that takes several locks as one more holder of a pin. Returns the point that it
+/// reads, or `None` if the pin has expired. The memtables of that point stay until
+/// `read_state_unpin_old`, unless the pin expires, even if a flush ends in between.
+priv fn read_state_pin_memtables(mut s: ReadState, id: u64) -> Option<ReadPoint> {
+    let .Some(pin) = s.pins.get_cloned(id) else { return .None }
+    let old_scans = if has_older(pin.point) { pin.old_scans + 1 } else { pin.old_scans }
+    s.pins.insert(id, Pin { holders: pin.holders + 1, old_scans, ..pin })
+    .Some(pin.point)
+}
+
+/// Counts a scan of `from..to` as one more holder of a pin. Returns the point that it reads, and
+/// the tables: see `read_state_runs_between`. `None` if the pin has expired.
+///
+/// All this takes one lock. A flush in between could drop a memtable that the scan is to read.
+priv fn read_state_pin_scan(
+    mut s: ReadState,
+    id: u64,
+    from: Vec<u8>,
+    to: Vec<u8>,
+) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
+    let .Some(point) = read_state_pin_memtables(mut s, id) else { return .None }
+    .Some((point, read_state_runs_between(s, point, from, to)))
+}
+
+/// The point that a pin holds on to, or `None` if it has expired.
+priv fn read_state_pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
+    let .Some(pin) = s.pins.get_view(id) else { return .None }
+    .Some(pin.point)
+}
+
 /// Holds on to the state after the last applied record. Returns the pin's number, and the LSN of
 /// that record. `None` if the store is closed.
 priv fn read_handle_pin(h: ReadHandle) -> Option<(u64, Lsn)> {
@@ -234,6 +327,21 @@ priv fn read_handle_pin(h: ReadHandle) -> Option<(u64, Lsn)> {
         }
     }
     taken
+}
+
+/// After a record: a slab that the store is not likely to need soon. None while another record like
+/// `entries` could need it at once.
+priv fn read_state_surplus(mut s: ReadState, entries: EntryList) -> Option<OwnedSlab> {
+    let wanted = read_state_slabs_wanted(s, entries, 0, entries.len())
+    if s.slabs.free.len() <= wanted { return .None }
+    s.slabs.shrink()
+}
+
+/// The free slabs beyond what the store may keep for its own memtables.
+priv fn read_state_excess(mut s: ReadState) -> Vec<OwnedSlab> {
+    let own = own_slabs(s)
+    assert own <= s.slabs_max
+    slab_pool_trim(mut s.slabs, s.slabs_max - own)
 }
 
 /// Adds the writes of the record at `lsn`, not much more than `LOCK_SLICE_BYTES` under each lock.

@@ -1,6 +1,21 @@
 /// The file `new` while a table is written, and the files that a directory holds.
 namespace xf.disk
 
+priv const MANIFEST_NAME: str = "manifest"
+priv const MANIFEST_NAME_NEW: str = "manifest.new"
+priv const LOCK_NAME: str = "lock"
+priv const RESERVE_NAME: str = "reserve"
+/// Marks a directory that is being filled with copies, until its first root is durable.
+priv const UNFINISHED_NAME: str = "unfinished"
+priv const UNFINISHED_NAME_NEW: str = "unfinished.new"
+/// What the mark says. A file with other contents is not our mark.
+priv const UNFINISHED_TEXT: str = "xf: an unfinished copy. Everything here can be deleted.\n"
+/// All that can be in a directory without a mark or a root. The lock is last, because deleting
+/// them in this order keeps everybody else out for longest.
+priv const FIRST_FILES: [str; 4] = [
+    MANIFEST_NAME_NEW, RESERVE_NAME, UNFINISHED_NAME_NEW, LOCK_NAME,
+]
+
 /// A table on its way to its name: see `DiskPermit.start_table`.
 priv const FILE_NAME_NEW: str = "new"
 
@@ -105,12 +120,68 @@ priv fn tables_in(dir: str) -> Vec<xf.ContentId> needs { std.sys.Fs } fails { st
     out
 }
 
+priv fn is_marked(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = std.sys.Fs.read(std.path.join(path, UNFINISHED_NAME)) catch {
+        e => if e.kind is .NotFound { return false } else { fail e }
+    }
+    mark == std.bytes.of_str(UNFINISHED_TEXT)
+}
+
+/// What a directory without a root is.
+@derive(Eq, Copy)
+priv enum DirectoryUse {
+    /// Somebody else's, or a store that lost its manifest.
+    Taken,
+    /// Left by a `create` that did not finish, or empty. It has no tables.
+    Begun,
+    /// Left by a copy that did not finish, whose mark says so.
+    Unfinished,
+}
+
+/// How `path` is used, judging by its mark and the names of its files.
+priv fn use_of(path: str) -> DirectoryUse needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .Dir) { return .Taken }
+    let has_copies = false
+    for entry in std.sys.Fs.list(path)? {
+        if !(entry.kind is .File) { return .Taken }
+        if table_named(entry.name) is .Some(_) || is_copy_name(entry.name) {
+            has_copies = true
+        } else if !is_first_name(entry.name) {
+            return .Taken
+        }
+    }
+    if !has_copies { return .Begun }
+    // Without the mark, tables belong to a store that lost its manifest.
+    if is_marked(path)? { .Unfinished } else { .Taken }
+}
+
+priv fn is_first_name(name: str) -> bool {
+    for first in FIRST_FILES { if name == first { return true } }
+    false
+}
+
+/// Whether `name` is that of a file which only a copy in progress has, or the mark.
+priv fn is_copy_name(name: str) -> bool { name == UNFINISHED_NAME || name == FILE_NAME_NEW }
+
+/// The tables that have a file in `dir` but are not in `held`. The directory may also have files
+/// that are not the store's.
+priv fn leftovers_in(dir: str, held: Set<xf.ContentId>) -> Vec<xf.ContentId>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    [id for id in tables_in(dir)? if !held.contains(id)]
+}
+
 /// The file starts with the hash of the rest, because its name says nothing about its content.
 priv fn manifest_file(manifest: xf.Manifest) -> Vec<u8> {
     let bytes = manifest.encode()
     let file = xf.ContentId.of(bytes).raw.to_vec()
     file.push_bytes(bytes)
     file
+}
+
+/// Whether a directory has a manifest. `create` writes it last, so without one there is no store.
+priv fn has_manifest(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(path, MANIFEST_NAME))?
 }
 
 /// The manifest in the file at `path`, verified against the hash that the file starts with.

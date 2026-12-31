@@ -6,10 +6,11 @@ says what it promises about files. This is where to find things, from the outsid
 | part | files |
 |---|---|
 | A store in a directory | `store.blood` |
+| Reads with the files of their tables | `read_views.blood` |
 | Its work on another thread, and copies of a root | `loan.blood`, `export.blood` |
 | The steps that change files, and the lock on a directory | `directory.blood` |
-| Table files that stay open, and their names | `open_files.blood`, `table_names.blood` |
-| The file under `new` while a table is built | `table_file.blood` |
+| Table files that stay open, their names, and the layers that read them | `open_files.blood`, `table_names.blood` |
+| The files a directory holds, and the file under `new` while a table is built | `table_file.blood` |
 | Syncs that are never repeated | `sync_once.blood` |
 | Asking the disk to start on blocks before a scan reads them | `read_ahead.blood`, `read_ahead.c` |
 | Several stores sharing one environment | `tests/env_simulation_tests.blood` |

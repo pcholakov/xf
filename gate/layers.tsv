@@ -35,7 +35,8 @@ engine/run_reader.blood	7
 engine/table_runs.blood	7
 # Reads and compaction.
 engine/plan.blood	8
-engine/snapshot.blood	8
+engine/scan.blood	8
+engine/snapshot.blood	9
 engine/job.blood	9
 engine/store.blood	10
 engine/loan.blood	11
@@ -47,6 +48,7 @@ disk/table_names.blood	12
 disk/open_files.blood	13
 disk/table_file.blood	13
 disk/directory.blood	14
+disk/read_views.blood	14
 disk/store.blood	15
 disk/export.blood	16
 disk/loan.blood	16
