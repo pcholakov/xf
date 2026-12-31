@@ -268,9 +268,9 @@ it for every record. A record's share follows from what it costs of the cycle, w
 counts for its key, its body and 26 bytes. In the preset, a cycle advances in steps of 512 such
 bytes. When no earlier compaction is waiting to catch up—such as after a helper returns an
 unfinished loan—a record that costs up to 3,584 takes at most 7 steps and reads 9.4 MB at most, of
-which 8.4 MB allow for two entries of the largest size. From 8 steps on, each step adds 145 KB. Many
+which 8.4 MB allow for two entries of the largest size. From 8 steps on, each step adds 143 KB. Many
 tiny entries cost far more than their `record_bytes_max` bytes say: 333 empty ones are 2,997 of
-those, but cost 8,658. That is up to 17 steps, and 10.9 MB. A checkpoint, or the first record after
+those, but cost 8,658. That is up to 17 steps, and 10.8 MB. A checkpoint, or the first record after
 an unfinished loan returns, can have the rest of the cycle's due work to do.
 
 Tests also find that no level ends a cycle over its limit by more than `config_shed_bytes_max`. That
@@ -1117,17 +1117,18 @@ Preset `Config.default()`:
 | `cycle_records_max` | 65,536 | Bounds replay when records are tiny. |
 | `table_bytes_target` | 8 MiB | Small enough to fetch on demand. |
 | `block_bytes_target` | 16 KiB | One read per level. |
-| level 1 limit | 128 MiB | Four memtables. |
+| level 1 limit | 64 MiB | Two memtables. See below. |
 | growth factor | 8 | As in TigerBeetle. |
-| levels | 5 | About 585 GiB in total: 128 MiB, 1, 8, 64 and 512 GiB. |
+| levels | 5 | About 293 GiB in total: 64 and 512 MiB, 4, 32 and 256 GiB. |
 
 - **Disk writes.** The target is to match RocksDB with Restate's settings, which work well enough in
   practice.
-  - *Estimate:* with keys spread evenly over a full tree, up to about 42 bytes written per byte
-    received: 1 for the flush, 5 for level 1 and 9 for each of four deeper levels.
-  - *Measured* at 1/64 of this preset's sizes, against RocksDB with matching level sizes and no
-    compression. The workload is 600,000 puts of 16-byte keys and 100-byte values. Skewed means that
-    90% of writes go to 5% of keys.
+  - *Estimate:* with keys spread evenly over a full tree, up to about 40 bytes written per byte
+    received: 1 for the flush, 3 for level 1 and 9 for each of four deeper levels.
+  - *Measured* at 1/64 of this preset's sizes, but with level 1 twice as large, against RocksDB with
+    matching level sizes and no compression. The workload is 600,000 puts of 16-byte keys and
+    100-byte values. Skewed means that 90% of writes go to 5% of keys. Only three levels were in
+    use, so this says little about very large stores.
 
     | bytes written per byte received | even keys | skewed keys |
     |---|---|---|
@@ -1139,9 +1140,26 @@ Preset `Config.default()`:
     two flushes at a time into level 1. So RocksDB rewrites level 1 less often, and drops
     overwritten keys before they reach disk. A larger memtable narrows the gap but does not close
     it.
-  - **Decision:** the preset keeps its values until a run of the recorded workload in
-    [`compare/`](../compare/README.md) shows that others are better.
-  - Only three levels were in use, so this says little about very large stores.
+  - **Decision:** level 1 holds 64 MiB. It had 128 MiB until the recorded workload in
+    [`compare/`](../compare/README.md) showed that less is better. A cycle rewrites most of level 1,
+    however little the flush brings. With 128 MiB, that was 2.8 of the 4.5 bytes written for each
+    byte received. *Measured* on one store with 200,000 requests retained, a helper and 1,000,000
+    records, on a shared machine:
+
+    | level 1 limit | written for each byte received | CPU seconds | files at the end |
+    |---|---|---|---|
+    | 256 MiB | 6.61 | 38.4 | 1,093 MiB |
+    | 128 MiB | 4.53 | 30.7 | 1,082 MiB |
+    | 64 MiB | 3.68 | 28.9 | 1,049 MiB |
+    | 32 MiB | 3.59 | 27.9 | 1,029 MiB |
+
+    With 3,000,000 records, 64 MiB still wrote less than 128 MiB: 3.72 against 4.58. 32 MiB gains
+    little more, and is the least that `Config.validate` accepts with this memtable.
+  - *Considered instead:* six levels, which plan for 2.3 TiB. But the cycle's budget has a part for
+    each level, whether or not it holds anything: 4,860 MiB instead of 3,908 MiB, for every store.
+    A store with five levels that outgrows them gets a larger growth factor, and its budget stays
+    below that of six until the deepest level holds more than 915 GiB.
+  - The other values of the preset stay until such a run shows that others are better.
 - **Reads.** A lookup reads at most one block from the flush table and one per level. The
   filters avoid most of these for keys that a table does not have.
 - **Memory.** Each store reserves 67 MiB of 1 MiB slabs for its active and flushing memtables
@@ -1234,7 +1252,7 @@ preset is measured against.
     not what makes a checkpoint slow. Even without a disk it takes 15 ms. Since then a
     [loan](#lending-the-work-out) does it too, for callers that have a thread for that.
 - **The byte bound is far above them.** *Calculated* from `engine/config.blood`, a cycle of the
-  preset may read 3,972 MiB, about 124 bytes for each byte the memtable holds. A checkpoint record
+  preset may read 3,908 MiB, about 122 bytes for each byte the memtable holds. A checkpoint record
   may have to do all of it at once: about 14 seconds, *estimated* from the 300 MB/s that the run
   without a disk wrote. One 4 MiB record may be charged about 1 GiB. Typical work is far lower: see
   the measurements above.
@@ -1292,11 +1310,18 @@ try them in order. The first two leave the protocol alone:
 - A table is written in four pieces while it is built, and synced once when it is whole. The last
   piece also gives the file its name.
 - The memtable of a cycle becomes tables over the first sixteenth of the next one.
-- Files that nothing needs are deleted one per record, not all by `publish`.
+- Publishing a root does not delete the files that it lets go of. It queues them, and each ordinary
+  record then deletes one, unless another thread is changing files. Those still queued when the next
+  root is published are deleted then, all at once, so that files do not build up.
 
 What is left is the sync of a table file, and the compaction that is due. Moving it to `publish`
 would only move the pause there. A [loan](#lending-the-work-out) takes all of it off the thread that
 applies records.
+
+When no record is about to come, the caller can call `publish` again. With no new root to make
+durable, it deletes all queued files, but stops as soon as another thread is changing files. A table
+that a snapshot held when the root was published is not queued. Its file waits for the next
+published root, even if the snapshot is released before.
 
 ## Assurance
 

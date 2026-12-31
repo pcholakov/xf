@@ -16,7 +16,7 @@ priv const FIRST_FILES: [str; 4] = [
     MANIFEST_NAME_NEW, RESERVE_NAME, UNFINISHED_NAME_NEW, LOCK_NAME,
 ]
 
-/// A table on its way to its name: see `DiskPermit.start_table`.
+/// A table on its way to its name: see `unfinished_start`.
 priv const FILE_NAME_NEW: str = "new"
 
 /// The open file under `FILE_NAME_NEW`, as a raw descriptor: shared state cannot hold a linear

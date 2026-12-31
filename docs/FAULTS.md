@@ -31,9 +31,12 @@ Each rule prevents a specific failure. "Model" means a planted bug in
    Tables may be written and synced long before the root that names them, since nothing reads them
    after a crash. The store writes a table in pieces to one open file `new`, syncs the file once
    before closing it, and gives the table its name once it is whole. Tables that nothing needs any
-   more are deleted one with each record, after checking again that nothing needs them, and the
-   last ones with the next root. A failed delete does not stop the store. The file is a leftover,
-   and is tried again.
+   more are queued when a root is published. The store deletes one with each record, if no other
+   thread is changing files, after checking again that nothing needs it. The rest go with the next
+   root, or when the caller asks to publish, the newest root is durable already and no other thread
+   is changing files. A table that a snapshot held when the root was published is not queued. It
+   waits for the next published root, even if the snapshot is released before. A failed delete does
+   not stop the store. The file is a leftover, and is tried again.
    (Model: `rename_unsynced`, `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
@@ -45,7 +48,7 @@ Each rule prevents a specific failure. "Model" means a planted bug in
    memory, which promises nothing (promise 1).
    Blood checks this when it compiles: each function that changes the files of a store asks for a
    `DiskPermit`. Whoever makes or opens a store has one, while nobody else can use it. After that,
-   only `take_turn` lends one, to one thread at a time.
+   only `take_turn` and `try_turn` lend one, to one thread at a time.
    A sync that a signal interrupts counts as failed too. Blood's `std.os.sync` (0.0.23) would call
    `fsync` again and not tell us, so `disk/sync_once.blood` calls it for us.
    (Tests: the simulator stops at the first change of files without the lock, and at the first one

@@ -51,7 +51,7 @@ Statements with a link come from the cited source. Paragraphs marked *Inferred* 
 
 | system | one write | one store |
 |---|---|---|
-| `xf`, preset | record: 4 MiB | planned for up to about 585 GiB |
+| `xf`, preset | record: 4 MiB | planned for up to about 293 GiB |
 | Delos, [one typical deployment][delos20] | median 500 bytes, at most 150 KB | 1 to 10 GB |
 | etcd | [request: 1.5 MiB][etcd-limits] | 2 GiB, at most 8 GiB suggested |
 | Zeebe | [message: 4 MB][zeebe-cfg] | [around 2 GB][zeebe-plan] under heavy load |

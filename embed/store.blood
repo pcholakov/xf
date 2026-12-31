@@ -208,7 +208,8 @@ pub fn c_take_back(store: u64, loan: u64, is_over: u32) -> i32 {
     }
 }
 
-/// Makes the last root that was defined durable, if it is not yet.
+/// Makes the last root that was defined durable, if it is not yet. Otherwise deletes the queued
+/// files, unless the helper is changing files: see `xf.disk.Store.publish`.
 @export("xf_publish")
 pub fn c_publish(store: u64) -> i32 {
     with_box<xf.disk.Store>(store, STORE) { held =>

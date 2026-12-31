@@ -101,7 +101,10 @@ pub struct LocalOptions {
 
 impl Default for Config {
     /// Default configuration: 32 MiB memtable, 8 MiB tables, and five levels, sized for stores up
-    /// to roughly 600 GiB.
+    /// to roughly 300 GiB.
+    ///
+    /// Another version of this crate may return other values, and replicas need equal ones. So
+    /// agree on them when a store is created, for example through the log.
     fn default() -> Config {
         ffi::defaults().0
     }
@@ -360,6 +363,14 @@ impl Store {
 
     /// Makes the newest defined root durable, if it is not yet. With a helper that happens by
     /// itself, soon after a record is applied, and [`Store::progress`] says when it has.
+    ///
+    /// If it is durable already, this deletes the queued files: those of tables that nothing needed
+    /// any more when that root was published. While the helper is changing files, it leaves them
+    /// for a later call instead of waiting. Records delete queued files too, so call this again
+    /// when no record is about to come.
+    ///
+    /// A table that a snapshot held when the root was published is not queued. Its file waits for
+    /// the next published root, even if the snapshot is dropped before.
     pub fn publish(&mut self) -> Result<(), Error> {
         ffi::publish(&self.shared, self.raw)
     }

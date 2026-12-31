@@ -94,7 +94,10 @@ pub fn LocalOptions.default() -> LocalOptions {
 pub enum ConfigError { TooSmall, TooLarge, TooFewLevels }
 
 /// Default configuration: 32 MiB memtable, 8 MiB tables, and five levels, sized for stores up to
-/// roughly 600 GiB. DESIGN.md "Sizing" explains the values.
+/// roughly 300 GiB. DESIGN.md "Sizing" explains the values.
+///
+/// Another version of `xf` may return other values, and replicas need equal ones. So agree on them
+/// when a store is created, for example through the log.
 pub fn Config.default() -> Config {
     Config {
         memtable_bytes_max: 33_554_432,
@@ -102,7 +105,7 @@ pub fn Config.default() -> Config {
         record_bytes_max: 4_194_304,
         table_bytes_target: 8_388_608,
         block_bytes_target: 16_384,
-        level_1_bytes_max: 134_217_728,
+        level_1_bytes_max: 67_108_864,
         level_growth: 8,
         levels: 5,
     }

@@ -318,13 +318,26 @@ pub layer Turns.Lock: DiskLock needs { Turns } {
     ) {
         Turns.pass()
         // Nobody else runs, so the answer stays right until the lock is taken.
-        while lock.is_locked() { Turns.block() }
+        while disk_turn_lock_taken(lock) { Turns.block() }
         lock.hold { mut state =>
             Turns.pass()
             f(mut state)
             Turns.pass()
         }
         Turns.free()
+    }
+    fn try_hold(
+        lock: DiskTurnLock,
+        f: |mut TurnState| -> (),
+    ) -> bool {
+        Turns.pass()
+        let is_taken = lock.try_hold { mut state =>
+            Turns.pass()
+            f(mut state)
+            Turns.pass()
+        }
+        if is_taken { Turns.free() }
+        is_taken
     }
 }
 
@@ -349,6 +362,11 @@ priv fn is_change(op: std.sim.SimOp) -> bool {
 /// Whether this thread holds the lock.
 priv fn disk_turn_lock_held(l: DiskTurnLock) -> bool {
     l.state.with { m => m.is_held_by_current_task() }
+}
+
+/// Whether any thread holds the lock.
+priv fn disk_turn_lock_taken(l: DiskTurnLock) -> bool {
+    l.state.with { m => m.is_locked() }
 }
 
 pub layer Turns.Owned(
@@ -520,7 +538,7 @@ test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
                 errdefer std.tasks.Task.cancel(move b)
                 Turns.begin(2)
                 for _ in 0..100 {
-                    if lock.is_locked() { turns_beside += 1 }
+                    if disk_turn_lock_taken(lock) { turns_beside += 1 }
                     Turns.pass()
                 }
                 Turns.end()

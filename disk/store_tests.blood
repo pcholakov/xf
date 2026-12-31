@@ -596,6 +596,59 @@ test "a table that is written again before its old file is deleted stays" {
     }
 }
 
+/// Fails on any call that could wait, even if the lock is free just now: another thread could take
+/// it right before.
+priv layer NeverWait: DiskLock {
+    fn hold(_lock: DiskTurnLock, _f: |mut TurnState| -> ()) { assert false }
+    fn try_hold(lock: DiskTurnLock, f: |mut TurnState| -> ()) -> bool { lock.try_hold(f) }
+}
+
+test "an idle store keeps no file that it does not need, once it has nothing to publish" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        overwrite(mut s, [1])?
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        let kept = s.engine.held().items()
+        for seed in [3u64, 2, 1] {
+            let applied = s.applied().raw
+            apply_compaction_tail(mut s, seed, applied)?
+        }
+        s.publish()?
+        // A caller that is still writing does not pay for them all when its root is published.
+        assert s.leftovers.len() > 3
+        let root = s.root_published()
+        let count = s.leftovers.len()
+        // While another thread changes files, `publish` leaves them alone and does not wait.
+        let other = s.turn.share()
+        defer turn_release_shared(move other)
+        take_turn(other.state) { _permit =>
+            let is_fine = try {
+                provide { NeverWait } { s.publish()? }
+                true
+            } catch { Stopped { .. } => false }
+            assert is_fine
+            .Ok(())
+        }?
+        assert s.leftovers.len() == count
+        // A deletion that fails stops nothing, and the next call tries again.
+        Nemesis.inject(.RemoveFails, 1)
+        provide { NeverWait } { s.publish()? }
+        assert Nemesis.fired().len() == 1
+        assert s.leftovers.len() == count
+        provide { NeverWait } { s.publish()? }
+        assert leftovers_in(STORE_PATH, s.engine.held())?.len() == 0
+        assert s.root_published() == root
+        // What the snapshot and the root need is still there.
+        for id in kept { assert has_file(id)? }
+        assert snapshot.get(xf.key_of(1))? == .Some([1])
+        let newest: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        assert s.get(xf.key_of(1))? == .Some(newest)
+        assert_no_waste(s)?
+    }
+}
+
 test "the tables of a snapshot keep their files until its last share is released" {
     provide {
         DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, ReadAhead.AtOnce, xf.Tail,

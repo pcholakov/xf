@@ -22,7 +22,7 @@ pub const CONFIG: Config = Config {
     record_bytes_max: 4 * MIB,
     table_bytes_target: 8 * MIB,
     block_bytes_target: 16_384,
-    level_1_bytes_max: 128 * MIB,
+    level_1_bytes_max: 64 * MIB,
     level_growth: 8,
     levels: 5,
 };

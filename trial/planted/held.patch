@@ -1,15 +1,15 @@
 A file that nothing needed is deleted even if the same table was written again meanwhile.
 
 diff --git a/disk/store.blood b/disk/store.blood
-index 4b76afb..d142072 100644
+index 138c512..55896d3 100644
 --- a/disk/store.blood
 +++ b/disk/store.blood
-@@ -304,7 +304,7 @@ priv fn Store.delete_leftover(mut s: Store) -> bool needs { DiskLock, std.sys.Fs
+@@ -448,7 +448,7 @@ priv fn delete_unless_held(
+ ) -> bool
+     needs { std.sys.Fs }
+ {
+-    if engine.is_held(id) { return true }
++    if false { return true }
      let is_gone = true
-     take_turn(s.turn.state) { permit => {
-         // The same table may have been written again. Nobody can begin to do so before this ends.
--        if !s.engine.is_held(id) {
-+        if true {
-             permit.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
-             forget_file(s.files.held, id)
-         }
+     permit.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
+     forget_file(files.held, id)

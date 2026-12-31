@@ -90,8 +90,8 @@ Two runs of one commit differ by less than 0.001% in instructions, and by about 
 
 [`cycles.tsv`](cycles.tsv) has a line for each record of three whole cycles, for charts. The store
 does all its work on one thread, and holds 74 MiB in three levels. Its limits are those of
-`Config.default()` divided by 32, with blocks of 4 KiB, so that a cycle is about 500 records
-of `trial/workload.blood`. The columns, all as they are after the record:
+`Config.default()` at that commit divided by 32, with blocks of 4 KiB, so that a cycle is about 500
+records of `trial/workload.blood`. The columns, all as they are after the record:
 
 - **`progress`:** how far the cycle is, in steps of which 65,536 are a whole one. The first half of
   compaction can start at 4,096, and readers see what it made from 32,768 on.

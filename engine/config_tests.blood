@@ -77,13 +77,13 @@ test "DESIGN.md says how much one record reads at most in the preset" {
         assert progress_at(c, from + 3584, 1) - progress_at(c, from, 0) <= 7
     }
     assert config_record_work_max(c, 7) == 9_437_184
-    assert config_record_work_max(c, 8) == 9_550_704
+    assert config_record_work_max(c, 8) == 9_531_984
     // Fewer than 3 KB, all of it empty entries.
     let cost = cycle_cost(333, 333 * ENTRY_HEADER_BYTES)
     assert cost == 8658
     assert progress_at(c, cost, 1) == 16
     assert progress_at(c, step - 1 + cost, 1) == 17
-    assert config_record_work_max(c, 17) == 10_858_062
+    assert config_record_work_max(c, 17) == 10_818_282
 }
 
 priv fn is_accepted(c: Config) -> bool {
@@ -213,14 +213,14 @@ test "a level should hold its share of the deepest one's bytes" {
     let c = Config.default()
     let mib: u64 = 1 << 20
     // Nothing lies deeper, so only the limit applies.
-    assert level_bytes_goal(c, set_of([0, 900 * mib, 0, 0, 0]), 2) == 1024 * mib
+    assert level_bytes_goal(c, set_of([0, 500 * mib, 0, 0, 0]), 2) == 512 * mib
     assert level_bytes_goal(c, set_of([0, 150 * mib, 2048 * mib, 0, 0]), 2) == 256 * mib
-    assert level_bytes_goal(c, set_of([0, 0, 100 * mib, 32_768 * mib, 0]), 2) == 512 * mib
+    assert level_bytes_goal(c, set_of([0, 0, 100 * mib, 16_384 * mib, 0]), 2) == 256 * mib
     // Never below level 1's limit, nor above its own.
-    assert level_bytes_goal(c, set_of([0, 100 * mib, 8 * mib, 0, 0]), 2) == 128 * mib
-    assert level_bytes_goal(c, set_of([0, 0, 0, 0, 1 << 40]), 2) == 1024 * mib
+    assert level_bytes_goal(c, set_of([0, 60 * mib, 8 * mib, 0, 0]), 2) == 64 * mib
+    assert level_bytes_goal(c, set_of([0, 0, 0, 0, 1 << 40]), 2) == 512 * mib
     // Far above its share, it sheds only what a level may receive in a cycle.
-    let held = 900 * mib
+    let held = 450 * mib
     let goal = level_bytes_goal(c, set_of([0, held, 8 * mib, 0, 0]), 2)
     assert goal == held - config_shed_bytes_max(c)
 }
@@ -229,13 +229,13 @@ test "a store that has outgrown its levels is planned with the smallest growth t
     let c = Config.default()
     let gib: u64 = 1 << 30
     assert config_grown_for(c, 0).level_growth == 8
-    assert config_grown_for(c, 512 * gib).level_growth == 8
-    assert config_grown_for(c, 512 * gib + 1).level_growth == 9
-    assert config_grown_for(c, 10_000 * gib / 8).level_growth == 10 // 10^4 times 128 MiB.
-    assert config_grown_for(c, 10_000 * gib / 8 + 1).level_growth == 11
+    assert config_grown_for(c, 256 * gib).level_growth == 8
+    assert config_grown_for(c, 256 * gib + 1).level_growth == 9
+    assert config_grown_for(c, 10_000 * gib / 16).level_growth == 10 // 10^4 times 64 MiB.
+    assert config_grown_for(c, 10_000 * gib / 16 + 1).level_growth == 11
     // The levels above follow, and so does the budget.
-    let grown = config_grown_for(c, 10_000 * gib / 8)
-    assert config_level_bytes_max(grown, 4) == 125 * gib
+    let grown = config_grown_for(c, 10_000 * gib / 16)
+    assert config_level_bytes_max(grown, 4) == 125 * gib / 2
     assert config_level_work_max(grown) == config_shed_bytes_max(c) * 16
     // Nothing overflows, whatever is held.
     c.levels = 2
