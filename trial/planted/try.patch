@@ -1,0 +1,14 @@
+A record that is only tried makes the tables that are missing, and waits for the disk.
+
+diff --git a/engine/loan.blood b/engine/loan.blood
+--- a/engine/loan.blood
++++ b/engine/loan.blood
+@@ -240,7 +240,7 @@
+     let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
+     if is_ending && s.published.root != s.defined.root { return true }
+     match s.phase {
+-        .Flush(flush) => !flush.is_done() || is_ending || store_compacts_at(s, progress)
++        .Flush(_) => is_ending || store_compacts_at(s, progress)
+         .First(_) => true
+         .Second { job, .. } => !job.is_done()
+         _ => false

@@ -1,0 +1,13 @@
+A record is declined for good if it needs the root of a flush that is done.
+
+diff --git a/engine/loan.blood b/engine/loan.blood
+--- a/engine/loan.blood
++++ b/engine/loan.blood
+@@ -227,7 +227,6 @@
+     if read_handle_slabs_for(s.state, size) == .TooFew { fail ApplyError.MemoryFull }
+     if is_waiting || has_excess || store_has_to_work(s, record) {
+         // Only a record that needs the root of a flush that is done gets here with one.
+-        if s.phase is .Flush(flush) && flush.is_done() { s.is_root_due = true }
+         return false
+     }
+     // A flush that is still here is done, so its memtable gives the slabs back without a file.

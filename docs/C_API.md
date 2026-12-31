@@ -38,7 +38,7 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 | `XF_TOO_MANY` | `-16` | Handle table full. |
 | `XF_WOULD_BLOCK` | `-17` | `in_memory != 0` read needed disk I/O; retry with `in_memory = 0`. |
 | `XF_STORE_CLOSED` | `-18` | Parent store of `reader` or `export` closed. |
-| `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced. With `shared_memtables`, the loan can also have the memtable whose memory the record needs. |
+| `XF_WAITING` | `-19` | `xf_apply` needs the outstanding `loan` back or further advanced, or with `XF_APPLY_TRY` any work done first: see [Applying a record](#applying-a-record). With `shared_memtables`, the loan can also have the memtable whose memory the record needs. |
 | `XF_TAKEN` / `XF_TARGET_DAMAGED` / `XF_EXPORT_UNDERWAY` | `-20` .. `-22` | Export directory has non-export files (`-20`), newest export corrupt (`-21`), or another export already holds the store's root (`-22`). |
 | `XF_MEMORY_FULL` | `-23` | The shared environment has too little memory. From create, open, or import: no room for the store's memtables or table metadata. From `xf_apply` with `shared_memtables`, it can be the memtables: see [Environment calls](#environment-calls). Otherwise, from `xf_apply`: the tables of all stores in the environment need too much memory, a condition global to that environment. The record is not applied, so the applied LSN and all keys and values are as before, and the store is not stopped and can still be read. But the call may have made room first: snapshots can have expired (`XF_SNAPSHOT_TOO_OLD`), the shared cache can be smaller, and a root that was waiting can have been published, which raises the durable LSN. Never skip the record; apply the same one again. The condition clears once enough tables are freed: the owning store runs cleanup (`xf_apply`, or `xf_publish` when a root waits), closes (`xf_close`), or is reclaimed (`xf_env_reclaim`); or the operator raises `metadata_bytes_max` with `xf_env_resize_metadata` or `cache_bytes_max` with `xf_env_resize_cache` sufficiently. Releasing a snapshot alone does not free its table metadata immediately; the owning store must run cleanup, close, or be reclaimed. |
 | `XF_TOO_BUSY` | `-24` | Every shared slot for a scan, or for a snapshot, in the environment is in use. `xf_reader_get` needs a snapshot slot if it must read a file, or if a memtable holds more than one slice of complete entry versions for the key (more than 4,096 versions or 256 KiB across multiple versions, counting the base value and operands together; a single larger entry still fits in one slice), even with all of it in memory. Retry later. The store's writer keeps one reserved slot of each kind. |
@@ -89,6 +89,25 @@ When `xf_snapshot_get`, `xf_reader_get` or `xf_scan_next` returns `XF_OK`, the p
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_record_bytes_max`, `xf_store_memtable_bytes`, `xf_store_trim_free_slabs`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
 - **Reads:** `xf_snapshot`, `xf_snapshot_share`, `xf_reader`, `xf_reader_share`, `xf_reader_get`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
+
+### Applying a record
+
+The last argument of `xf_apply`, `mode`, says how to apply the record:
+
+| `mode` | The record | What the call may wait for |
+|---|---|---|
+| `XF_APPLY_RECORD` (0) | An ordinary one | The disk, for what is due and not lent |
+| `XF_APPLY_CHECKPOINT` (1) | A checkpoint | The disk, until the tables of its root are written |
+| `XF_APPLY_SEAL` (2) | The same checkpoint, with the same root | The disk, for the compaction of its cycle if that is not done. Not for the tables of its root, which the next loan makes |
+| `XF_APPLY_TRY` (3) | An ordinary one | Nothing |
+
+Any other `mode` returns `XF_INVALID`. No replica needs to know which of modes 1 and 2 another one uses, or whether another one uses mode 3.
+
+The call returns `XF_WAITING` if it needs a loan back, and has applied nothing. Finish the loan, call `xf_take_back`, and apply the record again. With `XF_APPLY_TRY`, it returns `XF_WAITING` also when the store has work of its own to do first. Then lend that out and try again, or apply the record with mode 0. The applied and durable LSNs and all roots are then as before the call, but snapshots can have expired if tables exceed their budgets. Call `xf_lend` between two tries: it also notices what the last loan has published, and can define the root that the record needs.
+
+After a seal, call `xf_lend`. That loan makes the tables. Once it is back, the next `xf_lend` defines the root, and that loan publishes it. If nobody takes loans, use mode 1.
+
+`xf_progress` never waits for the disk or for a loan. It deletes no files, so call it as often as needed. It returns `XF_OK` also after the disk has stopped the store, so ask `xf_stop_cause` if the durable LSN does not rise.
 
 ### Environment calls
 

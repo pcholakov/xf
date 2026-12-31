@@ -94,6 +94,7 @@ The deterministic state machine that turns log records into roots.
 | 9 | `engine/job.blood` | `Flush` (memtable → flush table) and `Job` (odd/even half compaction) |
 | 10 | `engine/store.blood` | `Store`: `apply`, cycle boundaries, pacing, root definition, table retention |
 | 11 | `engine/loan.blood` | `Loan`: lends an active `Flush` or `Job` off the apply thread without changing any root |
+| 11 | `engine/store_roots.blood` | `Store`'s defined and published roots: `unpublished`, `mark_published`, `hold_published`, and the tables that they need |
 | 11 | `engine/open.blood` | `Store.create`, `Store.open` and their `_in` forms: how a store gets its room, tables and first work |
 
 ### Band D — Durability, Recovery, and Exports (`disk/`, layers 11–16)
@@ -138,6 +139,8 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 5. `disk/table_file.blood::unfinished_finish` syncs each table once before closing and renaming it. `disk/directory.blood::publish_root` syncs the directory names, writes and syncs `manifest.new`, renames it over `manifest`, then syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 
 ### Background helper path (`Loan`)
+
+With a helper, `Store.try_apply_record` (`engine/loan.blood`) applies a record only if nothing has to be done first, and a record with `is_sealing` leaves its checkpoint's tables to the next loan. See [DESIGN.md](DESIGN.md#records-that-do-not-wait).
 
 1. A helper thread (in Blood, or via `rust/src/helper.rs`) takes a `Loan` from `Store.lend` (`disk/loan.blood` → `engine/loan.blood`).
 2. `Loan.advance` builds tables and compacts in slices while the apply thread continues writing to the active memtable. Once a root is defined, the helper publishes it under `DiskTurn`.

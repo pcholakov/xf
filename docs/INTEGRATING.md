@@ -71,6 +71,25 @@ for record in log_records_after(start) {
 
 ---
 
+## If the Thread Must Not Wait
+
+`Store::apply` can wait for the disk: a checkpoint for its own tables, and any record for a helper that is late. A thread that serves many stores can use these calls instead, all with a helper running:
+
+- **`Store::try_apply(lsn, writes)`** returns `Ok(false)` instead of waiting. The record is then not applied: `applied` and all keys and values are as before. But the call also takes back what the helper has finished, as `progress` does. So `durable` and the newest root can have moved on for earlier records, and snapshots over their budget can have expired. Keep the record, serve other stores, and try the same record again after a while. With a helper that goes on, that is enough, and `apply` is never needed. `Err(Error::MemoryFull)` means that the helper cannot make room, so see the table below. Do not mirror the store's cycles from `Config` to guess when a record would wait: a store that was opened or imported has the `Config` that it was made with.
+- **`Store::seal(lsn, writes)`** applies a checkpoint record, but leaves the tables of its root to the helper. It gives the same root as `apply` with `is_checkpoint = true`, so replicas need not agree on which one they call. It still waits if the helper has not finished the compaction of the cycle that ends, as when checkpoints follow each other quickly.
+- **`Store::progress()`** never waits. After a seal, call it now and then until `durable` has reached the seal's LSN. It also hands the helper its next work, so a store without new records needs these calls. If the disk stops the store, `progress` still succeeds each time, but `durable` never rises again. So a caller that waits for `durable` must also ask `Store::stop_cause()`, which returns the failure. `apply`, `try_apply`, `seal` and `publish` return it as `Error::Stopped`.
+
+```rust
+if record.is_checkpoint {
+    store.seal(record.lsn, &record.writes)?;
+} else if !store.try_apply(record.lsn, &record.writes)? {
+    // Try this record again later, and serve other stores until then.
+}
+let trim_up_to = store.progress()?.durable;
+```
+
+---
+
 ## Error Handling Matrix
 
 | Error | What happened | What the caller must do |

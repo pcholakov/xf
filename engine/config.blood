@@ -232,3 +232,11 @@ priv fn config_record_work_max(c: Config, steps: u64) -> u64 requires steps <= P
     // A merge that has begun is finished, with an entry from each side.
     std.num.max(due, config_record_ahead_max(c)).saturating_add(2 * c.record_bytes_max)
 }
+
+/// How far a cycle is whose `records` cost this much.
+priv fn progress_at(c: Config, cost: u64, records: u64) -> Progress {
+    // Both divisions round down.
+    let by_cost = cost * PROGRESS_FULL / c.memtable_bytes_max
+    let by_records = records * PROGRESS_FULL / c.cycle_records_max
+    Progress(std.num.min(std.num.max(by_cost, by_records), PROGRESS_FULL))
+}

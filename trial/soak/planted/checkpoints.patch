@@ -2,10 +2,9 @@ The helper does nothing ahead in the first half of a cycle. Breaks the limit on 
 writes.
 
 diff --git a/engine/loan.blood b/engine/loan.blood
-index d629301..868adc3 100644
 --- a/engine/loan.blood
 +++ b/engine/loan.blood
-@@ -85,9 +85,8 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
+@@ -98,9 +98,8 @@
              .Some(s.loan(.Flush(flush), work_before))
          }
          .First(job) => {
@@ -16,4 +15,4 @@ index d629301..868adc3 100644
 +            .None
          }
          .Second { job, halfway } => {
-             if job.is_done() && !is_wanted {
+             if job.is_done() && !is_wanted && !is_new {

@@ -55,6 +55,11 @@ pub fn Loan.advance(mut l: Loan, bytes: u64)
     l.report()
 }
 
+/// The same as `Store.is_held`, for a thread that has only the loan.
+pub fn Loan.is_held(l: Loan, id: ContentId) -> bool {
+    l.state.with { mut state => read_state_is_kept(state, id) }
+}
+
 /// Lets the store see how far the work is.
 priv fn Loan.report(l: Loan) {
     let done = match l.task {
@@ -69,15 +74,21 @@ priv fn Loan.report(l: Loan) {
 /// Lends out the work that comes next. `None` if some is lent already, or if there is none now. In
 /// that case `is_wanted` gets a loan that is done, except between a cycle's end and its root.
 ///
+/// If the flush of a sealed cycle is back, or that of a root for want of which `try_apply_record`
+/// has declined a record, this defines the root first. A loan is then wanted, to publish that.
+///
 /// Until it is back, `is_waiting` says which records cannot be applied. All else goes on.
 pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
+    let before = s.defined.root
+    store_settle_root(mut s)
+    let is_new = s.defined.root != before
     if s.phase is .First(first) && first.is_done() {
         let .First(job) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
         store_start_second(mut s, move job)
     }
     match std.mem.replace(mut s.phase, Phase.Taken) {
         .Flush(flush) => {
-            // The root is defined at a fixed record, and compaction can start only then.
+            // Unless it is due, a record defines the root, and compaction can start only then.
             if flush.is_done() {
                 s.phase = .Flush(flush)
                 return .None
@@ -92,7 +103,7 @@ pub fn Store.lend(mut s: Store, is_wanted: bool) -> Option<Loan> {
             .Some(s.loan(.Compaction(job), work_before))
         }
         .Second { job, halfway } => {
-            if job.is_done() && !is_wanted {
+            if job.is_done() && !is_wanted && !is_new {
                 s.phase = .Second { job, halfway }
                 return .None
             }
@@ -179,18 +190,66 @@ pub fn Store.is_record_waiting(s: Store, record: Record) -> bool {
 }
 
 priv fn Store.is_waiting_for(s: Store, entries: u64, bytes: u64, is_checkpoint: bool) -> bool {
+    if bytes > s.config.record_bytes_max { return false } // The store refuses it at once.
     let progress = store_progress_after(s, entries, bytes)
     if store_needs_loan(s, progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
     if !store_is_lent(s) { return false }
     // Without this, the store would refuse the record until someone takes the flush back.
     let size = record_size(s.cycle_cost, entries, bytes)
-    if (s.phase is .FlushLent { .. }) && read_handle_awaits_flush(s.state, size) {
+    if s.phase is .FlushLent { .. } && read_handle_slabs_for(s.state, size) == .AfterFlush {
         return true
     }
     let due = s.lent_due(progress)
     let done = std.u64.MAX
     s.state.with { mut state => { done = state.lent_done } }
     done < due
+}
+
+/// The same as `apply_record`, if the record can go in at once: without a wait for a loan, and
+/// without a file. Returns whether it did. If not, `record`, the applied LSN and all roots are as
+/// before, and `apply_record` does what is missing.
+///
+/// It declines whenever the store itself has a table left to make or to read, even if this record
+/// would leave that to a later one. If all that is missing is the root of a flush that is done, the
+/// next `lend` defines that. So whoever goes on to lend and to try gets the record in.
+///
+/// It refuses a record as `apply_record` does, and may let go of snapshots before, also if it then
+/// declines. `MemoryFull` means that no work of this store would make enough room.
+pub fn Store.try_apply_record(mut s: Store, lsn: Lsn, mut record: Record) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let is_waiting = s.is_record_waiting(record)
+    let has_excess = store_make_room(mut s, lsn, record) catch {
+        // The root of what is lent may let go of tables. No loan makes up for slabs, though.
+        ApplyError.MemoryFull if is_waiting => true
+        e => fail e
+    }
+    let size = record_size(s.cycle_cost, record.entries.len(), record.bytes())
+    if read_handle_slabs_for(s.state, size) == .TooFew { fail ApplyError.MemoryFull }
+    if is_waiting || has_excess || store_has_to_work(s, record) {
+        // Only a record that needs the root of a flush that is done gets here with one.
+        if s.phase is .Flush(flush) && flush.is_done() { s.is_root_due = true }
+        return false
+    }
+    // A flush that is still here is done, so its memtable gives the slabs back without a file.
+    let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
+    store_take_record(mut s, lsn, mut record, has_slabs)?
+    true
+}
+
+/// Whether `apply_record` would use files for this record, or ask for a root to be published. What
+/// is lent does not count, as `is_waiting` answers for that.
+priv fn store_has_to_work(s: Store, record: Record) -> bool {
+    if record.is_checkpoint && !record.is_sealing { return true }
+    let progress = store_progress_after(s, record.entries.len(), record.bytes())
+    let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
+    if is_ending && s.published.root != s.defined.root { return true }
+    match s.phase {
+        .Flush(flush) => !flush.is_done() || is_ending || store_compacts_at(s, progress)
+        .First(_) => true
+        .Second { job, .. } => !job.is_done()
+        _ => false
+    }
 }
 
 /// How much of what is lent should be done when the cycle is at `progress`. It starts late, so that

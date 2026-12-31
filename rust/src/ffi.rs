@@ -93,7 +93,7 @@ unsafe extern "C" {
         lsn: u64,
         writes: *const u8,
         writes_len: usize,
-        is_checkpoint: u32,
+        mode: i32,
     ) -> i32;
     fn xf_lend(store: u64, loan: *mut u64) -> i32;
     fn xf_loan_advance(loan: u64, context: u64, bytes: u64) -> i32;
@@ -720,13 +720,36 @@ pub fn scan_close(shared: &Shared, scan: u64) {
     let _ = call(shared, || unsafe { xf_scan_close(scan) });
 }
 
+/// How `apply` takes a record: what `embed/store.blood` exports for `xf_apply`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Mode {
+    Record = APPLY_RECORD,
+    /// Defines the record's root before it returns.
+    Checkpoint = APPLY_CHECKPOINT,
+    /// The same record, but a loan makes the tables of its root.
+    Seal = APPLY_SEAL,
+    /// Fails as `is_waiting` says, instead of doing any work or needing a loan back.
+    Try = APPLY_TRY,
+}
+
+impl Mode {
+    pub fn of(is_checkpoint: bool) -> Mode {
+        if is_checkpoint {
+            Mode::Checkpoint
+        } else {
+            Mode::Record
+        }
+    }
+}
+
 /// Applies `writes`, a run of what `encode` makes.
 pub fn apply(
     shared: &Shared,
     store: u64,
     lsn: u64,
     writes: &[u8],
-    is_checkpoint: bool,
+    mode: Mode,
 ) -> Result<(), Error> {
     // SAFETY: as in `create`.
     work(shared, || unsafe {
@@ -737,7 +760,7 @@ pub fn apply(
             lsn,
             writes.as_ptr(),
             writes.len(),
-            is_checkpoint.into(),
+            mode as i32,
         )
     })
     .map_err(|e| explained(shared, store, e))?;
@@ -770,7 +793,7 @@ pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether `error` says that a record needs work that is lent out.
+/// Whether `error` says that a record needs work that is lent out, or for `Mode::Try` any work.
 pub fn is_waiting(error: &Error) -> bool {
     *error == Error::Unexpected(WAITING)
 }
@@ -807,31 +830,37 @@ fn explained(shared: &Shared, store: u64, error: Error) -> Error {
     if error != Error::Unexpected(STOPPED) {
         return error;
     }
+    match stop_cause(shared, store) {
+        Ok(Some(stop)) => Error::Stopped(stop),
+        Ok(None) => error,
+        Err(other) => other,
+    }
+}
+
+/// What stopped the store, or `None` while it takes records. Fails if a call trapped.
+pub fn stop_cause(shared: &Shared, store: u64) -> Result<Option<Stop>, Error> {
     let mut kind = 0;
     let mut text = [0u8; 512];
     let mut len = 0;
     // SAFETY: the pointers cover `kind`, `text`, and `len`.
-    let status = match call(shared, || unsafe {
+    let status = call(shared, || unsafe {
         let (at, room) = (text.as_mut_ptr(), text.len());
         xf_stop_cause(store, &mut kind, at, room, &mut len)
-    }) {
-        Ok(status) => status,
-        Err(other) => return other,
-    };
+    })?;
     let text = match status {
         OK => {
             let len = usize::try_from(len).expect("64 bits");
             String::from_utf8_lossy(&text[..len]).into_owned()
         }
         TOO_SMALL => "(message too long)".to_string(),
-        _ => return error,
+        _ => return Ok(None),
     };
-    Error::Stopped(match kind {
+    Ok(Some(match kind {
         STOP_DISK_FULL => Stop::DiskFull,
         STOP_FAILED => Stop::DiskFailed(text),
         STOP_DAMAGED => Stop::Damaged(text),
         _ => unreachable!("store.blood has no other kinds"),
-    })
+    }))
 }
 
 pub fn record_bytes_max(shared: &Shared, store: u64) -> Result<u64, Error> {

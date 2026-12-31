@@ -41,7 +41,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 pub use env::{Env, EnvConfig, EnvStats};
 pub use error::{Error, Stop};
 pub use export::{Export, ExportCount, Root, exports_in};
-use ffi::Wait;
+use ffi::{Mode, Wait};
 use helper::Helper;
 pub use operators::{NoOperators, Operators, Output};
 pub use reader::Reader;
@@ -318,11 +318,79 @@ impl Store {
     /// again once there is room: see [`EnvConfig::metadata_bytes_max`] and
     /// [`EnvConfig::shared_memtables`].
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
+        self.with_encoded(writes, |store, encoded| {
+            store.apply_encoded(lsn, encoded, Mode::of(is_checkpoint))
+        })
+    }
+
+    /// Applies a checkpoint record, but leaves the tables of its root to the helper. So the call
+    /// does not wait for the disk to take the cycle's writes.
+    ///
+    /// This is the same record as [`Store::apply`] with `is_checkpoint`, and gives the same root.
+    /// Replicas must agree on which records end a cycle, but each may choose either call for one.
+    ///
+    /// The root becomes durable without another record, as long as someone calls
+    /// [`Store::progress`] now and then, or applies records. It takes two such calls at least: one
+    /// after the helper has made the tables, and one after it has published the root.
+    ///
+    /// The cycle's compaction still has to be over, as before every end of a cycle. The helper is
+    /// usually done with it long before. If not, as when cycles end in quick succession, this waits
+    /// for the helper. Without a helper, this is [`Store::apply`] with `is_checkpoint`, since
+    /// nobody else would make the tables.
+    pub fn seal(&mut self, lsn: u64, writes: &[Write]) -> Result<(), Error> {
+        let mode = if self.helper.is_some() {
+            Mode::Seal
+        } else {
+            Mode::Checkpoint
+        };
+        self.with_encoded(writes, |store, encoded| {
+            store.apply_encoded(lsn, encoded, mode)
+        })
+    }
+
+    /// Applies the record at `lsn`, but only if that takes no wait for the helper and no call to
+    /// the disk. Returns whether it did.
+    ///
+    /// `Ok(false)` means that the record is not applied: [`Progress::applied`] and all keys and
+    /// values are as before. Try the same record again later, or pass it to [`Store::apply`], which
+    /// may wait. With a helper that goes on, trying again is enough.
+    ///
+    /// Whatever it returns, this first takes back what the helper has finished and gives it what
+    /// comes next, as [`Store::progress`] does. So even with `Ok(false)`, the newest root and
+    /// [`Progress::durable`] can have moved on, for records that were applied before. Snapshots can
+    /// have expired too, if they keep more than their budgets allow.
+    ///
+    /// It asks the store itself, so it works the same after [`Store::open`] and [`Store::import`],
+    /// whatever `Config` the store has. With a helper that keeps up, it takes nearly every record.
+    /// Without one, it declines while the store has tables to make, which is most of the time.
+    ///
+    /// It fails as `apply` does. [`Error::MemoryFull`] means that `apply` would be refused as well.
+    /// If the memory is in the last cycle's writes, this returns `false`, since `apply` can wait
+    /// for these to be in tables.
+    pub fn try_apply(&mut self, lsn: u64, writes: &[Write]) -> Result<bool, Error> {
+        // Otherwise a record could be declined for work that is done.
+        self.turn(false)?;
+        let applied = self.with_encoded(writes, |store, encoded| {
+            ffi::apply(&store.shared, store.raw, lsn, encoded, Mode::Try)
+        });
+        match applied {
+            Err(e) if ffi::is_waiting(&e) => Ok(false),
+            Err(e) => Err(e),
+            Ok(()) => self.turn(false).map(|()| true),
+        }
+    }
+
+    /// Lends `f` the writes as Blood reads them, in memory that is kept for the next record.
+    fn with_encoded(
+        &mut self,
+        writes: &[Write],
+        f: impl FnOnce(&mut Store, &[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {
             ffi::encode(write, &mut encoded);
         }
-        let result = self.apply_encoded(lsn, &encoded, is_checkpoint);
+        let result = f(self, &encoded);
         if encoded.capacity() <= BUFFER_KEPT_BYTES {
             encoded.clear();
             self.encoded = encoded;
@@ -330,9 +398,9 @@ impl Store {
         result
     }
 
-    fn apply_encoded(&mut self, lsn: u64, writes: &[u8], is_checkpoint: bool) -> Result<(), Error> {
+    fn apply_encoded(&mut self, lsn: u64, writes: &[u8], mode: Mode) -> Result<(), Error> {
         loop {
-            match ffi::apply(&self.shared, self.raw, lsn, writes, is_checkpoint) {
+            match ffi::apply(&self.shared, self.raw, lsn, writes, mode) {
                 Err(e) if ffi::is_waiting(&e) => self.turn(true)?,
                 Err(e) => return Err(e),
                 // Not before the next record: the log may stay quiet, and a root has to go out.
@@ -380,9 +448,35 @@ impl Store {
         ffi::publish(&self.shared, self.raw)
     }
 
-    /// What was applied, and what is durable.
+    /// What was applied, and what is durable. Never waits for the helper or the disk.
+    ///
+    /// With a helper, this also takes back what it has finished and gives it what comes next. So
+    /// the root of a [`Store::seal`] becomes durable while nothing but this is called.
+    ///
+    /// If the helper met a failure of the disk, the store stops, but this goes on to say how far it
+    /// got. `durable` then never rises again. So if you wait for that, also ask
+    /// [`Store::stop_cause`]. This fails with [`Error::Stopped`] only after a trap or a panic, when
+    /// nothing can be asked of the store any more.
     pub fn progress(&mut self) -> Result<Progress, Error> {
-        ffi::progress(&self.shared, self.raw)
+        match self.turn(false) {
+            // After a trap or a panic, the next line fails too.
+            Ok(()) | Err(Error::Stopped(_)) => ffi::progress(&self.shared, self.raw),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Why the store takes no more records, or `None` while it does. This is what
+    /// [`Error::Stopped`] says from [`Store::apply`], [`Store::try_apply`], [`Store::seal`] and
+    /// [`Store::publish`].
+    ///
+    /// A failure of the helper counts once a call has taken its work back, as [`Store::progress`]
+    /// does.
+    pub fn stop_cause(&self) -> Option<Stop> {
+        let _turn = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
+        match ffi::stop_cause(&self.shared, self.raw) {
+            Err(Error::Stopped(stop)) => Some(stop),
+            other => other.expect("the store has a handle"),
+        }
     }
 
     /// The memory that the store's own memtables take now, with the slabs that it keeps for the

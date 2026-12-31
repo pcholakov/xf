@@ -335,17 +335,26 @@ fn apply_anything(w: &World, r: &mut Random, number: u64) -> Answer {
         0 => r.below(100),
         _ => w.lsn.fetch_add(1, Ordering::Relaxed),
     };
-    let is_checkpoint = (r.below(40) == 0).into();
+    // Mostly ordinary records. One mode means nothing.
+    let mode = match r.below(40) {
+        n @ 0..10 => (n % 5) as i32,
+        _ => 0,
+    };
     let (context, at, len) = (context_of(&w.shared), writes.as_ptr(), writes.len());
     // SAFETY: the pointer covers `writes`, and `context` belongs to `shared`.
     let result = call(&w.shared, || unsafe {
-        xf_apply(number, context, lsn, at, len, is_checkpoint)
+        xf_apply(number, context, lsn, at, len, mode)
     });
-    if !is_encoded(&writes) {
+    if !is_encoded(&writes) || mode == 4 {
         let is_refused = matches!(result, Err(Error::Unexpected(INVALID) | Error::Stopped(_)));
         assert!(is_refused, "{result:?} for {writes:?}");
     }
-    (result, &[Error::OutOfOrder, Error::RecordTooLarge])
+    let refusals = &[
+        Error::OutOfOrder,
+        Error::RecordTooLarge,
+        Error::Unexpected(WAITING),
+    ];
+    (result, refusals)
 }
 
 fn progress_anywhere(w: &World, r: &mut Random, number: u64) -> Answer {

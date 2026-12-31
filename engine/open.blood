@@ -69,6 +69,7 @@ priv fn Store.start(
         state,
         phase: .First(job),
         is_lending: false,
+        is_root_due: false,
         defined,
         published,
         work: Work { record: 0, cycle: 0, cycle_last: 0, total: 0, record_flush: 0 },

@@ -647,7 +647,7 @@ priv fn apply_lending(
             // Durable in the log before it is applied.
             b.logs[who].highest = std.num.max(b.logs[who].highest, record.0)
         }
-        s.apply(record.0, record.1)?
+        apply_some_way(mut s, record, is_lending)?
         std.sync.Shared.with_mutex(board) { mut b => b.applied[who] = record.0 }
         check_root(s, t, board)
         if publish_odds > 0 && r.below(publish_odds) == 0 { publish_noted(mut s, who, board)? }
@@ -667,7 +667,9 @@ priv fn apply_lending(
         }
     }
     Turns.pass()
-    if is_lent { exchange_until(mut s, mut is_lent, lent, back) { _s, is_lent => !is_lent }? }
+    if is_lent || is_lending {
+        exchange_until(mut s, mut is_lent, lent, back) { _s, is_lent => !is_lent }?
+    }
     publish_noted(mut s, who, board)?
     std.sync.Shared.with_mutex(board) { mut b => b.logs[who].trimmed = s.lsn_durable() }
     expect(board, s.root_defined() == t.last, "the last root differs")

@@ -102,7 +102,7 @@ pub linear struct Store {
     /// Set once a record or a root has met a failure.
     priv stopped: Option<StopCause>,
     /// Files that nothing needed when the last root was published. Deleting one takes a moment, so
-    /// each record deletes one.
+    /// the next loan takes them all, and each record deletes one.
     priv leftovers: Vec<xf.ContentId>,
 }
 
@@ -330,31 +330,58 @@ pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let durable = s.lsn_durable()
-    if !s.apply_once(lsn, mut record)? {
+    if !s.apply_once(lsn, mut record, true)? {
         s.publish()?
-        let is_applied = s.apply_once(lsn, mut record)?
+        let is_applied = s.apply_once(lsn, mut record, true)?
         assert is_applied // No root waits after `publish`.
     }
     // Only now, so that a refusal for want of memtables changes no LSN. If the record needed the
     // root before that, `publish` has noticed it.
-    s.notice_published()
+    s.let_go_of_published()
     assert s.applied() == lsn
     assert s.engine.root_defined().lsn <= lsn
     // What the caller may have trimmed stays durable (promise 2).
     assert s.lsn_durable() >= durable
-    // Rather later than while another thread syncs a file.
-    let _ = s.delete_leftover_if_free()
+    let _ = s.delete_leftover()
 }
 
-/// Applies a record, unless it has to wait until a root is published. Returns whether it did.
-priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
+/// The same as `apply_record`, if the record can go in at once: without a wait for a loan, and
+/// without any call to the disk. Returns whether it did. If not, `record`, `applied`,
+/// `root_defined` and `lsn_durable` are as before. Then `apply_record` does what is missing, or a
+/// loan does, and the record can be tried again. Snapshots may have expired, as before
+/// `RecordRefused.MemoryFull`.
+///
+/// Queued files wait for the next loan or `apply_record`, or for `publish`.
+pub fn Store.try_apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
+    if !s.apply_once(lsn, mut record, false)? { return false }
+    // Only now, since a declined record must not change `lsn_durable`. If the record needs a root
+    // that a loan has published, `lend` or `notice_published` finds that before the next try.
+    s.notice_published()
+    true
+}
+
+/// Applies a record, unless it has to wait until a root is published, or if not `may_work`, for
+/// anything else. Returns whether it did.
+priv fn Store.apply_once(
+    mut s: Store,
+    lsn: xf.Lsn,
+    mut record: xf.Record,
+    may_work: bool,
+) -> bool
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
     try {
         provide { SharedTables(s.files.dir, s.files.held, s.turn.state) } {
-            s.engine.apply_record(lsn, mut record)?
+            if may_work {
+                s.engine.apply_record(lsn, mut record)?
+                true
+            } else {
+                s.engine.try_apply_record(lsn, mut record)?
+            }
         }
-        true
     } catch {
         xf.ApplyError.RootWaiting => false
         xf.ApplyError.MemoryFull => fail RecordRefused.MemoryFull
@@ -386,74 +413,77 @@ pub fn Store.stop(mut s: Store, move cause: StopCause) -> Stopped {
 pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stopped } {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let .Some(manifest) = s.engine.unpublished() else {
-        while s.delete_leftover_if_free() {}
+        while s.delete_leftover() {}
         return
     }
     publish_root(s.turn, s.engine.root_defined(), manifest) catch {
         error => fail s.stop(StopCause.of(error))
     }
-    s.notice_published()
+    s.let_go_of_published()
     assert s.engine.unpublished() is .None
 }
 
 /// Lets go of the root before the defined one, if a `Loan` or `publish` has made that durable.
 ///
-/// `publish` calls this, and so does `apply` once the record is in. Without records, call it to see
-/// how far `lsn_durable` has got.
-pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
+/// `publish` and `lend` call this, and so does `apply` once the record is in. Without records, call
+/// it to see how far `lsn_durable` has got. It asks nothing of the disk, and waits for nobody who
+/// does: files that nothing needs any more are only queued.
+pub fn Store.notice_published(mut s: Store) {
     if s.engine.unpublished() is .None { return }
     let root = s.engine.root_defined()
     if s.turn.published() != .Some(root) { return }
     assert root.lsn >= s.lsn_durable()
     s.engine.mark_published(root)
     assert s.engine.root_published() == root
-    // Files must not build up, however few records a cycle has.
-    let before = s.leftovers.clone()
-    while s.delete_leftover() {}
-    // What could not be deleted is still there, and the rest was listed before it went.
     let held = s.engine.held()
-    for id in s.turn.take_tables() {
-        if !held.contains(id) && !before.contains(id) { s.leftovers.push(id) }
-    }
+    queue_leftovers(mut s, [id for id in s.turn.take_tables() if !held.contains(id)])
+}
+
+/// Adds files that nothing needs, unless they are queued already.
+priv fn queue_leftovers(mut s: Store, ids: Vec<xf.ContentId>) {
+    for id in ids { if !s.leftovers.contains(id) { s.leftovers.push(id) } }
+}
+
+/// The same as `notice_published`, and deletes what was queued before. Without that, files would
+/// build up in a store that never lends, if its cycles have few records.
+priv fn Store.let_go_of_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
+    let (root, before) = (s.lsn_durable(), s.leftovers.clone())
+    s.notice_published()
+    if s.lsn_durable() == root { return }
+    assert s.lsn_durable() > root
+    let newer = [id for id in s.leftovers if !before.contains(id)]
+    s.leftovers = before
+    while s.delete_leftover() {}
+    queue_leftovers(mut s, newer)
 }
 
 /// Deletes a file that nothing needs, if there is one. Returns whether it is gone: a failure costs
 /// only space, so it does not stop the store, and is tried again later.
+///
+/// Returns `false` at once while another thread changes files, which can take as long as a sync.
+/// Asking first whether one does would not be enough: it could begin just after the answer.
 priv fn Store.delete_leftover(mut s: Store) -> bool needs { DiskLock, std.sys.Fs } {
-    let id = s.leftovers.pop() catch { std.NotFound => return false }
-    let is_gone = true
-    take_turn(s.turn.state) { mut permit => {
-        is_gone = delete_unless_held(mut permit, s.engine, s.files, id)
-        .Ok(())
-    } } catch { std.sys.IoError { .. } => { is_gone = false } }
-    if !is_gone { s.leftovers.push(id) }
-    is_gone
-}
-
-/// The same, but returns `false` at once while another thread changes files. Asking first whether
-/// one does would not be enough: it could begin to sync a file just after the answer.
-priv fn Store.delete_leftover_if_free(mut s: Store) -> bool needs { DiskLock, std.sys.Fs } {
     let id = s.leftovers.pop() catch { std.NotFound => return false }
     let is_gone = false
     let _ = try_turn(s.turn.state) { mut permit => {
-        is_gone = delete_unless_held(mut permit, s.engine, s.files, id)
+        is_gone = delete_unless_held(mut permit, s.files, id, || s.engine.is_held(id))
         .Ok(())
     } } catch { std.sys.IoError { .. } => false }
     if !is_gone { s.leftovers.push(id) }
     is_gone
 }
 
-/// Deletes the file of table `id`, unless the same table has been written again. Nobody can begin
-/// to do so while this has the permit. Returns `false` if the deletion failed.
+/// Deletes the file of table `id`, unless `is_held` says that the same table was written again.
+/// Nobody can begin to do so while this has the permit. Returns `false` if the deletion failed.
 priv fn delete_unless_held(
     mut permit: DiskPermit,
-    engine: xf.Store,
     files: OpenFiles,
     id: xf.ContentId,
+    is_held: || -> bool,
 ) -> bool
     needs { std.sys.Fs }
 {
-    if engine.is_held(id) { return true }
+    if is_held() { return true }
     let is_gone = true
     permit.delete_table(id) catch { std.sys.IoError { .. } => { is_gone = false } }
     forget_file(files.held, id)

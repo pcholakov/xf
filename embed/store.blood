@@ -113,9 +113,10 @@ pub fn c_close(store: u64) -> i32 {
 priv const WRITE_HEADER_BYTES: u64 = 9
 
 /// Reads the writes of a record as `encode` in `rust/src/ffi.rs` lays them out.
-priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corrupt } {
+priv fn record_of(bytes: [u8], mode: i32) -> xf.Record fails { xf.Corrupt } {
     assert WRITE_HEADER_BYTES == xf.ENTRY_HEADER_BYTES
-    let record = xf.Record.new(is_checkpoint)
+    let record = xf.Record.new(mode == APPLY_CHECKPOINT || mode == APPLY_SEAL)
+    record.is_sealing = mode == APPLY_SEAL
     let at: u64 = 0
     // Bounded: every pass reads a header.
     while at < bytes.len {
@@ -137,18 +138,41 @@ priv fn record_of(bytes: [u8], is_checkpoint: bool) -> xf.Record fails { xf.Corr
     record
 }
 
-/// Applies the record at `lsn` as `record_of` reads it. Returns `WAITING` if a loan must come back.
+/// `xf_apply`: an ordinary record.
+@export("XF_APPLY_RECORD")
+priv const APPLY_RECORD: i32 = 0
+/// `xf_apply`: a checkpoint record, whose root is defined when the call returns.
+@export("XF_APPLY_CHECKPOINT")
+priv const APPLY_CHECKPOINT: i32 = 1
+/// `xf_apply`: the same record, but the next loan makes its tables: see `xf.Record.is_sealing`.
+@export("XF_APPLY_SEAL")
+priv const APPLY_SEAL: i32 = 2
+/// `xf_apply`: an ordinary record, only if it needs no loan back and no call to the disk.
+@export("XF_APPLY_TRY")
+priv const APPLY_TRY: i32 = 3
+
+/// Applies the record at `lsn` as `record_of` reads it. `mode` is one of the four above. Returns
+/// `WAITING` if a loan must come back, or if `APPLY_TRY` finds any work to do first.
 @export("xf_apply")
-pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], is_checkpoint: u32) -> i32 {
-    let record = record_of(writes, is_checkpoint != 0) catch {
+pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], mode: i32) -> i32 {
+    if mode < APPLY_RECORD || mode > APPLY_TRY { return INVALID }
+    let record = record_of(writes, mode) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
     }
     with_box<xf.disk.Store>(store, STORE) { held =>
-        if held.is_record_waiting(record) {
+        if mode != APPLY_TRY && held.is_record_waiting(record) {
             return WAITING
         }
         provide { xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context) } {
-            try { held.apply_record(xf.Lsn { raw: lsn }, mut record)?; OK } catch {
+            let at = xf.Lsn { raw: lsn }
+            try {
+                if mode == APPLY_TRY {
+                    if held.try_apply_record(at, mut record)? { OK } else { WAITING }
+                } else {
+                    held.apply_record(at, mut record)?
+                    OK
+                }
+            } catch {
                 xf.disk.RecordRefused.OutOfOrder => OUT_OF_ORDER
                 xf.disk.RecordRefused.TooLarge => RECORD_TOO_LARGE
                 xf.disk.RecordRefused.MemoryFull => MEMORY_FULL
@@ -279,7 +303,8 @@ priv fn io_reason(kind: std.sys.IoKind) -> str {
     }
 }
 
-/// How far the store has got. `root` receives the 32 bytes that name the newest defined root.
+/// How far the store has got. Never waits for the disk. `root` receives the 32 bytes that name the
+/// newest defined root.
 @export("xf_progress")
 pub fn c_progress(
     store: u64,
@@ -290,7 +315,7 @@ pub fn c_progress(
 ) -> i32 {
     if root.len != 32 { return INVALID }
     with_box<xf.disk.Store>(store, STORE) { held =>
-        provide { xf.disk.DiskLock.Real, xf.disk.RealFiles } { held.notice_published() }
+        held.notice_published()
         applied = held.applied().raw
         durable = held.lsn_durable().raw
         let defined = held.root_defined()

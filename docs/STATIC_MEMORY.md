@@ -262,6 +262,14 @@ slabs, the two could wait for each other for good.
 
   Waiting is enough only if other stores go on to end their cycles.
 
+- **What about [records that do not wait](DESIGN.md#records-that-do-not-wait)?** `try_apply_record`
+  refuses a record like `apply_record`, and lets go of tables before it looks for slabs in the same
+  way. That includes a record for which even the slabs of the store's own last memtable would not be
+  enough, also while a helper still writes that memtable. If they are enough, it takes them if that memtable is in tables, and otherwise only declines
+  the record, since a flush will give them back. A sealed memtable
+  counts like any other that is on its way into tables: it keeps its slabs until they are written,
+  and then only snapshots can hold on to them.
+
 **How large should the pool be?** At least as large as one store alone can need. Otherwise a record
 can be refused for good, even with nothing else in the pool. That is `memtable_slabs_for` of
 `memtable_bytes_max + R`, as in the first row of the table in section 2.1:

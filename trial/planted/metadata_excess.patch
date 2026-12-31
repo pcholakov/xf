@@ -3,22 +3,18 @@ A store whose tables exceed the metadata budget applies records instead of refus
 diff --git a/engine/store.blood b/engine/store.blood
 --- a/engine/store.blood
 +++ b/engine/store.blood
-@@ -135,10 +135,6 @@
-     // Before it asks for slabs: a store that has those may wait for these tables.
-     if read_handle_has_excess(s.state) { drop_unused_of(mut s) }
+@@ -127,5 +127,4 @@
+     let size = record_size(s.cycle_cost, record.entries.len(), record.bytes())
+     let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
+-    if has_excess { fail ApplyError.RootWaiting } // The tables before that root can go then.
+     store_take_record(mut s, lsn, mut record, has_slabs)?
+ }
+@@ -144,8 +143,4 @@
+     drop_unused_of(mut s)
      let has_excess = read_handle_has_excess(s.state)
 -    if has_excess && s.published.root == s.defined.root {
 -        read_handle_unreserve(s.state)
 -        fail ApplyError.MemoryFull
 -    }
-     let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
-     let progress = store_progress_after(s, entries, bytes)
-     let is_ending = is_checkpoint || progress == PROGRESS_FULL
-@@ -148,7 +144,6 @@
-     // the record is in, also if a root has to be published first.
-     let size = record_size(s.cycle_cost, entries, bytes)
-     let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
--    if has_excess { fail ApplyError.RootWaiting } // The tables before that root can go then.
-     s.work.record = 0
-     s.work.record_flush = 0
-     // At most one root waits. That bounds memory, disk use and replay.
+     has_excess
+ }

@@ -34,7 +34,6 @@ xf.Snapshot.scan_towards
 xf.Snapshot.scan_towards$clos0
 xf.Store.advance
 xf.Store.close
-xf.Store.finish_flush
 xf.Store.held$clos0
 xf.Store.start
 xf.TableBuilder.end_block
@@ -92,5 +91,6 @@ xf.sharded_cache_new
 xf.slab_new
 xf.slab_pool_reserved
 xf.slab_pool_trim
+xf.store_define_root
 xf.table_new
 xf.table_of_tail

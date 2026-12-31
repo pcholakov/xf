@@ -41,6 +41,7 @@ engine/snapshot.blood	9
 engine/job.blood	9
 engine/store.blood	10
 engine/loan.blood	11
+engine/store_roots.blood	11
 engine/open.blood	11
 # The disk.
 disk/read_ahead.blood	11

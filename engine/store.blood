@@ -46,6 +46,8 @@ pub linear struct Store {
     priv phase: Phase,
     /// Set once work was lent. The store then leaves what is not due to the next loan.
     priv is_lending: bool,
+    /// Whether the last cycle's root is due as soon as its flush is done: see `store_settle_root`.
+    priv is_root_due: bool,
     priv defined: RootMeta,
     priv published: RootMeta,
     priv work: Work,
@@ -97,19 +99,12 @@ priv fn store_progress_after(s: Store, entries: u64, bytes: u64) -> Progress {
     progress_at(s.config, s.cycle_cost + cycle_cost(entries, bytes), s.cycle_records + 1)
 }
 
-/// How far a cycle is whose `records` cost this much.
-priv fn progress_at(c: Config, cost: u64, records: u64) -> Progress {
-    // Both divisions round down.
-    let by_cost = cost * PROGRESS_FULL / c.memtable_bytes_max
-    let by_records = records * PROGRESS_FULL / c.cycle_records_max
-    Progress(std.num.min(std.num.max(by_cost, by_records), PROGRESS_FULL))
-}
-
 /// Applies the record at `lsn`, then does its share of the work.
 ///
 /// The cycle ends after a record that fills it or asks for a checkpoint. That fixes a new root,
-/// which then waits to be published. After a checkpoint the root is defined at once. Otherwise that
-/// takes a fixed number of further records, because the memtable has to be written first.
+/// which then waits to be published. After a checkpoint the root is defined at once, unless the
+/// record is `is_sealing`. Otherwise that takes a fixed number of further records, because the
+/// memtable has to be written first.
 ///
 /// If work is lent out, ask `is_waiting` first.
 ///
@@ -126,29 +121,45 @@ pub fn Store.apply(mut s: Store, lsn: Lsn, batch: Batch)
 pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
+    let has_excess = store_make_room(mut s, lsn, record)?
+    // Before any LSN or root changes, so that a record refused for slabs leaves those alone. The
+    // slabs stay here until the record is in, also if a root has to be published first.
+    let size = record_size(s.cycle_cost, record.entries.len(), record.bytes())
+    let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
+    if has_excess { fail ApplyError.RootWaiting } // The tables before that root can go then.
+    store_take_record(mut s, lsn, mut record, has_slabs)?
+}
+
+/// What comes before a record asks for slabs. Refuses one that cannot go in, and lets go of tables,
+/// since a store that has the slabs may wait for these. Only snapshots can have changed after that.
+/// Returns whether the tables of all stores still take too much, until a root is published.
+priv fn store_make_room(mut s: Store, lsn: Lsn, record: Record) -> bool
+    needs { Operators } fails { ApplyError }
+{
     assert !(s.phase is .Taken)
     assert Operators.id() == s.defined.operators_id
     if lsn <= s.applied { fail ApplyError.OutOfOrder }
-    let (entries, bytes) = (record.entries.len(), record.bytes())
-    let is_checkpoint = record.is_checkpoint
-    if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
-    // Before it asks for slabs: a store that has those may wait for these tables.
-    if read_handle_has_excess(s.state) { drop_unused_of(mut s) }
+    if record.bytes() > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
+    if !read_handle_has_excess(s.state) { return false }
+    drop_unused_of(mut s)
     let has_excess = read_handle_has_excess(s.state)
     if has_excess && s.published.root == s.defined.root {
         read_handle_unreserve(s.state)
         fail ApplyError.MemoryFull
     }
+    has_excess
+}
+
+/// The rest of `apply_record`, once there is room. Without `has_slabs`, the last cycle's memtable
+/// has to be in tables first, for its slabs.
+priv fn store_take_record(mut s: Store, lsn: Lsn, mut record: Record, has_slabs: bool)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let (entries, bytes) = (record.entries.len(), record.bytes())
     let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
     let progress = store_progress_after(s, entries, bytes)
-    let is_ending = is_checkpoint || progress == PROGRESS_FULL
+    let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
     assert !store_needs_loan(s, progress, is_ending) // The caller asked `is_waiting`.
-    // Before any LSN or root changes, so that a record refused for slabs leaves those alone. Only
-    // the cleanup for tables above may have let go of snapshots by then. The slabs stay here until
-    // the record is in, also if a root has to be published first.
-    let size = record_size(s.cycle_cost, entries, bytes)
-    let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
-    if has_excess { fail ApplyError.RootWaiting } // The tables before that root can go then.
     s.work.record = 0
     s.work.record_flush = 0
     // At most one root waits. That bounds memory, disk use and replay.
@@ -164,10 +175,16 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     if s.phase is .First(j) && j.work_done < work_due(j, .First, from) {
         from = Progress(PROGRESS_FLUSH)
     }
-    if is_ending { s.end_cycle()? } else { s.work_for(progress)? }
+    if is_ending {
+        s.end_cycle()?
+    } else if has_slabs || store_compacts_at(s, progress) {
+        s.work_for(progress)?
+    }
     let steps = if is_ending { PROGRESS_FULL - from } else { progress - from }
     assert s.work.record <= config_record_work_max(s.planned, steps)
-    if is_checkpoint { s.finish_flush()? }
+    if record.is_checkpoint {
+        if record.is_sealing { s.is_root_due = true } else { s.finish_flush()? }
+    }
     if read_handle_is_pressed(s.state) { drop_unused_of(mut s) }
 }
 
@@ -182,13 +199,11 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
             // Rounds up. In no hurry, since a checkpoint would not wait for this much longer.
             let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH
             flush_until(mut s, wanted)?
+            store_settle_root(mut s)
             return
         }
         s.finish_flush()?
-        s.lead_from = progress
-        // Compaction can be lent out from here on, so leave it to a helper if there is one. If it
-        // does not come, the next record does the share of both.
-        if s.is_lending && progress < PROGRESS_HALF { return }
+        if !store_compacts_at(s, progress) { return }
     }
     let total_max = s.work.total + config_record_ahead_max(s.config)
     if progress >= PROGRESS_HALF { s.show_first()? }
@@ -197,6 +212,13 @@ priv fn Store.work_for(mut s: Store, progress: Progress)
     let far = s.lead_from + (progress - s.lead_from) * ahead
     let lead = Progress(std.num.min(far, PROGRESS_FULL))
     compact_until(mut s, progress, lead, total_max)?
+}
+
+/// Whether a record that defines a root, and takes the cycle to `progress`, has to compact as well.
+/// From then on compaction can be lent out, so this leaves it to a helper if there is one. If that
+/// does not come, the next record does the share of both.
+priv fn store_compacts_at(s: Store, progress: Progress) -> bool {
+    progress >= if s.is_lending { PROGRESS_HALF } else { PROGRESS_FLUSH }
 }
 
 /// Whether a record that takes the cycle to `progress`, and perhaps ends it, needs what is lent.
@@ -381,6 +403,18 @@ priv fn Store.finish_flush(mut s: Store)
 {
     if !(s.phase is .Flush(_)) { return }
     flush_until(mut s, std.u64.MAX)?
+    store_define_root(mut s)
+}
+
+/// Defines a root that is due once its flush is here and done, even if no record follows.
+priv fn store_settle_root(mut s: Store) {
+    if s.is_root_due && s.phase is .Flush(flush) && flush.is_done() { store_define_root(mut s) }
+}
+
+/// Defines the root of a flush that is done. Reads and writes no file.
+priv fn store_define_root(mut s: Store) {
+    s.is_root_due = false
+    s.lead_from = progress_at(s.config, s.cycle_cost, s.cycle_records)
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
     let (added, shares, buffers) = Flush.finish(move flush)
@@ -393,7 +427,7 @@ priv fn Store.finish_flush(mut s: Store)
     // Opening the root would refuse it otherwise. See DESIGN.md "Sizing" for when this happens.
     assert table_set_is_valid_root(s.visible, s.config)
     let set = s.state.with { mut state => read_state_intern_set(mut state, s.visible, 1) }
-    s.defined = root_meta_new(s.config, Operators.id(), lsn, cycle, set.clone(), s.visible)
+    s.defined = root_meta_new(s.config, s.defined.operators_id, lsn, cycle, set.clone(), s.visible)
     s.state.with { mut state => read_state_show_flush_set(mut state, set, std.mem.take(mut added)) }
     drop_unused_of(mut s)
     let job = Job.new(plan(s.config, .First, s.visible, shares), move buffers)
@@ -415,55 +449,6 @@ priv fn halfway_set(s: Store) -> Option<RunSet> {
         .SecondLent { halfway: .Some(set), .. } => .Some(set.clone()),
         _ => .None,
     }
-}
-
-/// The defined root's manifest, if still unpublished. Its tables' files are written.
-pub fn Store.unpublished(s: Store) -> Option<Manifest> {
-    if s.published.root == s.defined.root { return .None }
-    .Some(read_handle_manifest_of(s.state, s.defined))
-}
-
-/// Records that the defined root, which must be `root`, now survives a crash. Then drops what only
-/// the root before it needed, so `held` may change.
-pub fn Store.mark_published(mut s: Store, root: Root) {
-    assert root == s.defined.root
-    s.published = s.defined.clone()
-    drop_unused_of(mut s)
-}
-
-/// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all
-/// others may be deleted, but see `is_held`.
-pub fn Store.held(s: Store) -> Set<ContentId> {
-    let out: Set<ContentId> = Set.new()
-    s.state.with { mut state => { out = read_state_kept_ids(state) } }
-    out
-}
-
-/// Whether `held` has table `id` now. A loan on another thread can add it at any time, just before
-/// it writes the file: see `read_state_claim`.
-pub fn Store.is_held(s: Store, id: ContentId) -> bool {
-    s.state.with { mut state => read_state_is_kept(state, id) }
-}
-
-/// The newest root whose content is fixed. Compare it between replicas at the same LSN.
-pub fn Store.root_defined(s: Store) -> Root { s.defined.root }
-
-/// The manifest of the newest defined root.
-pub fn Store.manifest_defined(s: Store) -> Manifest { read_handle_manifest_of(s.state, s.defined) }
-
-/// The newest root that survives a crash. The caller keeps every record after its LSN.
-pub fn Store.root_published(s: Store) -> Root { s.published.root }
-
-/// The manifest of the published root. With the files of its tables, it is all that another machine
-/// needs to open the same store.
-pub fn Store.manifest_published(s: Store) -> Manifest {
-    read_handle_manifest_of(s.state, s.published)
-}
-
-/// Keeps the tables of the published root until the hold is released, so that they can be copied.
-/// `None` if another hold is not released yet.
-pub fn Store.hold_published(s: Store) -> Option<RootHold> {
-    root_hold_new(s.state, read_handle_manifest_of(s.state, s.published))
 }
 
 /// What the store was created with.

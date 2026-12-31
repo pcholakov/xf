@@ -43,7 +43,7 @@ test "a batch is accepted only as the host would write it" (seed: u64, mut t: st
             bytes[at] = t.pick(256).to_u8() // Fits: below 256.
         }
     }
-    let record = record_of(bytes, false) catch {
+    let record = record_of(bytes, APPLY_RECORD) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return
     }
     assert encoded(record) == bytes
@@ -54,6 +54,6 @@ test "a delete that comes with a body is refused" {
     bytes.push_u32_le(1)
     bytes.push_u32_le(1)
     bytes.push_bytes([7u8, 8])
-    let refused = try record_of(bytes, false)
+    let refused = try record_of(bytes, APPLY_RECORD)
     assert refused is .Err(xf.Corrupt.BadFormat)
 }

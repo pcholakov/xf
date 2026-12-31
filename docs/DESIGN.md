@@ -156,7 +156,8 @@ cycle n+1    1st sixteenth: frozen memtable n → flush table n, which defines r
    - the record is a checkpoint record.
 4. **Define.** The memtable freezes. It and the cycle's compaction outputs are the contents of a new
    root. The root is defined, with its hash, once the memtable is written as a flush table. That
-   happens over the first sixteenth of the next cycle, or at once after a checkpoint record.
+   happens over the first sixteenth of the next cycle, or at once after a checkpoint record. A
+   checkpoint that is [sealed](#records-that-do-not-wait) leaves it to a helper instead.
 5. **Publish.** The tables were written and synced when they were built. Sync their names, then
    write the manifest.
 
@@ -303,10 +304,68 @@ on any thread, and `Store.take_back` returns it.
 - **A store that has lent work no longer works ahead by itself.** It does what is due if the caller
   stops lending. The helper is as far ahead as it can be, so a checkpoint finds less left to do.
 - **The two threads take turns at the disk,** which keeps [FAULTS.md](FAULTS.md#rules) rule 2 true
-  as it stands. So a caller that does call `publish` can wait for one sync of the helper. Files that
-  nothing needs are deleted while the helper is not syncing.
+  as it stands. So a caller that does call `publish` can wait for one sync of the helper.
+- **It deletes the files that nothing needs,** once it has published its root. Records delete one
+  each as well, while the helper is not syncing. `notice_published` never deletes any, so asking how
+  far a store has got never waits for the disk.
 - **A table that a loan makes is claimed before it has its name,** because an older table with the
   same contents may be about to be deleted.
+
+### Records that do not wait
+
+A checkpoint makes its own tables, and a record waits for a loan that is late. On a slow disk either
+can take a second. A thread that serves many stores cannot wait that long, so it has two other ways
+to apply a record.
+
+**A seal is a checkpoint that does not wait for its tables.** `Record.is_sealing` ends the cycle, and
+leaves the frozen memtable to the next loan. Once that is back, the next `lend` defines the root, and
+the loan that it gives publishes it. No other record has to come, so a log that goes quiet
+after a seal becomes durable by itself.
+
+- **It changes no root.** The log says that the record is a checkpoint, and that alone ends the
+  cycle. Each replica may seal or not. The flush reads only the frozen memtable, so records that come
+  meanwhile do not get into the root. Without a loan, the next records make the tables, as after a
+  cycle that filled up.
+- **It changes no budget.** After an ordinary cycle, the root is defined a sixteenth into the next,
+  and compaction starts then. After a seal it may start sooner, as after a checkpoint, and has the
+  same work to do in more time. If the flush is late, records wait for it at the same sixteenth.
+- **It still waits for the cycle's own compaction,** and for the flush and the root of the cycle
+  before. A helper is usually long done with these. It is not when cycles end in quick succession,
+  or when the disk is slower than the records need.
+
+**`try_apply_record` applies a record only if no file has to be used first.** It declines if the
+record would wait for a loan, if the store has tables of its own to make or to read, or if a root has
+to be published first.
+
+- **A record that is declined is not applied.** The applied LSN, both roots, the durable LSN and all
+  keys and values are as before, in `xf` and in `xf.disk`. Snapshots can have expired: if tables
+  exceed their budgets, the store lets go of its own before it looks for slabs, as `apply_record`
+  does. Otherwise [two stores could wait for each other for good](STATIC_MEMORY.md#23-memtables-that-stores-share).
+- **`Store::try_apply` in Rust does more than that.** It first takes back what the helper has
+  finished, and lends out what comes next, as `progress` does. Otherwise it would decline records for
+  work that is done. So while it returns `Ok(false)`, the root of earlier records can be defined, or
+  become durable, and snapshots can expire. The record itself is still not applied.
+- **A flush that is done holds up no record for good.** Its root normally waits for a fixed record. If
+  a record needs only the memory of that memtable, `try_apply_record` defines the root itself, which
+  uses no file. If the record needs compaction too, it is declined, and the next `lend` defines the
+  root and lends that compaction out. Either way the root is the one that `apply_record` would have
+  defined for this record.
+
+A caller could work out most of this from `Config` and the sizes of its records. But an opened or
+imported store has the `Config` that it was made with, and memory and loans depend on other threads.
+Only the store knows.
+
+- **What happens on 24 replicas of the same size?** Declining is local. A replica with a slow disk
+  declines records that the others take, and no root changes, because the same record goes in later.
+  If all have the same slow disk, all decline at about the same time, and their logs grow until the
+  helpers catch up.
+- **What clears it?** The helper, once it is done: call `progress` and try again. Or call
+  `apply_record`, which waits. A store that never lends has to do that, since nobody else does its
+  work. `MemoryFull` is not a way of declining. It means that waiting for this store's own work would
+  not help, and [STATIC_MEMORY.md](STATIC_MEMORY.md#23-memtables-that-stores-share) says what does.
+
+*Considered instead:* a call that ends the cycle without a record. Replicas would end cycles at
+different records, and get different roots.
 
 The engine starts no thread itself. In Rust, `Store::start_helper` does.
 
@@ -740,6 +799,7 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
 
 - **`Batch` holds `put`, `delete` and `merge` writes, and a checkpoint flag.**
 - **There is no local `checkpoint()` or `flush()` call.** It could end a cycle on one replica only.
+  [A seal](#records-that-do-not-wait) is a way to apply a checkpoint record, not such a call.
 - **When work happens never changes the result.** The tests do any part of the work early to check
   this, with `compact_ahead` in `engine/tests/workload_tests.blood`. No caller can stop work in the
   middle: a loan comes back only when it is done.
@@ -1314,9 +1374,10 @@ try them in order. The first two leave the protocol alone:
    write a manifest more often and may need another level.
 2. **A tighter budget.** `config_level_work_max` adds 6 to the growth factor. The proof also goes through
    with 5, which would lower the preset's budget by 7%, but not with 4.
-3. **A checkpoint that ends a cycle without finishing its compaction.** It could write the memtable
-   into one more flush table, and leave the cycle's budget and compaction as they were. Reads would
-   then look at several flush tables. This changes the protocol, so it waits for a caller that needs
+3. **A checkpoint that ends a cycle without finishing its compaction.** Even a
+   [seal](#records-that-do-not-wait) waits for that. A checkpoint could write the memtable into one
+   more flush table, and leave the cycle's budget and compaction as they were. Reads would then look
+   at several flush tables. This changes the protocol, so it waits for a caller that needs
    it, but it is cheapest to do before there are stores to keep.
 
 **What ordinary records wait for.** No record builds a whole table, or a cycle's memtable, any more:
@@ -1325,8 +1386,9 @@ try them in order. The first two leave the protocol alone:
   piece also gives the file its name.
 - The memtable of a cycle becomes tables over the first sixteenth of the next one.
 - Publishing a root does not delete the files that it lets go of. It queues them, and each ordinary
-  record then deletes one, unless another thread is changing files. Those still queued when the next
-  root is published are deleted then, all at once, so that files do not build up.
+  record then deletes one, unless another thread is changing files. A loan deletes all that are
+  queued when it is lent. Those still queued when a record or `publish` finds the next root published
+  are deleted then, unless another thread is changing files, so that files do not build up.
 
 What is left is the sync of a table file, and the compaction that is due. Moving it to `publish`
 would only move the pause there. A [loan](#lending-the-work-out) takes all of it off the thread that

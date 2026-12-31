@@ -1,0 +1,53 @@
+/// The roots of a store: publishing the newest one, and which tables they and others still need.
+///
+/// `xf.disk` uses these to make a root durable, and to know which files it may delete.
+namespace xf
+
+/// The defined root's manifest, if still unpublished. Its tables' files are written.
+pub fn Store.unpublished(s: Store) -> Option<Manifest> {
+    if s.published.root == s.defined.root { return .None }
+    .Some(read_handle_manifest_of(s.state, s.defined))
+}
+
+/// Records that the defined root, which must be `root`, now survives a crash. Then drops what only
+/// the root before it needed, so `held` may change.
+pub fn Store.mark_published(mut s: Store, root: Root) {
+    assert root == s.defined.root
+    s.published = s.defined.clone()
+    drop_unused_of(mut s)
+}
+
+/// Every table that a root, a hold, the cycle in progress or a snapshot needs. The files of all
+/// others may be deleted, but see `is_held`.
+pub fn Store.held(s: Store) -> Set<ContentId> {
+    let out: Set<ContentId> = Set.new()
+    s.state.with { mut state => { out = read_state_kept_ids(state) } }
+    out
+}
+
+/// Whether `held` has table `id` now. A loan on another thread can add it at any time, just before
+/// it writes the file: see `read_state_claim`.
+pub fn Store.is_held(s: Store, id: ContentId) -> bool {
+    s.state.with { mut state => read_state_is_kept(state, id) }
+}
+
+/// The newest root whose content is fixed. Compare it between replicas at the same LSN.
+pub fn Store.root_defined(s: Store) -> Root { s.defined.root }
+
+/// The manifest of the newest defined root.
+pub fn Store.manifest_defined(s: Store) -> Manifest { read_handle_manifest_of(s.state, s.defined) }
+
+/// The newest root that survives a crash. The caller keeps every record after its LSN.
+pub fn Store.root_published(s: Store) -> Root { s.published.root }
+
+/// The manifest of the published root. With the files of its tables, it is all that another machine
+/// needs to open the same store.
+pub fn Store.manifest_published(s: Store) -> Manifest {
+    read_handle_manifest_of(s.state, s.published)
+}
+
+/// Keeps the tables of the published root until the hold is released, so that they can be copied.
+/// `None` if another hold is not released yet.
+pub fn Store.hold_published(s: Store) -> Option<RootHold> {
+    root_hold_new(s.state, read_handle_manifest_of(s.state, s.published))
+}

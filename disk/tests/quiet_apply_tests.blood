@@ -88,3 +88,128 @@ test "while a helper keeps up, applying a record deletes one file at most" (seed
         assert removes > 20
     }
 }
+
+/// `apply_counted` for a record that may be a seal. If `is_tried`, it goes in only if it needs
+/// nothing. Also returns whether it did.
+priv fn count_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record, is_tried: bool)
+    -> (bool, DiskCalls)
+    needs { DiskLock, std.sim.Disk, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let calls = std.sync.Shared.new_mutex<DiskCalls>(DiskCalls.zero())
+    defer std.sync.Shared.release_mutex(move calls)
+    let is_applied = true
+    provide { CountedDisk(calls), std.sys.SimFs } {
+        if is_tried {
+            is_applied = s.try_apply_record(lsn, mut record)?
+        } else {
+            s.apply_record(lsn, mut record)?
+        }
+    }
+    (is_applied, std.sync.Shared.with_mutex(calls) { mut c => c })
+}
+
+/// No record deletes a file here, so the loans must.
+test "a record that is only tried asks nothing of the disk, and files do not pile up" (seed: u64) {
+    let r = Reference.new(seed, 600)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let lent: Vec<Loan> = Vec.new_linear<Loan>()
+        defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+        let (tried, most): (u64, u64) = (0, 0)
+        for (lsn, batch) in r.log {
+            let record = batch.record()
+            record.is_sealing = true
+            // Sometimes the helper is late, and the record comes too early.
+            if lsn.raw * 7919 % 4 > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
+            let (is_applied, asked) = count_record(mut s, lsn, mut record, true)?
+            assert asked == DiskCalls.zero()
+            if is_applied { tried += 1 }
+            let passes: u64 = 0
+            while s.applied() < lsn {
+                // A cycle has three loans, and the last of the cycle before may still be out.
+                assert passes < 5
+                passes += 1
+                work_lent(mut s, mut lent, std.u64.MAX)?
+                let (_, again) = count_record(mut s, lsn, mut record, true)?
+                assert again == DiskCalls.zero()
+            }
+            most = std.num.max(most, s.leftovers.len())
+        }
+        assert tried > 400
+        for _ in 0..4 {
+            work_lent(mut s, mut lent, std.u64.MAX)?
+            s.notice_published()
+        }
+        assert s.root_defined() == r.last
+        assert s.lsn_durable() == r.last.lsn
+        assert most < 40
+    }
+}
+
+test "a record that is declined leaves what is durable as it was" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let lent: Vec<Loan> = Vec.new_linear<Loan>()
+        defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+        work_lent(mut s, mut lent, std.u64.MAX)?
+        for raw in 1..3u64 {
+            while s.applied().raw < raw {
+                let record = xf.Record.new(true)
+                record.push(xf.key_of(raw), .Value, [1])
+                record.is_sealing = true
+                if s.try_apply_record(xf.Lsn { raw }, mut record)? { break }
+                work_lent(mut s, mut lent, std.u64.MAX)?
+            }
+        }
+        // The flush is taken back, which defines the root. The next loan publishes it, and is out.
+        while s.root_defined().lsn.raw < 2 { work_lent(mut s, mut lent, std.u64.MAX)? }
+        let loan = lent.pop_linear()?
+        let _ = loan.advance(0)
+        lent.push_linear(move loan)
+        let (durable, defined) = (s.lsn_durable(), s.root_defined())
+        assert s.turn.published() == .Some(defined)
+        assert durable < defined.lsn
+        let next = xf.Record.new(true)
+        next.is_sealing = true
+        for _ in 0..3 {
+            assert !s.try_apply_record(xf.Lsn { raw: 3 }, mut next)?
+            assert (s.lsn_durable(), s.root_defined()) == (durable, defined)
+            assert s.applied().raw == 2
+        }
+        s.notice_published()
+        assert s.lsn_durable() == defined.lsn
+    }
+}
+
+/// Nothing but loans and `notice_published` runs after a seal, and the latter cannot use the disk.
+test "a seal asks nothing of the disk, and becomes durable while the log is quiet" (seed: u64) {
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let lent: Vec<Loan> = Vec.new_linear<Loan>()
+        defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+        work_lent(mut s, mut lent, 0)?
+        for (lsn, batch) in xf.log_of(seed, .Hot, 40) {
+            let is_seal = lsn.raw % 4 == 0
+            let next = batch.clone()
+            next.is_checkpoint = is_seal
+            let record = next.record()
+            record.is_sealing = true
+            let (_, asked) = count_record(mut s, lsn, mut record, false)?
+            assert asked.removes <= 1
+            assert asked == DiskCalls { removes: asked.removes, ..DiskCalls.zero() }
+            if !is_seal { continue }
+            assert s.lsn_durable() < lsn
+            // The flush, then the first half of the compaction, which publishes the root, then the
+            // second half. The last pass finds nothing left to do.
+            for _ in 0..4 {
+                work_lent(mut s, mut lent, std.u64.MAX)?
+                s.notice_published()
+            }
+            assert s.lsn_durable() == lsn
+            assert s.root_defined().lsn == lsn
+        }
+    }
+}

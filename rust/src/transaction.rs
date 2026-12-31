@@ -12,6 +12,7 @@ use std::iter::Peekable;
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::ffi::Mode;
 use crate::operators::Output;
 use crate::{BUFFER_KEPT_BYTES, Error, PairRef, Scan, Shared, Snapshot, Store, Write, ffi};
 
@@ -263,7 +264,7 @@ impl Transaction {
         for record in &buffer.ended {
             let end = buffer.encoded_end(record.writes_end);
             let writes = &buffer.encoded[start..end];
-            store.apply_encoded(record.lsn, writes, record.is_checkpoint)?;
+            store.apply_encoded(record.lsn, writes, Mode::of(record.is_checkpoint))?;
             applied(store)?;
             start = end;
         }

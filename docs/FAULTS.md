@@ -31,12 +31,13 @@ Each rule prevents a specific failure. "Model" means a planted bug in
    Tables may be written and synced long before the root that names them, since nothing reads them
    after a crash. The store writes a table in pieces to one open file `new`, syncs the file once
    before closing it, and gives the table its name once it is whole. Tables that nothing needs any
-   more are queued when a root is published. The store deletes one with each record, if no other
-   thread is changing files, after checking again that nothing needs it. The rest go with the next
-   root, or when the caller asks to publish, the newest root is durable already and no other thread
-   is changing files. A table that a snapshot held when the root was published is not queued. It
-   waits for the next published root, even if the snapshot is released before. A failed delete does
-   not stop the store. The file is a leftover, and is tried again.
+   more are queued when a root is published. The next loan deletes those that are queued, after it
+   has published its root. The store also deletes one with each record, if no other thread is
+   changing files. Both check again first that nothing needs the file. The rest go with the next
+   root, or when the caller asks to publish and the newest root is durable already, but never while
+   another thread is changing files. A table that a snapshot held when the root was published is not
+   queued. It waits for the next published root, even if the snapshot is released before. A failed
+   delete does not stop the store. The file is a leftover, and is tried again.
    (Model: `rename_unsynced`, `rename_early`, `report_early`, `skip_table_name`.)
 2. **Never sync the same data again after a failed sync.** Linux marks the data clean after the
    failure, so the second sync succeeds without writing it. Stop the store, reopen it and replay.
@@ -290,7 +291,10 @@ must still be applied, and reads that need no file must go on.
 A record can wait at all only because it does not touch the disk itself.
 `disk/tests/quiet_apply_tests.blood` counts what `apply` asks of the disk while a helper keeps up: to
 delete one file at most, and nothing else. A record with a checkpoint is the exception, since it
-makes the tables of its own root.
+makes the tables of its own root. A seal leaves these to the helper, and the same test counts that it
+too deletes one file at most. A record that is only tried asks nothing at all.
+`rust/tests/non_blocking.rs` stops the helper in the middle of a flush and of a compaction, and
+checks that seals, tried records and `progress` return at once.
 
 LazyFS loses the contents of files that were not synced, but not their names, and it never fails a
 sync. So it adds a check of the real system calls, and does not replace our own disk. To see that it

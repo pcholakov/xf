@@ -1,0 +1,455 @@
+/// Records that must not wait: seals, which leave their tables to a loan, and `try_apply_record`.
+///
+/// Neither may change a root, whoever makes the tables and however long that takes.
+namespace xf
+
+/// Traps on any use of a table's file.
+priv layer NoFiles: TableFiles {
+    fn start() -> u64 fails { std.sys.IoError } { assert false }
+    fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } { assert false }
+    fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } { assert false }
+    fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        assert false
+    }
+    fn expect(_id: ContentId, _start: u64, _end: u64) { assert false }
+}
+
+/// `log_of`, but one record in 25 is a checkpoint, so that some cycles end just after another.
+priv fn log_of_seals(seed: u64, keys: Keys, count: u64) -> Vec<(Lsn, Batch)> {
+    let log = log_of(seed, keys, count)
+    let r = Random { state: seed ^ 0x5ea1 }
+    for i in 0..log.len() { log[i].1.is_checkpoint = r.below(25) == 0 }
+    log
+}
+
+/// The same as `apply`, but seals where the record has a checkpoint.
+priv fn apply_sealing(mut s: Store, lsn: Lsn, batch: Batch)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let record = batch.record()
+    record.is_sealing = true
+    s.apply_record(lsn, mut record) catch {
+        ApplyError.RootWaiting => {
+            publish(mut s)
+            s.apply_record(lsn, mut record)?
+        }
+        e => fail e
+    }
+}
+
+/// Lets the helper work until there is nothing left to lend, while no record comes.
+pub fn Helper.settle(mut h: Helper, mut s: Store)
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    h.borrow(mut s)
+    // Bounded: a cycle is at most three loans, and `Helper.borrow` may get one that is done.
+    for _ in 0..8 {
+        h.advance(mut s, std.u64.MAX)?
+        h.borrow(mut s)
+    }
+}
+
+/// `tiny` with cycles of four times the length, so that records come while a flush is out.
+priv fn longer() -> Config {
+    let c = tiny()
+    c.memtable_bytes_max *= 4
+    c.cycle_records_max *= 4
+    c.level_1_bytes_max *= 4
+    c
+}
+
+/// Seals in stores of `env` with a helper and without, beside one that has checkpoints instead.
+/// Snapshots of all three are held for a while. Returns how many records came while the flush of a
+/// seal was lent out.
+priv fn check_seals(env: Env, seed: u64, keys: Keys) -> u64
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails {
+        ConfigError, MemoryFull, ApplyError, SnapshotTooOld, TooBusy, std.sys.IoError, Corrupt,
+        std.NotFound,
+    }
+{
+    let wanted = Store.create_in(env, longer(), local())?
+    defer Store.close(move wanted)
+    let alone = Store.create_in(env, longer(), local())?
+    defer Store.close(move alone)
+    let lending = Store.create_in(env, longer(), local())?
+    defer Store.close(move lending)
+    let h = Helper.new()
+    defer Helper.close(move h, mut lending)
+    let held: Vec<Snapshot> = Vec.new_linear<Snapshot>()
+    defer release_all(move held)
+    let roots: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
+    roots.insert(wanted.root_defined().lsn, wanted.root_defined())
+    let r = Random { state: seed }
+    let beside: u64 = 0
+    for (lsn, batch) in log_of_seals(seed, keys, 700) {
+        // Soon after the end of a cycle, one call defines two roots. The first is defined here.
+        wanted.apply(lsn, batch) catch {
+            ApplyError.RootWaiting => {
+                roots.insert(wanted.root_defined().lsn, wanted.root_defined())
+                publish(mut wanted)
+                wanted.apply(lsn, batch)?
+            }
+            e => fail e
+        }
+        roots.insert(wanted.root_defined().lsn, wanted.root_defined())
+        apply_sealing(mut alone, lsn, batch)?
+        // Mostly so little that several records come before the flush is back.
+        h.work(mut lending, batch, r.below(60) * r.below(2))?
+        if lending.phase is .FlushLent { .. } && lending.is_root_due { beside += 1 }
+        apply_sealing(mut lending, lsn, batch)?
+        assert roots.get_cloned(alone.root_defined().lsn) == .Some(alone.root_defined())
+        assert roots.get_cloned(lending.root_defined().lsn) == .Some(lending.root_defined())
+        if batch.is_checkpoint && r.below(3) == 0 {
+            // The log stays quiet. No record defines the root of the seal, so the helper must.
+            publish(mut lending)
+            h.settle(mut lending)?
+            assert lending.root_defined() == wanted.root_defined()
+            assert lending.root_defined().lsn == lsn
+        }
+        if r.below(20) == 0 {
+            if held.len_linear() == 6 { while held.len_linear() > 0 { drop_one(mut held)? } }
+            held.push_linear(wanted.snapshot()?)
+            held.push_linear(alone.snapshot()?)
+            held.push_linear(lending.snapshot()?)
+        }
+        let key = key_of(r.below(60))
+        assert lending.get(key)? == wanted.get(key)?
+        assert alone.get(key)? == wanted.get(key)?
+    }
+    // What was held through seals still reads the same.
+    while held.len_linear() > 0 {
+        let c = held.pop_linear()?
+        defer Snapshot.release(move c)
+        let b = held.pop_linear()?
+        defer Snapshot.release(move b)
+        let a = held.pop_linear()?
+        defer Snapshot.release(move a)
+        for n in 0..60 {
+            let value = a.get(key_of(n))?
+            assert b.get(key_of(n))? == value
+            assert c.get(key_of(n))? == value
+        }
+    }
+    // One more checkpoint, after which all three have defined every root.
+    let last = Batch { writes: [], is_checkpoint: true }
+    let next = Lsn { raw: wanted.applied().raw + 1 }
+    apply(mut wanted, next, last)?
+    apply(mut alone, next, last)?
+    h.work(mut lending, last, std.u64.MAX)?
+    apply(mut lending, next, last)?
+    assert alone.root_defined() == wanted.root_defined()
+    assert lending.root_defined() == wanted.root_defined()
+    beside
+}
+
+priv fn drop_one(mut held: Vec<Snapshot>) fails { std.NotFound } {
+    Snapshot.release(move held.pop_linear()?)
+}
+
+test "a seal gives the root of a checkpoint, with a helper, without, and while records go on" (
+    seed: u64,
+) {
+    provide { MemoryTables, Tail } {
+        let beside: u64 = 0
+        for keys in KEYS_ALL {
+            let env = env_of(3, 200, 0)
+            defer Env.release(move env)
+            beside += check_seals(env, seed, keys)?
+        }
+        assert beside > 20
+    }
+}
+
+test "a seal gives the same root when stores share memory for memtables" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(3 * tiny_slabs(), 200, false)
+        defer Env.release(move env)
+        assert check_seals(env, seed, .Hot)? > 0
+        let stats = env.stats()
+        assert stats.active_memtable_bytes == 0
+        assert stats.snapshot_slab_bytes == 0
+    }
+}
+
+/// Applies a log to a store of `env`, each record at once if the store takes it. Returns how many
+/// went in like that. `is_quick` says whether the helper finishes everything between two records.
+priv fn check_tries(env: Env, seed: u64, has_helper: bool, is_quick: bool) -> u64
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let wanted = Store.create(tiny(), local())?
+    defer Store.close(move wanted)
+    let s = Store.create_in(env, tiny(), local())?
+    defer Store.close(move s)
+    let h = Helper.new()
+    defer Helper.close(move h, mut s)
+    let r = Random { state: seed }
+    let tried: u64 = 0
+    for (lsn, batch) in log_of(seed, .Uniform, 1500) {
+        if has_helper {
+            if is_quick { h.settle(mut s)? } else {
+                h.advance(mut s, r.below(400))?
+                h.borrow(mut s)
+            }
+        }
+        if is_quick { publish(mut s) } else if r.below(8) == 0 { publish(mut s) }
+        apply(mut wanted, lsn, batch)?
+        let record = batch.record()
+        let before = trace_of(s)
+        let bytes = record.bytes()
+        let is_applied = false
+        provide { NoFiles } { is_applied = s.try_apply_record(lsn, mut record)? }
+        if is_applied {
+            tried += 1
+            assert record.bytes() == 0
+        } else {
+            assert trace_of(s) == before
+            assert record.bytes() == bytes
+            if has_helper { h.work(mut s, batch, 0)? }
+            apply(mut s, lsn, batch)?
+        }
+        assert s.applied() == lsn
+        assert s.root_defined() == wanted.root_defined()
+    }
+    tried
+}
+
+test "a record that is only tried uses no file, and changes no root" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        for is_sharing in [false, true] {
+            let slabs = tiny_slabs()
+            let env = if is_sharing { env_sharing(slabs, 0, false) } else { env_of(1, 0, 0) }
+            defer Env.release(move env)
+            // Of 1,500 records, nearly all if the helper keeps up. Without one, the store itself
+            // has tables to make for most of each cycle.
+            assert check_tries(env, seed, true, true)? > 1450
+            assert check_tries(env, seed, true, false)? > 1200
+            assert check_tries(env, seed, false, false)? > 100
+        }
+    }
+}
+
+/// `apply_record` would write the last cycle's memtable to have its slabs.
+test "a record is declined, not refused, while the last memtable has the memory for it" {
+    provide { MemoryTables, Tail } {
+        for is_lent in [false, true] {
+            let env = env_sharing(2, 0, true)
+            defer Env.release(move env)
+            let s = store_before_flush(env)?
+            defer Store.close(move s)
+            let h = Helper.new()
+            defer Helper.close(move h, mut s)
+            if is_lent { h.borrow(mut s) }
+            assert free_slabs(env) == 0
+            let next = Lsn { raw: s.applied().raw + 1 }
+            let batch = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: false }
+            let record = batch.record()
+            let before = trace_of(s)
+            provide { NoFiles } { assert !s.try_apply_record(next, mut record)? }
+            assert trace_of(s) == before
+            h.work(mut s, batch, 0)?
+            apply(mut s, next, batch)?
+            // Nobody but another store has any now.
+            s.trim_free_slabs()
+            let other = Store.create_in(env, tiny(), local())?
+            defer Store.close(move other)
+            let none = Helper.new()
+            defer Helper.close(move none, mut other)
+            none.settle(mut other)? // It has no tables yet, so this leaves nothing to do.
+            let first = batch.record()
+            let is_refused = try {
+                provide { NoFiles } { let _ = other.try_apply_record(Lsn { raw: 1 }, mut first)? }
+                false
+            } catch {
+                ApplyError.MemoryFull => true
+                e => fail e
+            }
+            assert is_refused
+            assert first.bytes() == batch.bytes()
+        }
+    }
+}
+
+/// It would end the cycle by its size alone, so the store used to want its loan back first, only to
+/// refuse the record then.
+test "a record that is far too large waits for no loan" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(8, 0, true)
+        defer Env.release(move env)
+        let s = store_before_flush(env)?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        h.borrow(mut s)
+        assert s.phase is .FlushLent { .. }
+        let record = large_record(20)
+        assert !s.is_record_waiting(record)
+        for is_tried in [false, true] {
+            let is_refused = try {
+                let next = Lsn { raw: s.applied().raw + 1 }
+                if is_tried {
+                    let _ = s.try_apply_record(next, mut record)?
+                } else {
+                    s.apply_record(next, mut record)?
+                }
+                false
+            } catch {
+                ApplyError.RecordTooLarge => true
+                e => fail e
+            }
+            assert is_refused
+        }
+    }
+}
+
+/// Applies `count` records to a store of `env` without ever calling `apply_record`: it only lends,
+/// publishes and tries. Returns the most tries that one of them took.
+priv fn most_tries(env: Env, config: Config, count: u64) -> u64
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let wanted = Store.create(config, local())?
+    defer Store.close(move wanted)
+    let s = Store.create_in(env, config, local())?
+    defer Store.close(move s)
+    let h = Helper.new()
+    defer Helper.close(move h, mut s)
+    // A store that needs the slabs of a memtable defines its root some records early.
+    let roots: std.BTreeMap<Lsn, Root> = std.BTreeMap.new()
+    let most: u64 = 0
+    for raw in 1..count + 1 {
+        let value: Vec<u8> = [(raw % 50).to_u8()] // Fits: below 50.
+        let writes: Vec<Write> = [.Put { key: key_of(raw % 50), value }]
+        let batch = Batch { writes, is_checkpoint: false }
+        apply(mut wanted, Lsn { raw }, batch)?
+        let record = batch.record()
+        let tries: u64 = 0
+        while s.applied().raw < raw {
+            tries += 1
+            assert tries <= 8 // A cycle has three loans, and its root is published beside one.
+            let before = trace_of(s)
+            provide { NoFiles } {
+                if !s.try_apply_record(Lsn { raw }, mut record)? {
+                    assert trace_of(s) == before
+                }
+            }
+            // What the host does between two tries: one loan comes back, and the next goes out.
+            h.advance(mut s, std.u64.MAX)?
+            publish(mut s)
+            h.borrow(mut s)
+        }
+        most = std.num.max(most, tries)
+        roots.insert(wanted.root_defined().lsn, wanted.root_defined())
+        if roots.get_cloned(s.root_defined().lsn) is .Some(root) { assert s.root_defined() == root }
+    }
+    assert s.cycle > 3
+    let last = Batch { writes: [], is_checkpoint: true }
+    h.work(mut s, last, std.u64.MAX)?
+    apply(mut s, Lsn { raw: count + 1 }, last)?
+    apply(mut wanted, Lsn { raw: count + 1 }, last)?
+    assert s.root_defined() == wanted.root_defined()
+    most
+}
+
+/// One record takes the cycle from its start to its half, or even to its end. It then needs the
+/// first half of the compaction, which can only begin once the root of the last flush is defined.
+test "a record that crosses half a cycle is never declined for good" {
+    provide { MemoryTables, Tail } {
+        for cycle_records_max in 1..5u64 {
+            let env = env_of(1, 0, 0)
+            defer Env.release(move env)
+            let config = tiny()
+            config.cycle_records_max = cycle_records_max
+            assert most_tries(env, config, 60)? > 1
+        }
+    }
+}
+
+/// `tiny`, but only the number of records ends a cycle, so that each memtable takes two slabs.
+priv fn by_records(count: u64) -> Config {
+    let c = tiny()
+    c.memtable_bytes_max = 200_000
+    c.level_1_bytes_max = 200_000
+    c.cycle_records_max = count
+    c
+}
+
+test "a record that needs the slabs of the last memtable is never declined for good" {
+    provide { MemoryTables, Tail } {
+        for slabs in 2..5u64 {
+            let env = env_sharing(slabs, 0, false)
+            defer Env.release(move env)
+            assert most_tries(env, by_records(128), 600)? > 0
+        }
+    }
+}
+
+priv fn is_flush_done(s: Store) -> bool { s.phase is .Flush(flush) && flush.is_done() }
+
+test "a flush that is done gives its slabs to the record that is tried, without a file" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(3, 0, false)
+        defer Env.release(move env)
+        let s = Store.create_in(env, by_records(128), local())?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        for _ in 0..128 {
+            h.settle(mut s)?
+            write_one(mut s, false)?
+        }
+        assert s.phase is .Flush(_)
+        h.borrow(mut s)
+        h.advance(mut s, std.u64.MAX)?
+        assert is_flush_done(s)
+        let root = s.root_defined()
+        let record = Record.new(false)
+        record.push(key_of(1), .Value, [2])
+        provide { NoFiles } { assert s.try_apply_record(Lsn { raw: 129 }, mut record)? }
+        assert s.root_defined().lsn.raw == 128
+        assert s.root_defined() != root
+        assert s.phase is .First(_)
+    }
+}
+
+/// The flush would give back two slabs, and the record needs more than that.
+test "a record that not even a flush makes room for is refused, not declined" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(5, 0, false)
+        defer Env.release(move env)
+        let s = Store.create_in(env, heavy(), local())?
+        defer Store.close(move s)
+        write_one(mut s, false)?
+        let last = Record.new(true)
+        last.is_sealing = true
+        s.apply_record(Lsn { raw: 2 }, mut last)?
+        assert !is_flush_done(s)
+        let other = Store.create_in(env, heavy(), local())?
+        defer Store.close(move other)
+        grab_all(mut other)?
+        let record = large_record(3)
+        let (before, bytes) = (trace_of(s), record.bytes())
+        assert refuses(mut s, 3, mut record)?
+        provide { NoFiles } { assert refusal_of(mut s, mut record, true)? is .Some(.MemoryFull) }
+        assert trace_of(s) == before
+        assert record.bytes() == bytes
+        // With one that the flush does make room for, it is the other way around.
+        let small = Record.new(false)
+        small.push(key_of(1), .Value, [2])
+        provide { NoFiles } { assert !s.try_apply_record(Lsn { raw: 3 }, mut small)? }
+        assert trace_of(s) == before
+        // The answers are the same while a helper has the flush, though both records wait for it.
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        h.borrow(mut s)
+        assert s.phase is .FlushLent { .. }
+        assert s.is_record_waiting(record)
+        provide { NoFiles } {
+            assert refusal_of(mut s, mut record, true)? is .Some(.MemoryFull)
+            assert !s.try_apply_record(Lsn { raw: 3 }, mut small)?
+        }
+        assert trace_of(s) == before
+        assert record.bytes() == bytes
+    }
+}

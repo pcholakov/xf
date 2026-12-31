@@ -191,14 +191,24 @@ priv fn read_handle_reserve(h: ReadHandle, r: RecordSize, can_flush: bool) -> bo
     is_there
 }
 
-/// Whether `read_handle_reserve` would return false for a record like this now. Takes nothing.
-priv fn read_handle_awaits_flush(h: ReadHandle, r: RecordSize) -> bool {
+/// What `read_handle_reserve` would do for a record like this now.
+@derive(Copy, Eq)
+priv enum Slabs {
+    Enough,
+    /// Enough once the last cycle's memtable is in tables.
+    AfterFlush,
+    TooFew,
+}
+
+/// Takes nothing, so another store can change the answer.
+priv fn read_handle_slabs_for(h: ReadHandle, r: RecordSize) -> Slabs {
     h.tenancy.with { t =>
-        if !env_is_sharing(t.env) { return false }
+        if !env_is_sharing(t.env) { return Slabs.Enough }
         let need = std.sync.Shared.with_mutex(h.shared) { mut s => read_state_record_need(s, r) }
-        if need.short == 0 { return false }
+        if need.short == 0 { return Slabs.Enough }
         let missing = env_slabs_missing(t.env, need.short)
-        missing > 0 && missing <= need.after_flush
+        if missing == 0 { return Slabs.Enough }
+        if missing <= need.after_flush { Slabs.AfterFlush } else { Slabs.TooFew }
     }
 }
 

@@ -278,6 +278,7 @@ pub fn Store.compact_ahead(mut s: Store, bytes: u64)
     if s.phase is .Flush(flush) {
         // Its root is defined at a fixed record, and compaction can start only then.
         flush_until(mut s, flush.work_done.saturating_add(bytes))?
+        store_settle_root(mut s)
     } else {
         compact_until(mut s, 0, PROGRESS_FULL, s.work.total.saturating_add(bytes))?
     }

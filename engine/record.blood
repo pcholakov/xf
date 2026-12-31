@@ -21,6 +21,10 @@ pub struct Batch {
 pub struct Record {
     priv entries: EntryList,
     priv is_checkpoint: bool,
+    /// Seals the cycle: a checkpoint leaves its tables to the next `Loan`, and does not wait for
+    /// them. Each machine may choose this for itself, since it changes no root, only how soon the
+    /// checkpoint's is defined. Counts for nothing without `is_checkpoint`.
+    pub is_sealing: bool,
 }
 
 /// Why `Store.apply` refused a record. The record is not in the store, and the applied LSN is as it
@@ -54,7 +58,7 @@ pub enum ApplyError {
 
 /// A record without writes. `is_checkpoint` is that of `Batch`.
 pub fn Record.new(is_checkpoint: bool) -> Record {
-    Record { entries: EntryList.new(), is_checkpoint }
+    Record { entries: EntryList.new(), is_checkpoint, is_sealing: false }
 }
 
 /// Adds a write. An operand is a merge, and a delete has no body.

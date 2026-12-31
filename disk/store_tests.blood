@@ -96,6 +96,21 @@ priv fn work_lent(mut s: Store, mut lent: Vec<Loan>, bytes: u64)
     if move next is .Some(loan) { lent.push_linear(move loan) }
 }
 
+/// Applies a record in one of the ways that all come to the same, which its LSN decides. A seal
+/// needs somebody who takes loans, or its root would wait for more records.
+priv fn apply_some_way(mut s: Store, record: (xf.Lsn, xf.Batch), can_seal: bool)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let next = record.1.record()
+    next.is_sealing = can_seal && record.0.raw % 3 > 0
+    if record.0.raw % 2 == 0 {
+        let is_applied = s.try_apply_record(record.0, mut next)?
+        assert is_applied == (s.applied() == record.0)
+        if is_applied { return }
+    }
+    s.apply_record(record.0, mut next)?
+}
+
 /// Replays what the store lacks. Trims everything that it calls durable.
 priv fn replay(mut s: Store, mut c: Caller, r: Reference)
     needs { DiskLock, std.sys.Fs, std.test.Asserts, xf.Operators }
@@ -125,7 +140,7 @@ priv fn replay_lending(mut s: Store, mut lent: Vec<Loan>, mut c: Caller, r: Refe
             work_lent(mut s, mut lent, record.0.raw * 7919 % 3 * 500)?
             while s.is_waiting(record.1) { work_lent(mut s, mut lent, std.u64.MAX)? }
         }
-        s.apply(record.0, record.1)?
+        apply_some_way(mut s, record, c.is_lending)?
         if r.roots.get_cloned(s.root_defined().lsn) is .Some(root) {
             assert s.root_defined() == root
         }
@@ -135,6 +150,8 @@ priv fn replay_lending(mut s: Store, mut lent: Vec<Loan>, mut c: Caller, r: Refe
     }
     s.publish()?
     c.log.trimmed = s.lsn_durable()
+    // Without this, nobody would take the tables of a seal at the end of the log.
+    if c.is_lending && lent.len_linear() == 0 { work_lent(mut s, mut lent, 0)? }
     while lent.len_linear() > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
     if !c.can_waste { assert_no_waste(s)? }
     assert s.root_defined() == r.last
@@ -593,6 +610,34 @@ test "a table that is written again before its old file is deleted stays" {
             assert_no_waste(s)?
         }
         assert rescued > 5
+    }
+}
+
+/// Without writes both halves of the compaction are empty, so the root is all that is left to do.
+test "an empty first seal becomes durable while the log is quiet" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        let record = xf.Record.new(true)
+        record.is_sealing = true
+        let first = xf.Lsn { raw: 1 }
+        s.apply_record(first, mut record)?
+        // The empty flush, if that is not done yet, then the root.
+        for _ in 0..2 {
+            if s.lsn_durable() == first { break }
+            let .Some(loan) = s.lend() else { assert false }
+            while !loan.advance(std.u64.MAX) {}
+            s.take_back(move loan)?
+            s.notice_published()
+        }
+        assert s.root_defined().lsn == first
+        assert s.lsn_durable() == first
+        // There is nothing left to publish, so no loan goes around for nothing.
+        let next = s.lend()
+        if move next is .Some(loan) {
+            s.give_up(move loan)
+            assert false
+        }
     }
 }
 

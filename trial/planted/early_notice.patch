@@ -1,0 +1,13 @@
+A record that is declined can raise the durable LSN.
+
+diff --git a/disk/store.blood b/disk/store.blood
+--- a/disk/store.blood
++++ b/disk/store.blood
+@@ -356,6 +356,7 @@
+     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
+ {
+     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
++    s.notice_published()
+     if !s.apply_once(lsn, mut record, false)? { return false }
+     // Only now, since a declined record must not change `lsn_durable`. If the record needs a root
+     // that a loan has published, `lend` or `notice_published` finds that before the next try.
