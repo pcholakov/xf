@@ -18,17 +18,19 @@ pub struct StoreId { pub raw: u64 }
 priv const GENERATION_MAX: u64 = 70_368_744_177_663
 
 /// What a store has. Memtables count in slabs.
-@derive(Copy)
 priv struct StoreUse {
     priv store: StoreId,
-    /// What its own memtables can need. 0 while it still opens.
+    /// What its own memtables can need. 0 while it still opens, and with
+    /// `EnvConfig.shared_memtables`.
     priv reserved: u64,
     /// All that it took and did not give back.
     priv held: u64,
     /// Those of `held` that only its snapshots need.
     priv snapshot: u64,
-    /// The oldest memtable among those goes once all snapshots expire that are not newer than this.
+    /// See `StoreReport` for these three.
+    priv oldest_slabs: u64,
     priv relief: u64,
+    priv relief_last: u64,
     /// The value of `EnvParts.samples` at its last record.
     priv sample: u64,
     /// What the indexes, filters and lists of its tables take. While it still opens, that is
@@ -55,8 +57,8 @@ priv struct EnvBook {
 
 priv fn no_use() -> StoreUse {
     StoreUse {
-        store: StoreId { raw: 0 }, reserved: 0, held: 0, snapshot: 0, relief: 0, sample: 0,
-        metadata_bytes: 0,
+        store: StoreId { raw: 0 }, reserved: 0, held: 0, snapshot: 0, oldest_slabs: 0, relief: 0,
+        relief_last: 0, sample: 0, metadata_bytes: 0,
     }
 }
 
@@ -144,18 +146,61 @@ priv fn env_book_admit(
     true
 }
 
+/// How many slabs are missing for the memtables of all stores to take `count` more, if they may
+/// have `max` in all. What only snapshots need does not count, as of the last report of each store.
+/// When snapshots let go of slabs, the store gives as many back with its next report. So only a
+/// store that asks here ever gets more for its own memtables.
+priv fn env_book_missing(b: EnvBook, count: u64, max: u64) -> u64 {
+    let all = env_book_total(b)
+    all.held.saturating_sub(all.snapshot).saturating_add(count).saturating_sub(max)
+}
+
+/// Whether the memtables of all stores take more than three quarters of `max`, not counting what
+/// only snapshots need.
+priv fn env_book_is_crowded(b: EnvBook, max: u64) -> bool {
+    env_book_missing(b, 0, max * 3 / 4) > 0 // Rounds down, so that 4 of 5 are more.
+}
+
+/// What a store keeps once it has let go of what nothing needs.
+@derive(Copy)
+priv struct StoreReport {
+    /// The slabs that only its snapshots need. The oldest memtable of them has `oldest_slabs`, and
+    /// would go with all snapshots up to the stamp `relief`. All of them would go with those up to
+    /// `relief_last`. All four are 0 if there are none.
+    priv slabs: u64,
+    priv oldest_slabs: u64,
+    priv relief: u64,
+    priv relief_last: u64,
+    /// What the indexes, filters and lists of its tables take.
+    priv metadata_bytes: u64,
+}
+
+/// Notes what a store keeps.
+priv fn env_book_note(mut b: EnvBook, store: StoreId, report: StoreReport) {
+    let .Some(i) = env_book_find(b, store) else { return }
+    b.uses[i].snapshot = report.slabs
+    b.uses[i].oldest_slabs = report.oldest_slabs
+    b.uses[i].relief = report.relief
+    b.uses[i].relief_last = report.relief_last
+    b.uses[i].metadata_bytes = report.metadata_bytes
+}
+
 /// Counts `count` slabs for a store, and moves those of them into `out` that nobody has. Returns
 /// how many it moved, or `None` if the store may not have them. `out` must have room for them.
+///
+/// A store that `is_sharing` has reserved nothing, so the caller asks `env_book_missing` first.
 priv fn env_book_take(
     mut b: EnvBook,
     store: StoreId,
     count: u64,
+    is_sharing: bool,
     mut out: Vec<OwnedSlab>,
     first: u64,
 ) -> Option<u64> {
     let .Some(i) = env_book_find(b, store) else { return .None }
     let held = b.uses[i].held.saturating_add(count)
-    if held.saturating_sub(b.uses[i].snapshot) > b.uses[i].reserved { return .None }
+    let own = held.saturating_sub(b.uses[i].snapshot)
+    if own > b.uses[i].reserved && !is_sharing { return .None }
     b.uses[i].held = held
     let used = std.num.min(count, b.free_len)
     for j in 0..used {
@@ -170,35 +215,77 @@ priv fn env_book_take(
 /// caller's list and go back to the system outside the lock. Otherwise a burst of snapshots would
 /// keep its memory for good.
 ///
-/// With `for_snapshots`, `max` is for the memtables that only snapshots need too. Without, a store
-/// counts for no more than it reserved, since only snapshots can need what it has beyond that.
+/// With `counts_all`, everything that stores have counts against `max`. Without, a store counts for
+/// no more than it reserved, since only snapshots can need what it has beyond that.
 /// `StoreUse.snapshot` does not say how much that is: it is as old as the store's last report.
 priv fn env_book_give_back(
     mut b: EnvBook,
     store: StoreId,
     count: u64,
     max: u64,
-    for_snapshots: bool,
+    counts_all: bool,
 ) -> u64 {
     let .Some(at) = env_book_find(b, store) else { return 0 }
     b.uses[at].held = b.uses[at].held.saturating_sub(count)
     let held: u64 = 0
     for i in 0..b.uses_len {
         let u = b.uses[i]
-        let counted = if for_snapshots { u.held } else { std.num.min(u.held, u.reserved) }
+        let counted = if counts_all { u.held } else { std.num.min(u.held, u.reserved) }
         held = held.saturating_add(counted)
     }
     let room = std.num.min(max.saturating_sub(held), b.free.len()).saturating_sub(b.free_len)
     std.num.min(count, room)
 }
 
-/// The first stamp from `watermark` on whose snapshots keep a memtable that nothing else needs.
+/// The first stamp known from `watermark` on whose snapshots keep a memtable that nothing else
+/// needs. Of a store whose oldest such memtable goes sooner, only the last stamp is known.
 priv fn env_book_relief_after(b: EnvBook, watermark: u64) -> Option<u64> {
     let next: Option<u64> = .None
     for i in 0..b.uses_len {
         let u = b.uses[i]
-        if u.snapshot == 0 || u.relief < watermark { continue }
-        next = .Some(std.num.min(next ?? u.relief, u.relief))
+        if u.snapshot == 0 || u.relief_last < watermark { continue }
+        let stamp = if u.relief >= watermark { u.relief } else { u.relief_last }
+        next = .Some(std.num.min(next ?? stamp, stamp))
     }
     next
+}
+
+/// The most that only snapshots can still need once all those below `watermark` have gone. A store
+/// that keeps some memtables from there on may count for too much, but never for too little: all of
+/// them count but the oldest, if that one goes.
+priv fn env_book_snapshots_from(b: EnvBook, watermark: u64) -> u64 {
+    let slabs: u64 = 0
+    for i in 0..b.uses_len {
+        let u = b.uses[i]
+        if u.relief_last < watermark { continue }
+        let gone = if u.relief < watermark { u.oldest_slabs } else { 0 }
+        slabs = slabs.saturating_add(u.snapshot.saturating_sub(gone))
+    }
+    slabs
+}
+
+/// The watermark that `EnvParts.press` sets if it is `watermark` now, and snapshots may keep `max`
+/// slabs. 0 if they keep no more than that.
+///
+/// `relief` is that of the store which reports. If it is below the watermark, that stays: the store
+/// lets go of its oldest memtable, and then reports again. If its snapshots keep none, `relief` is
+/// 0, and the watermark rises only if too much can be left from there on. Otherwise that could stay
+/// for good, since the watermark asks nothing of the stores which keep it.
+priv fn env_book_watermark(b: EnvBook, watermark: u64, max: u64, relief: u64) -> u64 {
+    if env_book_total(b).snapshot <= max { return 0 }
+    if relief > 0 && relief < watermark { return watermark }
+    if relief == 0 && env_book_snapshots_from(b, watermark) <= max { return watermark }
+    let .Some(next) = env_book_relief_after(b, watermark) else { return watermark }
+    next.saturating_add(1)
+}
+
+/// The watermark below which a store's own snapshots have to go before its memtable may count for
+/// snapshots, or 0 if none do. `b` has the store's report as if it counted already.
+///
+/// They stay if older ones of other stores can go instead. That is not so if what is left without
+/// those is still too much, such as when the memtable alone exceeds `max`.
+priv fn env_book_own_watermark(b: EnvBook, watermark: u64, max: u64, relief: u64) -> u64 {
+    if env_book_snapshots_from(b, relief) > max { return relief.saturating_add(1) }
+    let next = env_book_watermark(b, watermark, max, relief)
+    if relief < next { next } else { 0 }
 }

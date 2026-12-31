@@ -69,6 +69,7 @@ unsafe extern "C" {
         oversize_bytes_max: u64,
         metadata_bytes_max: u64,
         prefault: u32,
+        shared_memtables: u32,
         env: *mut u64,
     ) -> i32;
     fn xf_env_release(env: u64) -> i32;
@@ -114,6 +115,8 @@ unsafe extern "C" {
         root_len: usize,
     ) -> i32;
     fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
+    fn xf_store_memtable_bytes(store: u64, bytes: *mut u64) -> i32;
+    fn xf_store_trim_free_slabs(store: u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
     fn xf_reader(store: u64, reader: *mut u64) -> i32;
     fn xf_reader_share(reader: u64, out: *mut u64) -> i32;
@@ -394,6 +397,7 @@ pub fn env_new(config: EnvConfig) -> Result<u64, Error> {
             config.oversize_bytes_max,
             config.metadata_bytes_max,
             config.prefault.into(),
+            config.shared_memtables.into(),
             &mut raw,
         )
     };
@@ -480,6 +484,7 @@ pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig,
         oversize_bytes_max: out[5],
         metadata_bytes_max: out[6],
         prefault: false,
+        shared_memtables: false,
     })
 }
 
@@ -834,6 +839,21 @@ pub fn record_bytes_max(shared: &Shared, store: u64) -> Result<u64, Error> {
     // SAFETY: the pointer goes to `bytes`.
     call(shared, || unsafe { xf_record_bytes_max(store, &mut bytes) })?;
     Ok(bytes)
+}
+
+pub fn store_memtable_bytes(shared: &Shared, store: u64) -> Result<u64, Error> {
+    let mut bytes = 0;
+    // SAFETY: the pointer goes to `bytes`.
+    call(shared, || unsafe {
+        xf_store_memtable_bytes(store, &mut bytes)
+    })?;
+    Ok(bytes)
+}
+
+pub fn store_trim_free_slabs(shared: &Shared, store: u64) -> Result<(), Error> {
+    // SAFETY: takes no pointers.
+    call(shared, || unsafe { xf_store_trim_free_slabs(store) })?;
+    Ok(())
 }
 
 pub fn progress(shared: &Shared, store: u64) -> Result<Progress, Error> {

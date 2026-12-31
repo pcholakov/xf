@@ -1,0 +1,14 @@
+A memtable counts for snapshots over their budget before the snapshot that keeps it expires.
+
+diff --git a/engine/write_handle.blood b/engine/write_handle.blood
+--- a/engine/write_handle.blood
++++ b/engine/write_handle.blood
+@@ -226,7 +226,7 @@
+             t.env.shared.with { parts =>
+                 let max = parts.config.snapshot_slab_bytes_max / SLAB_BYTES // Rounds down.
+                 let now = parts.watermark.load(.Acquire)
+-                watermark = env_book_own_watermark(book, now, max, report.relief)
++                let _ = env_book_own_watermark(book, now, max, report.relief)
+             }
+             if watermark > 0 { book.uses[i] = before }
+             watermark == 0

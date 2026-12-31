@@ -1,0 +1,14 @@
+A store that shares memtables asks for more slabs than its newest memtable can ever need.
+
+diff --git a/engine/write_handle.blood b/engine/write_handle.blood
+--- a/engine/write_handle.blood
++++ b/engine/write_handle.blood
+@@ -118,7 +118,7 @@
+     let .Some(m) = s.memtables.get_view(s.now.cycle) else { assert false }
+     let own = own_slabs(s)
+     let newest = m.memory_bytes() / SLAB_BYTES // Exact.
+-    let newest_max = memtable_slabs_for(r.cost, SLAB_BYTES)
++    let newest_max = s.slabs_max
+     assert newest <= newest_max
+     assert newest_max <= s.slabs_max
+     let wanted = std.num.min(memtable_slabs_wanted(m, r.entries, r.bytes), newest_max - newest)

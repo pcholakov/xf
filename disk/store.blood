@@ -22,16 +22,23 @@ pub enum RecordRefused {
     /// The record writes more than `record_bytes_max`. Every replica refuses it alike, so apply an
     /// empty batch at its LSN instead.
     TooLarge,
-    /// The tables of all stores in the `Env` need more memory than it may give. Only this machine
-    /// is short of it, so never skip the record or replace it: apply the same one again once there
-    /// is room. That takes one of these:
+    /// The `Env` has too little memory left, for tables or for memtables. Only this machine is
+    /// short of it, so never skip the record or replace it: apply the same one again once there is
+    /// room.
+    ///
+    /// If it is the tables of all stores that need too much, that takes one of these:
     /// - The store that has the tables lets go of them: as it applies a record, or publishes a root
     ///   that waits, or once it is closed or reclaimed. Releasing a snapshot frees nothing before
     ///   that.
     /// - `xf.Env.resize_metadata` or `xf.Env.resize_cache` raises a budget far enough.
     ///
-    /// To make room, snapshots may have expired, the cache may have shrunk, and a waiting root may
-    /// have been published.
+    /// Memtables can only lack memory with `xf.EnvConfig.shared_memtables`. Then other stores have
+    /// to give slabs back: one that ends a cycle and has written its memtable, calls
+    /// `trim_free_slabs`, or is closed or reclaimed.
+    ///
+    /// To make room for tables, snapshots may have expired, the cache may have shrunk, and a root
+    /// that waited may have been published. If it is memtables that lack memory, no LSN and no root
+    /// changed, and snapshots have expired only if tables needed too much as well.
     MemoryFull,
 }
 
@@ -323,12 +330,14 @@ pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
 {
     if s.stopped is .Some(cause) { fail Stopped { cause: cause.clone() } }
     let durable = s.lsn_durable()
-    s.notice_published()
     if !s.apply_once(lsn, mut record)? {
         s.publish()?
         let is_applied = s.apply_once(lsn, mut record)?
         assert is_applied // No root waits after `publish`.
     }
+    // Only now, so that a refusal for want of memtables changes no LSN. If the record needed the
+    // root before that, `publish` has noticed it.
+    s.notice_published()
     assert s.applied() == lsn
     assert s.engine.root_defined().lsn <= lsn
     // What the caller may have trimmed stays durable (promise 2).
@@ -337,9 +346,7 @@ pub fn Store.apply_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record)
     let _ = s.delete_leftover_if_free()
 }
 
-/// Applies a record, unless it has to wait until a root is published. Returns whether it did. If
-/// the `Env` is short of memory, publishing can help too, since the tables of the root before it
-/// can go.
+/// Applies a record, unless it has to wait until a root is published. Returns whether it did.
 priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
     needs { DiskLock, std.sys.Fs, xf.Operators } fails { RecordRefused, Stopped }
 {
@@ -350,10 +357,7 @@ priv fn Store.apply_once(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bo
         true
     } catch {
         xf.ApplyError.RootWaiting => false
-        xf.ApplyError.MemoryFull => {
-            if s.root_defined() == s.root_published() { fail RecordRefused.MemoryFull }
-            false
-        }
+        xf.ApplyError.MemoryFull => fail RecordRefused.MemoryFull
         xf.ApplyError.OutOfOrder => fail RecordRefused.OutOfOrder
         xf.ApplyError.RecordTooLarge => fail RecordRefused.TooLarge
         xf.Corrupt.Missing => fail s.stop(.Damaged { how: .Missing })
@@ -394,7 +398,8 @@ pub fn Store.publish(mut s: Store) needs { DiskLock, std.sys.Fs } fails { Stoppe
 
 /// Lets go of the root before the defined one, if a `Loan` or `publish` has made that durable.
 ///
-/// `apply` and `publish` call this. Without records, call it to see how far `lsn_durable` has got.
+/// `publish` calls this, and so does `apply` once the record is in. Without records, call it to see
+/// how far `lsn_durable` has got.
 pub fn Store.notice_published(mut s: Store) needs { DiskLock, std.sys.Fs } {
     if s.engine.unpublished() is .None { return }
     let root = s.engine.root_defined()
@@ -466,6 +471,12 @@ pub fn Store.applied(s: Store) -> xf.Lsn { s.engine.applied() }
 
 /// The name of the store within its `Env`, which `Env.reclaim` takes after a trap.
 pub fn Store.id(s: Store) -> xf.StoreId { s.engine.id() }
+
+/// See `xf.Store.memtable_bytes`.
+pub fn Store.memtable_bytes(s: Store) -> u64 { s.engine.memtable_bytes() }
+
+/// See `xf.Store.trim_free_slabs`. A store that has stopped can do this too.
+pub fn Store.trim_free_slabs(mut s: Store) { s.engine.trim_free_slabs() }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.
 pub fn Store.root_defined(s: Store) -> xf.Root { s.engine.root_defined() }

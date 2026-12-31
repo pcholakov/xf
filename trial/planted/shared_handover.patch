@@ -1,0 +1,14 @@
+A store gives the slabs away that it kept for a record, if a flush or a root comes before that.
+
+diff --git a/engine/write_handle.blood b/engine/write_handle.blood
+--- a/engine/write_handle.blood
++++ b/engine/write_handle.blood
+@@ -289,7 +289,7 @@
+ /// Gives every slab back that no memtable has, except for `ReadState.slabs_wanted`.
+ priv fn read_handle_trim(h: ReadHandle) {
+     let unused: Vec<OwnedSlab> = []
+-    h.with { mut s => { unused = slab_pool_trim(mut s.slabs, s.slabs_wanted) } }
++    h.with { mut s => { unused = slab_pool_trim(mut s.slabs, 0) } }
+     if unused.is_empty() { return }
+     h.tenancy.with { t => env_return_slabs(t.env, tenancy_store(t), std.mem.take(mut unused)) }
+ }

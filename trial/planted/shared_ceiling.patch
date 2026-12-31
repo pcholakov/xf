@@ -1,0 +1,13 @@
+Stores that share memtables may take more slabs than `memtable_bytes_max` together.
+
+diff --git a/engine/env.blood b/engine/env.blood
+--- a/engine/env.blood
++++ b/engine/env.blood
+@@ -331,7 +331,6 @@
+     e.with_book { mut book =>
+         is_wanted = f(mut book)
+         if !is_wanted { return }
+-        if is_sharing { missing = env_book_missing(book, count, max) }
+         if missing > 0 { return }
+         taken = env_book_take(mut book, store, count, is_sharing, mut out, first)
+     }

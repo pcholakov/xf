@@ -596,6 +596,8 @@ test "a refused store takes the same record once another one is closed" {
             defer Tenant.close(move other)
             assert t.go_on(200)?
             assert other.go_on(200)?
+            // Otherwise it would first ask for that, which makes room.
+            publish(mut t.store)
             // Room for either of them, but not for both.
             env.resize_metadata(env.stats().metadata_bytes - 1)
             assert is_refused(mut t)
@@ -603,6 +605,65 @@ test "a refused store takes the same record once another one is closed" {
         }
         assert t.go_on(1)?
         assert t.at == 201
+    }
+}
+
+/// Why the store refuses `record` at the next LSN, or `None` if it takes it.
+priv fn refusal_of(mut s: Store, mut record: Record) -> Option<ApplyError>
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    try {
+        s.apply_record(Lsn { raw: s.applied().raw + 1 }, mut record)?
+        .None
+    } catch {
+        ApplyError.MemoryFull => .Some(.MemoryFull)
+        ApplyError.RootWaiting => .Some(.RootWaiting)
+        ApplyError.OutOfOrder => .Some(.OutOfOrder)
+        ApplyError.RecordTooLarge => .Some(.RecordTooLarge)
+        e => fail e
+    }
+}
+
+test "a store that lacks slabs still lets go of tables, which others may wait for" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(5, 8, false)
+        defer Env.release(move env)
+        let s = Store.create_in(env, heavy(), local())?
+        defer Store.close(move s)
+        let other = Store.create_in(env, heavy(), local())?
+        defer Store.close(move other)
+        write_one(mut s, false)?
+        checkpoint(mut s)?
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        for _ in 0..2 {
+            write_one(mut s, false)?
+            checkpoint(mut s)?
+        }
+        assert s.memtable_bytes() == 2 * SLAB_BYTES
+        grab_all(mut other)?
+        assert env.stats().active_memtable_bytes == 5 * SLAB_BYTES
+        env.resize_metadata(env.stats().metadata_bytes - 1)
+        // Only the first store can make room for tables, and only the other one has the slabs.
+        let empty = Record.new(false)
+        assert refusal_of(mut other, mut empty)? is .Some(.MemoryFull)
+        assert !is_too_old(snapshot)?
+        let record = large_record(3)
+        let (applied, root, bytes) = (s.applied(), s.root_defined(), record.bytes())
+        assert refusal_of(mut s, mut record)? is .Some(.MemoryFull)
+        assert (s.applied(), s.root_defined(), s.root_published()) == (applied, root, root)
+        assert record.bytes() == bytes
+        // It is refused for slabs, since tables have room again. The snapshot and the free slabs
+        // paid for that.
+        assert env_metadata_excess(env) == 0
+        assert is_too_old(snapshot)?
+        assert s.memtable_bytes() == 0
+        // So the other one can go on, and gives its slabs back.
+        assert refusal_of(mut other, mut empty)? is .None
+        env.resize_metadata(ENV_BYTES_LIMIT)
+        checkpoint(mut other)?
+        other.trim_free_slabs()
+        assert refusal_of(mut s, mut record)? is .None
     }
 }
 
@@ -644,7 +705,9 @@ test "stores that are refused again and again end with the roots that each has a
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn note_all(env: Env, store: StoreId, bytes: u64) -> u64 {
     env_note_metadata(env, store, bytes)
-    let report = StoreReport { slabs: 0, relief: 0, metadata_bytes: bytes }
+    let report = StoreReport {
+        slabs: 0, oldest_slabs: 0, relief: 0, relief_last: 0, metadata_bytes: bytes,
+    }
     let answer = env_report(env, store, report, [])
     assert answer.metadata_excess == env_metadata_excess(env)
     answer.watermark + answer.metadata_excess

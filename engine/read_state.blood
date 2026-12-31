@@ -52,8 +52,13 @@ priv struct ReadState {
     /// The memory of memtables that nothing needs any more, for the next ones.
     priv slabs: SlabPool,
     /// The most slabs that `slabs` and the memtables of `now` may have together. The store reserved
-    /// this many.
+    /// this many, unless it is in an `Env` with `EnvConfig.shared_memtables`.
     priv slabs_max: u64,
+    /// How many slabs `Env` counts for snapshots alone: `PinnedOnly.slabs` in the last report.
+    priv slabs_reported: u64,
+    /// How many free slabs the record needs that `read_handle_reserve` made room for. They stay
+    /// here until it goes in, whatever is flushed or published before that. Otherwise 0.
+    priv slabs_wanted: u64,
     /// The immutable runs that the sets name. Run id zero is always the empty run.
     priv runs: Map<u64, LevelRun>,
     priv run_next: u64,
@@ -87,6 +92,8 @@ priv fn read_state_of(manifest: Manifest, move tables: Map<ContentId, Table>) ->
         memtables: Map.new(),
         slabs: slab_pool_reserved(slabs_max),
         slabs_max,
+        slabs_reported: 0,
+        slabs_wanted: 0,
         runs: Map.new(),
         run_next: 1,
         metadata_bytes: 0,
@@ -180,6 +187,15 @@ priv fn own_slabs(s: ReadState) -> u64 {
         slabs += m.memory_bytes() / SLAB_BYTES // Exact.
     }
     slabs
+}
+
+/// All slabs that the store has, less those that `Env` counts for snapshots alone. So this is the
+/// store's part of `EnvStats.active_memtable_bytes`.
+priv fn read_state_active_slabs(s: ReadState) -> u64 {
+    let slabs = s.slabs.free.len()
+    s.memtables.for_each { _, m => slabs += m.memory_bytes() / SLAB_BYTES } // Exact.
+    assert slabs >= s.slabs_reported
+    slabs - s.slabs_reported
 }
 
 /// Adds some writes, from `first` on: not much more than `LOCK_SLICE_BYTES`. Returns the first one

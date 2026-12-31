@@ -76,6 +76,7 @@ Files that connect immutable tables to manifests, snapshots, and the `TableFiles
 | 5 | `engine/env.blood` | `Env`: the memory that several stores share, what each reserves, and `reclaim` after a trap |
 | 5 | `engine/read_state.blood` | `ReadState`: what reads need from one store (memtables, tables, snapshot pins) |
 | 6 | `engine/read_handle.blood` | `ReadHandle`: the way to a `ReadState` and to `Env`, which never holds the locks of both |
+| 7 | `engine/write_handle.blood` | What the writer takes from `Env` and gives back: slabs, and word of what snapshots and tables keep |
 | 7 | `engine/lookup.blood` | `Lookup`: what a store holds for one key, a slice of its operands under each lock |
 | 7 | `engine/root_hold.blood` | `RootHold`: linear pin that keeps a published root's tables alive during export |
 | 7 | `engine/run_reader.blood` | `RunReader`: forward and backward streaming iterator across a sorted run of tables |
@@ -118,7 +119,8 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 |---:|---|---|
 | 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
 | 17 | `embed/status.blood` | The `XF_*` status constants of the C ABI |
-| 18 | `embed/store.blood` | Store, loan and export `c_*` C ABI functions, boxed handles |
+| 18 | `embed/store.blood` | Store and loan `c_*` C ABI functions, boxed handles |
+| 19 | `embed/export.blood` | Export `c_*` C ABI functions |
 | 19 | `embed/read.blood` | Reader, snapshot and scan `c_*` C ABI functions, `xf_host_lend` zero-copy buffers |
 | 19 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
 | Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Snapshot`), `reader.rs`, `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
@@ -131,7 +133,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 
 1. A Blood caller calls `disk/store.blood::Store.apply` (foreign callers enter through `embed/store.blood::c_apply`, which `rust/src/ffi.rs` wraps).
 2. `disk/store.blood` runs `engine/store.blood::Store.apply_record` under `SharedTables` (so table writes go through `DiskTurn`).
-3. Inside `engine/store.blood`, writes enter the active `Memtable` via `read_handle_write`, which first takes the slabs that it lacks from `Env`. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
+3. Inside `engine/store.blood`, writes enter the active `Memtable` via `read_handle_write` in `engine/write_handle.blood`, which first takes the slabs that it lacks from `Env`. With `EnvConfig.shared_memtables`, `read_handle_reserve` takes those for the whole record before that, or refuses it. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
 4. During the next cycle, `Flush` builds the flush table in `[0, 1/16)` of progress, defining the new `Root`. Then `Job` runs odd-half compaction in `[1/16, 1/2)` and even-half compaction in `[1/2, 1]`.
 5. `disk/table_file.blood::unfinished_finish` syncs each table once before closing and renaming it. `disk/directory.blood::publish_root` syncs the directory names, writes and syncs `manifest.new`, renames it over `manifest`, then syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 

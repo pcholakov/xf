@@ -5,7 +5,7 @@ namespace xf
 @derive(Copy)
 pub struct EnvConfig {
     /// What all stores together may reserve for their own memtables. The preset takes 67 MiB for
-    /// each store.
+    /// each store. With `shared_memtables`, it is what these memtables may take.
     pub memtable_bytes_max: u64,
     /// What memtables may take that only snapshots need. A store lets go of its own only when it
     /// applies a record, or is closed. Until then, the snapshots of a store without records can
@@ -47,6 +47,14 @@ pub struct EnvConfig {
     /// those fails here, and not later. While snapshots go over their budget, as that field says,
     /// further slabs still come from the system.
     pub prefault: bool,
+    /// Whether stores share `memtable_bytes_max` as they need it, instead of each reserving the
+    /// most that its memtables can ever take. Then many more stores fit. But applying a record can
+    /// fail with `ApplyError.MemoryFull`, since memtables never take more than that together.
+    ///
+    /// Each store that has records needs 2 MiB at least. Let this budget be no less than one store
+    /// alone can need, for a memtable just below its limit and its largest record. Otherwise such
+    /// a record can be refused for good.
+    pub shared_memtables: bool,
 }
 
 /// The most that any budget may be: 64 TiB, more than any machine has.
@@ -92,6 +100,7 @@ pub fn EnvConfig.for_store(c: Config, o: LocalOptions) -> EnvConfig {
         oversize_bytes_max: oversize_step_max(c),
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
+        shared_memtables: false,
     }
 }
 
@@ -112,7 +121,8 @@ priv fn env_slabs_max(c: EnvConfig) -> u64 {
 pub struct EnvStats {
     /// Also those that still read their tables.
     pub stores_open: u64,
-    /// The most that the open stores' own memtables can take.
+    /// The most that the open stores' own memtables can take. 0 with `shared_memtables`, where they
+    /// reserve nothing.
     pub reserved_memtable_bytes: u64,
     /// What they take now, with the slabs that each store keeps for its next one.
     pub active_memtable_bytes: u64,

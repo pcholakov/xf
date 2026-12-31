@@ -20,8 +20,8 @@ test "pooled and high-count structs keep their exact layout" {
     assert std.mem.size_of<RunSet>() == 80
     // One Vec (24) plus two u64 fields.
     assert std.mem.size_of<OwnedSlab>() == 40
-    // Seven u64 fields. The slots of a store are in its seat, outside the book.
-    assert std.mem.size_of<StoreUse>() == 56
+    // Nine u64 fields. The slots of a store are in its seat, outside the book.
+    assert std.mem.size_of<StoreUse>() == 72
     // One word for each kind of slot, on a line of its own. One seat for each store of an `Env`.
     assert std.mem.size_of<SlotSeat>() == 16
     assert std.mem.size_of<std.sync.CachePadded<SlotSeat>>() == 128

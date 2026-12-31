@@ -33,8 +33,8 @@ engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= 
 engine/compress.blood	decompress	out.reserve_u8(bytes)		Only saves moving a large output each time that it gets longer.
 engine/compress.blood	decompress_some	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
 disk/directory.blood	DiskPermit.publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
-engine/read_handle.blood	read_handle_write	t.sample_seen.store(sample, .Relaxed)		Only saves a lock: each record would report again.
-engine/read_handle.blood	read_handle_is_pressed	t.watermark_seen.store(watermark, .Relaxed)		Only saves a lock: each record would ask again.
+engine/write_handle.blood	read_handle_write	t.sample_seen.store(sample, .Relaxed)		Only saves a lock: each record would report again.
+engine/write_handle.blood	read_handle_is_pressed	t.watermark_seen.store(watermark, .Relaxed)		Only saves a lock: each record would ask again.
 engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
 engine/store.blood	Store.work_for	if s.is_lending && progress < PROGRESS_HALF { return }	if s.is_lending && progress <= PROGRESS_HALF { return }	Differs only for a record that finishes a flush and ends exactly at the half. The next record then shows the first half's tables, with the same contents, and no root changes.
 engine/store.blood	store_start_second	if s.planned.level_growth < planned.level_growth { s.planned = planned }	if s.planned.level_growth <= planned.level_growth { s.planned = planned }	With the same growth both plans are the same: `table_set_grown` changes nothing else.

@@ -3,11 +3,12 @@ A store may take more slabs than it reserved when it was let in.
 diff --git a/engine/env_book.blood b/engine/env_book.blood
 --- a/engine/env_book.blood
 +++ b/engine/env_book.blood
-@@ -150,7 +150,6 @@
+@@ -174,8 +174,6 @@
  ) -> Option<u64> {
      let .Some(i) = env_book_find(b, store) else { return .None }
      let held = b.uses[i].held.saturating_add(count)
--    if held.saturating_sub(b.uses[i].snapshot) > b.uses[i].reserved { return .None }
+-    let own = held.saturating_sub(b.uses[i].snapshot)
+-    if own > b.uses[i].reserved && !is_sharing { return .None }
      b.uses[i].held = held
      let used = std.num.min(count, b.free_len)
      for j in 0..used {

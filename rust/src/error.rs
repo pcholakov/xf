@@ -38,15 +38,22 @@ pub enum Error {
     /// not help. This can persist indefinitely if even an empty `Env` cannot fit the store.
     ///
     /// From [`Store::apply`](crate::Store::apply), it means that the tables of all stores need too
-    /// much. The record is not applied: the applied LSN and all keys and values are as before, and
-    /// the store can still be read. To make room, the call may have expired snapshots, shrunk the
-    /// shared cache, or published a root that was waiting. Other replicas may have taken the
-    /// record, so never skip or replace it: apply the same one again.
+    /// much, or their memtables if they share them. The record is not applied: the applied LSN and
+    /// all keys and values are as before, and the store can still be read. To make room for tables,
+    /// the call may have expired snapshots, shrunk the shared cache, or published a root that was
+    /// waiting. If it is memtables that lack memory, no root has changed.
+    /// Other replicas may have taken the record, so never skip or replace it: apply the same one
+    /// again.
     ///
-    /// There is room once the store that has the tables lets go of them: as it applies a record, or
-    /// publishes a root that waits, or once it is closed or reclaimed, which dropping a stopped
-    /// [`Store`](crate::Store) does. Dropping a [`Snapshot`](crate::Snapshot) alone frees no table
-    /// before that. Or raise a budget far enough, with
+    /// For memtables, which takes [`EnvConfig::shared_memtables`](crate::EnvConfig), there is room
+    /// once other stores give memory back. That is when one writes the memtable of a cycle that has
+    /// ended, for example at a checkpoint, calls
+    /// [`Store::trim_free_slabs`](crate::Store::trim_free_slabs), or is closed or reclaimed.
+    ///
+    /// For tables, there is room once the store that has them lets go of them: as it applies a
+    /// record, or publishes a root that waits, or once it is closed or reclaimed, which dropping a
+    /// stopped [`Store`](crate::Store) does. Dropping a [`Snapshot`](crate::Snapshot) alone frees
+    /// no table before that. Or raise a budget far enough, with
     /// [`Env::resize_metadata`](crate::Env::resize_metadata) or
     /// [`Env::resize_cache`](crate::Env::resize_cache).
     MemoryFull,

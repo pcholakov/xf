@@ -166,6 +166,9 @@ pub fn Store.give_up(mut s: Store, move l: Loan) {
 ///
 /// If the thread that has the loan is too slow, someone has to wait for it. This spreads that over
 /// the records, so that not all of it comes before the one that needs the loan back.
+///
+/// With `EnvConfig.shared_memtables`, a record also waits for a flush whose memtable has the slabs
+/// that are missing for it.
 pub fn Store.is_waiting(s: Store, batch: Batch) -> bool {
     s.is_waiting_for(batch.writes.len(), batch.bytes(), batch.is_checkpoint)
 }
@@ -179,6 +182,11 @@ priv fn Store.is_waiting_for(s: Store, entries: u64, bytes: u64, is_checkpoint: 
     let progress = store_progress_after(s, entries, bytes)
     if store_needs_loan(s, progress, is_checkpoint || progress == PROGRESS_FULL) { return true }
     if !store_is_lent(s) { return false }
+    // Without this, the store would refuse the record until someone takes the flush back.
+    let size = record_size(s.cycle_cost, entries, bytes)
+    if (s.phase is .FlushLent { .. }) && read_handle_awaits_flush(s.state, size) {
+        return true
+    }
     let due = s.lent_due(progress)
     let done = std.u64.MAX
     s.state.with { mut state => { done = state.lent_done } }

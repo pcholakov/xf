@@ -1,0 +1,14 @@
+The watermark stays when a store lets go of its snapshots, though those of others keep too much.
+
+diff --git a/engine/env_book.blood b/engine/env_book.blood
+--- a/engine/env_book.blood
++++ b/engine/env_book.blood
+@@ -274,7 +274,7 @@
+ priv fn env_book_watermark(b: EnvBook, watermark: u64, max: u64, relief: u64) -> u64 {
+     if env_book_total(b).snapshot <= max { return 0 }
+     if relief > 0 && relief < watermark { return watermark }
+-    if relief == 0 && env_book_snapshots_from(b, watermark) <= max { return watermark }
++    if relief == 0 { return watermark }
+     let .Some(next) = env_book_relief_after(b, watermark) else { return watermark }
+     next.saturating_add(1)
+ }

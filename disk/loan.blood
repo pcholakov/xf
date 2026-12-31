@@ -5,7 +5,7 @@
 /// comes back, whichever is first. Until then the store only applies records, in memory.
 ///
 /// A loan also publishes the root that waits for it, so that no record waits for those syncs. The
-/// store notices that when it next applies a record.
+/// store notices that once its next record is in, or when it publishes.
 namespace xf.disk
 
 /// An `xf.Loan` with the place of its files. The store must get it back before it is closed.

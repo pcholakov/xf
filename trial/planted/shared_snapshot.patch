@@ -1,0 +1,13 @@
+A store that shares memtables keeps the slabs that only a snapshot needed, which nobody counted.
+
+diff --git a/engine/write_handle.blood b/engine/write_handle.blood
+--- a/engine/write_handle.blood
++++ b/engine/write_handle.blood
+@@ -352,7 +352,6 @@
+         let reported: u64 = 0
+         h.with { mut s =>
+             let slabs_max = s.slabs_max
+-            if is_sharing { slabs_max = std.num.min(slabs_max, read_state_active_slabs(s)) }
+             read_state_relieve(mut s, watermark)
+             relief_tables = read_state_drop_unused(mut s, options, root_sets, watermark_tables)
+             excess = read_state_excess(mut s, slabs_max)

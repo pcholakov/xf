@@ -8,7 +8,8 @@ use crate::{Config, Error, LocalOptions, ffi};
 /// `snapshots_max` are numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvConfig {
-    /// The most that all stores together may reserve for their own memtables.
+    /// The most that all stores together may reserve for their own memtables. With
+    /// [`EnvConfig::shared_memtables`], the most that these memtables may take.
     pub memtable_bytes_max: u64,
     /// The most that memtables needed only by snapshots may take. An idle store that holds a
     /// pinned snapshot cannot let go of its memtables, so the total can exceed this budget until
@@ -41,6 +42,20 @@ pub struct EnvConfig {
     pub metadata_bytes_max: u64,
     /// Whether to take all slabs from the system at once.
     pub prefault: bool,
+    /// Whether stores share `memtable_bytes_max` as they need it, instead of each reserving the
+    /// most that its memtables can ever take. Then many more stores fit.
+    ///
+    /// But [`Store::apply`](crate::Store::apply) can then fail with [`Error::MemoryFull`], because
+    /// memtables never take more than that together. The refused record has changed no LSN and no
+    /// root, and snapshots have expired only if tables took too much as well. Apply it again once
+    /// other stores have given memory back. That is when one closes, writes the memtable of a cycle
+    /// that has ended, for example at a checkpoint, or calls
+    /// [`Store::trim_free_slabs`](crate::Store::trim_free_slabs).
+    /// [`Store::memtable_bytes`](crate::Store::memtable_bytes) says which stores have most.
+    ///
+    /// Each store that has records needs 2 MiB at least. Let `memtable_bytes_max` be no less than
+    /// one store alone can need: a memtable just below its limit, and its largest record.
+    pub shared_memtables: bool,
 }
 
 impl EnvConfig {
@@ -51,6 +66,15 @@ impl EnvConfig {
     pub fn for_store(config: Config, options: LocalOptions) -> Result<EnvConfig, Error> {
         ffi::env_for_store(config, options)
     }
+
+    /// The same budgets, with this value for the field [`EnvConfig::shared_memtables`].
+    #[must_use]
+    pub const fn shared_memtables(self, shared_memtables: bool) -> EnvConfig {
+        EnvConfig {
+            shared_memtables,
+            ..self
+        }
+    }
 }
 
 /// What an [`Env`] has given out.
@@ -58,9 +82,11 @@ impl EnvConfig {
 pub struct EnvStats {
     /// How many stores are open in the environment, or still read their tables to open.
     pub stores_open: u64,
-    /// The most memtable memory that open stores may reserve.
+    /// The memtable memory that open stores have reserved. 0 with
+    /// [`EnvConfig::shared_memtables`], where they reserve none.
     pub reserved_memtable_bytes: u64,
-    /// Memtable memory in use now.
+    /// Memtable memory in use now: the sum of
+    /// [`Store::memtable_bytes`](crate::Store::memtable_bytes) over all stores.
     pub active_memtable_bytes: u64,
     /// The part of [`EnvStats::active_memtable_bytes`] held by quiet stores. Calling
     /// [`Env::stats`] resets the observation window: a store counts as quiet on the next call if
@@ -201,8 +227,10 @@ impl Env {
         self.call(|env| ffi::env_resize_cache(env, bytes_max))
     }
 
-    /// Changes [`EnvConfig::metadata_bytes_max`]. Zero counts as 1. After a store has refused a
-    /// record with [`Error::MemoryFull`], a larger budget lets it take the same one.
+    /// Changes [`EnvConfig::metadata_bytes_max`]. Zero counts as 1. If a store refused a
+    /// record with [`Error::MemoryFull`] because the indexes and filters of tables took too much,
+    /// a large enough budget lets it take the same one. That does not help if the record lacked
+    /// memory for its memtable: see [`EnvConfig::shared_memtables`].
     pub fn resize_metadata(&self, bytes_max: u64) -> Result<(), Error> {
         self.call(|env| ffi::env_resize_metadata(env, bytes_max))
     }

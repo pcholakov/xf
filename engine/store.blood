@@ -9,29 +9,6 @@
 /// but takes no more records: open it again at the published root and replay.
 namespace xf
 
-/// Why `Store.apply` refused a record. The store is as it was before the call.
-@derive(Copy)
-pub enum ApplyError {
-    /// The LSN is at or below the applied one. Replay starts after the published root's LSN.
-    OutOfOrder,
-    /// The record writes more than `record_bytes_max`. Every replica rejects it. The caller applies
-    /// an empty batch at the same LSN instead.
-    RecordTooLarge,
-    /// The record ends a cycle while the last root still waits to be published. Publish it, then
-    /// apply the same record again. This call may have been the one that defined that root.
-    RootWaiting,
-    /// The tables of all stores in the `Env` need more memory than it may give, even without the
-    /// cache and the snapshots that this store has now let go of. Only this machine is short of it,
-    /// so never skip the record: apply it again once there is room. That is after the store that
-    /// has the tables lets go of them, or after `Env.resize_metadata` or `Env.resize_cache`. Until
-    /// then the store can be read.
-    MemoryFull,
-}
-
-/// The root was written with other operators.
-@derive(Copy)
-pub struct WrongOperators {}
-
 /// Input bytes compaction has read. The bounds on these are what rule out write stalls.
 @derive(Copy)
 pub struct Work {
@@ -155,18 +132,27 @@ pub fn Store.apply_record(mut s: Store, lsn: Lsn, mut record: Record)
     let (entries, bytes) = (record.entries.len(), record.bytes())
     let is_checkpoint = record.is_checkpoint
     if bytes > s.config.record_bytes_max { fail ApplyError.RecordTooLarge }
-    if read_handle_has_excess(s.state) {
-        drop_unused_of(mut s)
-        if read_handle_has_excess(s.state) { fail ApplyError.MemoryFull }
+    // Before it asks for slabs: a store that has those may wait for these tables.
+    if read_handle_has_excess(s.state) { drop_unused_of(mut s) }
+    let has_excess = read_handle_has_excess(s.state)
+    if has_excess && s.published.root == s.defined.root {
+        read_handle_unreserve(s.state)
+        fail ApplyError.MemoryFull
     }
     let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
     let progress = store_progress_after(s, entries, bytes)
     let is_ending = is_checkpoint || progress == PROGRESS_FULL
     assert !store_needs_loan(s, progress, is_ending) // The caller asked `is_waiting`.
+    // Before any LSN or root changes, so that a record refused for slabs leaves those alone. Only
+    // the cleanup for tables above may have let go of snapshots by then. The slabs stay here until
+    // the record is in, also if a root has to be published first.
+    let size = record_size(s.cycle_cost, entries, bytes)
+    let has_slabs = read_handle_reserve(s.state, size, s.phase is .Flush(_))?
+    if has_excess { fail ApplyError.RootWaiting } // The tables before that root can go then.
     s.work.record = 0
     s.work.record_flush = 0
     // At most one root waits. That bounds memory, disk use and replay.
-    if is_ending { s.finish_flush()? }
+    if is_ending || !has_slabs { s.finish_flush()? }
     if is_ending && s.published.root != s.defined.root { fail ApplyError.RootWaiting }
     read_handle_write(s.state, lsn, record.entries)
     record.entries.clear()
@@ -488,6 +474,20 @@ pub fn Store.applied(s: Store) -> Lsn { s.applied }
 
 /// What compaction has read.
 pub fn Store.work(s: Store) -> Work { s.work }
+
+/// The memory that the store's own memtables take now, with the slabs that it keeps for the next
+/// one. What only snapshots need does not count. The sum over all stores of an `Env` is
+/// `EnvStats.active_memtable_bytes`.
+pub fn Store.memtable_bytes(s: Store) -> u64 {
+    s.state.with { mut state => read_state_active_slabs(state) } * SLAB_BYTES
+}
+
+/// Gives all slabs that no memtable has back to the `Env`, for other stores. The next record that
+/// needs some takes them from there again. This changes nothing that is stored, and no root.
+pub fn Store.trim_free_slabs(mut s: Store) {
+    read_handle_unreserve(s.state)
+    read_handle_trim(s.state)
+}
 
 /// The bytes received and written since the store was opened.
 pub fn Store.traffic(s: Store) -> Traffic { s.traffic }

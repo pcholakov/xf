@@ -1126,7 +1126,57 @@ priv fn two_store_env() -> xf.Env {
         oversize_bytes_max: one.oversize_bytes_max,
         metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
+        shared_memtables: false,
     }) catch { _ => assert false }
+}
+
+test "a record without room for its memtable makes no root durable" {
+    // A helper may have published the root, which the store has yet to notice.
+    for has_helper in [false, true] {
+        provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let config = xf.EnvConfig.for_store(xf.tiny(), xf.local())
+            let env = xf.Env.new(xf.EnvConfig {
+                memtable_bytes_max: 3 * 1_048_576, // Two slabs for one store, and too few for both.
+                shared_memtables: true,
+                ..config
+            })?
+            defer xf.Env.release(move env)
+            let zero = xf.Lsn { raw: 0 }
+            let range = LogRange { trimmed: zero, highest: zero }
+            let s = Store.create_in(.Some(env.share()), "/a", range, xf.tiny(), xf.local())?
+            defer Store.close(move s)
+            let other = Store.create_in(.Some(env.share()), "/b", range, xf.tiny(), xf.local())?
+            defer Store.close(move other)
+            let write: xf.Write = .Put { key: xf.key_of(1), value: [1] }
+            let (one, two) = (xf.Lsn { raw: 1 }, xf.Lsn { raw: 2 })
+            s.apply(one, xf.Batch { writes: [write.clone()], is_checkpoint: true })?
+            if has_helper {
+                let .Some(loan) = s.lend() else { assert false }
+                while !loan.advance(std.u64.MAX) {}
+                s.take_back(move loan)?
+            }
+            assert (s.turn.published() == .Some(s.root_defined())) == has_helper
+            s.trim_free_slabs()
+            other.apply(one, xf.Batch { writes: [write.clone()], is_checkpoint: false })?
+            assert s.root_defined().lsn == one
+            assert s.lsn_durable() == zero
+            let record = xf.Batch { writes: [write.clone()], is_checkpoint: false }.record()
+            for _ in 0..2 {
+                assert try { s.apply_record(two, mut record)?; false } catch {
+                    RecordRefused.MemoryFull => true
+                    RecordRefused.OutOfOrder | RecordRefused.TooLarge => false
+                    e => fail e
+                }
+                assert s.lsn_durable() == zero
+                assert s.applied() == one
+            }
+            other.apply(two, xf.Batch { writes: [], is_checkpoint: true })?
+            other.trim_free_slabs()
+            s.apply_record(two, mut record)?
+            assert s.applied() == two
+            assert s.lsn_durable() == if has_helper { one } else { zero }
+        }
+    }
 }
 
 /// Writes a final cycle that always fills its tables, whatever the seed's log ended with. Its cost

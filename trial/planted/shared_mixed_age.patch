@@ -1,0 +1,17 @@
+Of a store with memtables of several ages, all count as gone once the oldest one has to go.
+
+diff --git a/engine/env_book.blood b/engine/env_book.blood
+--- a/engine/env_book.blood
++++ b/engine/env_book.blood
+@@ -257,9 +257,8 @@
+     let slabs: u64 = 0
+     for i in 0..b.uses_len {
+         let u = b.uses[i]
+-        if u.relief_last < watermark { continue }
+-        let gone = if u.relief < watermark { u.oldest_slabs } else { 0 }
+-        slabs = slabs.saturating_add(u.snapshot.saturating_sub(gone))
++        if u.relief < watermark { continue }
++        slabs = slabs.saturating_add(u.snapshot)
+     }
+     slabs
+ }

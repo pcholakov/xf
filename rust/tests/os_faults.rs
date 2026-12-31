@@ -45,6 +45,7 @@ fn env_for(stores: u64) -> Env {
         oversize_bytes_max: one.oversize_bytes_max,
         metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
+        shared_memtables: false,
     })
     .unwrap()
 }

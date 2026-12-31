@@ -1,4 +1,5 @@
-/// The writes of one log record, as a caller has them and as the store applies them.
+/// The writes of one log record, as a caller has them and as the store applies them, and why it may
+/// refuse them.
 namespace xf
 
 /// One change to a key.
@@ -20,6 +21,35 @@ pub struct Batch {
 pub struct Record {
     priv entries: EntryList,
     priv is_checkpoint: bool,
+}
+
+/// Why `Store.apply` refused a record. The record is not in the store, and the applied LSN is as it
+/// was before the call. But to make room for tables, the store may first have let go of snapshots.
+@derive(Copy)
+pub enum ApplyError {
+    /// The LSN is at or below the applied one. Replay starts after the published root's LSN.
+    OutOfOrder,
+    /// The record writes more than `record_bytes_max`. Every replica rejects it. The caller applies
+    /// an empty batch at the same LSN instead.
+    RecordTooLarge,
+    /// The last root still waits to be published, and the record ends a cycle, or the tables of all
+    /// stores take too much and those before that root can go. Publish it, then apply the same
+    /// record again. This call may have been the one that defined that root. The store keeps the
+    /// slabs for that record until then, so it is not refused for want of them.
+    RootWaiting,
+    /// The `Env` has too little memory left, either for tables or for memtables. Only this machine
+    /// is short of it, so never skip the record: apply it again once there is room. Until then the
+    /// store can be read.
+    ///
+    /// For the tables of all stores, that counts the cache and the snapshots that this store has
+    /// now let go of. There is room after the store that has the tables lets go of them, or after
+    /// `Env.resize_metadata` or `Env.resize_cache`.
+    ///
+    /// For memtables, this happens only with `EnvConfig.shared_memtables`. No LSN and no root has
+    /// changed then. Nor have the slabs and snapshots of the store, unless tables took too much as
+    /// well: it lets go of those first. There is room after other stores end a cycle and write its
+    /// memtable, call `Store.trim_free_slabs`, or are closed.
+    MemoryFull,
 }
 
 /// A record without writes. `is_checkpoint` is that of `Batch`.

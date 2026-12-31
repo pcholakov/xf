@@ -103,6 +103,7 @@ fn env_with_scans(stores: u64, options: LocalOptions, scans_max: u64) -> Result<
         oversize_bytes_max: one.oversize_bytes_max,
         metadata_bytes_max: one.metadata_bytes_max,
         prefault: false,
+        shared_memtables: false,
     })
 }
 
@@ -1344,4 +1345,108 @@ fn a_refused_record_is_applied_again_with_the_same_root() {
 #[test]
 fn a_refused_record_is_applied_again_with_a_helper() {
     check_refused_record_is_retried("metadata-retry-helper", true);
+}
+
+const SLAB_BYTES: u64 = 1 << 20;
+
+/// An environment whose stores share `slabs` slabs for their memtables.
+fn sharing_env(slabs: u64) -> Env {
+    let one = EnvConfig::for_store(CONFIG, OPTIONS).unwrap();
+    let config = EnvConfig {
+        memtable_bytes_max: slabs * SLAB_BYTES,
+        ..one
+    };
+    Env::new(config.shared_memtables(true)).unwrap()
+}
+
+/// Checks that the stores of `env` have what it says, and no more than `slabs` slabs.
+fn check_memtable_bytes(env: &Env, stores: &[Store], slabs: u64) {
+    let sum: u64 = stores.iter().map(|s| s.memtable_bytes().unwrap()).sum();
+    let stats = env.stats().unwrap();
+    assert_eq!(stats.active_memtable_bytes, sum);
+    assert_eq!(stats.reserved_memtable_bytes, 0);
+    assert!(sum <= slabs * SLAB_BYTES, "{sum}");
+}
+
+#[test]
+fn stores_that_share_memtables_fit_beside_each_other() {
+    let dir = Dir::new("shared-memtables-many");
+    let large = Config {
+        memtable_bytes_max: 68 << 20,
+        level_1_bytes_max: 128 << 20, // No less than a memtable.
+        record_bytes_max: 68 << 20,
+        ..Config::default()
+    };
+    let one = EnvConfig::for_store(large, OPTIONS).unwrap();
+    assert!(!one.shared_memtables);
+    assert!(one.memtable_bytes_max > 256 * SLAB_BYTES);
+    let env = sharing_env(256);
+    let mut stores = Vec::new();
+    for i in 0..48 {
+        let path = dir.0.join(format!("s{i}"));
+        let store = Store::create_in(&env, &path, log_to(1), large, OPTIONS, TriggerOps);
+        stores.push(store.unwrap());
+        apply_record(&mut stores[i], 1, false).unwrap();
+    }
+    check_memtable_bytes(&env, &stores, 96);
+    // Any thread may ask, also at the same time.
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| check_memtable_bytes(&env, &stores, 96));
+        }
+    });
+}
+
+/// Lets three stores share memory that is enough for two. One that is refused has not changed, and
+/// goes on once others gave memory back, up to the root that it reaches alone.
+fn check_shared_memtables(name: &str, has_helper: bool) {
+    let dir = Dir::new(name);
+    let wanted = root_alone(&dir, 300);
+    let env = sharing_env(5);
+    let mut stores = Vec::new();
+    for i in 0..3 {
+        let path = dir.0.join(format!("s{i}"));
+        let store = Store::create_in(&env, &path, log_to(300), CONFIG, OPTIONS, TriggerOps);
+        stores.push(store.unwrap());
+        if has_helper {
+            stores[i].start_helper().unwrap();
+        }
+    }
+    let (mut applied, mut refusals) = ([0; 3], 0);
+    for round in 0..3000 {
+        let i = round % 3;
+        if applied[i] == 300 {
+            continue;
+        }
+        let before = stores[i].memtable_bytes().unwrap();
+        match apply_record(&mut stores[i], applied[i] + 1, false) {
+            Ok(()) => applied[i] += 1,
+            Err(e) => {
+                assert_eq!(e, Error::MemoryFull);
+                refusals += 1;
+                assert_eq!(stores[i].memtable_bytes().unwrap(), before);
+                stores.iter_mut().for_each(|s| s.trim_free_slabs().unwrap());
+            }
+        }
+        assert_eq!(stores[i].progress().unwrap().applied, applied[i]);
+        check_memtable_bytes(&env, &stores, 5);
+    }
+    assert_eq!(applied, [300; 3]);
+    assert!(refusals > 0);
+    for store in &mut stores {
+        assert_eq!(root_of(store).unwrap(), wanted);
+        store.trim_free_slabs().unwrap();
+        assert_eq!(store.memtable_bytes().unwrap(), 0);
+    }
+    assert_eq!(env.stats().unwrap().active_memtable_bytes, 0);
+}
+
+#[test]
+fn stores_that_share_memtables_go_on_after_a_refusal() {
+    check_shared_memtables("shared-memtables", false);
+}
+
+#[test]
+fn stores_that_share_memtables_go_on_after_a_refusal_with_helpers() {
+    check_shared_memtables("shared-memtables-helper", true);
 }

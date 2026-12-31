@@ -161,6 +161,9 @@ pub struct Store {
     spare: transaction::Buffer,
     /// For the next record that `apply` gets. Empty, and kept for its memory.
     encoded: Vec<u8>,
+    /// Two calls may not use the store at the same moment. Only `memtable_bytes` can be called from
+    /// several threads, so it takes this lock.
+    asking: Mutex<()>,
     helper: Option<Helper>,
     /// The shared environment, when this store has one.
     env: Option<Env>,
@@ -297,6 +300,7 @@ impl Store {
             record_bytes_max: 0,
             spare: transaction::Buffer::default(),
             encoded: Vec::new(),
+            asking: Mutex::new(()),
             helper: None,
             env,
             store_id,
@@ -311,7 +315,8 @@ impl Store {
     /// this record. It changes what is stored, so every replica must pass the same.
     ///
     /// In a shared [`Env`], this can fail with [`Error::MemoryFull`]. Then apply the same record
-    /// again once there is room.
+    /// again once there is room: see [`EnvConfig::metadata_bytes_max`] and
+    /// [`EnvConfig::shared_memtables`].
     pub fn apply(&mut self, lsn: u64, writes: &[Write], is_checkpoint: bool) -> Result<(), Error> {
         let mut encoded = std::mem::take(&mut self.encoded);
         for write in writes {
@@ -378,6 +383,22 @@ impl Store {
     /// What was applied, and what is durable.
     pub fn progress(&mut self) -> Result<Progress, Error> {
         ffi::progress(&self.shared, self.raw)
+    }
+
+    /// The memory that the store's own memtables take now, with the slabs that it keeps for the
+    /// next one. What only snapshots need does not count. The sum over all stores of an [`Env`] is
+    /// [`EnvStats::active_memtable_bytes`].
+    pub fn memtable_bytes(&self) -> Result<u64, Error> {
+        let _turn = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
+        ffi::store_memtable_bytes(&self.shared, self.raw)
+    }
+
+    /// Gives all slabs that no memtable has back to the [`Env`], so that other stores can have
+    /// them. The next record that needs some takes them from there again. This changes nothing that
+    /// is stored, and no root. The memory of a memtable itself comes free once its cycle has ended
+    /// and it is in tables, for example after a checkpoint.
+    pub fn trim_free_slabs(&mut self) -> Result<(), Error> {
+        ffi::store_trim_free_slabs(&self.shared, self.raw)
     }
 
     /// The state after the last applied record.

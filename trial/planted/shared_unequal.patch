@@ -1,0 +1,13 @@
+A memtable that alone exceeds the snapshot budget counts for snapshots, if others are older.
+
+diff --git a/engine/env_book.blood b/engine/env_book.blood
+--- a/engine/env_book.blood
++++ b/engine/env_book.blood
+@@ -285,7 +285,6 @@
+ /// They stay if older ones of other stores can go instead. That is not so if what is left without
+ /// those is still too much, such as when the memtable alone exceeds `max`.
+ priv fn env_book_own_watermark(b: EnvBook, watermark: u64, max: u64, relief: u64) -> u64 {
+-    if env_book_snapshots_from(b, relief) > max { return relief.saturating_add(1) }
+     let next = env_book_watermark(b, watermark, max, relief)
+     if relief < next { next } else { 0 }
+ }

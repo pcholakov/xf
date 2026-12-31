@@ -11,7 +11,20 @@ priv fn env_of(stores: u64, snapshot_slabs: u64, cache_bytes_max: u64) -> Env {
 }
 
 priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault: bool) -> Env {
-    Env.new(EnvConfig {
+    let config = config_of_slabs(slabs, snapshots, cache_bytes_max, prefault)
+    Env.new(config) catch { _ => assert false }
+}
+
+/// The same for stores that reserve nothing.
+priv fn env_sharing(slabs: u64, snapshots: u64, prefault: bool) -> Env {
+    let config = config_of_slabs(slabs, snapshots, 0, prefault)
+    Env.new(EnvConfig { shared_memtables: true, ..config }) catch { _ => assert false }
+}
+
+priv fn config_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault: bool)
+    -> EnvConfig
+{
+    EnvConfig {
         memtable_bytes_max: slabs * SLAB_BYTES,
         snapshot_slab_bytes_max: snapshots * SLAB_BYTES,
         cache_bytes_max,
@@ -20,19 +33,33 @@ priv fn env_of_slabs(slabs: u64, snapshots: u64, cache_bytes_max: u64, prefault:
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault,
-    }) catch { _ => assert false }
+        shared_memtables: false,
+    }
 }
 
 /// Lets a store in whose tables take `metadata_bytes`, as `Store.start` does.
 priv fn let_in(env: Env, config: Config, metadata_bytes: u64) -> StoreId fails { MemoryFull } {
     let store = env_begin_open(env, config, metadata_bytes)?
-    env_admit(env, store, memtable_slabs_reserved(config, SLAB_BYTES), metadata_bytes)?
+    env_admit(env, store, env_slabs_reserved(env, config), metadata_bytes)?
     store
 }
 
 /// Reports what only snapshots of a store keep, which has no tables. Returns the watermark.
 priv fn note_snapshots(env: Env, store: StoreId, slabs: u64, relief: u64) -> u64 {
-    env_report(env, store, StoreReport { slabs, relief, metadata_bytes: 0 }, []).watermark
+    note_ages(env, store, slabs, slabs, relief, relief)
+}
+
+/// The same for memtables of several ages, the oldest with `oldest_slabs`.
+priv fn note_ages(
+    env: Env,
+    store: StoreId,
+    slabs: u64,
+    oldest_slabs: u64,
+    relief: u64,
+    relief_last: u64,
+) -> u64 {
+    let report = StoreReport { slabs, oldest_slabs, relief, relief_last, metadata_bytes: 0 }
+    env_report(env, store, report, []).watermark
 }
 
 /// An env for `stores` stores with `tiny()` and `scans_max` shared reader scan slots.
@@ -46,6 +73,7 @@ priv fn env_of_scans(stores: u64, scans_max: u64) -> Env {
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
+        shared_memtables: false,
     }) catch { _ => assert false }
     assert env.stats().scans_open == 0
     env
@@ -959,7 +987,7 @@ test "a store may not take more slabs than it reserved" {
     let taken: Option<u64> = .None
     env.shared.with { parts =>
         std.sync.Shared.with_mutex(parts.book) { mut book =>
-            taken = env_book_take(mut book, store, 1, mut slabs, 0)
+            taken = env_book_take(mut book, store, 1, false, mut slabs, 0)
         }
     }
     assert taken is .None
@@ -1003,6 +1031,7 @@ test "the lists of an env are capped, and a full store list refuses a store" {
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
+        shared_memtables: false,
     }
     assert refusal(EnvConfig { prefault: true, ..config }) is .Some(.TooLarge)
     let env = Env.new(config)?
@@ -1769,6 +1798,7 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
         oversize_bytes_max: OVERSIZE_STEP_BYTES,
         metadata_bytes_max: ENV_BYTES_LIMIT,
         prefault: false,
+        shared_memtables: false,
     }
     let env = Env.new(c)?
     defer Env.release(move env)
@@ -1791,4 +1821,832 @@ test "returned slabs still enter the free list when held slabs exceed its cap" {
     assert free_slabs(env) == 1
     env.reclaim(a)
     env.reclaim(b)
+}
+
+/// The configuration of a host with few but large records: its stores could never reserve what they
+/// can need at most.
+priv fn heavy() -> Config {
+    let c = Config.default()
+    c.level_1_bytes_max = 134_217_728 // No less than a memtable.
+    c.memtable_bytes_max = 71_303_168
+    c.record_bytes_max = 71_303_168
+    c
+}
+
+/// All that a record changes in a store. `written` counts what is in the memtable, so a record that
+/// went in halfway shows there.
+@derive(Eq)
+priv struct Trace {
+    priv applied: Lsn,
+    priv lsn_visible: Lsn,
+    priv written: u64,
+    priv root_defined: Root,
+    priv root_published: Root,
+    priv memtable_bytes: u64,
+    priv free: u64,
+    priv work: u64,
+    priv received: u64,
+}
+
+priv fn trace_of(s: Store) -> Trace {
+    let (lsn_visible, written, free): (Lsn, u64, u64) = (Lsn { raw: 0 }, 0, 0)
+    s.state.with { mut state =>
+        lsn_visible = state.now.lsn
+        state.memtables.for_each { _, m => written += m.bytes() }
+        free = state.slabs.free.len()
+    }
+    Trace {
+        applied: s.applied(),
+        lsn_visible,
+        written,
+        root_defined: s.root_defined(),
+        root_published: s.root_published(),
+        memtable_bytes: s.memtable_bytes(),
+        free,
+        work: s.work().total,
+        received: s.traffic().received,
+    }
+}
+
+/// Whether the store refuses `record` for want of memory. If so, that must leave no trace.
+priv fn refuses(mut s: Store, lsn: u64, mut record: Record) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let before = trace_of(s)
+    let bytes = record.bytes()
+    let is_refused = try { s.apply_record(Lsn { raw: lsn }, mut record)?; false } catch {
+        ApplyError.MemoryFull => true
+        ApplyError.RootWaiting => {
+            publish(mut s)
+            return refuses(mut s, lsn, mut record)?
+        }
+        e => fail e
+    }
+    assert !is_refused || (trace_of(s) == before && record.bytes() == bytes)
+    is_refused
+}
+
+/// A record of `slabs` values of nearly 1 MiB each, so of many times `LOCK_SLICE_BYTES`.
+priv fn large_record(slabs: u64) -> Record {
+    let record = Record.new(false)
+    for i in 0..slabs { record.push(key_of(i), .Value, filled_u8(1_040_000)) }
+    record
+}
+
+priv fn checkpoint(mut s: Store)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    apply(mut s, Lsn { raw: s.applied().raw + 1 }, Batch { writes: [], is_checkpoint: true })?
+    publish(mut s)
+}
+
+/// The slabs in use, which must be what the stores say that they have.
+priv fn active_of(env: Env, stores: Vec<Store>) -> u64 {
+    let sum: u64 = 0
+    for i in 0..stores.len() { sum += stores[i].memtable_bytes() }
+    let stats = env.stats()
+    assert stats.active_memtable_bytes == sum
+    assert stats.stores_open == stores.len()
+    sum / SLAB_BYTES
+}
+
+test "stores that share memtables fit where one could not reserve what it may need" {
+    provide { MemoryTables, Tail } {
+        let tables = TableSet.new(heavy().levels)
+        let reserving = env_of_slabs(256, 0, 0, false)
+        defer Env.release(move reserving)
+        assert memtable_slabs_reserved(heavy(), SLAB_BYTES) == 525
+        // One store alone never needs more than this: see STATIC_MEMORY.md.
+        let cost = heavy().memtable_bytes_max + record_cycle_cost_max(heavy())
+        assert memtable_slabs_for(cost, SLAB_BYTES) == 298
+        assert !reserving.has_room(heavy(), tables)
+        let env = env_sharing(256, 0, false)
+        defer Env.release(move env)
+        let stores = Vec.new_linear<Store>()
+        defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+        for i in 0..48 {
+            assert env.has_room(heavy(), tables)
+            stores.push(Store.create_in(env, heavy(), local())?)
+            assert active_of(env, stores) == 2 * i
+            write_one(mut stores[i], false)?
+        }
+        assert active_of(env, stores) == 96
+        assert env.stats().reserved_memtable_bytes == 0
+    }
+}
+
+test "a store list and a table budget still bound stores that share memtables" {
+    provide { MemoryTables, Tail } {
+        let config = config_of_slabs(3, 0, 0, false)
+        let env = Env.new(EnvConfig { shared_memtables: true, metadata_bytes_max: 1000, ..config })?
+        defer Env.release(move env)
+        assert let_in(env, heavy(), 0)?.raw > 0
+        let store = env_begin_open(env, heavy(), 0)?
+        let too_much = try { env_admit(env, store, 0, 1001)?; false } catch {
+            MemoryFull {} => true
+        }
+        env.reclaim(store)
+        assert too_much
+        for _ in 0..2 { assert let_in(env, heavy(), 0)?.raw > 0 }
+        // As many stores as slabs, since one that has records needs more than one.
+        assert !env.has_room(heavy(), TableSet.new(heavy().levels))
+        assert env.stats().stores_open == 3
+    }
+}
+
+test "a large record without room leaves no trace, and goes in once others gave slabs back" {
+    provide { MemoryTables, Tail } {
+        let alone = Store.create(heavy(), local())?
+        defer Store.close(move alone)
+        write_one(mut alone, false)?
+        assert !refuses(mut alone, 2, mut large_record(60))?
+        checkpoint(mut alone)?
+
+        let env = env_sharing(256, 0, false)
+        defer Env.release(move env)
+        let stores = Vec.new_linear<Store>()
+        defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+        for _ in 0..5 { stores.push(Store.create_in(env, heavy(), local())?) }
+        for i in 0..5 { write_one(mut stores[i], false)? }
+        for i in 0..4 {
+            assert !refuses(mut stores[i], 2, mut large_record(60))? || i == 3
+        }
+        let before = active_of(env, stores)
+        assert before <= 256
+        let record = large_record(60)
+        for _ in 0..3 { assert refuses(mut stores[4], 2, mut record)? }
+        assert active_of(env, stores) == before
+        assert stores[4].get(key_of(0))? is .None
+        assert stores[4].get(key_of(1))? is .Some(_)
+        // Those that hold the memory can still write what fits in it.
+        write_one(mut stores[0], false)?
+        assert active_of(env, stores) == before
+
+        checkpoint(mut stores[0])?
+        stores[0].trim_free_slabs()
+        assert stores[0].memtable_bytes() == 0
+        assert !refuses(mut stores[4], 2, mut record)?
+        checkpoint(mut stores[4])?
+        assert stores[4].root_defined() == alone.root_defined()
+        assert active_of(env, stores) <= 256
+    }
+}
+
+test "a store alone in a small shared env never refuses a record for its own last memtable" {
+    provide { MemoryTables, Tail } {
+        // Room for one memtable and its last record, but not for two of them.
+        let env = env_sharing(130, 0, false)
+        defer Env.release(move env)
+        let s = Store.create_in(env, heavy(), local())?
+        defer Store.close(move s)
+        for lsn in 1..9u64 {
+            assert !refuses(mut s, lsn, mut large_record(40))?
+            publish(mut s)
+            assert env.stats().active_memtable_bytes <= 130 * SLAB_BYTES
+        }
+        assert s.cycle > 3
+    }
+}
+
+/// A store in `env` whose last cycle ended just now, so that its memtable still waits for a flush.
+/// Its cycles are so long that the next record is not due to wait for a loan.
+priv fn store_before_flush(env: Env) -> Store
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let config = tiny()
+    config.memtable_bytes_max = 200_000
+    config.level_1_bytes_max = 200_000
+    config.cycle_records_max = 1600
+    let s = Store.create_in(env, config, local())?
+    errdefer Store.close(move s)
+    let cycle = s.cycle
+    while s.cycle == cycle {
+        assert s.applied().raw < 1600
+        write_one(mut s, false)?
+    }
+    assert s.phase is .Flush(_)
+    s
+}
+
+test "a record waits for a flush that is lent out, if that has the slabs which it needs" {
+    provide { MemoryTables, Tail } {
+        let next = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: false }
+        let env = env_sharing(3, 0, false)
+        defer Env.release(move env)
+        let s = store_before_flush(env)?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        assert !s.is_waiting(next)
+        h.borrow(mut s)
+        assert s.is_waiting(next)
+        // An empty record needs no slab.
+        assert !s.is_waiting(Batch { writes: [], is_checkpoint: false })
+        // For a caller that does not ask, it is a refusal like any other.
+        let lsn = s.applied().raw + 1
+        assert refuses(mut s, lsn, mut next.record())?
+        h.advance(mut s, std.u64.MAX)?
+        assert !s.is_waiting(next)
+        assert !refuses(mut s, lsn, mut next.record())?
+    }
+}
+
+test "a store that reserved its memtables does not wait for slabs" {
+    provide { MemoryTables, Tail } {
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let s = store_before_flush(env)?
+        defer Store.close(move s)
+        let h = Helper.new()
+        defer Helper.close(move h, mut s)
+        h.borrow(mut s)
+        assert s.phase is .FlushLent { .. }
+        assert !s.is_waiting(Batch {
+            writes: [.Delete { key: key_of(1) }],
+            is_checkpoint: false,
+        })
+    }
+}
+
+test "slabs that only a snapshot kept never add to those of memtables" {
+    provide { MemoryTables, Tail } {
+        // In the first env, memtables have all that they may. The other has room for more.
+        for slabs in [4u64, 16] {
+            let env = env_sharing(slabs, 8, false)
+            defer Env.release(move env)
+            let stores = Vec.new_linear<Store>()
+            defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+            for _ in 0..2 { stores.push(Store.create_in(env, tiny(), local())?) }
+            write_one(mut stores[0], false)?
+            let snapshot = stores[0].snapshot()?
+            {
+                defer Snapshot.release(move snapshot)
+                end_cycle(mut stores[0], TO_FLUSH)?
+                assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+                write_one(mut stores[1], false)?
+                assert active_of(env, stores) == 4
+            }
+            // The store lets go of the memtable here.
+            write_one(mut stores[0], false)?
+            assert env.stats().snapshot_slab_bytes == 0
+            assert active_of(env, stores) == 4
+        }
+    }
+}
+
+test "a crowded env gets free slabs back when a cycle ends, and else only if asked" {
+    provide { MemoryTables, Tail } {
+        // 4 slabs in use of 6 are less than three quarters, and 4 of 4 are more.
+        for (slabs, kept) in [(6u64, 2u64), (4, 0)] {
+            let env = env_sharing(slabs, 0, false)
+            defer Env.release(move env)
+            let other = Store.create_in(env, tiny(), local())?
+            defer Store.close(move other)
+            let s = Store.create_in(env, tiny(), local())?
+            defer Store.close(move s)
+            write_one(mut other, false)?
+            write_one(mut s, false)?
+            assert env.stats().active_memtable_bytes == 4 * SLAB_BYTES
+            checkpoint(mut s)?
+            assert s.memtable_bytes() == kept * SLAB_BYTES
+            assert env.stats().active_memtable_bytes == (2 + kept) * SLAB_BYTES
+            let root = s.root_defined()
+            // The second call finds nothing to give back.
+            for _ in 0..2 { s.trim_free_slabs() }
+            assert s.memtable_bytes() == 0
+            assert env.stats().active_memtable_bytes == 2 * SLAB_BYTES
+            assert free_slabs(env) == 2
+            assert s.root_defined() == root
+            write_one(mut s, false)?
+        }
+    }
+}
+
+test "a store that reserved its memtables can trim too, and is still never refused" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let env = env_of(1, 0, 0)
+        defer Env.release(move env)
+        let t = Tenant.create(env, seed)?
+        defer Tenant.close(move t)
+        while t.at < t.log.len() {
+            assert t.go_on(7)?
+            t.store.trim_free_slabs()
+            assert t.store.memtable_bytes() == slabs_in_use(t.store) * SLAB_BYTES
+            assert env.stats().active_memtable_bytes == t.store.memtable_bytes()
+            assert env.stats().reserved_memtable_bytes == tiny_slabs() * SLAB_BYTES
+        }
+    }
+}
+
+/// A tenant whose log ends with a checkpoint. So the log defines every root that it can have.
+priv fn tenant_until_checkpoint(env: Env, seed: u64) -> Tenant
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let t = Tenant.create(env, seed)?
+    errdefer Tenant.close(move t)
+    let last = t.log[t.log.len() - 1].0
+    t.log.push((Lsn { raw: last.raw + 1 }, Batch { writes: [], is_checkpoint: true }))
+    t.alone = roots_alone(t.log)?
+    t
+}
+
+/// Lets `t` apply its next record. Returns false if it was refused.
+///
+/// A record that needs the slabs of the last memtable defines its root earlier than it would alone.
+/// It is the same root, so this compares it with the one that names the same LSN. There is none if
+/// alone, one record defined that root and then the next. The next tells if they differ.
+priv fn go_on_unless_refused(mut t: Tenant) -> bool
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let (lsn, batch) = (t.log[t.at].0, t.log[t.at].1.record())
+    if refuses(mut t.store, lsn.raw, mut batch)? { return false }
+    t.at += 1
+    let root = t.store.root_defined()
+    let same = t.at - 1
+    while t.alone[same].lsn < root.lsn { same += 1 }
+    assert t.alone[same] == root || t.alone[same].lsn > root.lsn
+    true
+}
+
+/// Checks what must hold after each step in an `Env` for `slabs` slabs, and `snapshots` more.
+priv fn check_shared(env: Env, tenants: Vec<Tenant>, slabs: u64, snapshots: u64, prefault: bool) {
+    let sum: u64 = 0
+    for i in 0..tenants.len() { sum += tenants[i].store.memtable_bytes() }
+    let stats = env.stats()
+    assert stats.active_memtable_bytes == sum
+    let active = sum / SLAB_BYTES
+    assert active <= slabs
+    let all = active + stats.snapshot_slab_bytes / SLAB_BYTES
+    let kept = if prefault { slabs + snapshots } else { slabs }
+    assert free_slabs(env) + std.num.min(all, kept) <= kept
+}
+
+test "stores that share memtables write what each writes alone, however often refused" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        for prefault in [false, true] {
+            let r = Random { state: seed }
+            // Each of the six needs 2 for a memtable, and 2 more until the last one is in tables.
+            let (slabs, spare): (u64, u64) = (9, 6)
+            let env = env_sharing(slabs, spare, prefault)
+            defer Env.release(move env)
+            let tenants = Vec.new_linear<Tenant>()
+            defer Vec.drain_with(move tenants) { move t => Tenant.close(move t) }
+            let left: u64 = 0
+            for i in 0..6 {
+                tenants.push(tenant_until_checkpoint(env, seed * 100 + i)?)
+                left += tenants[i].log.len()
+            }
+            let snapshots = Vec.new_linear<Snapshot>()
+            defer Vec.drain_with(move snapshots) { move held => Snapshot.release(move held) }
+            let refusals: u64 = 0
+            for _ in 0..100 * TENANT_RECORDS {
+                if left == 0 { break }
+                let i = r.below(tenants.len())
+                if tenants[i].at == tenants[i].log.len() { continue }
+                if go_on_unless_refused(mut tenants[i])? {
+                    left -= 1
+                } else {
+                    refusals += 1
+                    tenants[r.below(6)].store.trim_free_slabs()
+                }
+                if r.below(40) == 0 { snapshots.push(tenants[i].store.snapshot()?) }
+                if r.below(40) == 0 && snapshots.len() > 0 {
+                    Snapshot.release(snapshots.remove(r.below(snapshots.len()))?)
+                }
+                check_shared(env, tenants, slabs, spare, prefault)
+            }
+            assert left == 0
+            assert refusals > 0
+            for i in 0..6 {
+                assert tenants[i].store.root_defined() == tenants[i].alone[tenants[i].log.len() - 1]
+            }
+            for _ in 0..6 {
+                Tenant.close(tenants.remove(0)?)
+                check_shared(env, tenants, slabs, spare, prefault)
+            }
+            assert env.stats().active_memtable_bytes == 0
+            assert env.stats().snapshot_slab_bytes == 0
+        }
+    }
+}
+
+test "a lone store takes tiny entries after large ones in the smallest shared env for it" {
+    provide { MemoryTables, Tail } {
+        let c = Config.default()
+        let alone = memtable_slabs_for(c.memtable_bytes_max + record_cycle_cost_max(c), SLAB_BYTES)
+        assert alone == 50
+        {
+            let env = env_sharing(alone, 0, false)
+            defer Env.release(move env)
+            let s = Store.create_in(env, c, local())?
+            defer Store.close(move s)
+            for lsn in 1..8u64 { assert !refuses(mut s, lsn, mut large_record(4))? }
+            assert s.cycle == 1
+            assert slabs_in_use(s) == 29
+            assert !refuses(mut s, 8, mut tiny_record(150_000, false))?
+            assert slabs_in_use(s) == 30
+        }
+        // The most that one memtable can need, and then the next one before the flush of that.
+        let env = env_sharing(alone, 0, false)
+        defer Env.release(move env)
+        let s = Store.create_in(env, c, local())?
+        defer Store.close(move s)
+        let lsn: u64 = 0
+        fill_to(mut s, mut lsn, c.memtable_bytes_max - 1)?
+        for _ in 0..3 {
+            lsn += 1
+            assert !refuses(mut s, lsn, mut tiny_record(c.record_bytes_max, true))?
+            publish(mut s)
+        }
+        assert s.cycle == 2
+    }
+}
+
+/// Lets a store take every slab that `Env` still gives it.
+priv fn grab_all(mut s: Store)
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    // Bounded: each record needs one more slab, and `heavy` cycles are longer than any `Env` here.
+    while !refuses(mut s, s.applied().raw + 1, mut large_record(1))? {}
+}
+
+test "no other store gets the slabs of a flush that makes room for a record" {
+    provide { MemoryTables, Tail } {
+        // The last memtable goes at once, or a snapshot keeps it, or that snapshot has to go.
+        for (is_pinned, snapshots) in [(false, 0u64), (true, 8), (true, 0)] {
+            for slabs in 4..7u64 {
+                let env = env_sharing(slabs, snapshots, false)
+                defer Env.release(move env)
+                let s = store_before_flush(env)?
+                defer Store.close(move s)
+                let other = Store.create_in(env, heavy(), local())?
+                defer Store.close(move other)
+                let held = Vec.new_linear<Snapshot>()
+                defer Vec.drain_with(move held) { move one => Snapshot.release(move one) }
+                if is_pinned { held.push(s.snapshot()?) }
+                let writes: Vec<Write> = [.Put { key: key_of(2), value: [2] }]
+                let next = Batch { writes, is_checkpoint: true }
+                let lsn = Lsn { raw: s.applied().raw + 1 }
+                grab_all(mut other)?
+                // This flushes, and has to come back once that root is published.
+                let defined = s.root_defined()
+                assert try { s.apply(lsn, next)?; false } catch {
+                    ApplyError.RootWaiting => true
+                    e => fail e
+                }
+                assert s.root_defined() != defined
+                grab_all(mut other)?
+                publish(mut s)
+                grab_all(mut other)?
+                assert env.stats().active_memtable_bytes <= slabs * SLAB_BYTES
+                s.apply(lsn, next)?
+                assert s.applied() == lsn
+                assert env.stats().active_memtable_bytes <= slabs * SLAB_BYTES
+                assert env.stats().snapshot_slab_bytes <= snapshots * SLAB_BYTES
+            }
+        }
+    }
+}
+
+test "a snapshot that has to go does so before its memtable counts for snapshots" {
+    provide { MemoryTables, Tail } {
+        // The first record needs the slabs of the last memtable. The checkpoint needs none.
+        for is_checkpoint in [false, true] {
+            let env = env_sharing(2, 0, true)
+            defer Env.release(move env)
+            let s = store_before_flush(env)?
+            defer Store.close(move s)
+            let snapshot = s.snapshot()?
+            defer Snapshot.release(move snapshot)
+            let scan = snapshot.scan(key_of(0), key_of(9))?
+            defer Scan.close(move scan)
+            assert env.stats().active_memtable_bytes == 2 * SLAB_BYTES
+            let writes: Vec<Write> = if is_checkpoint { [] } else { [.Delete { key: key_of(1) }] }
+            apply(mut s, Lsn { raw: s.applied().raw + 1 }, Batch { writes, is_checkpoint })?
+            assert is_too_old(snapshot)?
+            let stats = env.stats()
+            let active: u64 = if is_checkpoint { 0 } else { 2 }
+            assert stats.active_memtable_bytes == active * SLAB_BYTES
+            assert stats.snapshot_slab_bytes == 0
+            assert free_slabs(env) == 2 - active
+            // It would have risen if snapshots had ever kept more than they may, however briefly.
+            assert env_watermark(env) == 0
+        }
+    }
+}
+
+test "a memtable above the snapshot budget never counts for snapshots, though others are older" {
+    provide { MemoryTables, Tail } {
+        // The flush of the large memtable comes with a record that needs new slabs, or with a
+        // checkpoint that needs none.
+        for is_checkpoint in [false, true] {
+            let env = env_sharing(4, 2, true)
+            defer Env.release(move env)
+            let a = Store.create_in(env, tiny(), local())?
+            defer Store.close(move a)
+            write_one(mut a, false)?
+            let oldest = a.snapshot()?
+            defer Snapshot.release(move oldest)
+            checkpoint(mut a)?
+            a.trim_free_slabs()
+            assert a.memtable_bytes() == 0
+            assert env.stats().snapshot_slab_bytes == 2 * SLAB_BYTES
+            let config = heavy()
+            config.cycle_records_max = 2
+            let b = Store.create_in(env, config, local())?
+            defer Store.close(move b)
+            assert !refuses(mut b, 1, mut large_record(3))?
+            assert b.memtable_bytes() == 4 * SLAB_BYTES
+            let newer = b.snapshot()?
+            defer Snapshot.release(move newer)
+            // Letting go of `oldest` would not make room for this memtable.
+            assert !refuses(mut b, 2, mut Record.new(is_checkpoint))?
+            for _ in 0..40 {
+                let _ = refuses(mut b, b.applied().raw + 1, mut tiny_record(100, false))?
+                let _ = refuses(mut a, a.applied().raw + 1, mut tiny_record(100, false))?
+                let stats = env.stats()
+                let all = stats.active_memtable_bytes + stats.snapshot_slab_bytes
+                assert stats.snapshot_slab_bytes <= 2 * SLAB_BYTES
+                assert all + free_slabs(env) * SLAB_BYTES == 6 * SLAB_BYTES
+            }
+            assert a.applied().raw > 2
+            assert b.applied().raw > 2
+            assert is_too_old(newer)?
+            assert !is_too_old(oldest)?
+            assert env_watermark(env) == 0
+        }
+    }
+}
+
+test "the watermark rises when a store lets go of too little for the others" {
+    let env = env_of(3, 2, 0)
+    defer Env.release(move env)
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
+    let c = let_in(env, tiny(), 0)?
+    assert note_snapshots(env, a, 2, 5) == 0
+    assert note_snapshots(env, b, 4, 6) == 6
+    // `a` has done what the watermark asked, and `b` keeps too much alone.
+    assert note_snapshots(env, a, 0, 0) == 7
+    assert note_snapshots(env, b, 2, 9) == 0
+    // `b` is enough once `c` lets go, so another store without snapshots takes nothing from it.
+    assert note_snapshots(env, c, 2, 8) == 9
+    assert note_snapshots(env, a, 0, 0) == 9
+}
+
+test "the watermark goes by each memtable of a store, not only by its oldest" {
+    let env = env_of(3, 6, 0)
+    defer Env.release(move env)
+    let a = let_in(env, tiny(), 0)?
+    let b = let_in(env, tiny(), 0)?
+    let c = let_in(env, tiny(), 0)?
+    // Memtables with the stamps 1, 3 and 7, of two slabs each.
+    assert note_ages(env, a, 6, 2, 1, 7) == 0
+    assert note_ages(env, b, 4, 4, 5, 5) == 2
+    // `a` still has to do what the watermark asked, and nothing more until it reports again.
+    assert note_ages(env, a, 6, 2, 1, 7) == 2
+    assert env_watermark(env) == 2
+    assert note_ages(env, a, 4, 2, 3, 7) == 4
+    assert note_ages(env, a, 2, 2, 7, 7) == 0
+    // Without the oldest of `b`, there is still too much, and all that is known is its last stamp.
+    assert note_ages(env, b, 8, 2, 2, 8) == 4
+    assert note_snapshots(env, a, 0, 0) == 4
+    assert note_ages(env, b, 9, 2, 2, 8) == 4
+    assert note_snapshots(env, c, 0, 0) == 9
+}
+
+/// A store in `env` that nothing waits for, with memtables of any size up to that of `env`.
+priv fn store_of_ages(env: Env) -> Store
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create_in(env, heavy(), local())?
+    errdefer Store.close(move s)
+    checkpoint(mut s)?
+    s
+}
+
+/// Fills a memtable of `slabs` slabs, and returns a snapshot that keeps it.
+priv fn keep_slabs(env: Env, mut s: Store, slabs: u64) -> Snapshot
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, TooBusy, std.sys.IoError, Corrupt }
+{
+    // The first slab is that of the tree.
+    assert !refuses(mut s, s.applied().raw + 1, mut large_record(slabs - 1))?
+    s.trim_free_slabs()
+    assert s.memtable_bytes() == slabs * SLAB_BYTES
+    // So that no two snapshots have the same stamp.
+    env.shared.with { parts => { let _ = parts.clock.fetch_add(1, .AcqRel) } }
+    s.snapshot()?
+}
+
+test "snapshots of a store that are newer than those of another count beside them" {
+    provide { MemoryTables, Tail } {
+        // `b` keeps too much beside the newer memtable of `a`, or just as much as fits.
+        for of_b in [4u64, 2] {
+            let env = env_sharing(6, 4, true)
+            defer Env.release(move env)
+            let a = store_of_ages(env)?
+            defer Store.close(move a)
+            let b = store_of_ages(env)?
+            defer Store.close(move b)
+            let oldest = keep_slabs(env, mut a, 2)?
+            defer Snapshot.release(move oldest)
+            checkpoint(mut a)?
+            a.trim_free_slabs()
+            let middle = keep_slabs(env, mut b, of_b)?
+            defer Snapshot.release(move middle)
+            let newest = keep_slabs(env, mut a, 2)?
+            defer Snapshot.release(move newest)
+            checkpoint(mut a)?
+            a.trim_free_slabs()
+            assert env.stats().snapshot_slab_bytes == 4 * SLAB_BYTES
+            let next = Lsn { raw: b.applied().raw + 1 }
+            apply(mut b, next, Batch { writes: [], is_checkpoint: true })?
+            let is_too_much = of_b == 4
+            assert is_too_old(middle)? == is_too_much
+            // If `b` needs the room of the oldest, that goes once `a` goes on. This is before `b`
+            // does so itself, or its own snapshot would go in place of that.
+            let kept: u64 = if is_too_much { 4 } else { 6 }
+            assert env.stats().snapshot_slab_bytes == kept * SLAB_BYTES
+            write_one(mut a, false)?
+            assert is_too_old(oldest)? == !is_too_much
+            publish(mut b)
+            b.trim_free_slabs()
+            for _ in 0..12 {
+                let _ = refuses(mut b, b.applied().raw + 1, mut large_record(1))?
+                let _ = refuses(mut a, a.applied().raw + 1, mut large_record(1))?
+                let stats = env.stats()
+                let in_use = stats.active_memtable_bytes + stats.snapshot_slab_bytes
+                assert stats.snapshot_slab_bytes <= 4 * SLAB_BYTES
+                assert in_use + free_slabs(env) * SLAB_BYTES == 10 * SLAB_BYTES
+            }
+            assert !is_too_old(newest)?
+            assert is_too_old(middle)? == is_too_much
+        }
+    }
+}
+
+test "a store with snapshots of several ages lets go of no more than it has to" {
+    provide { MemoryTables, Tail } {
+        // The last memtable needs the room of the first, of the first two, or of all.
+        for (last, live) in [
+            (2u64, [false, true, true]), (4, [false, false, true]), (5, [false, false, false]),
+        ] {
+            let env = env_sharing(6, 4, true)
+            defer Env.release(move env)
+            let s = store_of_ages(env)?
+            defer Store.close(move s)
+            let snapshots = Vec.new_linear<Snapshot>()
+            defer Vec.drain_with(move snapshots) { move one => Snapshot.release(move one) }
+            for slabs in [2u64, 2, last] {
+                snapshots.push(keep_slabs(env, mut s, slabs)?)
+                checkpoint(mut s)?
+                s.trim_free_slabs()
+                assert env.stats().snapshot_slab_bytes <= 4 * SLAB_BYTES
+                assert free_slabs(env) * SLAB_BYTES + env.stats().snapshot_slab_bytes
+                    == 10 * SLAB_BYTES
+            }
+            assert live_of(snapshots)? == live
+            // It never had more than it may, so `Env` asked nobody.
+            assert env_watermark(env) == 0
+        }
+    }
+}
+
+test "a store that would still lack slabs after its flush does not flush" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(9, 0, false)
+        defer Env.release(move env)
+        let config = heavy()
+        let other = Store.create_in(env, config, local())?
+        defer Store.close(move other)
+        // Each record ends its cycle, so the memtable of the first one still waits for its flush.
+        config.cycle_records_max = 1
+        let small = Store.create_in(env, config, local())?
+        defer Store.close(move small)
+        assert !refuses(mut small, 1, mut large_record(1))?
+        assert small.phase is .Flush(_)
+        grab_all(mut other)?
+        // `refuses` checks that no root and no slab has changed.
+        assert refuses(mut small, 2, mut large_record(3))?
+        assert small.phase is .Flush(_)
+        other.trim_free_slabs()
+        checkpoint(mut other)?
+        other.trim_free_slabs()
+        assert !refuses(mut small, 2, mut large_record(3))?
+    }
+}
+
+test "a record that waits for its root keeps its slabs, unless the host trims them" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(4, 0, false)
+        defer Env.release(move env)
+        let s = store_before_flush(env)?
+        defer Store.close(move s)
+        let other = Store.create_in(env, heavy(), local())?
+        defer Store.close(move other)
+        grab_all(mut other)?
+        let next = Batch { writes: [.Delete { key: key_of(1) }], is_checkpoint: true }
+        let lsn = Lsn { raw: s.applied().raw + 1 }
+        assert try { s.apply(lsn, next)?; false } catch {
+            ApplyError.RootWaiting => true
+            e => fail e
+        }
+        publish(mut s)
+        assert s.memtable_bytes() == 2 * SLAB_BYTES
+        s.trim_free_slabs()
+        assert s.memtable_bytes() == 0
+        grab_all(mut other)?
+        assert refuses(mut s, lsn.raw, mut next.record())?
+    }
+}
+
+/// Takes all slabs that it can get and gives them back, `turns` times.
+priv fn grab_and_return(env: Env, turns: u64) -> bool needs { TableFiles, Operators } {
+    try {
+        let s = Store.create_in(env, heavy(), local())?
+        defer Store.close(move s)
+        for _ in 0..turns {
+            grab_all(mut s)?
+            checkpoint(mut s)?
+            s.trim_free_slabs()
+        }
+        true
+    } catch {
+        ConfigError.TooSmall | ConfigError.TooLarge | ConfigError.TooFewLevels => false
+        MemoryFull {} => false
+        ApplyError.OutOfOrder | ApplyError.RecordTooLarge | ApplyError.RootWaiting => false
+        ApplyError.MemoryFull => false
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+test "beside a store that takes every free slab, a refusal never follows a flush" (seed: u64) {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let env = env_sharing(5, 2, false)
+        defer Env.release(move env)
+        let r = Random { state: seed }
+        let t = tenant_until_checkpoint(env, seed)?
+        defer Tenant.close(move t)
+        let held = Vec.new_linear<Snapshot>()
+        defer Vec.drain_with(move held) { move one => Snapshot.release(move one) }
+        scope {
+            let other = fork { grab_and_return(env, 100) }
+            errdefer std.tasks.Task.cancel(move other)
+            for i in 0..t.log.len() {
+                let record = t.log[i].1.record()
+                let has_waited = false
+                // Bounded: the other store ends, or gives its slabs back before that.
+                loop {
+                    let before = trace_of(t.store)
+                    let refused: Option<ApplyError> = try {
+                        t.store.apply_record(t.log[i].0, mut record)?
+                        .None
+                    } catch {
+                        ApplyError.MemoryFull => .Some(.MemoryFull)
+                        ApplyError.RootWaiting => .Some(.RootWaiting)
+                        e => fail e
+                    }
+                    match refused {
+                        .None => break
+                        .Some(.MemoryFull) => {
+                            assert trace_of(t.store) == before
+                            assert !has_waited // The slabs were there when it asked for the root.
+                        }
+                        .Some(_) => {
+                            assert !has_waited
+                            has_waited = true
+                            publish(mut t.store)
+                        }
+                    }
+                }
+                if r.below(20) == 0 { held.push(t.store.snapshot()?) }
+                if held.len() > 2 { Snapshot.release(held.remove(0)?) }
+            }
+            assert std.tasks.Task.join_ok(move other)
+        }
+        assert t.store.root_defined() == t.alone[t.log.len() - 1]
+    }
+}
+
+test "4 of 5 slabs are crowded, so a checkpoint makes room for another store" {
+    provide { MemoryTables, Tail } {
+        let env = env_sharing(5, 0, false)
+        defer Env.release(move env)
+        let stores = Vec.new_linear<Store>()
+        defer Vec.drain_with(move stores) { move s => Store.close(move s) }
+        for _ in 0..3 { stores.push(Store.create_in(env, tiny(), local())?) }
+        for i in 0..2 { write_one(mut stores[i], false)? }
+        assert active_of(env, stores) == 4
+        assert refuses(mut stores[2], 1, mut tiny_record(100, false))?
+        checkpoint(mut stores[0])?
+        assert stores[0].memtable_bytes() == 0
+        assert active_of(env, stores) == 2
+        assert !refuses(mut stores[2], 1, mut tiny_record(100, false))?
+        assert active_of(env, stores) == 4
+    }
 }

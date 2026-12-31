@@ -1,5 +1,5 @@
 /// The C interface of a store. `rust/src/ffi.rs` is the other side of it, and `read.blood` has the
-/// calls that read.
+/// calls that read, and `export.blood` those that export.
 ///
 /// A store, a snapshot or a scan is a number the host passes back. Calls on different ones may run
 /// at the same time, on any threads. Two calls on the same one may not: the later gets `BUSY`.
@@ -16,7 +16,6 @@ namespace xf.embed
 /// that is done only once.
 priv const STORE: std.hot.BoxKey<xf.disk.Store> = std.hot.box_key<xf.disk.Store>()
 priv const LOAN: std.hot.BoxKey<xf.disk.Loan> = std.hot.box_key<xf.disk.Loan>()
-priv const EXPORT: std.hot.BoxKey<xf.disk.Export> = std.hot.box_key<xf.disk.Export>()
 
 /// Calls `f` with what the host calls `raw`. Nobody else can use it meanwhile.
 @inline
@@ -309,93 +308,28 @@ pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
     }
 }
 
+/// The memory that the store's own memtables take now: see `xf.Store.memtable_bytes`.
+@export("xf_store_memtable_bytes")
+pub fn c_store_memtable_bytes(store: u64, mut bytes: u64) -> i32 {
+    with_box<xf.disk.Store>(store, STORE) { held =>
+        bytes = held.memtable_bytes()
+        OK
+    }
+}
+
+/// Gives slabs that no memtable has back to the environment: see `xf.Store.trim_free_slabs`.
+@export("xf_store_trim_free_slabs")
+pub fn c_store_trim_free_slabs(store: u64) -> i32 {
+    with_box<xf.disk.Store>(store, STORE) { held =>
+        held.trim_free_slabs()
+        OK
+    }
+}
+
 /// Copies `bytes` to `out` if they fit. Sets `len` in either case.
 priv fn give(bytes: Vec<u8>, mut out: [u8], mut len: u64) -> i32 {
     len = bytes.len()
     if len > out.len { return TOO_SMALL }
     let _ = std.slice.copy_from<u8>(mut out[0..len], bytes.view_of())
     OK
-}
-
-/// Begins an export of the published root. The host has to release it.
-@export("xf_export")
-pub fn c_export(store: u64, mut made: u64) -> i32 {
-    with_box<xf.disk.Store>(store, STORE) { held =>
-        let begun = try held.export()
-        let own = match move begun {
-            .Ok(e) => move e
-            .Err(_) => return EXPORT_UNDERWAY
-        }
-        match std.hot.try_box_new_shared_with_key<xf.disk.Export>(move own, EXPORT) {
-            .Ok(raw) => {
-                made = raw
-                OK
-            }
-            .Err(extra) => {
-                xf.disk.Export.release(move extra)
-                TOO_MANY
-            }
-        }
-    }
-}
-
-/// The root that is exported: its LSN, and the 32 bytes that name it.
-@export("xf_export_root")
-pub fn c_export_root(made: u64, mut lsn: u64, mut id: [u8]) -> i32 {
-    if id.len != 32 { return INVALID }
-    with_box<xf.disk.Export>(made, EXPORT) { held =>
-        let root = held.root()
-        lsn = root.lsn.raw
-        for i in 0..32u64 { id[i] = root.id.raw[i] }
-        OK
-    }
-}
-
-/// Copies the root to `to`. On `OK` it is durable; `count` has the fields of `ExportCount`.
-@export("xf_export_copy_to")
-pub fn c_export_copy_to(made: u64, to: [u8], mut count: [u64]) -> i32 {
-    if count.len != 4 { return INVALID }
-    let name = std.text.from_utf8_slice(to) catch { std.Malformed { .. } => return INVALID }
-    with_box<xf.disk.Export>(made, EXPORT) { held =>
-        provide { xf.disk.RealFiles } {
-            try {
-                let done = held.copy_to(name)?
-                count[0] = done.tables_copied
-                count[1] = done.bytes_copied
-                count[2] = done.tables_kept
-                count[3] = done.bytes_kept
-                OK
-            } catch {
-                std.sys.IoError { .. } => IO
-                xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => CORRUPT
-                xf.disk.ExportRefused.Locked => LOCKED
-                xf.disk.ExportRefused.Taken => TAKEN
-                xf.disk.ExportRefused.TargetDamaged => TARGET_DAMAGED
-                xf.disk.ExportRefused.StoreClosed => STORE_CLOSED
-            }
-        }
-    }
-}
-
-/// Gives an export back, finished or not, so that the store can delete the tables of its root.
-@export("xf_export_release")
-pub fn c_export_release(made: u64) -> i32 {
-    retire_box<xf.disk.Export>(made, EXPORT) { move held =>
-        xf.disk.Export.release(move held)
-    }
-}
-
-/// Exports in `path`, oldest first: each LSN as eight bytes little-endian, then its 32-byte id.
-@export("xf_exports_in")
-pub fn c_exports_in(path: [u8], mut out: [u8], mut len: u64) -> i32 {
-    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
-    provide { xf.disk.RealFiles } {
-        let roots = xf.disk.exports_in(name) catch { std.sys.IoError { .. } => return IO }
-        let bytes: Vec<u8> = []
-        for root in roots {
-            bytes.push_u64_le(root.lsn.raw)
-            bytes.push_bytes(root.id.raw)
-        }
-        give(bytes, mut out, mut len)
-    }
 }

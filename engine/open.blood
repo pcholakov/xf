@@ -2,6 +2,10 @@
 /// and only then reserves its memtables. A new store does the same without tables.
 namespace xf
 
+/// The root was written with other operators.
+@derive(Copy)
+pub struct WrongOperators {}
+
 /// Reads the tables of a store that opens. Counts for each what the manifest did not say, before it
 /// reads the next one. `store` is what `env_begin_open` returned for `counted` bytes.
 priv fn read_tables_in(

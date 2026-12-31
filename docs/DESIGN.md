@@ -127,7 +127,7 @@ They meet in two places:
   else.
 - **The root.** After a cycle ends, `Store.unpublished` returns the manifest to store. Once it is
   durable, `Store.mark_published` says so. A record that would end the next cycle before that fails
-  with `RootWaiting` and changes nothing, so the engine never waits.
+  with `RootWaiting` and is not applied, so the engine never waits.
 
 *Considered instead:* an engine that hands finished tables over with the root, and does no I/O at
 all. We built that first. But a cycle can rewrite gigabytes, and all of it stayed in memory until
@@ -231,7 +231,9 @@ that input, the last table can still be small.
 
 The last cycle's memtable is turned into tables while the first sixteenth of a cycle's limit is used
 up, each record doing its share. The root that this defines is there from a fixed record on, so
-replicas define it at the same one. Compaction starts then, and has the rest of the first half.
+replicas define it at the same one. Compaction starts then, and has the rest of the first half. There
+is one exception: with `EnvConfig.shared_memtables`, a store that needs the memory of that memtable
+finishes it early. The root is the same, and names the same LSN.
 
 Each half's outputs become visible at a fixed record. For the first half, it is the first record at
 which the cycle has used half of either limit, bytes or records. For the second half, it is the
@@ -626,6 +628,10 @@ are not a hard process RSS ceiling, because Section 8 of
   previous memtable, and 17 for `1/16` of a cycle. Each part also has room for one record of maximum
   size with as many entries as fit. A store that cannot reserve them is refused at open with
   `MemoryFull`; `apply` never waits for slabs.
+- **`shared_memtables`:** off by default. If set, stores reserve no slabs and share
+  `memtable_bytes_max` as they need it, so many more fit. A record then goes in only if the store
+  can get every slab that it may need. Otherwise `apply` returns retryable `MemoryFull`, and
+  no LSN or root changes ([Memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share)).
 - **`snapshot_slab_bytes_max`:** shared slab budget for memtables that only snapshots need. When all
   stores exceed it, the oldest such memtables across stores expire (`SnapshotTooOld`). A store
   without records cannot let go until its next record or close.
@@ -739,8 +745,10 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
     silently would give replicas different record counts, and so different roots.
   - `OutOfOrder`: the LSN is at or below the applied one. The store is unchanged, and the caller has
     lost its place. Replay starts exactly after `lsn_durable`.
-  - `RootWaiting`: the last root is not published yet. The store is unchanged. `xf.disk` publishes
-    it and applies the record again, so its callers never see this.
+  - `RootWaiting`: the last root is not published yet, and either the record ends a cycle or the
+    tables that this root replaced have to go first. The record is not applied. `xf.disk` publishes
+    the root and applies the record again, so its callers never see this. The store keeps the
+    slabs for the record until then.
   - `MemoryFull`: the tables of all stores in the `Env` need more memory than they may take. The
     condition is global to the `Env`, not local to the store. The record is not applied: the applied
     LSN, the keys and the values stay as they were, and the store goes on. But the store has tried
@@ -751,7 +759,9 @@ takes no more records, and `xf.disk` turns it into `Stopped`.
     runs cleanup (`apply`, or `publish` when a root waits), closes, or is reclaimed—or when the
     operator raises `metadata_bytes_max` or `cache_bytes_max` sufficiently. Releasing a snapshot
     alone does not free its table metadata immediately. Then the caller applies the same record
-    again.
+    again. With `EnvConfig.shared_memtables`, `MemoryFull` can also mean that the memtables of all
+    stores take too much. Then no LSN or root has changed, and it clears once other stores give slabs
+    back. Snapshots have expired only if tables took too much as well.
   - `Stopped`, from `xf.disk` only: this machine failed, for example because its disk is full, a
     sync failed or a table is damaged. The record is still valid. The caller must reopen the store
     and replay, and never skip the record.

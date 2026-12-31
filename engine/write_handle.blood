@@ -1,0 +1,420 @@
+/// What the writer of a store takes from `Env`, and what it gives back: slabs for its memtables,
+/// and word of what its snapshots and tables keep.
+///
+/// Each function here may take the lock of the `ReadState` and those of `Env`, but never one while
+/// it holds another: see read_handle.blood. Only the thread that applies records calls them.
+namespace xf
+
+/// Reserves the memory for the memtables of a store with this `Config`, so that it can write, and
+/// counts what its tables take. `store` is what `env_begin_open` returned.
+priv fn read_handle_admit(h: ReadHandle, store: StoreId, config: Config) fails { MemoryFull } {
+    assert h.tenancy.with { t => t.store.load(.Acquire) } == 0
+    let metadata_bytes = h.with { mut s => s.metadata_bytes }
+    let is_admitted = h.tenancy.with { t =>
+        let reserved = env_slabs_reserved(t.env, config)
+        env_admit(t.env, store, reserved, metadata_bytes) catch { MemoryFull {} => return false }
+        t.store.store(store.raw, .Release)
+        true
+    }
+    if !is_admitted { fail MemoryFull {} }
+}
+
+/// The slabs in memtables that only pins need, and how many of them the oldest one has. That one
+/// goes once all pins expire that are not newer than the stamp `relief`, and all of them go with
+/// those up to `relief_last`. All four are 0 if there are none.
+@derive(Copy)
+priv struct PinnedOnly {
+    priv slabs: u64,
+    priv oldest_slabs: u64,
+    priv relief: u64,
+    priv relief_last: u64,
+}
+
+priv fn no_pinned_only() -> PinnedOnly {
+    PinnedOnly { slabs: 0, oldest_slabs: 0, relief: 0, relief_last: 0 }
+}
+
+/// Finds what only pins need. Memtables that nothing needs must be gone: see `drop_unused`.
+priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
+    let out = no_pinned_only()
+    let oldest = s.now.cycle_oldest
+    s.memtables.for_each { cycle, m =>
+        let slabs = m.memory_bytes() / SLAB_BYTES // Exact.
+        if cycle < s.now.cycle_oldest && slabs > 0 {
+            out.slabs += slabs
+            if cycle < oldest {
+                oldest = cycle
+                out.oldest_slabs = slabs
+            }
+        }
+    }
+    if out.slabs == 0 { return out }
+    s.pins.for_each { _, pin =>
+        if pin_oldest_cycle(pin) <= oldest && oldest <= pin.point.cycle {
+            out.relief = std.num.max(out.relief, pin.stamp)
+        }
+        if pin.stamp > out.relief_last && pin_keeps_slabs(s, pin) { out.relief_last = pin.stamp }
+    }
+    out
+}
+
+/// Whether the pin keeps a memtable with slabs that the store does not need itself.
+priv fn pin_keeps_slabs(s: ReadState, p: Pin) -> bool {
+    // At most two cycles.
+    for cycle in pin_oldest_cycle(p)..std.num.min(p.point.cycle + 1, s.now.cycle_oldest) {
+        if s.memtables.get_view(cycle) is .Some(m) && m.memory_bytes() > 0 { return true }
+    }
+    false
+}
+
+/// Whether `Env` wants the pin gone: it is older than `watermark`, and keeps a memtable that the
+/// store does not need itself.
+priv fn pin_is_pressed(p: Pin, now: ReadPoint, watermark: u64) -> bool {
+    p.stamp < watermark && pin_oldest_cycle(p) < now.cycle_oldest
+}
+
+/// Whether there is a pin that `read_state_relieve` would find.
+priv fn read_state_is_pressed(s: ReadState, watermark: u64) -> bool {
+    let is_pressed = false
+    s.pins.for_each { _, pin =>
+        is_pressed = is_pressed || pin_is_pressed(pin, s.now, watermark)
+    }
+    is_pressed
+}
+
+/// Expires the pins that `Env` wants gone. What only they needed goes with the next `drop_unused`.
+priv fn read_state_relieve(mut s: ReadState, watermark: u64) {
+    if watermark == 0 { return }
+    for id in s.pins.keys_view().to_vec() {
+        if s.pins.get_view(id) is .Some(pin) && pin_is_pressed(pin, s.now, watermark) {
+            let _ = s.pins.remove(id)
+        }
+    }
+}
+
+/// After a record: a slab that the store is not likely to need soon. None while another record like
+/// `entries` could need it at once.
+priv fn read_state_surplus(mut s: ReadState, entries: EntryList) -> Option<OwnedSlab> {
+    let wanted = read_state_slabs_wanted(s, entries, 0, entries.len())
+    if s.slabs.free.len() <= wanted { return .None }
+    s.slabs.shrink()
+}
+
+/// The free slabs with which the store would have more than `slabs_max` for its own memtables.
+priv fn read_state_excess(mut s: ReadState, slabs_max: u64) -> Vec<OwnedSlab> {
+    let own = own_slabs(s)
+    assert own <= slabs_max
+    slab_pool_trim(mut s.slabs, slabs_max - own)
+}
+
+/// A record that is about to be written.
+@derive(Copy)
+priv struct RecordSize {
+    priv entries: u64,
+    priv bytes: u64,
+    /// The `cycle_cost` of all records of the cycle, with this one.
+    priv cost: u64,
+}
+
+/// The size of a record in a cycle whose records so far cost `cost_before`.
+priv fn record_size(cost_before: u64, entries: u64, bytes: u64) -> RecordSize {
+    RecordSize { entries, bytes, cost: cost_before + cycle_cost(entries, bytes) }
+}
+
+/// What a record needs of `Env`.
+@derive(Copy)
+priv struct RecordNeed {
+    /// The free slabs with which it goes in.
+    priv wanted: u64,
+    /// Those of them that the pool lacks.
+    priv short: u64,
+    /// How many fewer the store would need in all if the last cycle's memtable was in tables.
+    priv after_flush: u64,
+}
+
+/// Finds the slabs that a whole record can need.
+///
+/// `memtable_slabs_wanted` can ask for far too many, since it takes all entries so far for small
+/// ones. So the newest memtable has a bound of its own, whatever the one before it takes: what any
+/// memtable of this cost can need. Both together never need more than the store may have.
+priv fn read_state_record_need(s: ReadState, r: RecordSize) -> RecordNeed {
+    let .Some(m) = s.memtables.get_view(s.now.cycle) else { assert false }
+    let own = own_slabs(s)
+    let newest = m.memory_bytes() / SLAB_BYTES // Exact.
+    let newest_max = memtable_slabs_for(r.cost, SLAB_BYTES)
+    assert newest <= newest_max
+    assert newest_max <= s.slabs_max
+    let wanted = std.num.min(memtable_slabs_wanted(m, r.entries, r.bytes), newest_max - newest)
+    let in_all = std.num.min(own + wanted, s.slabs_max)
+    RecordNeed {
+        wanted,
+        short: in_all.saturating_sub(own + s.slabs.free.len()),
+        after_flush: in_all - (newest + wanted),
+    }
+}
+
+/// Gets the store every slab that a record may need, before any of it is written. So with
+/// `EnvConfig.shared_memtables`, it goes in whole or not at all. Otherwise this does nothing, since
+/// the store reserved enough when it was let in.
+///
+/// Returns false if the caller `can_flush` the last cycle's memtable, and has to do so first. The
+/// slabs of that one are then enough, with those that this takes. No other store can get them: see
+/// `ReadState.slabs_wanted`. So once this has returned, the record is never refused for slabs.
+///
+/// If `Env` has too few even so, this fails and nothing changes. Then other stores have to give
+/// slabs back first.
+priv fn read_handle_reserve(h: ReadHandle, r: RecordSize, can_flush: bool) -> bool
+    fails { ApplyError }
+{
+    let (is_there, has_to_flush): (bool, bool) = (true, false)
+    h.tenancy.with { t =>
+        if !env_is_sharing(t.env) { return }
+        let need = RecordNeed { wanted: 0, short: 0, after_flush: 0 }
+        let free: Vec<OwnedSlab> = []
+        std.sync.Shared.with_mutex(h.shared) { mut s =>
+            need = read_state_record_need(s, r)
+            s.slabs_wanted = if need.short == 0 { need.wanted } else { 0 }
+            if need.short > 0 { free = std.mem.take(mut s.slabs.free) }
+        }
+        if need.short == 0 { return }
+        is_there = env_take_slabs(t.env, tenancy_store(t), need.short, mut free) == 0
+        if !is_there && can_flush {
+            let rest = need.short.saturating_sub(need.after_flush)
+            has_to_flush = env_take_slabs(t.env, tenancy_store(t), rest, mut free) == 0
+        }
+        std.sync.Shared.with_mutex(h.shared) { mut s =>
+            s.slabs.free = std.mem.take(mut free)
+            if is_there || has_to_flush { s.slabs_wanted = need.wanted }
+        }
+    }
+    if !is_there && !has_to_flush { fail ApplyError.MemoryFull }
+    is_there
+}
+
+/// Whether `read_handle_reserve` would return false for a record like this now. Takes nothing.
+priv fn read_handle_awaits_flush(h: ReadHandle, r: RecordSize) -> bool {
+    h.tenancy.with { t =>
+        if !env_is_sharing(t.env) { return false }
+        let need = std.sync.Shared.with_mutex(h.shared) { mut s => read_state_record_need(s, r) }
+        if need.short == 0 { return false }
+        let missing = env_slabs_missing(t.env, need.short)
+        missing > 0 && missing <= need.after_flush
+    }
+}
+
+/// Moves memtables that only snapshots still need from the budget for memtables to the one for
+/// snapshots. In the same turn, this gets the `short` slabs that the next record then lacks. The
+/// pool gets them, with `free`.
+///
+/// If snapshots of this store have to expire first, for that budget to hold, nothing moves. Then
+/// this returns the watermark for them, and otherwise 0. So `Env` neither counts those memtables
+/// for snapshots nor gives out slabs in their place while they are still here.
+priv fn read_handle_hand_over(
+    h: ReadHandle,
+    report: StoreReport,
+    short: u64,
+    move free: Vec<OwnedSlab>,
+) -> u64 {
+    let slabs = move free
+    let watermark: u64 = 0
+    h.tenancy.with { t =>
+        let store = tenancy_store(t)
+        let missing = env_take_slabs_after(t.env, store, short, mut slabs) { mut book =>
+            let .Some(i) = env_book_find(book, store) else { return true }
+            let before = book.uses[i]
+            env_book_note(mut book, store, report)
+            t.env.shared.with { parts =>
+                let max = parts.config.snapshot_slab_bytes_max / SLAB_BYTES // Rounds down.
+                let now = parts.watermark.load(.Acquire)
+                watermark = env_book_own_watermark(book, now, max, report.relief)
+            }
+            if watermark > 0 { book.uses[i] = before }
+            watermark == 0
+        }
+        assert missing == 0 // The store had as many before: see `read_handle_reserve`.
+    }
+    h.with { mut s => { s.slabs.free = std.mem.take(mut slabs) } }
+    watermark
+}
+
+/// Gives back what `read_handle_reserve` kept, if anything, for a record that does not go in now.
+priv fn read_handle_unreserve(h: ReadHandle) {
+    let wanted: u64 = 0
+    h.with { mut s => { wanted = std.mem.replace(mut s.slabs_wanted, 0) } }
+    if wanted > 0 { read_handle_trim(h) }
+}
+
+/// Adds the writes of the record at `lsn`, not much more than `LOCK_SLICE_BYTES` under each lock.
+/// Reads see them all at once, after the last.
+///
+/// With `EnvConfig.shared_memtables`, `read_handle_reserve` must have made room for the record.
+/// Then no slice may ask for more, as the record could not stop halfway.
+priv fn read_handle_write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
+    h.tenancy.with { t =>
+        let is_reserved = env_is_sharing(t.env)
+        let next: Option<u64> = .Some(0)
+        let surplus: Option<OwnedSlab> = .None
+        // Bounded: a pass that writes nothing gets the slabs with which the next one can.
+        while next is .Some(first) {
+            let short: u64 = 0
+            let free: Vec<OwnedSlab> = []
+            std.sync.Shared.with_mutex(h.shared) { mut s =>
+                if !is_reserved { short = read_state_slabs_short(s, entries, first) }
+                if short > 0 {
+                    free = std.mem.take(mut s.slabs.free)
+                } else {
+                    next = read_state_write(mut s, lsn, entries, first)
+                    if next is .None {
+                        s.slabs_wanted = 0
+                        surplus = read_state_surplus(mut s, entries)
+                    }
+                }
+            }
+            if short == 0 { continue }
+            let missing = env_take_slabs(t.env, tenancy_store(t), short, mut free)
+            assert missing == 0
+            std.sync.Shared.with_mutex(h.shared) { mut s =>
+                s.slabs.free = std.mem.take(mut free)
+            }
+        }
+        if move surplus is .Some(slab) { env_return_slabs(t.env, tenancy_store(t), [slab]) }
+        let sample = env_samples(t.env)
+        if t.sample_seen.load(.Relaxed) != sample {
+            t.sample_seen.store(sample, .Relaxed)
+            env_note_active(t.env, tenancy_store(t), sample)
+        }
+    }
+}
+
+/// Gives every slab back that no memtable has, except for `ReadState.slabs_wanted`.
+priv fn read_handle_trim(h: ReadHandle) {
+    let unused: Vec<OwnedSlab> = []
+    h.with { mut s => { unused = slab_pool_trim(mut s.slabs, s.slabs_wanted) } }
+    if unused.is_empty() { return }
+    h.tenancy.with { t => env_return_slabs(t.env, tenancy_store(t), std.mem.take(mut unused)) }
+}
+
+/// Tells `Env` what the store's tables take, after some were added.
+priv fn read_handle_note_metadata(h: ReadHandle) {
+    let bytes = h.with { mut s => s.metadata_bytes }
+    h.tenancy.with { t => env_note_metadata(t.env, tenancy_store(t), bytes) }
+}
+
+/// Whether the tables of all stores together take more than they may, even with what the cache can
+/// lend. Takes no lock.
+priv fn read_handle_has_excess(h: ReadHandle) -> bool {
+    h.tenancy.with { t => env_metadata_excess(t.env) > 0 }
+}
+
+/// Whether `read_handle_drop_unused` must follow. Either `Env` wants snapshots gone, since those of
+/// all stores together keep too much. Or a released snapshot or a closed scan has let go of an old
+/// memtable. If others still keep that one, `Env` has to hear which of them is the newest now.
+priv fn read_handle_is_pressed(h: ReadHandle) -> bool {
+    h.tenancy.with { t =>
+        let watermark = env_watermark(t.env)
+        let unpinned = t.unpinned_old.load(.Acquire)
+        let has_let_go = unpinned != t.unpinned_seen.load(.Relaxed)
+        if !has_let_go && watermark == t.watermark_seen.load(.Relaxed) {
+            false
+        } else {
+            t.watermark_seen.store(watermark, .Relaxed)
+            t.unpinned_seen.store(unpinned, .Relaxed)
+            has_let_go || std.sync.Shared.with_mutex(h.shared) { mut s =>
+                read_state_is_pressed(s, watermark)
+            }
+        }
+    }
+}
+
+/// Expires the oldest snapshots until the others stay within the limits in `options` and those of
+/// `Env`. Then drops everything that nothing needs: see `read_state_drop_unused`. A snapshot that
+/// would exceed the limit of `Env` expires before `Env` counts its memtable for snapshots.
+///
+/// While the tables of all stores take too much, the store lets go of its own snapshots that keep
+/// tables, the oldest first. It does not look at those of others, which do the same.
+///
+/// With `EnvConfig.shared_memtables`, slabs that only snapshots needed go back to `Env`, which did
+/// not count them among those of memtables. While these are crowded, the store keeps no free slab
+/// but those for the record that it is about to write.
+priv fn read_handle_drop_unused(h: ReadHandle, options: LocalOptions, root_sets: Vec<RunSet>) {
+    // For snapshots that keep memtables, and for those that keep tables.
+    let (watermark, watermark_tables): (u64, u64) = (0, 0)
+    // Each pass after the first expires at least one pin, or returns. There can be no more than
+    // `pins_before` such passes, and the last pass then finds nothing left.
+    let pins_before = h.with { s => s.pins.len() }
+    let is_sharing = h.tenancy.with { t => env_is_sharing(t.env) }
+    for _ in 0..pins_before + 2 {
+        let excess: Vec<OwnedSlab> = []
+        let pinned = no_pinned_only()
+        let (metadata_bytes, relief_tables): (u64, u64) = (0, 0)
+        let is_crowded = false
+        let (short, free): (u64, Vec<OwnedSlab>) = (0, [])
+        let reported: u64 = 0
+        h.with { mut s =>
+            let slabs_max = s.slabs_max
+            if is_sharing { slabs_max = std.num.min(slabs_max, read_state_active_slabs(s)) }
+            read_state_relieve(mut s, watermark)
+            relief_tables = read_state_drop_unused(mut s, options, root_sets, watermark_tables)
+            excess = read_state_excess(mut s, slabs_max)
+            pinned = read_state_pinned_only(s)
+            reported = std.mem.replace(mut s.slabs_reported, pinned.slabs)
+            metadata_bytes = s.metadata_bytes
+            // Before the flush, the last cycle's memtable still has what the record lacks.
+            if s.now.cycle_oldest == s.now.cycle {
+                short = s.slabs_wanted.saturating_sub(s.slabs.free.len())
+            }
+            assert short == 0 || pinned.slabs > reported
+            if pinned.slabs > reported { free = std.mem.take(mut s.slabs.free) }
+        }
+        let PinnedOnly { slabs, oldest_slabs, relief, relief_last } = pinned
+        let report = StoreReport { slabs, oldest_slabs, relief, relief_last, metadata_bytes }
+        if pinned.slabs > reported {
+            let first = read_handle_hand_over(h, report, short, std.mem.take(mut free))
+            if first > 0 {
+                watermark = first
+                h.with { mut s => { s.slabs_reported = reported } }
+                // More than the store may have, whatever expires.
+                h.tenancy.with { t =>
+                    env_return_slabs(t.env, tenancy_store(t), std.mem.take(mut excess))
+                }
+                continue
+            }
+        }
+        h.tenancy.with { t =>
+            let answer = env_report(t.env, tenancy_store(t), report, std.mem.take(mut excess))
+            watermark = answer.watermark
+            is_crowded = answer.is_crowded
+            let has_to_go = answer.metadata_excess > 0 && relief_tables > 0
+            watermark_tables = if has_to_go { relief_tables.saturating_add(1) } else { 0 }
+        }
+        let is_settled = pinned.slabs == 0 || pinned.relief >= watermark
+        if is_settled && watermark_tables == 0 {
+            if is_crowded { read_handle_trim(h) }
+            return
+        }
+    }
+    assert false
+}
+
+/// Lets go of everything, for a store that is closed, and gives its memory back to `Env`. Handles
+/// that are still held keep only the empty state. The cache keeps its blocks for other stores, if
+/// there can be any.
+priv fn read_handle_clear(h: ReadHandle) {
+    let cleared: Option<Cleared> = .None
+    h.with { mut s => { cleared = .Some(read_state_clear(mut s)) } }
+    let .Some(Cleared { memtables, slabs }) = move cleared else { assert false }
+    for cycle in memtables.keys_view().to_vec() {
+        let .Some(memtable) = memtables.remove(cycle) else { assert false }
+        Memtable.release(move memtable, mut slabs)
+    }
+    h.tenancy.with { t =>
+        if !t.is_private {
+            env_close_store(t.env, tenancy_store(t), std.mem.take(mut slabs.free))
+            return
+        }
+        slabs.free = []
+        t.env.reclaim(tenancy_store(t))
+        env_drain_free(t.env)
+        t.env.resize_cache(0)
+    }
+}

@@ -193,7 +193,7 @@ Since `v0.0.2`, an `Env` gives its stores one set of budgets to share. The host 
 
 | Budget in `EnvConfig` | What it covers | When it runs out |
 |---|---|---|
-| `memtable_bytes_max` | Active and flushing memtables, in fixed 1 MiB slabs. Each store reserves its share when it opens. | `open` fails with `MemoryFull`. An open store holds its reservation, so `apply` never waits for a slab. |
+| `memtable_bytes_max` | Active and flushing memtables, in fixed 1 MiB slabs. Each store reserves its share when it opens. | `open` fails with `MemoryFull`. An open store holds its reservation, so `apply` never waits for a slab. With `shared_memtables`, stores reserve nothing, and `apply` returns a retryable `MemoryFull` before it writes any of the record. |
 | `snapshot_slab_bytes_max` | Memtables that only snapshots still need | The oldest snapshots across stores expire with `SnapshotTooOld`. A store without records cannot respond, so those of other stores go in their place. |
 | `cache_bytes_max` | One S3-FIFO block cache for all stores, in up to 64 shards | The cache evicts blocks. |
 | `scans_max`, `snapshots_max` | Scans and snapshots that readers hold open | The reader gets a retryable `TooBusy`. Each writer has one reserved slot of each kind, so readers cannot starve `apply`. The one-store preset allows 32 scans and 1,024 snapshots. One store holds at most `snapshots_max + scans_max + 2` pins on its state. |

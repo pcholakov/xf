@@ -42,7 +42,8 @@ the uncounted memory. Every store belongs to exactly one `Env`.
 Memory falls into three groups:
 
 1. **Reserved per store at `open` or `import`:** the slabs its own active and flushing memtables can
-   need, plus one reserved scan slot and one reserved snapshot slot for its writer.
+   need, plus one reserved scan slot and one reserved snapshot slot for its writer. With
+   `EnvConfig.shared_memtables`, stores share the slabs instead (section 2.3).
 2. **Shared by the stores in one `Env`:** the block cache, the snapshot slab pool, reader scan and
    snapshot slots, the oversize step budget, and the table metadata budget that can borrow from the
    cache.
@@ -55,7 +56,8 @@ Two rules keep one store from hurting another:
 - **No thread holds the locks of a store and of `Env` at once.** Before a record enters the
   memtable, the store counts under its own lock how many slabs it lacks, releases the lock, takes
   them from `Env`, and locks its state again. What it frees goes back the same way. Only
-  [`engine/read_handle.blood`](../engine/read_handle.blood) uses both locks, never nested, and
+  [`engine/read_handle.blood`](../engine/read_handle.blood) and
+  [`engine/write_handle.blood`](../engine/write_handle.blood) use both locks, never nested, and
   [`gate/layers.tsv`](../gate/layers.tsv) forbids the files below it to use each other.
 - **Nothing under the lock of `EnvBook` can fail or allocate.** Critical sections do small
   infallible bookkeeping only. Slab zeroing, allocation and freeing, cache resizing, and caller
@@ -139,7 +141,8 @@ bytes, and 63% from the smaller blocks of `XFT4` ([`limits.tsv`](../trial/soak/l
 `EnvConfig.memtable_bytes_max` is the total that all stores in the `Env` may reserve for their own
 memtables. A store that cannot reserve its slabs is refused at `open` or `import` with
 `MemoryFull`. Because active and flushing memtables are reserved before admission, **`apply` never
-waits for or fails because of the slab pool.**
+waits for or fails because of the slab pool.** Section 2.3 describes the other mode, in which stores
+reserve nothing.
 
 In a shared `Env`, a store reserves its memtables **last**, after `Env` has counted its table
 metadata and the store has read its tables. A disk error before that returns its metadata count; a
@@ -156,6 +159,18 @@ Only memtables that snapshots need use the shared **snapshot slab budget**
   responds, it expires those snapshots (`SnapshotTooOld`) only if the total still exceeds the
   budget then. A store without records cannot respond, so the snapshots of other stores go in its
   place.
+- When a flush leaves a memtable to snapshots alone, the store asks `Env` first whether that would
+  exceed the budget. If its own snapshots then have to go, they expire before `Env` counts the
+  memtable for snapshots or gives out a slab in its place. They have to go if they are the oldest,
+  or if the rest would exceed the budget even without the older ones of other stores. That is always
+  so for a memtable that is larger than the whole budget. So a store never takes the total over the
+  budget with a snapshot that is itself due to go. An open scan does not delay this: it copies what
+  it reads under the store's lock, so its next read fails with `SnapshotTooOld`.
+- One store can keep memtables of several ages. `Env` knows the size and the age of the oldest, the
+  size of all, and the age of the newest. So if another store's snapshot falls between those ages,
+  `Env` counts on the oldest memtable alone to go first. With three memtables or more, this can
+  count one that would go too. Then a snapshot can expire sooner than it had to, but the total never
+  exceeds the budget for that reason.
 - A snapshot that is older than the end of its cycle keeps the memtable of its cycle. A snapshot
   taken after that cycle ended moves to the flush tables when the flush becomes visible; an already
   open `Scan`, or a multi-lock `Snapshot.get`, keeps the older memtable until it closes.
@@ -170,6 +185,95 @@ Only memtables that snapshots need use the shared **snapshot slab budget**
 option takes all slabs of `memtable_bytes_max + snapshot_slab_bytes_max` from the system at `Env`
 creation. It is off by default; an `Env` with `prefault: true` fails at boot if the machine is short
 of memory or the slab count exceeds 65,536.
+
+### 2.3 Memtables that stores share
+
+A host with many partitions and large records cannot reserve for all of them. With
+`record_bytes_max` and `memtable_bytes_max` at 68 MiB, one store reserves 525 slabs, though it rarely
+needs more than a few. `EnvConfig.shared_memtables: true` lets such stores share one pool. It is off
+by default, and changes neither what a store writes nor its roots. (Such a store also has to set
+`level_1_bytes_max`, which may not be less than `memtable_bytes_max` and is 64 MiB by default.)
+
+**Admission.** A store reserves no slabs, so `EnvStats.reserved_memtable_bytes` is 0. The budget for
+table metadata and the length of the store list still limit how many stores fit. The list has a place
+for each MiB of `memtable_bytes_max`, and 4,096 at most. A store without records takes no slab. One
+with records takes at least two.
+
+**The limit.** Memtables of all stores together never take more than `memtable_bytes_max`. That
+counts active and flushing memtables, and the free slabs that stores keep for their next one. It is
+`EnvStats.active_memtable_bytes`, and `Store.memtable_bytes` is each store's part of it.
+
+Memtables that only snapshots need have a budget of their own, `snapshot_slab_bytes_max`, as in
+section 2.2. They can exceed it only while the snapshots that have to go are those of another store,
+which has yet to respond.
+
+- **A record goes in whole or not at all.** Before the store writes the first byte of a record, it
+  works out the most slabs that the whole record can need, and subtracts the free ones that it has.
+  It then takes all others from `Env` in one turn of the lock. If `Env` has too few, it takes none.
+  The newest memtable never counts for more than `memtable_slabs_for` of what its records cost.
+- **Only that step can raise the total.** When a snapshot lets go of a memtable, the store gives as
+  many slabs back in the report that says so. They never become free slabs that nobody counted.
+- **A store never waits for itself.** If the slabs of its own last memtable would be enough, it
+  writes that memtable to tables first. If a helper has that work, `is_waiting` says that the record
+  has to wait for it.
+- **Nobody gets the slabs in between.** Before that flush, the store takes from `Env` what the record
+  needs beyond those slabs. If `Env` has too few, the store refuses the record and does not flush.
+  The slabs then stay with the store until the record is in, also if a root has to be published
+  first. If a snapshot keeps the old memtable, that one moves to the budget for snapshots, and the
+  store takes as many other slabs in the same turn of the lock. If that snapshot has to expire, it
+  does so before this, and the store uses the slabs of the old memtable again.
+
+**Free slabs.** A store keeps the slabs of a finished memtable for its next one.
+`Store.trim_free_slabs` gives all of them back. A store also does that itself when a cycle or a flush
+ends while the memtables of all stores take more than three quarters of `memtable_bytes_max`. It then
+keeps only the slabs for a record that it is about to write. `Env` keeps free slabs only up to what
+the stores do not use of that budget, and gives the rest back to the system. With `prefault: true` it
+keeps those of the snapshot budget too.
+
+**When a record is refused.** `apply` fails with `MemoryFull` before it writes any of the record.
+The applied, defined and durable LSNs, the memtable and the roots are as before. `xf.disk` publishes
+no root for such a refusal. If a helper has published one, the store notices that only when a record
+goes in, or when the host calls `publish` or `notice_published`. Only a refusal for want of room for
+tables can come after a waiting root was published: see section 5.3.
+
+The store's snapshots and slabs are as before too, unless the tables of all stores also exceed their
+budgets. Then the store first lets go of its own snapshots that keep old tables, and may give back
+free slabs, before it finds that slabs are missing. This order is deliberate. Another store may hold
+the slabs and be refused for want of room for tables. If this store kept its old tables until it had
+slabs, the two could wait for each other for good.
+
+- **What happens on 24 replicas of the same size?** The refusal is local. It depends on which stores
+  share the `Env` and on how far each has come, so one replica can refuse a record that the others
+  have applied. If all hosts have the same stores, all can refuse at about the same time. Roots stay
+  equal either way, because the same record goes in later. A replica that made room with its last
+  memtable defines that root some records earlier than the others. So compare roots that name the
+  same LSN.
+- **What clears it?** Never skip or replace the record. Apply it again after one of these:
+  1. Call `trim_free_slabs` on the other stores. That is enough only if they have as many free slabs
+     as the record lacks. It frees no memtable that still has records, and no table metadata.
+  2. Put a checkpoint in the log of the store with the largest `memtable_bytes`, then trim that
+     store. A checkpoint without writes needs no new slab, so a full pool does not refuse it. It can
+     still be refused if tables exceed their budgets (item 4), or because the last root is not
+     published yet. `xf.disk` publishes that root itself.
+  3. Close a store, or call `Env.reclaim` for one that trapped.
+  4. If tables exceed their budgets too, call `publish` on the refused store. That lets go of the
+     tables that only the root before the waiting one needs, also if a helper has published that
+     one already. Other stores may be refused until those tables are gone.
+
+  Waiting is enough only if other stores go on to end their cycles.
+
+**How large should the pool be?** At least as large as one store alone can need. Otherwise a record
+can be refused for good, even with nothing else in the pool. That is `memtable_slabs_for` of
+`memtable_bytes_max + R`, as in the first row of the table in section 2.1:
+
+| `memtable_bytes_max` and `record_bytes_max` of the store | one store alone, at most | reserved by default |
+|---|---:|---:|
+| 32 MiB and 4 MiB, `Config.default()` | 50 slabs | 67 slabs |
+| 68 MiB and 68 MiB | 298 slabs | 525 slabs |
+
+The worst case is a record full of empty entries. A 68 MiB record of large values needs about 70
+slabs, so a pool of 256 MiB takes such records but not every record that the configuration allows.
+`Env` lets the store in either way, because it cannot know what the log will hold.
 
 ---
 
@@ -354,6 +458,7 @@ maximum, 64 TiB; a shared host sets its own limit).
 | Cycle reaches `memtable_bytes_max` or `cycle_records_max` | Every replica alike | Cycle ends deterministically | deterministic |
 | Memtable reservation unavailable on `open`/`import` | Caller of `open`/`import` | Fails with `MemoryFull` before admitting store | no |
 | Active/flushing memtable needs slabs during `apply` | Nobody | Succeeds from the store's `open`-time reservation | no |
+| The same with `shared_memtables`, and the pool has too few | Writer of the store that needs them | First writes its own last memtable to tables, if that is enough. Otherwise returns retryable `MemoryFull`, and no LSN or root changes. Snapshots expire only if tables exceed their budgets too (section 2.3). | no |
 | Shared snapshot slab budget exceeded | Local readers | Oldest snapshot-only memtables across stores expire (`SnapshotTooOld`); idle store caveat applies | no |
 | Block cache full | Nobody | Evicts S3-FIFO blocks | no |
 | Reader scan pool full | Caller of reader `scan` | `TooBusy`; writer's reserved slot unaffected | no |
@@ -429,7 +534,8 @@ known limit of the current implementation.
 
 - [`engine/tests/env_tests.blood`](../engine/tests/env_tests.blood): reservations, admission, slab
   zeroing, shared cache, snapshot expiry order, quiet-store accounting, scan/pool limits and
-  reclaim.
+  reclaim. For `shared_memtables`: refusals that leave no trace, the sum of `memtable_bytes`, the
+  limit under random writes, snapshots, trims and closes, and roots equal to those written alone.
 - [`engine/env_slots_tests.blood`](../engine/env_slots_tests.blood): slots taken and returned without
   the lock of `Env`, by many threads, while stores close and others get their seats.
 - [`engine/tests/metadata_budget_tests.blood`](../engine/tests/metadata_budget_tests.blood): metadata

@@ -29,6 +29,7 @@ engine/env_slots.blood	3
 engine/env.blood	5
 engine/read_state.blood	5
 engine/read_handle.blood	6
+engine/write_handle.blood	7
 engine/lookup.blood	7
 engine/root_hold.blood	7
 engine/run_reader.blood	7
@@ -58,3 +59,4 @@ embed/status.blood	17
 embed/store.blood	18
 embed/read.blood	19
 embed/env.blood	19
+embed/export.blood	19
