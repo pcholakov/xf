@@ -1,4 +1,5 @@
-//! [`Store::seal`] and [`Store::try_apply`] while the helper is slow. Neither may wait for it.
+//! [`Store::seal`], [`Store::try_apply`] and [`Store::try_seal`] while the helper is slow. None may
+//! wait for it.
 #![allow(
     clippy::unwrap_used,
     clippy::cast_possible_truncation,
@@ -479,6 +480,97 @@ fn records_go_on_after_a_seal_and_it_becomes_durable() {
     }
 }
 
+/// Tries the seal at `lsn` and calls `progress`, until the seal goes in and is durable.
+fn seal_by_trying(store: &mut Store, lsn: u64, slow: &[u64]) -> Progress {
+    let start = Instant::now();
+    while !with_writes(lsn, slow, |w| store.try_seal(lsn, w)).unwrap() {
+        assert_eq!(store.progress().unwrap().applied, lsn - 1);
+        assert!(start.elapsed() < PATIENCE, "the seal is declined for good");
+        thread::yield_now();
+    }
+    poll(store, |p| p.durable == lsn)
+}
+
+/// The cycle before ended because it was full, and the helper is stuck in `work` for it. `seal`
+/// would wait, as the gate would show.
+fn check_seal_declined(slabs: Option<u64>, work: Work) {
+    const END: u64 = START + CYCLE;
+    let (slow, from): (&[u64], u64) = match work {
+        Work::Flush => (&[START + 1, START + 2], END),
+        Work::Compaction => (&[1, START + 1], END + CYCLE / 16),
+    };
+    let dir = Dir::new(&format!("try-seal-{work:?}-{slabs:?}"));
+    let (gate, env) = (Gate::default(), env_with(slabs));
+    let mut store = start(&dir, &env, Origin::New, slow, &gate);
+    gate.close();
+    for lsn in START + 1..=from {
+        with_writes(lsn, slow, |w| store.apply(lsn, w, false)).unwrap();
+    }
+    let before = poll(&mut store, |_| gate.is_held());
+    let root_lsn = if work == Work::Flush { START } else { END };
+    assert_eq!((before.applied, before.root_lsn), (from, root_lsn));
+    let mut times = Vec::new();
+    for lsn in from + 1..=from + 10 {
+        let durable = store.progress().unwrap().durable;
+        let is_applied = timed(&mut times, || {
+            with_writes(lsn, slow, |w| store.try_seal(lsn, w))
+        });
+        assert_eq!(is_applied, Ok(false));
+        let after = store.progress().unwrap();
+        assert_eq!((after.applied, after.durable), (lsn - 1, durable));
+        assert_eq!((after.root_lsn, after.root), (root_lsn, before.root));
+        // The cycle goes on, so another record can have its place.
+        let is_applied = with_writes(lsn, slow, |w| store.try_apply(lsn, w));
+        assert_eq!(is_applied, Ok(true));
+    }
+    assert!(gate.is_held());
+    check_quick("a declined seal", &times);
+    gate.open();
+    let last = from + 11;
+    let root = seal_by_trying(&mut store, last, slow);
+    let wanted = wanted(&dir, LONG, slow, &[START, last], last);
+    assert_eq!((root.root_lsn, root.root), (last, wanted.root));
+}
+
+#[test]
+fn a_seal_is_declined_while_a_flush_is_stuck() {
+    for slabs in [None, Some(8)] {
+        check_seal_declined(slabs, Work::Flush);
+    }
+}
+
+#[test]
+fn a_seal_is_declined_while_a_compaction_is_stuck() {
+    for slabs in [None, Some(8)] {
+        check_seal_declined(slabs, Work::Compaction);
+    }
+}
+
+/// Each seal finds all the work of the last one still to do.
+#[test]
+fn trying_again_is_enough_for_seals_in_quick_succession() {
+    let dir = Dir::new("try-seals");
+    let path = dir.0.join("store");
+    let mut store = Store::create(&path, LOG, CONFIG, OPTIONS, Tail::default()).unwrap();
+    // Nobody makes tables yet, so nothing can come of a seal.
+    assert_eq!(with_writes(1, &[], |w| store.try_seal(1, w)), Ok(false));
+    store.start_helper().unwrap();
+    for lsn in 1..=30 {
+        let start = Instant::now();
+        while !with_writes(lsn, &[], |w| store.try_seal(lsn, w)).unwrap() {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "seal {lsn} is declined for good"
+            );
+            thread::yield_now();
+        }
+    }
+    let progress = poll(&mut store, |p| p.durable == 30);
+    let ends: Vec<u64> = (1..=30).collect();
+    let wanted = wanted(&dir, CONFIG, &[], &ends, 30);
+    assert_eq!((progress.root_lsn, progress.root), (30, wanted.root));
+}
+
 /// Without a helper nobody else makes the tables, so a seal is a checkpoint.
 #[test]
 fn a_seal_without_a_helper_is_a_checkpoint() {
@@ -573,6 +665,8 @@ fn progress_says_the_same_each_time_after_the_helper_met_a_failure() {
     let applied = with_writes(31, &[], |w| store.apply(31, w, false));
     assert_eq!(applied, Err(stopped.clone()));
     let sealed = with_writes(31, &[], |w| store.seal(31, w));
+    assert_eq!(sealed, Err(stopped.clone()));
+    let sealed = with_writes(31, &[], |w| store.try_seal(31, w));
     assert_eq!(sealed, Err(stopped.clone()));
     assert_eq!(store.publish(), Err(stopped));
     assert_eq!(store.progress().unwrap(), seen[0]);

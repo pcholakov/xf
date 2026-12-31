@@ -213,6 +213,9 @@ priv fn Store.is_waiting_for(s: Store, entries: u64, bytes: u64, is_checkpoint: 
 /// would leave that to a later one. If all that is missing is the root of a flush that is done, the
 /// next `lend` defines that. So whoever goes on to lend and to try gets the record in.
 ///
+/// A seal ends the cycle, so it goes in only once the last cycle's root is published and all of its
+/// compaction is done. A checkpoint that is no seal makes tables itself, and is always declined.
+///
 /// It refuses a record as `apply_record` does, and may let go of snapshots before, also if it then
 /// declines. `MemoryFull` means that no work of this store would make enough room.
 pub fn Store.try_apply_record(mut s: Store, lsn: Lsn, mut record: Record) -> bool

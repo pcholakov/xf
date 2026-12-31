@@ -1,4 +1,5 @@
-/// Records that must not wait: seals, which leave their tables to a loan, and `try_apply_record`.
+/// Records that must not wait: seals, which leave their tables to a loan, and `try_apply_record`,
+/// which takes both seals and other records.
 ///
 /// Neither may change a root, whoever makes the tables and however long that takes.
 namespace xf
@@ -450,6 +451,159 @@ test "a record that not even a flush makes room for is refused, not declined" {
             assert !s.try_apply_record(Lsn { raw: 3 }, mut small)?
         }
         assert trace_of(s) == before
+        // So they are if both records are seals.
+        record.is_checkpoint = true
+        record.is_sealing = true
+        let seal = seal_of(false)
+        provide { NoFiles } {
+            assert refusal_of(mut s, mut record, true)? is .Some(.MemoryFull)
+            assert !s.try_apply_record(Lsn { raw: 3 }, mut seal)?
+        }
+        assert trace_of(s) == before
         assert record.bytes() == bytes
+    }
+}
+
+/// A checkpoint record that is a seal, with one write or none.
+priv fn seal_of(is_empty: bool) -> Record {
+    let seal = Record.new(true)
+    seal.is_sealing = true
+    if !is_empty { seal.push(key_of(1), .Value, [1]) }
+    seal
+}
+
+/// Where the work on the last cycle stands.
+priv fn stage_of(s: Store) -> str {
+    match s.phase {
+        .Flush(flush) => if flush.is_done() { "flushed" } else { "flush" }
+        .FlushLent { .. } => "flush lent"
+        .First(job) => if job.is_done() { "first done" } else { "first" }
+        .FirstLent { .. } => "first lent"
+        .Second { job, .. } => if job.is_done() { "second done" } else { "second" }
+        .SecondLent { .. } => "second lent"
+        .Taken => "taken"
+    }
+}
+
+/// Tries a seal at every stage of the last cycle, until it goes in. Between two tries, the helper
+/// gets one loan or gives it back. Returns the stages at which the store declined it.
+priv fn stages_declined(mut s: Store, mut h: Helper, lsn: Lsn, mut seal: Record) -> Vec<str>
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let stages: Vec<str> = []
+    // Bounded: three loans go out and come back, and then a root is published.
+    for _ in 0..8 {
+        let (before, bytes) = (trace_of(s), seal.bytes())
+        let is_applied = false
+        provide { NoFiles } { is_applied = s.try_apply_record(lsn, mut seal)? }
+        if is_applied { return stages }
+        assert trace_of(s) == before
+        assert seal.bytes() == bytes
+        stages.push(stage_of(s))
+        if store_is_lent(s) {
+            h.advance(mut s, std.u64.MAX)?
+        } else if s.phase is .Second { .. } {
+            publish(mut s)
+        } else {
+            h.borrow(mut s)
+        }
+    }
+    assert false // It was declined for good.
+    stages
+}
+
+/// The root is published last here, so at the last stage nothing else declines the seal.
+test "a seal that is tried goes in once the last cycle has nothing left to do" {
+    provide { MemoryTables, Tail } {
+        for is_empty in [false, true] {
+            let wanted = Store.create(by_records(128), local())?
+            defer Store.close(move wanted)
+            let s = Store.create(by_records(128), local())?
+            defer Store.close(move s)
+            let h = Helper.new()
+            defer Helper.close(move h, mut s)
+            h.settle(mut s)?
+            for raw in 1..257u64 {
+                let is_last = is_empty && raw == 256
+                write_one(mut wanted, is_last)?
+                h.settle(mut s)?
+                if is_last {
+                    let seal = seal_of(false)
+                    publish(mut s)
+                    s.apply_record(Lsn { raw }, mut seal)?
+                } else {
+                    write_one(mut s, false)?
+                }
+            }
+            for raw in 257..260u64 {
+                assert s.phase is .Flush(_)
+                let seal = seal_of(is_empty)
+                let stages = stages_declined(mut s, mut h, Lsn { raw }, mut seal)?
+                // Without writes in the last cycle, the first half of its compaction is empty, and
+                // the loan that publishes its root has the second.
+                let first = if is_empty && raw > 257 { "" } else { "first lent, first done, " }
+                assert std.text.join(stages, ", ")
+                    == "flush, flush lent, flushed, ${first}second lent, second done"
+                let batch = Batch { writes: [], is_checkpoint: true }
+                if !is_empty { batch.writes.push(.Put { key: key_of(1), value: [1] }) }
+                apply(mut wanted, Lsn { raw }, batch)?
+            }
+            publish(mut s)
+            h.settle(mut s)?
+            assert s.root_defined().lsn.raw == 259
+            assert s.root_defined() == wanted.root_defined()
+            assert s.manifest_defined().encode() == wanted.manifest_defined().encode()
+        }
+    }
+}
+
+/// Records that are tried one after the other, with a helper that is late now and then. The other
+/// stores apply the same checkpoints in the other two ways.
+test "a seal that is tried gives the root of a seal and of a checkpoint" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        for keys in KEYS_ALL {
+            let wanted = Store.create(longer(), local())?
+            defer Store.close(move wanted)
+            let sealed = Store.create(longer(), local())?
+            defer Store.close(move sealed)
+            let other = Helper.new()
+            defer Helper.close(move other, mut sealed)
+            let s = Store.create(longer(), local())?
+            defer Store.close(move s)
+            let h = Helper.new()
+            defer Helper.close(move h, mut s)
+            let r = Random { state: seed }
+            let declined: u64 = 0
+            for (lsn, batch) in log_of_seals(seed, keys, 500) {
+                apply(mut wanted, lsn, batch)?
+                apply_sealing(mut sealed, lsn, batch)?
+                h.borrow(mut s)
+                h.advance(mut s, r.below(400))?
+                let record = batch.record()
+                record.is_sealing = true
+                let tries: u64 = 0
+                while s.applied() < lsn {
+                    assert tries <= 8 // As in `most_tries`.
+                    tries += 1
+                    let is_applied = false
+                    provide { NoFiles } { is_applied = s.try_apply_record(lsn, mut record)? }
+                    if is_applied { break }
+                    if batch.is_checkpoint { declined += 1 }
+                    h.advance(mut s, std.u64.MAX)?
+                    publish(mut s)
+                    h.borrow(mut s)
+                }
+                if !batch.is_checkpoint { continue }
+                // The log stays quiet until each has the root.
+                h.settle(mut s)?
+                other.settle(mut sealed)?
+                assert s.root_defined().lsn == lsn
+                assert s.root_defined() == wanted.root_defined()
+                assert s.root_defined() == sealed.root_defined()
+                assert s.manifest_defined().encode() == wanted.manifest_defined().encode()
+            }
+            assert declined > 5
+        }
     }
 }

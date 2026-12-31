@@ -632,7 +632,7 @@ priv fn refusal_of(mut s: Store, mut record: Record, is_tried: bool) -> Option<A
 
 test "a store that lacks slabs still lets go of tables, which others may wait for" {
     provide { MemoryTables, Tail } {
-        for is_tried in [false, true] {
+        for (is_tried, is_seal) in [(false, false), (true, false), (true, true)] {
             let env = env_sharing(5, 8, false)
             defer Env.release(move env)
             let s = Store.create_in(env, heavy(), local())?
@@ -662,6 +662,8 @@ test "a store that lacks slabs still lets go of tables, which others may wait fo
             assert refusal_of(mut other, mut empty, is_tried)? is .Some(.MemoryFull)
             assert !is_too_old(snapshot)?
             let record = large_record(3)
+            record.is_checkpoint = is_seal
+            record.is_sealing = is_seal
             let (applied, root, bytes) = (s.applied(), s.root_defined(), record.bytes())
             assert refusal_of(mut s, mut record, is_tried)? is .Some(.MemoryFull)
             assert (s.applied(), s.root_defined(), s.root_published()) == (applied, root, root)

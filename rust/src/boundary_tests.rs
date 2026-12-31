@@ -126,6 +126,41 @@ fn reader_share_refuses_null_output_and_invalid_handles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn apply_refuses_modes_that_mean_nothing() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-mode-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let (log, config, options) = (
+        LogRange::default(),
+        Config::default(),
+        LocalOptions::default(),
+    );
+    let (store, _lock, _) = create(0, &shared, &dir.join("s"), log, config, options).unwrap();
+    let apply_as = |mode| {
+        let (context, none) = (context_of(&shared), [0u8; 0]);
+        // SAFETY: the pointer covers no bytes, and `context` belongs to `shared`.
+        call(&shared, || unsafe {
+            xf_apply(store, context, 1, none.as_ptr(), 0, mode)
+        })
+    };
+    for mode in [-1, 5, i32::MIN, i32::MAX] {
+        assert_eq!(apply_as(mode), Err(Error::Unexpected(INVALID)));
+        assert_eq!(progress(&shared, store).unwrap().applied, 0);
+    }
+    // The last mode that means something. A new store has work to lend before it takes a seal.
+    assert_eq!(APPLY_TRY_SEAL, 4);
+    assert_eq!(apply_as(APPLY_TRY_SEAL), Err(Error::Unexpected(WAITING)));
+    assert_eq!(apply_as(APPLY_CHECKPOINT), Ok(OK));
+    assert_eq!(progress(&shared, store).unwrap().applied, 1);
+    assert!(close(&shared, store));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const THREADS: u64 = 4;
 const CALLS: u64 = 300;
 
@@ -337,7 +372,7 @@ fn apply_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     };
     // Mostly ordinary records. One mode means nothing.
     let mode = match r.below(40) {
-        n @ 0..10 => (n % 5) as i32,
+        n @ 0..12 => (n % 6) as i32,
         _ => 0,
     };
     let (context, at, len) = (context_of(&w.shared), writes.as_ptr(), writes.len());
@@ -345,7 +380,7 @@ fn apply_anything(w: &World, r: &mut Random, number: u64) -> Answer {
     let result = call(&w.shared, || unsafe {
         xf_apply(number, context, lsn, at, len, mode)
     });
-    if !is_encoded(&writes) || mode == 4 {
+    if !is_encoded(&writes) || mode == 5 {
         let is_refused = matches!(result, Err(Error::Unexpected(INVALID) | Error::Stopped(_)));
         assert!(is_refused, "{result:?} for {writes:?}");
     }

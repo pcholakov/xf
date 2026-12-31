@@ -641,6 +641,63 @@ test "an empty first seal becomes durable while the log is quiet" {
     }
 }
 
+/// Tries a seal at `lsn` without the disk or a lock that could be held. If the store declines it,
+/// nothing that a caller can see has changed.
+priv fn try_seal(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
+    needs { std.sim.Disk, std.test.Asserts, xf.Operators } fails { RecordRefused, Stopped }
+{
+    let before = (s.applied(), s.root_defined(), s.lsn_durable())
+    let bytes = record.bytes()
+    let (is_applied, asked) = provide { NeverWait } {
+        count_record(mut s, lsn, mut record, true)?
+    }
+    assert asked == DiskCalls.zero()
+    if !is_applied {
+        assert (s.applied(), s.root_defined(), s.lsn_durable()) == before
+        assert record.bytes() == bytes
+    }
+    is_applied
+}
+
+/// The next seal comes at once, while all of the last one's work is still to do. After the last
+/// one, only loans run.
+test "seals that are only tried go in one after the other, and become durable" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        for is_empty in [false, true] {
+            let c = Caller.new()
+            let s = if is_empty { wake(c)? } else {
+                Store.create("/other", c.log, xf.tiny(), xf.local())?
+            }
+            defer Store.close(move s)
+            let lent: Vec<Loan> = Vec.new_linear<Loan>()
+            defer Vec.drain_with(move lent) { move loan => s.give_up(move loan) }
+            let declined: u64 = 0
+            for raw in 1..9u64 {
+                let record = xf.Record.new(true)
+                record.is_sealing = true
+                let value = raw.to_u8() // Fits: below 9.
+                if !is_empty { record.push(xf.key_of(raw % 3), .Value, [value]) }
+                let tries: u64 = 0
+                while !try_seal(mut s, xf.Lsn { raw }, mut record)? {
+                    tries += 1
+                    assert tries < 10 // Else it is declined for good.
+                    work_lent(mut s, mut lent, std.u64.MAX)?
+                }
+                declined += tries
+                assert s.applied().raw == raw
+                assert s.lsn_durable().raw == raw - 1
+            }
+            assert declined > 8
+            for _ in 0..4 {
+                work_lent(mut s, mut lent, std.u64.MAX)?
+                s.notice_published()
+            }
+            assert s.root_defined().lsn.raw == 8
+            assert s.lsn_durable().raw == 8
+        }
+    }
+}
+
 /// Fails on any call that could wait, even if the lock is free just now: another thread could take
 /// it right before.
 priv layer NeverWait: DiskLock {

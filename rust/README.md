@@ -41,7 +41,7 @@ that another store is made from. `cargo doc --open` describes every call. In sho
 
 - **`Store`** applies records, on one thread at a time. `start_helper` moves most of its work to
   another. With a helper, `seal` applies a checkpoint without waiting for its tables, `try_apply`
-  returns `false` instead of waiting, and `progress` never waits. See
+  and `try_seal` return `false` instead of waiting, and `progress` never waits. See
   [If the thread must not wait](../docs/INTEGRATING.md#if-the-thread-must-not-wait).
 - **`Snapshot`** and **`Scan`** read, on any thread. They lend the bytes they find until the next
   call, so nothing is copied or allocated for it. Copy what must live longer.

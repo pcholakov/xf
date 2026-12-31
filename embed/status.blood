@@ -67,7 +67,8 @@ priv const WOULD_BLOCK: i32 = -17
 /// The store of a reader is closed.
 @export("XF_STORE_CLOSED")
 priv const STORE_CLOSED: i32 = -18
-/// The record needs work that is lent out, or with `XF_APPLY_TRY` any work. Nothing was applied.
+/// The record needs work that is lent out, or with `XF_APPLY_TRY` and `XF_APPLY_TRY_SEAL` any work.
+/// Nothing was applied.
 @export("XF_WAITING")
 priv const WAITING: i32 = -19
 /// The directory for exports holds a store, or files that are not an export's.

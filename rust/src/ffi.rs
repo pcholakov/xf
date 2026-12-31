@@ -731,6 +731,8 @@ pub enum Mode {
     Seal = APPLY_SEAL,
     /// Fails as `is_waiting` says, instead of doing any work or needing a loan back.
     Try = APPLY_TRY,
+    /// The record of `Seal`, on the terms of `Try`.
+    TrySeal = APPLY_TRY_SEAL,
 }
 
 impl Mode {
@@ -793,7 +795,8 @@ pub fn publish(shared: &Shared, store: u64) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether `error` says that a record needs work that is lent out, or for `Mode::Try` any work.
+/// Whether `error` says that a record needs work that is lent out, or for the modes that try, any
+/// work.
 pub fn is_waiting(error: &Error) -> bool {
     *error == Error::Unexpected(WAITING)
 }

@@ -335,8 +335,8 @@ impl Store {
     ///
     /// The cycle's compaction still has to be over, as before every end of a cycle. The helper is
     /// usually done with it long before. If not, as when cycles end in quick succession, this waits
-    /// for the helper. Without a helper, this is [`Store::apply`] with `is_checkpoint`, since
-    /// nobody else would make the tables.
+    /// for the helper, and [`Store::try_seal`] does not. Without a helper, this is [`Store::apply`]
+    /// with `is_checkpoint`, since nobody else would make the tables.
     pub fn seal(&mut self, lsn: u64, writes: &[Write]) -> Result<(), Error> {
         let mode = if self.helper.is_some() {
             Mode::Seal
@@ -368,10 +368,36 @@ impl Store {
     /// If the memory is in the last cycle's writes, this returns `false`, since `apply` can wait
     /// for these to be in tables.
     pub fn try_apply(&mut self, lsn: u64, writes: &[Write]) -> Result<bool, Error> {
+        self.try_as(lsn, writes, Mode::Try)
+    }
+
+    /// Applies the record of [`Store::seal`], but only on the terms of [`Store::try_apply`]: with
+    /// no wait for the helper, and no call to the disk. Returns whether it did.
+    ///
+    /// `Ok(false)` means that the record is not applied, and the cycle goes on. That is so while
+    /// the helper still has tables of the cycle before to write, to compact or to publish. `seal`
+    /// would wait for these. With a helper that goes on, calling [`Store::progress`] and this again
+    /// is enough. The record that goes in gives the same root as `seal` and as [`Store::apply`]
+    /// with `is_checkpoint`.
+    ///
+    /// After `Ok(true)`, the helper has the tables to make, and the root becomes durable as after
+    /// `seal`: call [`Store::progress`] until [`Progress::durable`] has reached `lsn`.
+    ///
+    /// Start the helper first. Without one, nobody else does the work that this would wait for, so
+    /// it can decline for good, and even after `Ok(true)` calling [`Store::progress`] alone will
+    /// not flush or publish the seal. Use `seal` then, which is a checkpoint.
+    ///
+    /// It fails as `try_apply` does.
+    pub fn try_seal(&mut self, lsn: u64, writes: &[Write]) -> Result<bool, Error> {
+        self.try_as(lsn, writes, Mode::TrySeal)
+    }
+
+    /// Applies a record in one of the modes that decline instead of waiting.
+    fn try_as(&mut self, lsn: u64, writes: &[Write], mode: Mode) -> Result<bool, Error> {
         // Otherwise a record could be declined for work that is done.
         self.turn(false)?;
         let applied = self.with_encoded(writes, |store, encoded| {
-            ffi::apply(&store.shared, store.raw, lsn, encoded, Mode::Try)
+            ffi::apply(&store.shared, store.raw, lsn, encoded, mode)
         });
         match applied {
             Err(e) if ffi::is_waiting(&e) => Ok(false),
@@ -466,8 +492,8 @@ impl Store {
     }
 
     /// Why the store takes no more records, or `None` while it does. This is what
-    /// [`Error::Stopped`] says from [`Store::apply`], [`Store::try_apply`], [`Store::seal`] and
-    /// [`Store::publish`].
+    /// [`Error::Stopped`] says from [`Store::apply`], [`Store::try_apply`], [`Store::seal`],
+    /// [`Store::try_seal`] and [`Store::publish`].
     ///
     /// A failure of the helper counts once a call has taken its work back, as [`Store::progress`]
     /// does.

@@ -331,7 +331,7 @@ after a seal becomes durable by itself.
   same work to do in more time. If the flush is late, records wait for it at the same sixteenth.
 - **It still waits for the cycle's own compaction,** and for the flush and the root of the cycle
   before. A helper is usually long done with these. It is not when cycles end in quick succession,
-  or when the disk is slower than the records need.
+  or when the disk is slower than the records need. A seal that is only tried does not wait.
 
 **`try_apply_record` applies a record only if no file has to be used first.** It declines if the
 record would wait for a loan, if the store has tables of its own to make or to read, or if a root has
@@ -351,6 +351,22 @@ to be published first.
   root and lends that compaction out. Either way the root is the one that `apply_record` would have
   defined for this record.
 
+**A seal can be tried as well.** In C that is `XF_APPLY_TRY_SEAL`, and in Rust `Store::try_seal`. The
+engine has no separate call for it, only `try_apply_record` with a record that `is_sealing`. A
+caller that holds a lock around the store can then let go of it between two tries.
+
+- **It goes in only when nothing of the cycle before is left.** The end of a cycle needs the last
+  root to be published, and both halves of the compaction to be done. Each of these is the
+  helper's, so until then the seal is declined.
+- **A flush that is done always declines it,** also if the compaction after it is empty. The root of
+  that flush still has to be published, which takes a sync. The try marks the root as due, and the
+  next `lend` defines it and lends out what follows.
+- **It is not declined for good.** Each `lend` after that gives out the next piece: the flush, then
+  the two halves, with the root published beside the first of them that is lent. After those the
+  seal goes in, as long as no other record ends a cycle first.
+- **It changes no root,** for the reasons above. A checkpoint that is not a seal makes its own tables,
+  so `try_apply_record` always declines that.
+
 A caller could work out most of this from `Config` and the sizes of its records. But an opened or
 imported store has the `Config` that it was made with, and memory and loans depend on other threads.
 Only the store knows.
@@ -359,10 +375,11 @@ Only the store knows.
   declines records that the others take, and no root changes, because the same record goes in later.
   If all have the same slow disk, all decline at about the same time, and their logs grow until the
   helpers catch up.
-- **What clears it?** The helper, once it is done: call `progress` and try again. Or call
-  `apply_record`, which waits. A store that never lends has to do that, since nobody else does its
-  work. `MemoryFull` is not a way of declining. It means that waiting for this store's own work would
-  not help, and [STATIC_MEMORY.md](STATIC_MEMORY.md#23-memtables-that-stores-share) says what does.
+- **What clears it?** The helper, once it is done: call `progress` and try again, also for a seal. Or
+  call `apply_record`, which waits. A store that never lends has to do that, since nobody else does
+  its work. `MemoryFull` is not a way of declining. It means that waiting for this store's own work
+  would not help, and [STATIC_MEMORY.md](STATIC_MEMORY.md#23-memtables-that-stores-share) says what
+  does.
 
 *Considered instead:* a call that ends the cycle without a record. Replicas would end cycles at
 different records, and get different roots.

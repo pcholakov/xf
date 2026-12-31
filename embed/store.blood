@@ -115,8 +115,9 @@ priv const WRITE_HEADER_BYTES: u64 = 9
 /// Reads the writes of a record as `encode` in `rust/src/ffi.rs` lays them out.
 priv fn record_of(bytes: [u8], mode: i32) -> xf.Record fails { xf.Corrupt } {
     assert WRITE_HEADER_BYTES == xf.ENTRY_HEADER_BYTES
-    let record = xf.Record.new(mode == APPLY_CHECKPOINT || mode == APPLY_SEAL)
-    record.is_sealing = mode == APPLY_SEAL
+    let is_sealing = mode == APPLY_SEAL || mode == APPLY_TRY_SEAL
+    let record = xf.Record.new(mode == APPLY_CHECKPOINT || is_sealing)
+    record.is_sealing = is_sealing
     let at: u64 = 0
     // Bounded: every pass reads a header.
     while at < bytes.len {
@@ -150,23 +151,27 @@ priv const APPLY_SEAL: i32 = 2
 /// `xf_apply`: an ordinary record, only if it needs no loan back and no call to the disk.
 @export("XF_APPLY_TRY")
 priv const APPLY_TRY: i32 = 3
+/// `xf_apply`: the record of `XF_APPLY_SEAL`, on the terms of `XF_APPLY_TRY`.
+@export("XF_APPLY_TRY_SEAL")
+priv const APPLY_TRY_SEAL: i32 = 4
 
-/// Applies the record at `lsn` as `record_of` reads it. `mode` is one of the four above. Returns
-/// `WAITING` if a loan must come back, or if `APPLY_TRY` finds any work to do first.
+/// Applies the record at `lsn` as `record_of` reads it. `mode` is one of the five above. Returns
+/// `WAITING` if a loan must come back, or if one of the two that try finds any work to do first.
 @export("xf_apply")
 pub fn c_apply(store: u64, context: u64, lsn: u64, writes: [u8], mode: i32) -> i32 {
-    if mode < APPLY_RECORD || mode > APPLY_TRY { return INVALID }
+    if mode < APPLY_RECORD || mode > APPLY_TRY_SEAL { return INVALID }
+    let is_tried = mode == APPLY_TRY || mode == APPLY_TRY_SEAL
     let record = record_of(writes, mode) catch {
         xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => return INVALID
     }
     with_box<xf.disk.Store>(store, STORE) { held =>
-        if mode != APPLY_TRY && held.is_record_waiting(record) {
+        if !is_tried && held.is_record_waiting(record) {
             return WAITING
         }
         provide { xf.disk.DiskLock.Real, xf.disk.RealFiles, Host, HostOperators(context) } {
             let at = xf.Lsn { raw: lsn }
             try {
-                if mode == APPLY_TRY {
+                if is_tried {
                     if held.try_apply_record(at, mut record)? { OK } else { WAITING }
                 } else {
                     held.apply_record(at, mut record)?
