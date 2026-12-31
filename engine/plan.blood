@@ -162,8 +162,8 @@ priv fn plan_flush(mut parts: Vec<Part>, c: Config, set: TableSet, shares: Vec<F
         let targets: Vec<TableInfo> = []
         if level_run_len(level_1) > 0 {
             let target = level_run_info(level_1, owner)
-            if target.key_first < first { first = target.key_first.clone() }
-            if last < target.key_last { last = target.key_last.clone() }
+            if is_key_before(target.key_first, first) { first = target.key_first.clone() }
+            if is_key_before(last, target.key_last) { last = target.key_last.clone() }
             targets.push(target)
         }
         let is_last = owner + 1 >= level_run_len(level_1)
@@ -226,7 +226,7 @@ priv fn overlaps_of(sources: LevelRun, targets: LevelRun) -> Vec<Overlap> {
 priv fn is_ratio_less(a: u64, b: u64, c: u64, d: u64) -> bool requires b > 0 && d > 0 {
     let left = a.mul_wide(d)
     let right = c.mul_wide(b)
-    if left.hi == right.hi { left.lo < right.lo } else { left.hi < right.hi }
+    (left.hi, left.lo) < (right.hi, right.lo)
 }
 
 /// The bytes that `level` should hold at the end of a cycle, at most its limit. While the store is
@@ -250,11 +250,9 @@ priv fn level_bytes_goal(c: Config, set: TableSet, level: u8) -> u64 {
         share = std.num.max(share, below) / c.level_growth
         deepest -= 1
     }
-    let goal = std.num.max(share, c.level_1_bytes_max)
     let bytes = level_run_entry_bytes(set.levels[level.to_u64() - 1])
-    let shed = config_shed_bytes_max(c)
-    if bytes > shed { goal = std.num.max(goal, bytes - shed) }
-    std.num.min(limit, goal)
+    let left = bytes.saturating_sub(config_shed_bytes_max(c))
+    std.num.min(limit, std.num.max(std.num.max(share, c.level_1_bytes_max), left))
 }
 
 /// Neighbouring tables that move together: `low..high`.
@@ -266,6 +264,9 @@ priv struct Group {
     /// The bytes of all tables below that they overlap, each counted once.
     priv overlap_bytes: u64,
 }
+
+/// A group that starts at table `low`, and has none yet.
+priv fn group_from(low: u64) -> Group { Group { low, high: low, entry_bytes: 0, overlap_bytes: 0 } }
 
 /// Divides a level into groups of at least half the size of the largest table, except for the last.
 ///
@@ -279,7 +280,7 @@ priv fn groups_of(
     overlaps: Vec<Overlap>,
 ) -> Vec<Group> {
     let out: Vec<Group> = []
-    let g = Group { low: 0, high: 0, entry_bytes: 0, overlap_bytes: 0 }
+    let g = group_from(0)
     // The tables below that come before this one are counted already, or belong to other groups.
     let target: u64 = 0
     for i in 0..level_run_len(sources) {
@@ -291,7 +292,7 @@ priv fn groups_of(
         target = overlaps[i].high
         if 2 * g.entry_bytes >= config_table_bytes_max(c) || i + 1 == level_run_len(sources) {
             out.push(g)
-            g = Group { low: i + 1, high: i + 1, entry_bytes: 0, overlap_bytes: 0 }
+            g = group_from(i + 1)
             target = 0
         }
     }
@@ -391,8 +392,8 @@ priv fn push_level_part(
     let last = sources[sources.len() - 1].key_last.clone()
     if targets.len() > 0 {
         let target_last = targets[targets.len() - 1].key_last.clone()
-        if targets[0].key_first < first { first = targets[0].key_first.clone() }
-        if last < target_last { last = target_last }
+        if is_key_before(targets[0].key_first, first) { first = targets[0].key_first.clone() }
+        if is_key_before(last, target_last) { last = target_last }
     }
     let bottom = is_bottom(set, level + 1, first, last)
     let unresolved: u64 = 0

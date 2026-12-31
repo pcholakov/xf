@@ -1,0 +1,16 @@
+/// The limits of the buffers for work, which keep their memory from one use to the next.
+namespace xf
+
+test "a work buffer that is just large enough, or just small enough to keep, stays" {
+    let buf = Vec.with_capacity_u8(4096)
+    let cap = buf.cap()
+    work_buf_make_room(mut buf, cap)
+    assert buf.cap() == cap
+    work_buf_make_room(mut buf, cap + 1)
+    let grown = buf.cap()
+    assert grown > cap
+    work_buf_reset(mut buf, grown)
+    assert buf.cap() == grown
+    work_buf_reset(mut buf, grown - 1)
+    assert buf.cap() == 0
+}

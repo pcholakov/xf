@@ -103,6 +103,7 @@ quick() {
     list_uses
     "$scratch/gate" structure "$scratch/map" "$scratch/uses" "$scratch/all" || fail structure
     "$scratch/gate" links "$scratch/all" || fail links
+    "$scratch/gate" presets || fail presets
     while read -r path; do
         case $path in *.blood | *.rs | *.sh | trial/bench-lock | gate/hooks/*) echo "$path" ;; esac
     done < "$scratch/all" > "$scratch/files"

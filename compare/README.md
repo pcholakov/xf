@@ -147,6 +147,10 @@ store, and 64 MiB of cache for each partition, which any store may use. Runs bef
 in here gave each store a cache of its own, so do not compare their memory or reads with later ones
 as if only the engine had changed.
 
+`shared=1` sets `EnvConfig::shared_memtables`, for `xf` and `group`. Stores then reserve no memory
+for memtables, and take from the same total as they need it. The total is still what all of them
+would reserve, so no record is refused, and the digests are those of `shared=0`. That is the default.
+
 All partitions share one database, as they do in Restate unless `use_multi_db_layout` is on.
 `split=1` gives each a database of its own, with at most one flush and one compaction at a time. The databases
 share the cache, the limit on memtables, the limit on writes and the background threads. With

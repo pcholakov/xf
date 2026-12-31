@@ -60,6 +60,7 @@ Otherwise DIR must not exist, and belongs on the disk to measure.
                        starts only as many background threads as Restate then does (rocksdb)
   files=64             the files that each store keeps open between reads (xf)
   helper=0             1 gives each store a thread that writes its tables (xf)
+  shared=0             1 lets stores share memory for memtables instead of reserving it (xf, group)
   checkpoint=0         records from one that asks for a checkpoint to the next; 0 asks for none (xf)
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
   timeline=            a file for what happened in each second
@@ -86,6 +87,7 @@ struct Options {
     layout: rocks::Layout,
     open_files_max: u64,
     has_helper: bool,
+    is_shared: bool,
     checkpoint: u64,
     filled: u64,
     is_together: bool,
@@ -124,6 +126,7 @@ fn options(args: &[String]) -> Option<Options> {
         layout: rocks::Layout::Shared,
         open_files_max: 64,
         has_helper: false,
+        is_shared: false,
         checkpoint: 0,
         filled: 0,
         is_together: false,
@@ -163,6 +166,7 @@ fn options(args: &[String]) -> Option<Options> {
             }
             "files" => o.open_files_max = number()?,
             "helper" => o.has_helper = number()? != 0,
+            "shared" => o.is_shared = number()? != 0,
             "checkpoint" => o.checkpoint = number()?,
             "together" => o.is_together = number()? != 0,
             "filled" => o.filled = number()?,
@@ -725,6 +729,7 @@ fn compare(o: &Options) -> Result<(), Failure> {
         let env = xf::env_for(
             vec![(xf::CONFIG, options); o.partitions],
             (cache * MIB * o.partitions) as u64,
+            o.is_shared,
         )?;
         let store = |i| {
             let dir = o.dir.join(format!("{i}"));
@@ -745,6 +750,7 @@ fn compare(o: &Options) -> Result<(), Failure> {
                 .flat_map(|_| settings.configs())
                 .map(|config| (config, options)),
             (64 * MIB * o.partitions) as u64,
+            o.is_shared,
         )?;
         let group = |i| group::Group::create(&env, &o.dir.join(format!("{i}")), settings);
         let engines: Result<Vec<_>, _> = (0..o.partitions).map(group).collect();

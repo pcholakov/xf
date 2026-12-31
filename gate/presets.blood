@@ -1,0 +1,193 @@
+/// Copies of `Config.default` that no compiler compares with it.
+namespace xf.gate
+
+/// The original, from the root of the repository.
+pub const CONFIG_PATH: str = "engine/config.blood"
+/// `CONFIG` in here is what `compare/` gives `xf`.
+pub const COMPARE_PATH: str = "compare/src/xf.rs"
+/// The drawing of a cycle, which has the limits of the memtable and the levels in MiB.
+pub const PACING_PATH: str = "site/pacing.html"
+
+priv const MIB: u64 = 1_048_576
+
+/// Every field of `Config`.
+priv const PRESET_FIELDS: [str; 8] = [
+    "memtable_bytes_max", "cycle_records_max", "record_bytes_max", "table_bytes_target",
+    "block_bytes_target", "level_1_bytes_max", "level_growth", "levels",
+]
+
+/// The text after the first `start`, up to the next `end`.
+priv fn text_between(text: str, start: str, end: str) -> Option<str> {
+    let from = (text.find(start) ?? return .None) + start.len()
+    let rest = text[from..text.len()].clone()
+    let len = rest.find(end) ?? return .None
+    .Some(rest[0..len].clone())
+}
+
+/// Where the block comment that starts at `start` ends, if it does. In Rust such comments nest, and
+/// in JavaScript the first `*/` ends them all.
+priv fn block_end(text: str, start: u64, nests: bool) -> Option<u64> {
+    let at = start + 2
+    let depth: u64 = 1
+    while depth > 0 {
+        let close = text.find_from("*/", at) ?? return .None
+        let open = if nests { text.find_from("/*", at) ?? text.len() } else { text.len() }
+        if open < close { depth += 1 } else { depth -= 1 }
+        at = std.num.min(open, close) + 2
+    }
+    .Some(at)
+}
+
+/// The text with a space for each `/* */` comment, and without `//` comments. It takes these marks
+/// for comments in a string too.
+priv fn without_comments(text: str, nests: bool) -> str {
+    let kept = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let line = text.find_from("//", at) ?? text.len()
+        let block = text.find_from("/*", at) ?? text.len()
+        kept.push(text[at..std.num.min(line, block)])
+        if line <= block {
+            at = text.find_from("\n", line) ?? text.len()
+        } else {
+            kept.push(" ")
+            at = block_end(text, block, nests) ?? return kept
+        }
+    }
+    kept
+}
+
+/// What the `<script>` elements of a page hold, without those in an HTML comment.
+priv fn scripts_of(page: str) -> str {
+    let kept = ""
+    let at: u64 = 0
+    while at < page.len() {
+        let script = std.text.find_fold_from(page, "<script", at) ?? return kept
+        let comment = page.find_from("<!--", at) ?? page.len()
+        if comment < script {
+            at = (page.find_from("-->", comment + 4) ?? return kept) + 3
+            continue
+        }
+        let body = (page.find_from(">", script) ?? return kept) + 1
+        at = std.text.find_fold_from(page, "</script", body) ?? page.len()
+        kept.push(page[body..at])
+        kept.push("\n")
+    }
+    kept
+}
+
+/// The text with one space between two words, and no other space. So it does not matter how a
+/// declaration is spaced.
+priv fn compact(text: str) -> str {
+    let kept = ""
+    let at = text.skip_bytes(0, std.text.is_ascii_space)
+    while at < text.len() {
+        let end = text.find_byte_from(at, std.text.is_ascii_space) ?? text.len()
+        if !kept.is_empty() && is_word_byte(kept.byte(kept.len() - 1)) &&
+            is_word_byte(text.byte(at)) {
+            kept.push(" ")
+        }
+        kept.push(text[at..end])
+        at = text.skip_bytes(end, std.text.is_ascii_space)
+    }
+    kept
+}
+
+/// Whether the only `MIB` of a Rust program is what `product_of` takes it for.
+priv fn has_mib(program: str) -> bool {
+    let code = compact(program)
+    if code.count("const MIB:") != 1 { return false }
+    let value = text_between(code, "const MIB:u64=", ";") ?? return false
+    value == "1<<20" || product_of(value) == .Some(MIB)
+}
+
+/// The value of a product of numbers and `MIB`, such as `32 * MIB`.
+priv fn product_of(text: str) -> Option<u64> {
+    let product: u64 = 1
+    for factor in text.split("*") {
+        let digits = factor.trim().replace("_", "")
+        let value = if digits == "MIB" {
+            MIB
+        } else {
+            std.num.parse_u64(digits) catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+        }
+        product = product.saturating_mul(value)
+    }
+    .Some(product)
+}
+
+/// What the struct literal after `start` sets `field` to.
+priv fn preset_of(text: str, start: str, field: str) -> Option<u64> {
+    let body = text_between(text, start, "}") ?? return .None
+    for line in body.lines() {
+        let row = line.trim()
+        if !row.starts_with("$field:") || !row.ends_with(",") { continue }
+        return product_of(row[field.len() + 1..row.len() - 1])
+    }
+    .None
+}
+
+/// The names that `site/pacing.html` must declare, each with its line, for a configuration with
+/// these values. The sizes are whole numbers of MiB.
+priv fn pacing_lines(memtable: u64, level_1: u64, growth: u64, levels: u64) -> Vec<(str, str)> {
+    let limits = ""
+    let limit = level_1 / MIB
+    // The deepest level has no limit.
+    for _ in 1..levels {
+        if !limits.is_empty() { limits.push(", ") }
+        limits.push("$limit")
+        limit = limit.saturating_mul(growth)
+    }
+    [
+        ("MEMTABLE_LIMIT", "const MEMTABLE_LIMIT = ${memtable / MIB};"),
+        ("LEVEL_LIMITS", "const LEVEL_LIMITS = [$limits];"),
+    ]
+}
+
+/// Reports each value that `compare/src/xf.rs` or `site/pacing.html` gives otherwise than
+/// `Config.default` in `config`, or not at all. What a comment says does not count.
+pub fn check_presets(config: str, program: str, page: str, mut out: Vec<Finding>) {
+    let code = without_comments(program, true)
+    let script = compact(without_comments(scripts_of(page), false))
+    if !has_mib(code) {
+        out.push(preset_finding(COMPARE_PATH, "MIB", "is not declared once, as `1 << 20`"))
+    }
+    let values: Map<str, u64> = Map.new()
+    for field in PRESET_FIELDS {
+        let original = preset_of(config, "pub fn Config.default() -> Config {\n    Config {", field)
+        let .Some(value) = original else {
+            out.push(preset_finding(CONFIG_PATH, field, "is not a number in `Config.default`"))
+            continue
+        }
+        values.insert(field.clone(), value)
+        let copy = preset_of(code, "pub const CONFIG: Config = Config {", field)
+        if copy == .Some(value) { continue }
+        out.push(preset_finding(COMPARE_PATH, field, "is $value in `Config.default`"))
+    }
+    if values.len() < PRESET_FIELDS.len() { return }
+    let is_whole = true
+    for field in ["memtable_bytes_max", "level_1_bytes_max"] {
+        if (values.get(field) ?? 0) % MIB == 0 { continue }
+        is_whole = false
+        let what = "is no whole number of MiB in `Config.default`"
+        out.push(preset_finding(PACING_PATH, field, what))
+    }
+    if !is_whole { return }
+    let wanted = pacing_lines(
+        values.get("memtable_bytes_max") ?? 0,
+        values.get("level_1_bytes_max") ?? 0,
+        values.get("level_growth") ?? 0,
+        values.get("levels") ?? 0,
+    )
+    for (name, line) in wanted {
+        if script.count("$name=") == 1 && script.contains(compact(line)) { continue }
+        out.push(preset_finding(PACING_PATH, line, "is not the only `$name`"))
+    }
+}
+
+priv fn preset_finding(path: str, item: str, what: str) -> Finding {
+    Finding { rule: "presets", path: path.clone(), line: 0, item: item.clone(), what: what.clone() }
+}

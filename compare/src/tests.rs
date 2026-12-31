@@ -20,9 +20,19 @@ impl Scratch {
 
     fn engines(&self) -> (xf::Xf, rocks::Rocks) {
         let options = xf::options(4);
-        let env = xf::env_for([(xf::CONFIG, options)], 1 << 20).expect("is valid");
+        let env = xf::env_for([(xf::CONFIG, options)], 1 << 20, false).expect("is valid");
         let xf = xf::Xf::create(&env, &self.0.join("xf"), options, true, 0).expect("opens");
         (xf, self.rocks(rocks::Layout::Shared))
+    }
+
+    /// A store that reserves no memory for its memtables.
+    fn sharing(&self) -> xf::Xf {
+        let options = xf::options(4);
+        let env = xf::env_for([(xf::CONFIG, options)], 1 << 20, true).expect("is valid");
+        let xf = xf::Xf::create(&env, &self.0.join("sharing"), options, true, 0).expect("opens");
+        let stats = env.stats().expect("answers");
+        assert_eq!((stats.stores_open, stats.reserved_memtable_bytes), (1, 0));
+        xf
     }
 
     /// The second of two partitions, which share a database unless it is split.
@@ -91,7 +101,10 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
         seen.push(digests(&mut xf, batch));
         seen.push(digests(&mut rocks, batch));
         seen.push(digests(&mut scratch.rocks(rocks::Layout::Split), batch));
-        for (tenants, skew) in [(1, 0), (7, 0), (7, 80)] {
+        seen.push(digests(&mut scratch.sharing(), batch));
+        for (tenants, skew, is_shared) in
+            [(1, 0, false), (7, 0, false), (7, 80, false), (7, 80, true)]
+        {
             let settings = group::Settings {
                 tenants,
                 skew,
@@ -102,8 +115,10 @@ fn the_workload_reads_the_same_from_every_engine_and_in_any_batches() {
             let configs = settings.configs();
             let stores = configs.len() as u64;
             let limits = configs.into_iter().map(|config| (config, options));
-            let env = xf::env_for(limits, 1 << 20).expect("is valid");
-            let dir = scratch.0.join(format!("group-{tenants}-{skew}"));
+            let env = xf::env_for(limits, 1 << 20, is_shared).expect("is valid");
+            let dir = scratch
+                .0
+                .join(format!("group-{tenants}-{skew}-{is_shared}"));
             let mut group = group::Group::create(&env, &dir, settings).expect("opens");
             assert_eq!(env.stats().expect("answers").stores_open, stores);
             seen.push(digests(&mut group, batch));

@@ -175,3 +175,11 @@ test "more bytes in one level never lower the goal of a level above it" {
     }
     assert compared > 1000
 }
+
+test "a level with nothing in it or below it may fill up to its limit" {
+    let c = Config.default()
+    let empty = TableSet.new(c.levels)
+    for level in 1..=c.levels {
+        assert level_bytes_goal(c, empty, level) == config_level_bytes_max(c, level)
+    }
+}

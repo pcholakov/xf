@@ -128,11 +128,13 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | A file uses only files of lower layers, by [`gate/layers.tsv`](../gate/layers.tsv) | the gate, for `engine`, `disk` and `embed`, from `blood show --callers`. It does not see calls through a service. | |
 | The README of a package names each of its files, except tests | the gate | |
 | One condition in each assertion | the gate | |
-| Whoever changes a store's files has a `DiskPermit`, which only `Directory.open` and `take_turn` make | the compiler, for whoever calls a function of `disk/directory.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
+| Whoever changes a store's files has a `DiskPermit`, which only `Directory.open`, `take_turn` and `try_turn` make | the compiler, for whoever calls a function of `disk/directory.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
 | No `loop {` or `while true` in non-test `engine/`, `disk/` and `embed/` files | the gate | |
 | No dead non-test functions in `engine/` or `disk/`, except `@export` items and API in `gate/api.tsv` | the gate (`dead-code`), from `blood map --all --json` and `blood show --callers --json` | |
 | No internal-only `pub fn` in `engine/` | the gate (`internal-pub`), from the same reports; free functions must be used outside `engine/`, while a method is flagged only when all its callers are in its own file because Blood keeps `priv` methods to one file | |
 | No allocating function or `Block.between`, `Block.find`, `Block.check`, `Block.enter` or `decompress` reachable from a checked shared `Env` mutex closure | the gate (`env-lock-calls`), from the call graph and the mutex closures in `engine/env.blood`, `engine/cache_shards.blood` and `engine/oversize.blood`; it follows helpers transitively and reports a `caller -> callee` pair | |
+| Every file of `engine/` and `disk/` in `gate/layers.tsv` is on the list of files to plant bugs in | the gate (`mutants-coverage`), from `MUTATED` in `gate/mutants.blood` | |
+| Copies of `Config.default` agree with it | the gate (`presets`), for `CONFIG` in `compare/src/xf.rs` and the limits in `site/pacing.html` | |
 | `// SAFETY: ` on unsafe code; no `unwrap` outside tests | | Clippy, in `rust` |
 | Commit messages, and who commits | the gate | the gate |
 | A check that is removed, changed or lowered is explained | the gate | the gate |
@@ -170,6 +172,20 @@ free `pub fn` in `engine/` is used only inside `engine/`, or a `pub` method only
 file; a method used by another file of the package stays `pub` because Blood keeps a `priv` method
 to its file. Test-only private helpers needed while tests move belong in
 [`gate/exceptions.tsv`](../gate/exceptions.tsv), not in the API list.
+
+**The list of files for planted bugs** is complete. `MUTATED` in
+[`gate/mutants.blood`](../gate/mutants.blood) lists every file of `engine/` and `disk/` that
+[`gate/layers.tsv`](../gate/layers.tsv) has. `gate/run.sh quick` fails (`mutants-coverage`) if one is
+missing, so `gate/mutate.sh` cannot skip a new file unseen. The rule checks only the list, not that
+a file gets a bug: one with nothing to change, such as `disk/read_ahead.blood`, may get none. To
+leave a file out, add it to [`gate/exceptions.tsv`](../gate/exceptions.tsv) with a reason.
+
+**Copies of the default configuration** cannot fall behind. `gate/run.sh quick` reads the numbers of
+`Config.default` in `engine/config.blood`. It fails (`presets`) if a field of `CONFIG` in
+`compare/src/xf.rs` differs, if `MIB` there is not `1 << 20`, or if `MEMTABLE_LIMIT` or
+`LEVEL_LIMITS` in `site/pacing.html` differs. It also fails if one of those two limits is not a whole
+number of MiB, as the page could not show it. It ignores comments and does not read prose, so change
+the text around those numbers by hand.
 
 **Shared `Env` locks** hold only non-trapping bookkeeping. `gate/run.sh quick` checks the blocks
 under the `EnvBook` lock (`with_book` and its wrappers), cache shard locks, and the `OversizeGate`

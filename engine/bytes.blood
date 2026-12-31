@@ -80,6 +80,11 @@ priv fn varint_bytes(value: u64) -> u64 {
     bytes
 }
 
+/// `whole - part`, for lengths from untrusted bytes. A part longer than the whole is `Corrupt`.
+priv fn length_without(whole: u64, part: u64) -> u64 fails { Corrupt } {
+    whole.checked_sub(part) catch { std.Overflow { .. } => fail Corrupt.BadFormat }
+}
+
 /// Reads integers and byte strings from untrusted bytes.
 pub struct ByteReader { priv source: Vec<u8>, priv at: u64 }
 

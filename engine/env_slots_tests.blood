@@ -99,6 +99,20 @@ test "a slot given back late does nothing to the store that has the seat now" {
     assert env.stats().scans_open == 2
 }
 
+test "a slot given back twice takes nothing from the store that gave it" {
+    let env = env_of_slots(1, 4, 4)
+    defer Env.release(move env)
+    let store = let_in(env, tiny(), 0)?
+    assert env_take_slot(env, store, .Scan, true) is .Taken(.Writer)
+    assert env_take_slot(env, store, .Scan, false) is .Taken(.Reader)
+    for _ in 0..2 {
+        env_return_slot(env, store, .Scan, .Reader)
+        assert env.stats().scans_open == 0
+    }
+    // The slot of the writer is still taken.
+    assert env_take_slot(env, store, .Scan, true) is .Taken(.Reader)
+}
+
 test "reclaiming a number that names no store leaves the stores as they are" {
     provide { MemoryTables, Tail } {
         let env = env_of_slots(2, 4, 4)

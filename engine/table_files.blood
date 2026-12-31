@@ -57,8 +57,8 @@ priv fn read_checked(id: ContentId, start: u64, end: u64) -> Vec<u8>
 priv fn table_open(info: TableInfo) -> Table
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
-    let tail = read_checked(info.id, info.file_bytes - info.tail_bytes, info.file_bytes)?
+    let tail_at = length_without(info.file_bytes, info.tail_bytes)?
+    let tail = read_checked(info.id, tail_at, info.file_bytes)?
     table_of_tail(tail, info)?
 }
 
@@ -66,11 +66,11 @@ priv fn table_open(info: TableInfo) -> Table
 pub fn table_file(info: TableInfo) -> Vec<u8>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
+    let tail_at = length_without(info.file_bytes, info.tail_bytes)?
     let file = read_checked(info.id, 0, info.file_bytes)?
     if file.len() != info.file_bytes { fail Corrupt.BadFormat }
     // The blocks fill the file up to the tail, and the tail has the hash of each.
-    let table = table_of_tail(file[info.file_bytes - info.tail_bytes..file.len()], info)?
+    let table = table_of_tail(file[tail_at..file.len()], info)?
     for i in 0..table_block_count(table) {
         let block = table_place(table, i).block
         if ContentId.of(file[block.start..block.end]) != block.id { fail Corrupt.BadHash }

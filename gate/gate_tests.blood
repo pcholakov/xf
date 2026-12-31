@@ -386,6 +386,139 @@ test "a file uses only files of lower layers" {
     assert broken_layers(downwards, "$a\t1\n$b\t1\n")? == ["$b:0"]
 }
 
+test "every layered file of the engine and the disk has planted bugs" {
+    let layers: Map<str, u64> = Map.new()
+    layers.insert("engine/b.blood", 1)
+    layers.insert("disk/c.blood", 2)
+    layers.insert("engine/a.blood", 0)
+    layers.insert("embed/d.blood", 3)
+    let good: Vec<Finding> = []
+    check_mutants_coverage(layers, ["disk/c.blood", "engine/a.blood", "engine/b.blood"], mut good)
+    assert good.is_empty()
+    let bad: Vec<Finding> = []
+    check_mutants_coverage(layers, ["engine/a.blood"], mut bad)
+    assert [ "${f.rule} ${f.path}" for f in bad ] ==
+        ["mutants-coverage disk/c.blood", "mutants-coverage engine/b.blood"]
+}
+
+/// `Config.default` with these limits, as the engine has it.
+priv fn preset_config(memtable: str, level_1: str) -> str {
+    let head = "pub fn Config.default() -> Config {\n    Config {\n        "
+    let first = "memtable_bytes_max: $memtable,\n        cycle_records_max: 65_536,\n"
+    let sizes = "record_bytes_max: 4_194_304,\ntable_bytes_target: 8_388_608,\n"
+    let last = "block_bytes_target: 16_384,\nlevel_1_bytes_max: $level_1,\nlevel_growth: 8,\n"
+    "$head$first$sizes${last}levels: 5,\n    }\n}\n"
+}
+
+/// The items of the findings for a program and a page with these copies of
+/// `preset_config("33_554_432", "67_108_864")`.
+priv fn preset_drift(program_level_1: str, script: str) -> Vec<str> {
+    let program = preset_program("1 << 20", program_level_1)
+    preset_findings(preset_config("33_554_432", "67_108_864"), program, page_with(script))
+}
+
+priv fn page_with(script: str) -> str { "<body>\n<script>\n$script\n</script>\n</body>\n" }
+
+/// `compare/src/xf.rs` with this `MIB` and this limit of level 1.
+priv fn preset_program(mib: str, level_1: str) -> str {
+    "pub const MIB: u64 = $mib;
+pub const CONFIG: Config = Config {
+    memtable_bytes_max: 32 * MIB,
+    cycle_records_max: 65_536,
+    record_bytes_max: 4 * MIB,
+    table_bytes_target: 8 * MIB,
+    block_bytes_target: 16_384,
+    level_1_bytes_max: $level_1,
+    level_growth: 8,
+    levels: 5,
+};"
+}
+
+priv fn preset_findings(config: str, program: str, page: str) -> Vec<str> {
+    let found: Vec<Finding> = []
+    check_presets(config, program, page, mut found)
+    [ "${f.path} ${f.item}" for f in found ]
+}
+
+test "copies of the default configuration say what the engine does" {
+    let memtable = "const MEMTABLE_LIMIT = 32;"
+    let levels = "const LEVEL_LIMITS = [64, 512, 4096, 32768];"
+    assert preset_drift("64 * MIB", "$memtable\n$levels\n") == []
+    assert preset_drift("128 * MIB", "$memtable\n$levels\n") ==
+        ["compare/src/xf.rs level_1_bytes_max"]
+    assert preset_drift("LEVEL_1", "$memtable\n$levels\n") ==
+        ["compare/src/xf.rs level_1_bytes_max"]
+    // Another limit, one level too few, and a line that is gone.
+    assert preset_drift("64 * MIB", "$memtable\nconst LEVEL_LIMITS = [128, 1024, 8192, 65536];")
+        == ["site/pacing.html $levels"]
+    assert preset_drift("64 * MIB", "$memtable\nconst LEVEL_LIMITS = [64, 512, 4096];") ==
+        ["site/pacing.html $levels"]
+    assert preset_drift("64 * MIB", levels) == ["site/pacing.html $memtable"]
+    // The original has to be readable, or nothing would be compared.
+    let found: Vec<Finding> = []
+    check_presets(preset_config("SIZE", "67_108_864"), "", "", mut found)
+    assert (found.any { f => f.path == "engine/config.blood" && f.item == "memtable_bytes_max" })
+}
+
+test "the MIB of the copied configuration is a MiB" {
+    let config = preset_config("33_554_432", "67_108_864")
+    let page = page_with(
+        "const MEMTABLE_LIMIT = 32;\nconst LEVEL_LIMITS = [64, 512, 4096, 32768];",
+    )
+    let wrong = ["compare/src/xf.rs MIB"]
+    assert preset_findings(config, preset_program("1_048_576", "64 * MIB"), page) == []
+    assert preset_findings(config, preset_program("1 << 19", "64 * MIB"), page) == wrong
+    let program = preset_program("1 << 19", "64 * MIB")
+    assert preset_findings(config, "// const MIB: u64 = 1 << 20;\n$program", page) == wrong
+    // Comments nest in Rust, and a declaration may have a space before its colon.
+    let spaced = program.replace("MIB: u64", "MIB : u64")
+    let nested = "/* /* */ pub const MIB: u64 = 1 << 20; */"
+    assert preset_findings(config, "$nested\n$spaced", page) == wrong
+    assert preset_findings(config, spaced.replace("1 << 19", "1<<20"), page) == []
+    let gone = program.replace("pub const MIB: u64 = 1 << 19;", "")
+    assert preset_findings(config, gone, page) == wrong
+}
+
+test "a default that is no whole number of MiB does not pass as one" {
+    let page = page_with(
+        "const MEMTABLE_LIMIT = 32;\nconst LEVEL_LIMITS = [64, 512, 4096, 32768];",
+    )
+    let level_1 = preset_config("33_554_432", "67_108_865")
+    assert preset_findings(level_1, preset_program("1 << 20", "67_108_865"), page) ==
+        ["site/pacing.html level_1_bytes_max"]
+    let program = preset_program("1 << 20", "64 * MIB").replace("32 * MIB", "33_554_433")
+    assert preset_findings(preset_config("33_554_433", "67_108_864"), program, page) ==
+        ["site/pacing.html memtable_bytes_max"]
+}
+
+test "a limit in a comment does not hide another that the page uses" {
+    let memtable = "const MEMTABLE_LIMIT = 32;"
+    let levels = "const LEVEL_LIMITS = [64, 512, 4096, 32768];"
+    let live = "const MEMTABLE_LIMIT = 64;\n$levels\n"
+    let wrong = ["site/pacing.html $memtable"]
+    assert preset_drift("64 * MIB", "/*\n$memtable\n*/\n$live") == wrong
+    assert preset_drift("64 * MIB", "// /*\n// $memtable\n$live") == wrong
+    // In JavaScript, comments do not nest.
+    assert preset_drift("64 * MIB", "/* /* */ $live /* */") == wrong
+    // Comments beside the right limits do no harm.
+    assert preset_drift("64 * MIB", "/* $live */\n// $live\n$memtable // MiB\n") == []
+}
+
+test "a limit in an HTML comment does not hide another that the page uses" {
+    let config = preset_config("33_554_432", "67_108_864")
+    let program = preset_program("1 << 20", "64 * MIB")
+    let memtable = "const MEMTABLE_LIMIT = 32;"
+    let levels = "const LEVEL_LIMITS = [64, 512, 4096, 32768];"
+    let comment = "<!--\n<script>\n$memtable\n$levels\n</script>\n-->\n"
+    let page = page_with("const MEMTABLE_LIMIT=64;\n$levels")
+    assert preset_findings(config, program, "$comment$page") == ["site/pacing.html $memtable"]
+    page = page_with("$memtable\nconst LEVEL_LIMITS=[128,1024,8192,65536];")
+    assert preset_findings(config, program, "$comment$page") == ["site/pacing.html $levels"]
+    // How the right limits are spaced makes no difference.
+    page = page_with("const MEMTABLE_LIMIT=32;\nconst LEVEL_LIMITS\n=[64,512,4096,32768];")
+    assert preset_findings(config, program, "$comment$page") == []
+}
+
 test "every file has one layer and a line in the README of its package" {
     let a = "engine/a.blood"
     let list = "$a\t1\n$a\t2\nengine/gone.blood\t1\nengine/b.blood\tx\n"

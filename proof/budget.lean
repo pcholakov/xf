@@ -927,6 +927,95 @@ theorem goal_le_limit (c : Config) (growth level : Nat) (held : List Nat) :
   · exact Nat.le_refl _
   · exact Nat.min_le_left _ _
 
+/-- The share that the levels below give, the one next to the goal's level first. `goalOf` starts at
+the deepest one that is not empty, which gives the same. -/
+def shareOf (growth : Nat) (deeper : List Nat) : Nat :=
+  deeper.foldr (fun bytes share => max share bytes / growth) 0
+
+theorem foldl_dropWhile_zero (growth : Nat) (l : List Nat) :
+    (l.dropWhile (· == 0)).foldl (fun share bytes => max share bytes / growth) 0 =
+      l.foldl (fun share bytes => max share bytes / growth) 0 := by
+  induction l with
+  | nil => rfl
+  | cons a rest ih =>
+    by_cases h : a = 0
+    · subst h; simpa using ih
+    · simp [h]
+
+theorem shareOf_mono (growth : Nat) : ∀ (l1 l2 : List Nat),
+    (∀ i, l1.getD i 0 ≤ l2.getD i 0) → shareOf growth l1 ≤ shareOf growth l2 := by
+  intro l1
+  induction l1 with
+  | nil => intro l2 _; simp [shareOf]
+  | cons a rest ih =>
+    intro l2 h
+    have h0 := h 0
+    cases l2 with
+    | nil =>
+      have hr := ih [] (fun i => by simpa using h (i + 1))
+      simp only [shareOf, List.foldr_cons, List.foldr_nil, List.getD_cons_zero,
+        List.getD_nil] at *
+      exact Nat.le_trans (Nat.div_le_self _ _) (by omega)
+    | cons b rest2 =>
+      have hr := ih rest2 (fun i => by simpa using h (i + 1))
+      simp only [shareOf, List.foldr_cons, List.getD_cons_zero] at *
+      exact Nat.div_le_div_right (by omega)
+
+theorem dropWhile_zero_ne_nil {l : List Nat} {a : Nat} (hm : a ∈ l) (hz : a ≠ 0) :
+    l.dropWhile (· == 0) ≠ [] := by
+  induction l with
+  | nil => simp at hm
+  | cons b rest ih =>
+    by_cases h : b = 0
+    · subst h
+      have : a ∈ rest := by
+        rcases List.mem_cons.mp hm with e | e
+        · contradiction
+        · exact e
+      simpa using ih this
+    · simp [h]
+
+/-- `goalOf` once a deeper level holds something. -/
+theorem goalOf_of_deeper (c : Config) (growth level : Nat) (held : List Nat)
+    (h : ∃ j, level < j ∧ held.getD (j - 1) 0 ≠ 0) :
+    goalOf c growth level held =
+      min (c.limit growth level) (max (max (shareOf growth (held.drop level)) c.level1)
+        (held.getD (level - 1) 0 - c.shed)) := by
+  have hne : (held.drop level).reverse.dropWhile (· == 0) ≠ [] := by
+    obtain ⟨j, hj, hz⟩ := h
+    by_cases hl : j - 1 < held.length
+    · refine dropWhile_zero_ne_nil (a := held[j - 1]) ?_ ?_
+      · rw [List.mem_reverse, List.mem_drop_iff_getElem]
+        exact ⟨j - 1 - level, by omega, by congr 1; omega⟩
+      · simpa [List.getD_eq_getElem?_getD, hl] using hz
+    · simp [List.getD_eq_getElem?_getD, List.getElem?_eq_none (Nat.le_of_not_lt hl)] at hz
+  have hs : shareOf growth (held.drop level) =
+      ((held.drop level).reverse.dropWhile (· == 0)).foldl
+        (fun share bytes => max share bytes / growth) 0 := by
+    rw [foldl_dropWhile_zero, List.foldl_reverse]; rfl
+  rw [hs]
+  simp only [goalOf]
+
+/-- **Bytes that move into deeper levels never lower a goal,** also when they are the first that a
+level gets. So a level that has just come into use cannot make the ones above it shed what they had
+room for a cycle ago. A level counts as empty where a list has no number for it.
+
+It needs a deeper level that holds something already. With none, a level has its whole limit, and the
+first table below it does lower its goal. It needs neither `Config.Valid` nor a growth factor of 2. -/
+theorem goalOf_mono_deeper (c : Config) (growth level : Nat) (h1 h2 : List Nat)
+    (same : h1.getD (level - 1) 0 = h2.getD (level - 1) 0)
+    (some : ∃ j, level < j ∧ h1.getD (j - 1) 0 ≠ 0)
+    (more : ∀ j, level < j → h1.getD (j - 1) 0 ≤ h2.getD (j - 1) 0) :
+    goalOf c growth level h1 ≤ goalOf c growth level h2 := by
+  have some2 : ∃ j, level < j ∧ h2.getD (j - 1) 0 ≠ 0 := by
+    obtain ⟨j, hj, hz⟩ := some
+    exact ⟨j, hj, by have := more j hj; omega⟩
+  have hs := shareOf_mono growth (h1.drop level) (h2.drop level) (fun i => by
+    have := more (level + i + 1) (by omega)
+    simpa [List.getD_eq_getElem?_getD, List.getElem?_drop] using this)
+  rw [goalOf_of_deeper c growth level h1 some, goalOf_of_deeper c growth level h2 some2, same]
+  omega
+
 /-- What `Config.grown_for` returns: the least factor from the configured one on that gives the
 deepest level room for `bytes`. -/
 def isGrown (c : Config) (bytes growth : Nat) : Bool :=
@@ -991,3 +1080,4 @@ def main (args : List String) : IO UInt32 := do
 #print axioms Budget.bounded_always
 #print axioms Budget.sheds_of_choose
 #print axioms Budget.record_within
+#print axioms Budget.goalOf_mono_deeper

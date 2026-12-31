@@ -11,6 +11,7 @@ rules.
 | Rules for how files use each other, and what the compiler reports | `layers.blood`, `reports.blood` |
 | Dead code, internal-only `pub`, and shared-`Env` lock calls | `ratchets.blood` |
 | Links in the documents | `links.blood` |
+| Copies of `Config.default` outside the engine | `presets.blood` |
 | Rules for a commit | `commit.blood` |
 | Planted bugs: `mutate.sh` | `mutants.blood` |
 | The lists of bugs and of exceptions | `bugs.blood`, `exceptions.blood` |

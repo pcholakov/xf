@@ -81,9 +81,13 @@ pub fn options(open_files_max: u64) -> LocalOptions {
 /// takes another's place. Large steps get what one store needs, since the workload's records are
 /// far too small for any. Table metadata has no limit of its own, as `EnvConfig::for_store` leaves
 /// it: a guess that is too low would refuse records. An `Env` takes 4,096 stores at most.
+///
+/// With `is_shared`, stores reserve none of the memory for memtables, and take from the same sum as
+/// they need it. No store ever needs more than its part, so none refuses a record.
 pub fn env_for(
     stores: impl IntoIterator<Item = (Config, LocalOptions)>,
     cache_bytes_max: u64,
+    is_shared: bool,
 ) -> Result<Env, Failure> {
     /// The most scans, or snapshots, that an `Env` allows.
     const SLOTS_MAX: u64 = 1 << 16;
@@ -100,11 +104,11 @@ pub fn env_for(
         }));
     }
     let all = all.ok_or("an environment needs a store")?;
-    Env::new(EnvConfig {
+    let all = EnvConfig {
         cache_bytes_max,
         ..all
-    })
-    .map_err(failure)
+    };
+    Env::new(all.shared_memtables(is_shared)).map_err(failure)
 }
 
 impl Xf {

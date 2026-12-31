@@ -141,7 +141,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 
 1. A helper thread (in Blood, or via `rust/src/helper.rs`) takes a `Loan` from `Store.lend` (`disk/loan.blood` → `engine/loan.blood`).
 2. `Loan.advance` builds tables and compacts in slices while the apply thread continues writing to the active memtable. Once a root is defined, the helper publishes it under `DiskTurn`.
-3. Every file mutation by either thread requires a linear `DiskPermit` lent only inside `take_turn` under `DiskTurn` (`disk/directory.blood`; `gate/rules.blood` forbids creating permits elsewhere). A fatal I/O error poisons `TurnState.failure` so neither thread mutates files again (Rule 2).
+3. Every file mutation by either thread requires a linear `DiskPermit` lent only inside `take_turn` or `try_turn` under `DiskTurn` (`disk/directory.blood`; `gate/rules.blood` forbids creating permits elsewhere). A fatal I/O error poisons `TurnState.failure` so neither thread mutates files again (Rule 2).
 4. `Store.take_back` installs finished outputs only at the deterministic cycle boundary (`PROGRESS_FLUSH`, `PROGRESS_HALF`, or cycle end), so root hashes match a single-threaded store byte-for-byte.
 
 ### Zero-copy read path

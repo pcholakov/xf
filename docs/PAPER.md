@@ -386,7 +386,7 @@ On NVMe, `xf` spends 166 s on scans versus RocksDB's 209 s, and 71 s on gets ver
 | 1,000 rec/s, incompressible values | 1.1 / 1.9 / 4.5 | **0.9 / 1.5 / 3.4** | 4.8 / 12 / 39 | **2.6 / 5.8 / 30** |
 | 4,000 rec/s | **0.9 / 2.0** / 14 | 1.2 / 2.2 / **6.3** | **5.4** / 134 / 164 | 36 / **64 / 84** |
 
-At full speed over 4,000,000 transactions (2 records/tx), the slowest transaction took **6.9 ms** in `xf` versus **3.1 ms** in RocksDB on NVMe. On EBS, the maxima were **18 ms** and **19 ms** (and at most 45 ms in `xf` during fill). At 4,000 rec/s on EBS, all ten slowest `xf` transactions occurred in the first second after fill, while the disk was still busy. RocksDB's waits occurred throughout the run; its p99 was 36 ms versus `xf`'s 5.4 ms.
+At full speed over 4,000,000 transactions (2 records/tx), the slowest transaction took **6.9 ms** in `xf` versus **3.1 ms** in RocksDB on NVMe. On EBS, the maxima were **18 ms** and **19 ms** (filling the store before that run took up to 33.8 ms in `xf` on EBS, and up to 45 ms in the run with incompressible values). At 4,000 rec/s on EBS, all ten slowest `xf` transactions occurred in the first second after fill, while the disk was still busy. RocksDB's waits occurred throughout the run; its p99 was 36 ms versus `xf`'s 5.4 ms.
 
 ### Multi-store contention: 24 partitions on 16 CPUs, 24 GiB RAM (`09c47fe`, staggered)
 

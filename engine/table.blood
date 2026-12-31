@@ -296,14 +296,14 @@ priv fn table_builder_reset(mut t: TableBuilder) {
 /// The filter is not empty.
 priv fn table_of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     if ContentId.of(tail) != info.id { fail Corrupt.BadHash }
-    if tail.len() != info.tail_bytes || tail.len() < FOOTER_BYTES { fail Corrupt.BadFormat }
-    if info.tail_bytes > info.file_bytes { fail Corrupt.BadFormat }
-    if info.entries == 0 { fail Corrupt.BadFormat }
-    let filter_end = tail.len() - FOOTER_BYTES
+    if tail.len() != info.tail_bytes || info.entries == 0 { fail Corrupt.BadFormat }
+    let blocks_end = length_without(info.file_bytes, info.tail_bytes)?
+    let filter_end = length_without(tail.len(), FOOTER_BYTES)?
     let footer = ByteReader.new(tail[filter_end..tail.len()])
     let index_bytes = footer.u64()?
-    if footer.u32()? != TABLE_MAGIC || index_bytes >= filter_end { fail Corrupt.BadFormat }
-    if filter_end - index_bytes != filter_bytes(info.entries) { fail Corrupt.BadFormat }
+    if footer.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
+    let filter_len = length_without(filter_end, index_bytes)?
+    if filter_len != filter_bytes(info.entries) { fail Corrupt.BadFormat }
     let r = ByteReader.new(tail[0..index_bytes])
     let entries_at: Vec<u64> = []
     let entry_at: u64 = 0
@@ -323,7 +323,6 @@ priv fn table_of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
         start = end
         before = lower
     }
-    let blocks_end = info.file_bytes - info.tail_bytes
     if entries_at.len() == 0 || start != blocks_end { fail Corrupt.BadFormat }
     table_new(table_row_of(info), tail, info.key_first, info.key_last, entries_at)
 }

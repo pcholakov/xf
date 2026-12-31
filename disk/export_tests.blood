@@ -116,6 +116,30 @@ test "a store made from an export ends in the same roots, and a second export co
     }
 }
 
+/// A file system that lists the last name first.
+priv layer ListsBackwards: std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        let entries = std.sys.Fs.list(path)?
+        entries.sort_by_key { e => e.name.clone() }
+        entries.reverse()
+        entries
+    }
+    ..
+}
+
+test "exports come oldest first, in whatever order the file system lists them" {
+    provide { std.sys.MemFs, ListsBackwards } {
+        std.sys.Fs.make_dir_all(EXPORT_PATH)?
+        let roots: Vec<xf.Root> = []
+        for lsn in 1..4u64 {
+            let root = xf.Root { id: xf.ContentId.of(xf.key_of(lsn)), lsn: xf.Lsn { raw: lsn } }
+            std.sys.write_text(std.path.join(EXPORT_PATH, root_name(root)), "")?
+            roots.push(root)
+        }
+        assert exports_in(EXPORT_PATH)? == roots
+    }
+}
+
 test "an export keeps its tables while the store goes on, and only until it is released" {
     provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
         // Snapshots expire long before the export ends.

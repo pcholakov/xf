@@ -136,7 +136,7 @@ priv fn sharded_cache_follow(c: ShardedBlockCache, goal: std.sync.Atomic<u64>) {
 /// never have more than the larger budget. Readers look only in shards that have one.
 priv fn resize_shards(c: ShardedBlockCache, old_bytes_max: u64, new_bytes_max: u64) {
     let (old_used, new_used) = (shards_for(old_bytes_max), shards_for(new_bytes_max))
-    if new_used < old_used { c.used.with { used => used.store(new_used, .Release) } }
+    c.used.with { used => used.store(std.num.min(old_used, new_used), .Release) }
     for is_growing in [false, true] {
         for i in 0..CACHE_SHARDS {
             let (old, new) = (shard_budget(old_bytes_max, i), shard_budget(new_bytes_max, i))
@@ -144,7 +144,7 @@ priv fn resize_shards(c: ShardedBlockCache, old_bytes_max: u64, new_bytes_max: u
             c.shards[i].resize(new)
         }
     }
-    if new_used > old_used { c.used.with { used => used.store(new_used, .Release) } }
+    c.used.with { used => used.store(new_used, .Release) }
 }
 
 /// Allocates and frees tables between the two locks, and not under one. Meanwhile nobody else can

@@ -285,8 +285,7 @@ pub fn Block.unpack(move packed: Vec<u8>) -> Block fails { Corrupt } {
 
 /// How large the block in `packed` is in memory.
 priv fn block_unpacked_bytes(packed: [u8]) -> u64 fails { Corrupt } {
-    if packed.len() < 4 { fail Corrupt.BadFormat }
-    let end = packed.len() - 4
+    let end = length_without(packed.len(), 4)?
     let bytes_len = std.bytes.load_u32_le(packed, end).to_u64()
     // One byte stands for at most 255. So a damaged size cannot ask for much memory.
     if bytes_len / 255 > end { fail Corrupt.BadFormat }
@@ -320,8 +319,7 @@ pub fn Block.check(move bytes: Vec<u8>) -> Block fails { Corrupt } {
 /// Where the entries end in the bytes of a block, once all of it is checked. `key` is memory to
 /// work with. The first entry shares nothing, so it does not matter what was in there.
 priv fn block_entries_end(bytes: [u8], mut key: Vec<u8>) -> u64 fails { Corrupt } {
-    if bytes.len() < 4 { fail Corrupt.BadFormat }
-    let restarts = std.bytes.load_u32_le(bytes, bytes.len() - 4).to_u64()
+    let restarts = std.bytes.load_u32_le(bytes, length_without(bytes.len(), 4)?).to_u64()
     if restarts == 0 || restarts > bytes.len() / 4 - 1 { fail Corrupt.BadFormat }
     let entries_end = bytes.len() - 4 * (restarts + 1)
     let entries = bytes[0..entries_end]

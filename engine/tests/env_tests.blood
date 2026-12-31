@@ -2650,3 +2650,251 @@ test "4 of 5 slabs are crowded, so a checkpoint makes room for another store" {
         assert active_of(env, stores) == 4
     }
 }
+
+/// Stores that share one small `Env`, with what a test knows of their snapshots.
+priv struct Crowd {
+    priv env: Env,
+    priv stores: Vec<Store>,
+    priv snapshots: Vec<Snapshot>,
+    /// The store of each snapshot, and its stamp. No two have the same stamp.
+    priv owners: Vec<(u64, u64)>,
+    /// The same of those that were released before their store went on. It may still count them.
+    priv released: Vec<(u64, u64)>,
+    /// What the memtables may take, and what snapshots may keep, in slabs.
+    priv slabs: u64,
+    priv spare: u64,
+    priv prefault: bool,
+    /// The slabs that only snapshots kept after the last step.
+    priv kept: u64,
+    priv refusals: u64,
+    /// How often snapshots kept too much, until another store went on.
+    priv excesses: u64,
+}
+
+priv fn Crowd.new(stores: u64, config: Config, slabs: u64, spare: u64, prefault: bool) -> Crowd
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, std.sys.IoError, Corrupt }
+{
+    let c = Crowd {
+        env: env_sharing(slabs, spare, prefault),
+        stores: Vec.new_linear<Store>(),
+        snapshots: Vec.new_linear<Snapshot>(),
+        owners: [], released: [], slabs, spare, prefault, kept: 0, refusals: 0, excesses: 0,
+    }
+    errdefer Crowd.close(move c)
+    for _ in 0..stores { c.stores.push(Store.create_in(c.env, config, local())?) }
+    c
+}
+
+priv fn Crowd.close(move c: Crowd) {
+    let Crowd { env, stores, snapshots, .. } = move c
+    Vec.drain_with(move snapshots) { move one => Snapshot.release(move one) }
+    Vec.drain_with(move stores) { move s => Store.close(move s) }
+    Env.release(move env)
+}
+
+priv fn lsns_of(s: Store) -> (Lsn, Lsn, Lsn) {
+    (s.applied(), s.root_defined().lsn, s.root_published().lsn)
+}
+
+/// Lets store `i` apply `record`, unless it has no memory for that. Then no LSN may change, and
+/// nothing else either if only slabs were missing.
+priv fn Crowd.apply(mut c: Crowd, i: u64, mut record: Record)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    // A root can wait before this record, and the one that the record defines after it.
+    for _ in 0..3 {
+        let (lsns, trace) = (lsns_of(c.stores[i]), trace_of(c.stores[i]))
+        let has_excess = env_metadata_excess(c.env) > 0
+        let lsn = Lsn { raw: lsns.0.raw + 1 }
+        try {
+            c.stores[i].apply_record(lsn, mut record)?
+            assert c.stores[i].applied() == lsn
+            c.released.retain { one => one.0 != i }
+            return
+        } catch {
+            ApplyError.RootWaiting => publish(mut c.stores[i])
+            ApplyError.MemoryFull => {
+                c.refusals += 1
+                assert lsns_of(c.stores[i]) == lsns
+                assert has_excess || trace_of(c.stores[i]) == trace
+                return
+            }
+            e => fail e
+        }
+    }
+    assert false
+}
+
+/// Whether another store than `i` may keep a memtable for a snapshot that is older than one of `i`.
+priv fn Crowd.has_older(c: Crowd, i: u64) -> bool
+    needs { TableFiles, Operators } fails { std.sys.IoError, Corrupt }
+{
+    let newest: u64 = 0
+    for one in c.owners { if one.0 == i { newest = std.num.max(newest, one.1) } }
+    for one in c.released { if one.0 == i { newest = std.num.max(newest, one.1) } }
+    for one in c.released { if one.0 != i && one.1 < newest { return true } }
+    for at in 0..c.owners.len() {
+        let (store, stamp) = c.owners[at]
+        if store != i && stamp < newest && !is_too_old(c.snapshots[at])? { return true }
+    }
+    false
+}
+
+/// The slabs that only snapshots of this store keep, as it last told `env`.
+priv fn snapshot_slabs_of(env: Env, store: StoreId) -> u64 {
+    let slabs: u64 = 0
+    env.shared.with { parts =>
+        std.sync.Shared.with_mutex(parts.book) { mut book =>
+            if env_book_find(book, store) is .Some(i) { slabs = book.uses[i].snapshot }
+        }
+    }
+    slabs
+}
+
+/// Checks what must hold after every step, whatever store `i` just did.
+priv fn Crowd.check(mut c: Crowd, i: u64)
+    needs { TableFiles, Operators, std.test.Asserts } fails { std.sys.IoError, Corrupt }
+{
+    let active = active_of(c.env, c.stores)
+    assert active <= c.slabs
+    let before = std.mem.replace(mut c.kept, c.env.stats().snapshot_slab_bytes / SLAB_BYTES)
+    let free = free_slabs(c.env)
+    if c.kept <= c.spare {
+        assert free + active + c.kept <= c.slabs + c.spare
+        assert !c.prefault || free + active + c.kept == c.slabs + c.spare
+    } else if c.kept > before {
+        // The store took its own snapshots over the budget, so older ones have to go before those.
+        c.excesses += 1
+        assert c.has_older(i)?
+        // Those of the store alone never exceed it, or nobody else could make room for them.
+        assert snapshot_slabs_of(c.env, c.stores[i].id()) <= c.spare
+    }
+    assert c.prefault || free + std.num.min(active + c.kept, c.slabs) <= c.slabs
+}
+
+/// Lets every store go on, which takes no slab. Then snapshots keep no more than they may.
+priv fn Crowd.settle(mut c: Crowd)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    c.env.resize_metadata(ENV_BYTES_LIMIT)
+    let refusals = c.refusals
+    // A store that lets go of too little asks the next one, which may have been first.
+    for _ in 0..2 {
+        for i in 0..c.stores.len() {
+            c.apply(i, mut Record.new(true))?
+            publish(mut c.stores[i])
+            c.check(i)?
+        }
+    }
+    assert c.refusals == refusals
+    assert c.kept <= c.spare
+}
+
+/// Up to `large_max` large values, or small entries of up to `small_max` bytes together.
+priv fn any_record(mut r: Random, large_max: u64, small_max: u64) -> Record {
+    if r.below(2) == 0 {
+        // As `large_record`, but that fills its values one byte at a time.
+        let record = Record.new(false)
+        for i in 0..1 + r.below(large_max) {
+            record.push(key_of(i), .Value, Vec.zeroed_u8(1_040_000))
+        }
+        return record
+    }
+    // Many entries take long, so most records have few.
+    let most = if r.below(12) == 0 { small_max } else { 4_096 }
+    tiny_record(100 + r.below(most - 99), r.below(4) == 0)
+}
+
+/// One random step of one store. See `any_record` for the two limits.
+priv fn Crowd.step(
+    mut c: Crowd,
+    mut r: Random,
+    large_max: u64,
+    small_max: u64,
+    has_pressure: bool,
+)
+    needs { TableFiles, Operators, std.test.Asserts }
+    fails { ApplyError, TooBusy, std.NotFound, std.sys.IoError, Corrupt }
+{
+    let i = r.below(c.stores.len())
+    match r.below(16) {
+        0 | 1 | 2 => {
+            let stamp = env_clock(c.env)
+            c.snapshots.push(c.stores[i].snapshot()?)
+            c.owners.push((i, stamp))
+            c.env.shared.with { parts => { let _ = parts.clock.fetch_add(1, .AcqRel) } }
+        }
+        3 | 4 => {
+            if c.owners.is_empty() { return }
+            let at = r.below(c.owners.len())
+            c.released.push(c.owners.remove(at)?)
+            Snapshot.release(c.snapshots.remove(at)?)
+        }
+        5 => c.stores[i].trim_free_slabs()
+        6 | 7 | 9 => c.apply(i, mut Record.new(true))?
+        8 => {
+            let bytes = if has_pressure && r.below(4) == 0 { 1 } else { ENV_BYTES_LIMIT }
+            c.env.resize_metadata(bytes)
+        }
+        _ => c.apply(i, mut any_record(mut r, large_max, small_max))?
+    }
+    c.check(i)?
+}
+
+test "whatever stores in one small env do, they keep to its budgets" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let config = heavy()
+        config.cycle_records_max = 6
+        let (refusals, excesses): (u64, u64) = (0, 0)
+        for prefault in [false, true] {
+            for round in 0..4u64 {
+                // A memtable takes two slabs, so with fewer no snapshot can keep one.
+                let spare = if r.below(4) == 0 { r.below(2) } else { 2 + r.below(3) }
+                let slabs = 4 + r.below(5)
+                let c = Crowd.new(2 + r.below(2), config, slabs, spare, prefault)?
+                defer Crowd.close(move c)
+                for _ in 0..100 {
+                    c.step(mut r, 2, 65_536, round % 2 == 0)?
+                    if r.below(40) == 0 { c.settle()? }
+                }
+                c.settle()?
+                refusals += c.refusals
+                excesses += c.excesses
+            }
+        }
+        assert refusals > 0
+        // Rare enough that some other seed has none. The gate runs the first eight.
+        assert seed >= 8 || excesses > 0
+    }
+}
+
+test "a lone store in the smallest shared env for it is never refused" (seed: u64) {
+    provide { MemoryTables, Tail } {
+        let r = Random { state: seed }
+        let config = heavy()
+        config.memtable_bytes_max = 2 * SLAB_BYTES
+        config.record_bytes_max = SLAB_BYTES
+        config.cycle_records_max = 12
+        // The size that STATIC_MEMORY.md, section 2.3, gives for a pool.
+        let cost = config.memtable_bytes_max + record_cycle_cost_max(config)
+        let slabs = memtable_slabs_for(cost, SLAB_BYTES)
+        assert slabs <= 8
+        for prefault in [false, true] {
+            let c = Crowd.new(1, config, slabs, r.below(5), prefault)?
+            defer Crowd.close(move c)
+            for _ in 0..80 {
+                c.step(mut r, 1, config.record_bytes_max, false)?
+                // It would have risen if snapshots had kept too much, however briefly.
+                assert env_watermark(c.env) == 0
+            }
+            c.settle()?
+            assert c.refusals == 0
+            assert c.excesses == 0
+            assert c.stores[0].cycle > 3
+        }
+    }
+}

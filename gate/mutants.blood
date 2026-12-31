@@ -40,8 +40,8 @@ priv const NOT_CALLS: [str; 18] = [
     "}", "loop ", ".", "fn ", "pub ", "priv ", "assert ", "assert(",
 ]
 
-/// The files that hold data, or decide where it goes.
-pub const MUTATED: [str; 40] = [
+/// Every file of `engine/` and `disk/` that has a layer: see `check_mutants_coverage`.
+pub const MUTATED: [str; 47] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
     "disk/open_files.blood", "disk/read_views.blood", "disk/table_file.blood",
     "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
@@ -53,8 +53,28 @@ pub const MUTATED: [str; 40] = [
     "engine/read_handle.blood", "engine/record.blood", "engine/open.blood",
     "engine/cache_shards.blood", "engine/memtable_read.blood", "engine/lookup.blood",
     "engine/oversize.blood", "engine/metadata.blood", "engine/env_book.blood",
-    "engine/env_config.blood", "engine/write_handle.blood",
+    "engine/env_config.blood", "engine/write_handle.blood", "engine/bytes.blood",
+    "engine/env_slots.blood", "engine/held_tables.blood", "engine/root_hold.blood",
+    "engine/table_runs.blood", "disk/read_ahead.blood", "disk/sync_once.blood",
 ]
+
+/// Reports each file of `engine/` or `disk/` in `layers` that is not in `mutated`. So a new file
+/// cannot be left off the list unless `gate/exceptions.tsv` says why. One with nothing to change
+/// may still get no bugs.
+pub fn check_mutants_coverage(
+    layers: Map<str, u64>,
+    mutated: Vec<str>,
+    mut out: Vec<Finding>,
+) {
+    let paths = layers.keys_view().to_vec()
+    paths.sort()
+    for path in paths {
+        let is_core = path.starts_with("engine/") || path.starts_with("disk/")
+        if !is_core || mutated.contains(path) { continue }
+        let what = "has a layer, but is not in `MUTATED` of gate/mutants.blood"
+        out.push(Finding { rule: "mutants-coverage", path: path.clone(), line: 0, item: "", what })
+    }
+}
 
 /// All mutants of a file's functions, in the order of its lines.
 pub fn mutants_of(s: Source) -> Vec<Mutant> {

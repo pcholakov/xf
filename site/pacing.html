@@ -192,7 +192,8 @@ const PROGRESS_FULL = 65536;
 const PROGRESS_FLUSH = 4096;
 const PROGRESS_HALF = 32768;
 const STEP_PROGRESS = 1024;
-// Limits of levels 1 to 4 in MiB, as in Config.default().
+// Limits of the memtable and of levels 1 to 4 in MiB, as in Config.default(). The gate compares them.
+const MEMTABLE_LIMIT = 32;
 const LEVEL_LIMITS = [64, 512, 4096, 32768];
 
 let state = {};
@@ -221,17 +222,17 @@ function step(isCheckpoint = false) {
   const nextProg = isCheckpoint ? PROGRESS_FULL : Math.min(PROGRESS_FULL, state.progress + STEP_PROGRESS);
   const delta = nextProg - state.progress;
   state.progress = nextProg;
-  state.memActive = Math.min(32, state.memActive + (delta / PROGRESS_FULL) * 32);
+  state.memActive = Math.min(MEMTABLE_LIMIT, state.memActive + (delta / PROGRESS_FULL) * MEMTABLE_LIMIT);
 
   let xfMs = helper ? 0.08 + Math.random() * 0.14 : 0.35 + Math.random() * 0.45;
   if (state.progress <= PROGRESS_FLUSH) {
     const frac = state.progress / PROGRESS_FLUSH;
-    state.memFrozen = Math.max(0, 32 * (1 - frac));
-    state.flushTable = 32 * frac;
+    state.memFrozen = Math.max(0, MEMTABLE_LIMIT * (1 - frac));
+    state.flushTable = MEMTABLE_LIMIT * frac;
     if (!helper) xfMs += 0.5;
   } else if (state.progress <= PROGRESS_HALF) {
     const drain = (delta / (PROGRESS_HALF - PROGRESS_FLUSH));
-    state.flushTable = Math.max(0, state.flushTable - 32 * drain);
+    state.flushTable = Math.max(0, state.flushTable - MEMTABLE_LIMIT * drain);
     state.levels[0] = Math.min(84, state.levels[0] + 18 * drain);
     if (state.levels[1] > 400) {
       state.levels[1] -= 24 * drain;
@@ -309,9 +310,9 @@ function render() {
   document.getElementById('phaseDesc').innerHTML = phase;
 
   const rows = [
-    { name: 'Active mem', val: state.memActive, max: 40, limit: 32, color: '#58a6ff', tag: 'writes' },
-    { name: 'Frozen mem', val: state.memFrozen, max: 40, limit: 32, color: '#388bfd', tag: activeArrows.frozen || '' },
-    { name: 'Flush tbl', val: state.flushTable, max: 40, limit: 32, color: '#bc8cff', tag: '' },
+    { name: 'Active mem', val: state.memActive, max: 40, limit: MEMTABLE_LIMIT, color: '#58a6ff', tag: 'writes' },
+    { name: 'Frozen mem', val: state.memFrozen, max: 40, limit: MEMTABLE_LIMIT, color: '#388bfd', tag: activeArrows.frozen || '' },
+    { name: 'Flush tbl', val: state.flushTable, max: 40, limit: MEMTABLE_LIMIT, color: '#bc8cff', tag: '' },
     { name: 'Level 1', val: state.levels[0], max: 90, limit: LEVEL_LIMITS[0], color: '#3fb950', tag: activeArrows.l1 || '' },
     { name: 'Level 2', val: state.levels[1], max: 640, limit: LEVEL_LIMITS[1], color: '#2ea043', tag: activeArrows.l2 || '' },
     { name: 'Level 3', val: state.levels[2], max: 5120, limit: LEVEL_LIMITS[2], color: '#238636', tag: activeArrows.l3 || '' },

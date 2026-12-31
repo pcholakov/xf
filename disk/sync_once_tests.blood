@@ -1,0 +1,29 @@
+/// Which syncs go past Blood's library, so that nothing repeats them.
+namespace xf.disk
+
+/// Counts the syncs that the library is asked for.
+priv layer LibrarySyncs(count: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs
+    needs { std.sys.Fs }
+{
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(count) { mut n => n += 1 }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "on Linux a stable sync goes past the library, and any other sync does not" {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0)
+    defer std.sync.Shared.release_mutex(move count)
+    provide { std.sys.Host, LibrarySyncs(count), SyncCall, SyncOnce } {
+        let t = std.r#test.TempDir.with_prefix("xf-sync")?
+        defer std.r#test.TempDir.close(move t)?
+        let fd: std.os.Fd = std.sys.Fs.open(t.join("file")?, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Stable)?
+        let after_stable: u64 = if std.os.linux() { 0 } else { 1 }
+        assert std.sync.Shared.with_mutex(count) { mut n => n } == after_stable
+        std.sys.Fs.sync(fd, .Ordered)?
+        assert std.sync.Shared.with_mutex(count) { mut n => n } == after_stable + 1
+    }
+}

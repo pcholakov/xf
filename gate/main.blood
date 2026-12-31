@@ -12,6 +12,7 @@
 ///   are what `blood map --all --json` and `blood show --callers --json` printed about everything
 ///   of ours. LIST has the path of every file.
 /// - `map MAP CALLERS LIST` prints what each file uses and offers.
+/// - `presets` checks that the copies of `Config.default` say what it does.
 /// - `links LIST` checks the links in the documents among the files named in LIST.
 /// - `commit NAME AUTHOR MESSAGE DIFF` checks a commit. The last two are files.
 /// - `mutants` lists the bugs that can be planted, one on each line, with its number first.
@@ -86,6 +87,7 @@ priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
     let modules = modules_of(map_text, callers_text)?
     let layers = layers_of(std.sys.Fs.read_text(LAYERS_PATH)?, files, mut found)
     check_layers(modules, layers, mut found)
+    check_mutants_coverage(layers, MUTATED.to_vec(), mut found)
     let file_lines: Map<str, u64> = Map.new()
     let texts: Map<str, str> = Map.new()
     for m in modules {
@@ -114,6 +116,18 @@ priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
     without_exceptions(found, exceptions)
 }
 
+/// Compares the copies of `Config.default` with the original.
+priv fn check_copies() -> Vec<Finding>
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed }
+{
+    let found: Vec<Finding> = []
+    let config = std.sys.Fs.read_text(CONFIG_PATH)?
+    let program = std.sys.Fs.read_text(COMPARE_PATH)?
+    let page = std.sys.Fs.read_text(PACING_PATH)?
+    check_presets(config, program, page, mut found)
+    found
+}
+
 /// What runs of `compare` printed are no documents.
 priv const RESULTS: str = "compare/results/"
 priv const ALLOCATING_PATH: str = "gate/allocating.tsv"
@@ -121,6 +135,7 @@ priv const ALLOCATING_PATH: str = "gate/allocating.tsv"
 /// Whether a rule reports through `structure` instead of `files`.
 priv fn is_structure_rule(rule: str) -> bool {
     rule == "dead-code" || rule == "internal-pub" || rule == "env-lock-calls" || rule == "api"
+        || rule == "mutants-coverage"
 }
 
 priv fn check_documents(list: str) -> Vec<Finding>
@@ -216,6 +231,8 @@ priv fn run(args: Vec<str>) -> Vec<Finding>
         let files = [ path.clone() for path in std.sys.Fs.read_text(args[3])?.lines() ]
         let layers = layers_of(std.sys.Fs.read_text(LAYERS_PATH)?, files, mut found)
         for line in described(modules, layers) { say(line) }
+    } else if command == "presets" && args.len() == 1 {
+        return check_copies()?
     } else if command == "links" && args.len() == 2 {
         return check_documents(args[1])?
     } else if command == "mutants" && args.len() == 1 {
