@@ -254,7 +254,8 @@
     </span>
     <p>
       16 B keys + 128 B half-compressible values, 64 MiB LSM cache (8 MiB on cold/missing gets), 32 MiB memtables.
-      <code>xf</code>'s default block size is 16 KiB; here all engines use 4 KiB. Green marks the overall leader in each row.
+      <code>xf</code>'s default block size is 16 KiB; here all engines use 4 KiB. <code>1T</code> / <code>8T</code> denotes
+      1 or 8 concurrent reader threads. Green marks the overall leader in each row.
     </p>
     <div class="chart-wrap">
       <div class="chart-bar" id="kvBtns"></div>
