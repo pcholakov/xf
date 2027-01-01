@@ -1,0 +1,514 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>xf — Bounded &amp; Preallocated Memory Explorer</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --border: #232c3d;
+    --text: #e6edf3;
+    --muted: #8b98ad;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --cyan: #39c5cf;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
+  .crumb { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 0; }
+  .badge { font-family: var(--mono); font-size: 12px; color: var(--accent); border: 1px solid #264266; background: #102033; padding: 3px 9px; border-radius: 999px; }
+
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 9px; align-items: center;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 14px;
+  }
+  button, select {
+    font-family: var(--mono); font-size: 12px; cursor: pointer;
+    background: #1b2333; color: var(--text); border: 1px solid var(--border);
+    padding: 7px 11px; border-radius: 7px; transition: border-color .15s, background .15s;
+  }
+  button:hover { border-color: var(--accent); background: #202c40; }
+  button.primary { background: #1c3a5e; border-color: var(--accent); }
+  button.warn { background: #362712; border-color: var(--amber); color: #f2cc60; }
+  button.danger { background: #3b171b; border-color: var(--red); color: #ffa198; }
+  button.good { background: #153420; border-color: var(--green); color: #7ee787; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  label.toggle {
+    display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted);
+    padding: 4px 8px; border-radius: 6px; cursor: pointer; user-select: none;
+  }
+  label.toggle input { accent-color: var(--accent); }
+  .spacer { flex: 1; }
+
+  .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+  @media (max-width: 880px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px; font-size: 13px; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--muted); font-family: var(--mono);
+  }
+
+  .slab-grid {
+    display: grid; grid-template-columns: repeat(16, 1fr); gap: 4px;
+    background: #0d121b; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px;
+  }
+  @media (max-width: 640px) { .slab-grid { grid-template-columns: repeat(12, 1fr); } }
+  .slab {
+    height: 18px; border-radius: 3px; border: 1px solid #1d2636;
+    font-family: var(--mono); font-size: 9px; display: flex;
+    align-items: center; justify-content: center; color: rgba(255,255,255,0.85);
+    transition: background .15s, border-color .15s, transform .15s;
+  }
+  .slab.unalloc { background: #0d121b; border-color: #1c2433; color: transparent; }
+  .slab.prefault { background: #151e2e; border-color: #2c3e5e; color: #56719a; }
+  .slab.storeA { background: #1f5f99; border-color: #58a6ff; }
+  .slab.storeB { background: #236339; border-color: #3fb950; }
+  .slab.storeC { background: #5a3880; border-color: #bc8cff; }
+  .slab.quiet { background: #3b2f16; border-color: #d29922; color: #f2cc60; }
+  .slab.snap { background: #194d57; border-color: #39c5cf; color: #8be9f0; }
+  .slab.trapped { background: #5c1e24; border-color: #f85149; color: #ffa198; }
+
+  .legend { display: flex; gap: 12px; flex-wrap: wrap; margin-top: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+
+  .bars { display: flex; flex-direction: column; gap: 10px; }
+  .bar-row { font-family: var(--mono); font-size: 12px; }
+  .bar-head { display: flex; justify-content: space-between; margin-bottom: 4px; color: var(--muted); }
+  .bar-head strong { color: var(--text); }
+  .track {
+    height: 18px; background: #0d121b; border: 1px solid var(--border);
+    border-radius: 5px; overflow: hidden; display: flex; position: relative;
+  }
+  .fill { height: 100%; transition: width .15s ease; }
+  .fill.blue { background: #2b6cb0; }
+  .fill.green { background: #2ea043; }
+  .fill.amber { background: #b07d1b; }
+  .fill.purple { background: #8957e5; }
+  .fill.red { background: #da3633; }
+  .fill.cyan { background: #2a8a94; }
+
+  .ladder { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 12px; }
+  @media (max-width: 640px) { .ladder { grid-template-columns: 1fr 1fr; } }
+  .rung {
+    font-family: var(--mono); font-size: 11px; padding: 7px 8px;
+    border-radius: 6px; border: 1px solid var(--border); background: #0d121b; color: var(--muted);
+  }
+  .rung strong { display: block; color: var(--text); margin-bottom: 2px; }
+  .rung.active { border-color: var(--amber); background: #261d0e; color: #f2cc60; }
+  .rung.hot { border-color: var(--red); background: #2b1215; color: #ffa198; }
+  .rung.ok { border-color: #254a2e; background: #0f2116; color: #7ee787; }
+
+  .stores { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  @media (max-width: 640px) { .stores { grid-template-columns: 1fr; } }
+  .store-box {
+    background: #0d121b; border: 1px solid var(--border); border-radius: 7px;
+    padding: 9px 10px; font-family: var(--mono); font-size: 11.5px;
+  }
+  .store-box.trapped { border-color: var(--red); background: #201013; }
+  .store-box .title { display: flex; justify-content: space-between; font-weight: 650; margin-bottom: 4px; }
+  .store-box .meta { color: var(--muted); font-size: 11px; line-height: 1.5; }
+
+  .verdict {
+    margin-top: 14px; padding: 11px 14px; border-radius: 8px;
+    border: 1px solid #265934; background: #0e2015; font-size: 13px;
+  }
+  .verdict.warn { border-color: var(--amber); background: #241c0d; color: #f2cc60; }
+  .verdict.bad { border-color: var(--red); background: #261013; color: #ffdcd8; }
+  .verdict code { font-family: var(--mono); }
+
+  .log {
+    margin-top: 12px; font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    background: #0d121b; border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 11px; max-height: 155px; overflow-y: auto;
+  }
+  .log div { margin-bottom: 3px; }
+  .log .ok { color: var(--green); }
+  .log .warn { color: #f2cc60; }
+  .log .err { color: #ffa198; }
+
+  .note { margin-top: 14px; font-size: 13px; color: var(--muted); }
+  .note code { font-family: var(--mono); color: var(--text); background: #0d121b; padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="crumb"><a href="index.html">← xf</a> · <a href="pacing.html">Pacing Demo</a> · <a href="crash.html">Crash Stepper</a></div>
+  <header>
+    <div>
+      <h1><code>xf</code> — Bounded &amp; Preallocated Memory Explorer</h1>
+      <p class="subtitle">See how one shared <code>Env</code> bounds fixed 1 MiB slabs, S3-FIFO cache, table metadata, snapshots, and oversize turns across many stores—without ever altering a root hash.</p>
+    </div>
+    <span class="badge">Env · 1 MiB Slabs</span>
+  </header>
+
+  <div class="controls">
+    <select id="modeSel" aria-label="Memtable budget mode">
+      <option value="shared">Mode: shared_memtables (one pool, retryable MemoryFull)</option>
+      <option value="reserved">Mode: reserved per store (default: 67 MiB admitted at open)</option>
+    </select>
+    <label class="toggle">
+      <input type="checkbox" id="prefaultChk" checked />
+      <code>prefault: true</code> (pre-allocate all 1 MiB slabs at startup)
+    </label>
+    <div class="spacer"></div>
+    <button id="resetBtn">Reset</button>
+  </div>
+
+  <div class="controls">
+    <button class="primary" id="writeABtn">Write burst to Store A (+12 MiB)</button>
+    <button class="good" id="trimBtn">Trim quiet slabs (Store C)</button>
+    <button class="warn" id="metaBtn">Grow metadata (+32 MiB)</button>
+    <button id="oversizeBtn">Oversize step (&gt;1 MiB)</button>
+    <button class="danger" id="trapBtn">Simulate trap in Store B</button>
+    <button class="good" id="reclaimBtn" disabled>Reclaim Store B</button>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>1 MiB Memtable Slab Pool (<span id="slabSummary">0 / 96 MiB</span>)</h2>
+      <div class="slab-grid" id="slabGrid"></div>
+      <div class="legend">
+        <span><i class="dot" style="background:#1f5f99;border:1px solid #58a6ff;"></i>Store A active</span>
+        <span><i class="dot" style="background:#236339;border:1px solid #3fb950;"></i>Store B active</span>
+        <span><i class="dot" style="background:#5a3880;border:1px solid #bc8cff;"></i>Store C active</span>
+        <span><i class="dot" style="background:#3b2f16;border:1px solid #d29922;"></i>Quiet (kept for next cycle)</span>
+        <span><i class="dot" style="background:#194d57;border:1px solid #39c5cf;"></i>Snapshot-pinned</span>
+        <span><i class="dot" style="background:#151e2e;border:1px solid #2c3e5e;"></i>Prefaulted free</span>
+        <span><i class="dot" style="background:#5c1e24;border:1px solid #f85149;"></i>Trapped (awaiting reclaim)</span>
+      </div>
+
+      <div class="stores" id="storesPanel"></div>
+    </div>
+
+    <div class="card">
+      <h2>Shared <code>Env</code> Budgets &amp; Relief Ladder</h2>
+      <div class="bars" id="barsPanel"></div>
+
+      <div class="ladder" id="ladderPanel">
+        <div class="rung ok" id="rung0"><strong>0. Normal</strong>Metadata within budget; full cache</div>
+        <div class="rung" id="rung1"><strong>1. Shrink Cache</strong>Borrow room from S3-FIFO block cache</div>
+        <div class="rung" id="rung2"><strong>2. Expire Snaps</strong>Return <code>SnapshotTooOld</code> to free tables</div>
+        <div class="rung" id="rung3"><strong>3. MemoryFull</strong>Retryable refusal; root hash intact</div>
+      </div>
+
+      <div class="verdict" id="verdictBox"></div>
+      <div class="log" id="eventLog"></div>
+    </div>
+  </div>
+
+  <p class="note">
+    <strong>Why slabs never leak data or change roots:</strong> every slab handed from one store to another is zeroed (<code>slab_hand_over</code>).
+    A budget pressure event never ends a cycle early—ending a cycle changes table boundaries and root hashes—so <code>apply</code> either
+    shrinks the cache, expires old snapshots, waits on the FIFO oversize gate, or returns a retryable <code>MemoryFull</code> with zero partial writes.
+    With <code>Config::default()</code>, each store reserves 67 MiB by default (1.57 GiB for 24 stores); with <code>shared_memtables</code>, stores reserve 0 at open and share one pool.
+    See <a href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md">docs/STATIC_MEMORY.md</a> for what <code>Env</code> counts and what stays outside it (~5 MiB/store work buffers, read results, allocator overhead).
+  </p>
+</div>
+<script>
+(() => {
+  const TOTAL_SLABS = 96;          // 96 × 1 MiB slabs in this sandbox node
+  const CACHE_MAX = 128;           // MiB
+  const META_BUDGET = 64;          // MiB
+  const SNAP_SLOTS_MAX = 16;
+  const RESERVED_PER_STORE = 32;   // Scaled down from 67 MiB for a 3-store 96 MiB demo
+
+  const els = {
+    modeSel: document.getElementById('modeSel'),
+    prefaultChk: document.getElementById('prefaultChk'),
+    resetBtn: document.getElementById('resetBtn'),
+    writeABtn: document.getElementById('writeABtn'),
+    trimBtn: document.getElementById('trimBtn'),
+    metaBtn: document.getElementById('metaBtn'),
+    oversizeBtn: document.getElementById('oversizeBtn'),
+    trapBtn: document.getElementById('trapBtn'),
+    reclaimBtn: document.getElementById('reclaimBtn'),
+    slabGrid: document.getElementById('slabGrid'),
+    slabSummary: document.getElementById('slabSummary'),
+    storesPanel: document.getElementById('storesPanel'),
+    barsPanel: document.getElementById('barsPanel'),
+    verdictBox: document.getElementById('verdictBox'),
+    eventLog: document.getElementById('eventLog'),
+    rungs: [0, 1, 2, 3].map(i => document.getElementById('rung' + i)),
+  };
+
+  let state;
+
+  function initialState() {
+    const mode = els.modeSel.value;
+    const prefault = els.prefaultChk.checked;
+    return {
+      mode,
+      prefault,
+      stores: {
+        A: { name: 'Store A', active: 20, quiet: 4, snap: 6, lsn: 412, root: '7a9e..4f1c', trapped: false, pendingRecord: false },
+        B: { name: 'Store B', active: 22, quiet: 6, snap: 4, lsn: 389, root: 'c310..8b2e', trapped: false, pendingRecord: false },
+        C: { name: 'Store C', active: 6, quiet: 20, snap: 0, lsn: 205, root: '19d4..a077', trapped: false, pendingRecord: false },
+      },
+      metaUsed: 44,          // MiB
+      snapsOpen: 6,
+      oversizeOwner: null,   // null | 'A' | 'B'
+      oversizeWaiting: [],
+      lastVerdict: { cls: '', html: '<strong>Healthy:</strong> all budgets within limits. Every store holds a deterministic root hash.' },
+      log: [],
+    };
+  }
+
+  function addLog(text, cls = '') {
+    state.log.unshift({ text, cls });
+    if (state.log.length > 24) state.log.pop();
+  }
+
+  function slabsUsed() {
+    let sum = 0;
+    for (const s of Object.values(state.stores)) sum += s.active + s.quiet + s.snap;
+    return sum;
+  }
+
+  function effectiveCacheMax() {
+    const deficit = Math.max(0, state.metaUsed - META_BUDGET);
+    return Math.max(0, CACHE_MAX - deficit);
+  }
+
+  function reliefStep() {
+    if (state.metaUsed <= META_BUDGET) return 0;
+    if (state.metaUsed <= META_BUDGET + CACHE_MAX) return 1;
+    if (state.snapsOpen > 0) return 2;
+    return 3;
+  }
+
+  function setVerdict(cls, html) {
+    state.lastVerdict = { cls, html };
+  }
+
+  function writeBurstA() {
+    const a = state.stores.A;
+    const need = 12;
+    if (state.mode === 'reserved') {
+      const cap = RESERVED_PER_STORE;
+      if (a.active + a.quiet + need > cap) {
+        a.active = Math.max(6, (a.active + need) - 24);
+        a.lsn += 1;
+        addLog(`Store A completed cycle (reserved ${cap} MiB ceiling never exceeded). lsn=${a.lsn}`, 'ok');
+        setVerdict('', '<strong>Reserved mode:</strong> Store A already reserved its full ceiling at open, so <code>apply</code> never fails with <code>MemoryFull</code>.');
+      } else {
+        a.active += need;
+        a.lsn += 1;
+        addLog(`Store A applied +${need} MiB inside its ${cap} MiB reservation. lsn=${a.lsn}`, 'ok');
+        setVerdict('', '<strong>Applied:</strong> Store A drew 12 prefaulted 1 MiB slabs from its own reservation.');
+      }
+      render();
+      return;
+    }
+
+    const free = TOTAL_SLABS - slabsUsed();
+    if (free < need) {
+      a.pendingRecord = true;
+      addLog(`Store A apply(lsn=${a.lsn + 1}, +${need} MiB) -> Error::MemoryFull (only ${free} MiB free; LSN & root unchanged)`, 'err');
+      setVerdict('bad', `<strong>Error::MemoryFull (retryable):</strong> Store A needed ${need} MiB but only ${free} MiB is free. No partial write occurred and root <code>${a.root}</code> is untouched. Click <em>Trim quiet slabs (Store C)</em> and retry!`);
+      render();
+      return;
+    }
+
+    a.active += need;
+    a.lsn += 1;
+    const wasRetry = a.pendingRecord;
+    a.pendingRecord = false;
+    addLog(`Store A ${wasRetry ? 'retried and ' : ''}applied +${need} MiB (zeroed slabs handed over). lsn=${a.lsn}`, 'ok');
+    setVerdict('', `<strong>${wasRetry ? 'Retry succeeded:' : 'Applied:'}</strong> Store A took ${need} zeroed 1 MiB slabs from the shared pool. Root <code>${a.root}</code> advances deterministically to lsn=${a.lsn}.`);
+    render();
+  }
+
+  function trimQuietC() {
+    const c = state.stores.C;
+    if (c.quiet === 0) {
+      addLog('Store C has 0 quiet slabs left to trim.', '');
+      setVerdict('', '<strong>No quiet slabs left</strong> in Store C.');
+      render();
+      return;
+    }
+    const freed = c.quiet;
+    c.quiet = 0;
+    addLog(`Store C called trim_free_slabs() -> returned ${freed} MiB to Env pool (zeroed on next handover).`, 'ok');
+    setVerdict('', `<strong>Freed ${freed} MiB:</strong> Store C returned its idle slabs to <code>Env</code>. Now retry <em>Write burst to Store A</em>!`);
+    render();
+  }
+
+  function growMetadata() {
+    state.metaUsed += 32;
+    const effCache = effectiveCacheMax();
+    if (state.metaUsed <= META_BUDGET) {
+      addLog(`Table metadata grew to ${state.metaUsed}/${META_BUDGET} MiB (normal).`, 'ok');
+      setVerdict('', `<strong>Step 0 (Normal):</strong> metadata (${state.metaUsed} MiB) fits within <code>metadata_bytes_max</code> (${META_BUDGET} MiB).`);
+    } else if (effCache > 0) {
+      addLog(`Metadata ${state.metaUsed} MiB > ${META_BUDGET} MiB -> Step 1: S3-FIFO block cache shrunk to ${effCache} MiB.`, 'warn');
+      setVerdict('warn', `<strong>Step 1 (Shrink Cache):</strong> metadata deficit (${state.metaUsed - META_BUDGET} MiB) borrowed from the shared S3-FIFO block cache, leaving ${effCache} MiB for blocks.`);
+    } else if (state.snapsOpen > 0) {
+      const expired = state.snapsOpen;
+      state.snapsOpen = 0;
+      const snapSlabs = state.stores.A.snap + state.stores.B.snap;
+      state.stores.A.snap = 0;
+      state.stores.B.snap = 0;
+      state.metaUsed = Math.max(META_BUDGET + CACHE_MAX - 16, state.metaUsed - 24);
+      addLog(`Cache at 0 MiB -> Step 2: expired ${expired} snapshots (SnapshotTooOld), releasing ${snapSlabs} MiB slabs & pinned tables.`, 'warn');
+      setVerdict('warn', `<strong>Step 2 (Expire Snapshots):</strong> cache hit 0 MiB, so <code>Env</code> expired ${expired} old snapshots (<code>SnapshotTooOld</code>) to release pinned tables and ${snapSlabs} MiB of snapshot slabs.`);
+    } else {
+      addLog(`Metadata ${state.metaUsed} MiB exceeds metadata + cache with 0 snapshots -> Step 3: apply returns Error::MemoryFull.`, 'err');
+      setVerdict('bad', `<strong>Step 3 (Retryable MemoryFull):</strong> metadata (${state.metaUsed} MiB) exceeds both budgets with no snapshots left. <code>apply</code> refuses cleanly without OOM or changing any root hash.`);
+    }
+    render();
+  }
+
+  function runOversize() {
+    if (state.oversizeOwner === 'B' && state.stores.B.trapped) {
+      if (!state.oversizeWaiting.includes('A')) state.oversizeWaiting.push('A');
+      addLog('Store A queued behind trapped Store B on FIFO oversize gate! Call release_oversize(B) / Reclaim Store B.', 'err');
+      setVerdict('bad', '<strong>FIFO Oversize Gate blocked:</strong> Store B trapped while holding the >1 MiB oversize turn. Store A waits without holding its store lock until <code>xf_env_release_oversize</code> runs.');
+      render();
+      return;
+    }
+    state.oversizeOwner = 'A';
+    addLog('Store A acquired FIFO oversize turn (>1 MiB step) without holding store locks, finished, and released.', 'ok');
+    state.oversizeOwner = null;
+    setVerdict('', '<strong>FIFO Oversize Gate:</strong> Store A took a >1 MiB compaction turn outside store locks and returned it immediately.');
+    render();
+  }
+
+  function trapB() {
+    const b = state.stores.B;
+    if (b.trapped) return;
+    b.trapped = true;
+    state.oversizeOwner = 'B';
+    addLog(`Store B trapped during >1 MiB step! Handle stays XF_BUSY; ${b.active + b.quiet + b.snap} MiB held until reclaim.`, 'err');
+    setVerdict('bad', `<strong>Fault contained to Store B:</strong> Store A and Store C keep running normally. Call <em>Reclaim Store B</em> to run <code>release_oversize</code> + <code>Env::reclaim(store_id)</code> and recover ${b.active + b.quiet + b.snap} MiB.`);
+    render();
+  }
+
+  function reclaimB() {
+    const b = state.stores.B;
+    if (!b.trapped) return;
+    const freed = b.active + b.quiet + b.snap;
+    b.active = 0;
+    b.quiet = 0;
+    b.snap = 0;
+    b.trapped = false;
+    state.oversizeOwner = null;
+    state.oversizeWaiting = [];
+    state.metaUsed = Math.max(24, state.metaUsed - 18);
+    addLog(`release_oversize(B) + Env::reclaim(B) -> freed ${freed} MiB slabs & unblocked FIFO gate; Store A/C unaffected.`, 'ok');
+    setVerdict('', `<strong>Reclaimed ${freed} MiB from Store B:</strong> healthy Store A (root <code>${state.stores.A.root}</code>) and Store C never lost a byte.`);
+    render();
+  }
+
+  function render() {
+    // 1. Slab grid
+    const cells = [];
+    for (const [k, s] of Object.entries(state.stores)) {
+      const cls = s.trapped ? 'trapped' : ('store' + k);
+      for (let i = 0; i < s.active; i++) cells.push({ cls, label: k });
+      for (let i = 0; i < s.quiet; i++) cells.push({ cls: s.trapped ? 'trapped' : 'quiet', label: 'q' });
+      for (let i = 0; i < s.snap; i++) cells.push({ cls: s.trapped ? 'trapped' : 'snap', label: 's' });
+    }
+    const used = cells.length;
+    while (cells.length < TOTAL_SLABS) {
+      cells.push({ cls: state.prefault ? 'prefault' : 'unalloc', label: state.prefault ? '·' : '' });
+    }
+    els.slabSummary.textContent = `${used} / ${TOTAL_SLABS} MiB used (${TOTAL_SLABS - used} MiB ${state.prefault ? 'prefaulted free' : 'unallocated'})`;
+    els.slabGrid.innerHTML = cells.slice(0, TOTAL_SLABS)
+      .map(c => `<div class="slab ${c.cls}">${c.label}</div>`).join('');
+
+    // 2. Store cards
+    els.storesPanel.innerHTML = Object.values(state.stores).map(s => {
+      const total = s.active + s.quiet + s.snap;
+      const badge = s.trapped ? '<span style="color:var(--red)">TRAPPED</span>' :
+        (s.pendingRecord ? '<span style="color:#f2cc60">RETRY</span>' : '<span style="color:var(--green)">OK</span>');
+      return `<div class="store-box ${s.trapped ? 'trapped' : ''}">
+        <div class="title"><span>${s.name}</span>${badge}</div>
+        <div class="meta">slabs: ${total} MiB (${s.active}a/${s.quiet}q/${s.snap}s)<br/>lsn: ${s.lsn} · root: ${s.root}</div>
+      </div>`;
+    }).join('');
+
+    // 3. Budget bars
+    const effCache = effectiveCacheMax();
+    const cachePct = Math.round((effCache / CACHE_MAX) * 100);
+    const metaPct = Math.min(100, Math.round((state.metaUsed / (META_BUDGET + CACHE_MAX)) * 100));
+    const slabPct = Math.min(100, Math.round((used / TOTAL_SLABS) * 100));
+    const snapPct = Math.min(100, Math.round((state.snapsOpen / SNAP_SLOTS_MAX) * 100));
+    els.barsPanel.innerHTML = `
+      <div class="bar-row">
+        <div class="bar-head"><span>Memtable + Snapshot Slabs</span><strong>${used} / ${TOTAL_SLABS} MiB</strong></div>
+        <div class="track"><div class="fill ${slabPct > 85 ? 'red' : 'blue'}" style="width:${slabPct}%"></div></div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-head"><span>Shared S3-FIFO Block Cache</span><strong>${effCache} / ${CACHE_MAX} MiB</strong></div>
+        <div class="track"><div class="fill ${effCache === 0 ? 'red' : (effCache < CACHE_MAX ? 'amber' : 'green')}" style="width:${cachePct}%"></div></div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-head"><span>Table Metadata (budget ${META_BUDGET} MiB)</span><strong>${state.metaUsed} MiB</strong></div>
+        <div class="track"><div class="fill ${state.metaUsed > META_BUDGET ? 'amber' : 'purple'}" style="width:${metaPct}%"></div></div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-head"><span>Snapshot Slots (+1 reserved/writer)</span><strong>${state.snapsOpen} / ${SNAP_SLOTS_MAX}</strong></div>
+        <div class="track"><div class="fill cyan" style="width:${snapPct}%"></div></div>
+      </div>
+    `;
+
+    // 4. Relief ladder
+    const step = reliefStep();
+    els.rungs.forEach((r, i) => {
+      r.className = 'rung' + (i === step ? (i === 0 ? ' ok' : (i === 3 ? ' hot' : ' active')) : '');
+    });
+
+    // 5. Verdict & buttons
+    els.verdictBox.className = 'verdict' + (state.lastVerdict.cls ? ' ' + state.lastVerdict.cls : '');
+    els.verdictBox.innerHTML = state.lastVerdict.html;
+    els.reclaimBtn.disabled = !state.stores.B.trapped;
+    els.trapBtn.disabled = state.stores.B.trapped;
+
+    // 6. Log
+    els.eventLog.innerHTML = state.log.map(l => `<div class="${l.cls}">• ${l.text}</div>`).join('')
+      || '<div>• Ready — click an action above to exercise Env budgets.</div>';
+  }
+
+  function reset() {
+    state = initialState();
+    addLog(`Initialized Env (${state.mode === 'shared' ? 'shared_memtables: true' : 'reserved per store'}, prefault: ${state.prefault}).`, 'ok');
+    render();
+  }
+
+  els.modeSel.addEventListener('change', reset);
+  els.prefaultChk.addEventListener('change', () => {
+    state.prefault = els.prefaultChk.checked;
+    addLog(`Toggled prefault: ${state.prefault}.`, '');
+    render();
+  });
+  els.resetBtn.addEventListener('click', reset);
+  els.writeABtn.addEventListener('click', writeBurstA);
+  els.trimBtn.addEventListener('click', trimQuietC);
+  els.metaBtn.addEventListener('click', growMetadata);
+  els.oversizeBtn.addEventListener('click', runOversize);
+  els.trapBtn.addEventListener('click', trapB);
+  els.reclaimBtn.addEventListener('click', reclaimB);
+
+  reset();
+})();
+</script>
+</body>
+</html>

@@ -174,7 +174,7 @@ new table indexes in memory. Each release through 0.0.6 passed the 16-minute
 | [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the one optional step that is left. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
-| [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing explorer and `fsync` crash stepper). |
+| [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing, bounded/preallocated memory, and `fsync` crash stepper). |
 
 To work on it, read [AGENTS.md](AGENTS.md) first, whether or not you are one.
 

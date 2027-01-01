@@ -146,6 +146,7 @@
     <div class="brand">xf <span>· deterministic kv</span></div>
     <div class="nav-links">
       <a href="pacing.html">Pacing Demo</a>
+      <a href="memory.html">Memory Demo</a>
       <a href="crash.html">Crash Stepper</a>
       <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
       <a href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood Tutorial</a>
@@ -169,6 +170,7 @@
       <a class="btn primary" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Read the Paper</a>
       <a class="btn" href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood Tutorial</a>
       <a class="btn" href="pacing.html">Pacing Demo</a>
+      <a class="btn" href="memory.html">Memory Demo</a>
       <a class="btn" href="crash.html">Crash Stepper</a>
       <a class="btn" href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">Rust Tutorial</a>
     </div>
@@ -193,11 +195,16 @@
     </div>
   </section>
 
-  <section class="grid-2">
+  <section class="grid-3" style="margin-bottom: 24px; margin-top: 0;">
     <a class="card demo-card" href="pacing.html">
       <span class="demo-tag">Interactive Demo</span>
       <h3>Cycle &amp; Compaction Pacing Explorer →</h3>
       <p>Scrub through cycles, toggle the helper thread, inject early checkpoints, and watch odd/even levels drain without L0 write stalls.</p>
+    </a>
+    <a class="card demo-card" href="memory.html">
+      <span class="demo-tag">Interactive Demo</span>
+      <h3>Bounded &amp; Preallocated Memory Explorer →</h3>
+      <p>Toggle prefaulted 1 MiB slabs and shared pools, trigger the 4-step metadata relief ladder, and watch trap isolation reclaim memory without altering roots.</p>
     </a>
     <a class="card demo-card" href="crash.html">
       <span class="demo-tag">Interactive Demo</span>
