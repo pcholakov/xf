@@ -179,3 +179,42 @@ fn a_transaction_reads_its_own_writes_as_in_rocksdb() {
         rocks.commit().expect("commits");
     }
 }
+
+#[test]
+fn joining_tallies_keeps_the_overall_slowest_transactions() {
+    use std::time::Duration;
+
+    let mut first = crate::Tally::default();
+    let mut second = crate::Tally::default();
+    // Interleaved durations so the joined top SLOWEST must retain entries from both partitions.
+    for i in 0..crate::SLOWEST {
+        let base = (crate::SLOWEST - i) as u64 * 2;
+        first
+            .slowest
+            .push((Duration::from_secs(1), Duration::from_millis(base)));
+        second
+            .slowest
+            .push((Duration::from_secs(2), Duration::from_millis(base + 1)));
+    }
+    first.join(second);
+    assert_eq!(first.slowest.len(), crate::SLOWEST);
+    let top = (crate::SLOWEST as u64) * 2 + 1;
+    assert_eq!(first.slowest[0].1, Duration::from_millis(top));
+    assert_eq!(
+        first.slowest[crate::SLOWEST - 1].1,
+        Duration::from_millis(top - crate::SLOWEST as u64 + 1)
+    );
+    assert!(
+        first
+            .slowest
+            .iter()
+            .any(|(at, _)| *at == Duration::from_secs(1))
+    );
+    assert!(
+        first
+            .slowest
+            .iter()
+            .any(|(at, _)| *at == Duration::from_secs(2))
+    );
+    assert!(first.slowest.windows(2).all(|w| w[0].1 >= w[1].1));
+}

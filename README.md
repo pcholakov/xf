@@ -47,9 +47,38 @@ The tests take about ten minutes the first time, and print nothing until they ar
 
 ## How fast is it
 
-We replayed a recorded workload on `xf` and on RocksDB 11.14.0, on an AWS `i7i.4xlarge`. The
-reference workload is modeled on [Restate](https://restate.dev)'s partition store, no endorsement
-implied.
+On an AWS `m9gd.2xlarge` (Graviton5 / ARM Neoverse-V3, 7 usable vCPUs, local NVMe ext4, Blood
+`0.0.30`, `XFM8`/`XFT5`), replaying the [Restate](https://restate.dev)-modeled partition workload
+(no endorsement implied) beside RocksDB 11.14.0 (`dc4a3a9`, 1 GiB cgroup for 1 store, 13 GiB for
+24 stores with halved `retained=100k`):
+
+| | `xf`, 1 store (2M rec) | RocksDB, 1 store | `xf`, 24 stores (24k/s, 100k ret.) | RocksDB split, 24 stores |
+|---|---|---|---|---|
+| records a second | **44,860** | 30,093 | 24,000 | 23,999 |
+| CPU seconds after filling | **64.5** | 122.6 | **226** | 290 |
+| written for each byte received, settled | **3.72** | 5.45 | **3.41** | 4.33 |
+| disk reads after filling, MiB | **1,510** | 8,430 | 4,020 | **3,256** |
+| memory of the process at most, MiB | **185** | 235 | **2,640** | 3,062 |
+| seconds to settle afterwards | **0.0** | 10.5 | **0.0** | 19.4 |
+| p99 / p99.9 / worst, ms | **0.39** / 0.87 / 3.10 *(tx)* | 0.44 / **0.69 / 2.42** *(tx)* | 0.48 / **1.87 / 16.8** *(wait)* | **0.41** / 2.03 / 25.4 *(wait)* |
+
+- **One store beats RocksDB by 49% on throughput with 47% less CPU after fill** and 5.6× fewer disk
+  reads. At 4,000 rec/s paced, arrival-to-commit p99 / p99.9 is `0.28 / 0.46 ms` vs `0.39 / 0.51 ms`.
+- **`Config::staggered(i, 24)` cuts aligned 24-store tail latency 14–23× in paired A-B-B-A runs**
+  (`stagger=0`, via a local harness patch `XF_STAGGER_OF=24`): arrival-to-commit p99 drops
+  `4.72 / 2.36` → `0.48 / 0.39 ms` (6–10× paired), p99.9 drops `27.8 / 23.1` → `1.93 / 1.02 ms`,
+  and the busiest write second drops `1,228 / 1,412` → `131 / 136 MB/s` (~10× flatter).
+- **Four-engine microbenchmark (`kv-bench`, `aed53f6` on the same NVMe, median of 3 runs, 14/14
+  matching phase digests):** `xf` leads RocksDB `11.8.1` (crate `0.25.0`) and fjall `3.1.13` on
+  `cached-get/1T` (`921k/s`, +36% vs RocksDB), `cached-get/8T` (`6.48M/s`, +23%), and `scan-full`
+  (`9.75M pairs/s`, +23%), and has the lowest `missing-get/8T` p99 (`0.55 µs` at `12.75M/s`, fewest
+  disk reads `45.6 MiB`) and lowest RSS on cold/missing/mixed runs (`59–92 MiB`). On forced early
+  checkpoints every 10k batches, `xf` trails on bulk inserts (`317k` random / `727k` sequential
+  keys/s vs RocksDB `820k / 1.95M`) because early checkpoints compact synchronously for
+  deterministic roots. See [site/bench.html](site/bench.html) and [compare/FINDINGS.md](compare/FINDINGS.md).
+
+**Historical x86-64 cohorts** (do not compare across machines/disks): on an AWS `i7i.4xlarge`
+(`09c47fe`, Blood `0.0.22`, before `Env` and 64 MiB L1):
 
 | | `xf`, NVMe | RocksDB, NVMe | `xf`, EBS | RocksDB, EBS |
 |---|---|---|---|---|
@@ -135,11 +164,14 @@ finish its compaction. Both engines moved about as much as this disk allows.
 on NVMe at `4b6e164` or later. The [findings](compare/FINDINGS.md#003-with-a-smaller-level-1) have the
 rest.
 
-The store also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
-million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
-equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
-new table indexes in memory. Each release through 0.0.6 passed the 16-minute
-[soak](trial/soak/README.md) at 1/64 of the size. No release has had a 24-hour soak yet.
+The store also lasts. On 2027-01-01, a 6-hour LazyFS power-cut disk soak (`487f668`, 1/64 scale,
+2 GiB cgroup, `judge=0` so performance limits were not judged) passed across 1,560,516 records,
+31,860 roots (25,271 equal in both replicas), and 758 simulated power cuts on replica `b` with zero
+errors. Earlier, two 24-hour soaks ran two 78 GiB replicas in 16 GiB of memory (before `Env`, slab
+memtables, and packed indexes): `a8d1c93` applied 50.8 million records through 93 kills and 108
+simulated power cuts with all 15,083 common roots equal, and `721945b` applied 48.7 million through
+94 kills with all 13,747 common roots equal ([how](docs/FAULTS.md)). Each release through 0.0.6
+passed the accelerated [release soak](trial/soak/README.md). No release has had a 24-hour soak yet.
 
 ## Find your way
 
@@ -174,7 +206,7 @@ new table indexes in memory. Each release through 0.0.6 passed the 16-minute
 | [Bounded memory](docs/STATIC_MEMORY.md) | How `Env` bounds node memory: fixed 1 MiB slabs, shared cache and pools, typed failures, what is built, and the one optional step that is left. |
 | [Style](docs/STYLE.md) | How we design, write, verify and review. |
 | [Toolchain](docs/TOOLCHAIN.md) | The tools, and how each rule of the style is written in Blood. |
-| [`site/`](site) | GitHub Pages site and interactive demos (compaction pacing, bounded/preallocated memory, and `fsync` crash stepper). |
+| [`site/`](site) | GitHub Pages site, performance comparison ([`bench.html`](site/bench.html)), and interactive demos (compaction pacing, bounded/preallocated memory, and `fsync` crash stepper). |
 
 To work on it, read [AGENTS.md](AGENTS.md) first, whether or not you are one.
 

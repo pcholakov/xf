@@ -14,7 +14,6 @@
     --muted: #8b98ad;
     --accent: #58a6ff;
     --green: #3fb950;
-    --amber: #d29922;
     --purple: #bc8cff;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
@@ -132,17 +131,7 @@
   .feat { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
   .feat strong { display: block; font-size: 13.5px; margin-bottom: 4px; color: var(--text); }
   .feat p { margin: 0; font-size: 12.5px; color: var(--muted); }
-
-  .chart-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 10px; }
-  .chart-btn {
-    background: #0d121b; border: 1px solid var(--border); color: var(--muted);
-    font-family: var(--mono); font-size: 11.5px; padding: 5px 10px; border-radius: 6px; cursor: pointer;
-  }
-  .chart-btn.active { border-color: var(--accent); color: var(--text); background: #142238; }
-  .chart-wrap { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-top: 8px; }
-  .chart-legend { display: flex; gap: 16px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 8px; }
-  .chart-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
-  .chart-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .chart-note { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
 
   .links-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
   @media (max-width: 720px) { .links-list { grid-template-columns: 1fr; } }
@@ -170,7 +159,7 @@
       <a href="pacing.html">Pacing</a>
       <a href="memory.html">Memory</a>
       <a href="crash.html">Crash</a>
-      <a href="#benchmarks">Benchmarks</a>
+      <a href="bench.html">Benchmarks</a>
       <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
       <a href="https://github.com/pcholakov/xf">GitHub</a>
     </div>
@@ -187,6 +176,7 @@
     <div class="cta">
       <a class="btn primary" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Read the Paper</a>
       <a class="btn" href="#quickstart">Quick Start</a>
+      <a class="btn" href="bench.html">Benchmarks</a>
       <a class="btn" href="#demos">Interactive Demos</a>
       <a class="btn" href="https://github.com/pcholakov/xf">GitHub</a>
     </div>
@@ -374,98 +364,44 @@
       </div>
       <div class="feat">
         <strong>6. Real Linux filesystems</strong>
-        <p>Crash and <code>EIO</code> tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code> across ext4, XFS, and Btrfs, plus a mandatory 19-minute accelerated release soak checking leaks, orphan files, and root equality.</p>
+        <p>Crash and <code>EIO</code> tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code> across ext4, XFS, and Btrfs, a 6-hour LazyFS power-cut soak (758 power cuts, 25,271 equal roots, 0 errors), plus a mandatory 19-minute accelerated release soak.</p>
       </div>
     </div>
   </section>
 
   <section class="card" style="margin-bottom: 24px;" id="benchmarks">
-    <h2>Measured vs. RocksDB 11.14.0</h2>
+    <div class="code-head">
+      <h2>Measured performance</h2>
+      <a class="btn" href="bench.html" style="padding: 5px 11px; font-size: 12px;">Full Benchmarks &amp; 4-Engine Charts →</a>
+    </div>
     <p style="font-size: 13px; margin-bottom: 12px;">
-      Single runs on a Restate-modeled partition workload (~900 B records, 200k retained requests, no endorsement implied; 1 GiB cgroup for 1 store, 24 GiB for 24 stores). Both engines return identical reads and final contents. "Split" RocksDB uses one database per partition; "shared" uses one database for all 24.
+      Measured on an AWS <code>m9gd.2xlarge</code> (Graviton5 / ARM Neoverse-V3, 7 usable vCPUs, local NVMe ext4, Blood 0.0.30, <code>XFM8/XFT5</code>). Every partition-replay pair verifies identical reads and contents, and all 14 <code>kv-bench</code> phase digests match across engines.
     </p>
-
-    <div class="chart-wrap" style="margin-top: 0;">
-      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom: 10px;">
-        <strong style="font-size:13px;">Cohort 1: NVMe and EBS on <code>i7i.4xlarge</code> (ext4)</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">single runs · engine 09c47fe · Blood 0.0.22 · predates Env, slab memtables, and Blood 0.0.28/0.0.30</span>
+    <div class="grid-4" style="margin-bottom: 12px;">
+      <div class="metric">
+        <div class="k">1 Store Partition Replay (2M rec)</div>
+        <div class="v" style="color: var(--green);">44,860 rec/s</div>
+        <div class="d">RocksDB 11.14: 30,093 (+49%) · 0 s vs 10.5 s settle</div>
       </div>
-      <div class="grid-4" style="margin-bottom: 12px;">
-        <div class="metric">
-          <div class="k">1 Store Settled (NVMe / EBS)</div>
-          <div class="v" style="color: var(--green);">20.0k / 11.3k</div>
-          <div class="d">RocksDB: 18.2k / 9.1k rec/s</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores NVMe (16 CPUs)</div>
-          <div class="v" style="color: var(--green);">206k rec/s</div>
-          <div class="d">RocksDB split: 164k including deferred compaction (196k raw) · shared: 53k</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores EBS (16 CPUs)</div>
-          <div class="v" style="color: #d29922;">91k rec/s</div>
-          <div class="d">RocksDB split: 136k including deferred compaction (164k raw)</div>
-        </div>
-        <div class="metric">
-          <div class="k">1 Store Write Amplification &amp; Reads (8M rec, NVMe)</div>
-          <div class="v" style="color: var(--purple);">4.3× · 14 GiB</div>
-          <div class="d">RocksDB: 5.8× · 43 GiB read · 45% more CPU after fill</div>
-        </div>
+      <div class="metric">
+        <div class="k">CPU &amp; Disk Reads After Fill</div>
+        <div class="v" style="color: var(--green);">−47% · 5.6× less</div>
+        <div class="d">64.5 vs 122.6 CPU s · 1,510 vs 8,430 MiB read · 3.72× vs 5.45× WA</div>
       </div>
-
-      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
-        <strong style="font-size:12.5px;">Arrival-to-Commit Latency (ms, log scale · <code>compare/waits.tsv</code>)</strong>
+      <div class="metric">
+        <div class="k">24-Store <code>Config::staggered</code></div>
+        <div class="v" style="color: var(--green);">1.0–1.9 ms p99.9</div>
+        <div class="d">Unstaggered: 23–28 ms (14–23× paired) · peak write ~10× flatter</div>
       </div>
-      <div class="chart-bar" id="chartBtns"></div>
-      <canvas id="waitChart" width="920" height="210" style="width:100%; height:auto; display:block;"></canvas>
-      <div class="chart-legend" id="chartLegend"></div>
-      <div class="chart-note" id="chartNote"></div>
-      <div class="chart-note">
-        <strong>Caveats:</strong> On 24-store EBS, split RocksDB led (136k including deferred compaction vs. 91k rec/s) because 24 unshared <code>xf</code> caches used more RAM (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB), leaving less Linux page cache, while RocksDB also deferred compaction. RocksDB fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction (<a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">full findings</a>).
+      <div class="metric">
+        <div class="k">4-Engine <code>kv-bench</code> (Cached / Missing 8T)</div>
+        <div class="v" style="color: var(--purple);">6.48M / 12.75M/s</div>
+        <div class="d">+23% vs RocksDB 11.8 cached · 0.55 µs p99 missing (lowest of 4)</div>
       </div>
     </div>
-
-    <div class="chart-wrap" id="main-ebs" style="margin-top: 14px;">
-      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-        <strong style="font-size:13px;">Cohort 2: Shared <code>Env</code> on faster EBS (EPYC 9R45, 16 cores, gp3)</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">single runs · a91f37b (64 MiB L1) &amp; 00b32c7 (128 MiB L1) · Blood 0.0.23 · do not compare with Cohort 1</span>
-      </div>
-      <div class="grid-3" style="margin-top: 0;">
-        <div class="metric">
-          <div class="k">1 Store, 2M records (a91f37b)</div>
-          <div class="v" style="color: var(--green);">33.6k rec/s</div>
-          <div class="d">4b6e164: 25.4k · RocksDB: 14.1k (95% more CPU after fill)</div>
-        </div>
-        <div class="metric">
-          <div class="k">1 Store Settled Write Amplification (a91f37b)</div>
-          <div class="v" style="color: var(--green);">3.70×</div>
-          <div class="d">4b6e164: 4.56× · RocksDB: 6.33×</div>
-        </div>
-        <div class="metric">
-          <div class="k">1 Store at 4k/s, p99 / p99.9</div>
-          <div class="v" style="color: var(--green);">0.79 / 1.31 ms</div>
-          <div class="d">RocksDB: 2.23 / 51.38 ms</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores at 24k/s, Peak RSS</div>
-          <div class="v" style="color: var(--green);">2.77 GiB</div>
-          <div class="d">RocksDB split: 3.16 GiB (42% more CPU after fill)</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores at 24k/s, p99 / p99.9</div>
-          <div class="v" style="color: var(--amber);">1.18 / 1.93 ms</div>
-          <div class="d">4b6e164: 0.77 / 1.28 ms · RocksDB split: 0.28 / 0.37 ms</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores full speed (00b32c7, 128 MiB L1)</div>
-          <div class="v" style="color: var(--amber);">129k rec/s</div>
-          <div class="d">RocksDB split: 204k including deferred compaction (309k raw) · RSS 3.08 vs. 3.16 GiB</div>
-        </div>
-      </div>
-      <div class="chart-note">
-        Releases <code>v0.0.4–v0.0.6</code> and <code>shared_memtables</code> are not measured here. Between <code>4b6e164</code> and <code>a91f37b</code>, writes fell 19% and 24-store fill time fell 17% (499 vs. 605 s); read traffic rose 2.6× and p99 rose 53% (1.18 vs. 0.77 ms). Several changes separate those commits, and the p99 rise remains an open question pending controlled reruns (<a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#003-with-a-smaller-level-1">details</a>).
-      </div>
-    </div>
+    <p class="chart-note" style="margin-top: 0;">
+      <strong>Trade-offs:</strong> On forced early checkpoints every 10k batches (<code>kv-bench</code>), <code>xf</code> compacts synchronously for deterministic roots (317k random / 727k sequential keys/s vs. RocksDB 11.8.1 820k / 1.95M), and RocksDB fills an empty store faster by deferring compaction. See <a href="bench.html"><strong>Benchmarks →</strong></a> for the live 200 s stagger write timeline, complete 14-phase <code>xf</code> / RocksDB / fjall / LMDB tables, and historical x86-64 NVMe &amp; EBS cohorts.
+    </p>
   </section>
 
   <section class="card">
@@ -534,125 +470,6 @@
       Object.entries(blocks).forEach(([k, el]) => { el.hidden = k !== lang; });
     });
   });
-
-  const PCTS = ['p50', 'p90', 'p99', 'p99.9', 'p99.99', 'max'];
-  const SCENARIOS = [
-    {
-      id: 'p24_nvme_96k',
-      label: '24 Stores · NVMe · 96k/s',
-      note: '4,000 rec/s per partition (16 CPUs, 24 GiB RAM). Shared RocksDB falls 5.5 s behind; xf stays at 0.6 ms p99 / 1.5 ms p99.9 vs. 4.6 / 10.0 ms for split RocksDB.',
-      series: [
-        { name: 'xf (helper)', color: '#58a6ff', vals: [0.078, 0.221, 0.557, 1.54, 4.85, 11.04] },
-        { name: 'RocksDB split', color: '#3fb950', vals: [0.102, 1.18, 4.59, 9.96, 16.52, 34.76] },
-        { name: 'RocksDB shared (stalls 5.5 s)', color: '#f85149', vals: [394.3, 3087, 4832, 5369, 5503, 5519] },
-      ],
-    },
-    {
-      id: 'p24_nvme_24k',
-      label: '24 Stores · NVMe · 24k/s',
-      note: '1,000 rec/s per partition. Split RocksDB has the lowest maximum latency (1.8 ms); xf is 0.5 ms p99 / 0.7 ms p99.9 / 3.8 ms max.',
-      series: [
-        { name: 'xf (helper)', color: '#58a6ff', vals: [0.074, 0.125, 0.451, 0.672, 1.02, 3.84] },
-        { name: 'RocksDB split', color: '#3fb950', vals: [0.074, 0.160, 0.401, 0.516, 1.08, 1.79] },
-        { name: 'RocksDB shared', color: '#f85149', vals: [0.086, 0.201, 0.467, 1.41, 2.95, 7.82] },
-      ],
-    },
-    {
-      id: 'p24_ebs_24k',
-      label: '24 Stores · EBS · 24k/s',
-      note: '1,000 rec/s per partition on 16k-IOPS gp3 EBS. Split RocksDB leads (0.4 / 0.5 / 8.1 ms vs. xf 1.1 / 2.1 / 15.3 ms) because split RocksDB uses less process memory and smaller files, leaving more room in Linux page cache.',
-      series: [
-        { name: 'xf (helper)', color: '#58a6ff', vals: [0.074, 0.127, 1.08, 2.10, 3.54, 15.26] },
-        { name: 'RocksDB split', color: '#3fb950', vals: [0.074, 0.160, 0.410, 0.541, 1.18, 8.15] },
-        { name: 'RocksDB shared', color: '#f85149', vals: [0.088, 0.213, 0.451, 1.28, 1.90, 7.34] },
-      ],
-    },
-    {
-      id: 'p1_nvme_1k',
-      label: '1 Store · NVMe · 1k/s',
-      note: 'Single partition (1 GiB cgroup). Both round to 0.7 ms at p99; RocksDB has lower p99.9 (1.1 vs. 1.4 ms) and max (1.9 vs. 3.8 ms).',
-      series: [
-        { name: 'xf (helper)', color: '#58a6ff', vals: [0.096, 0.160, 0.721, 1.38, 2.10, 3.78] },
-        { name: 'RocksDB', color: '#3fb950', vals: [0.102, 0.221, 0.705, 1.08, 1.44, 1.87] },
-      ],
-    },
-    {
-      id: 'p1_ebs_1k',
-      label: '1 Store · EBS · 1k/s',
-      note: 'Single partition on gp3 EBS. xf leads at p90/p99 (1.9 vs. 2.0 ms); RocksDB has lower p99.9 (3.5 vs. 4.7 ms) and max (13.1 vs. 19.9 ms).',
-      series: [
-        { name: 'xf (helper)', color: '#58a6ff', vals: [0.072, 0.225, 1.90, 4.72, 11.01, 19.91] },
-        { name: 'RocksDB', color: '#3fb950', vals: [0.076, 0.360, 2.00, 3.47, 6.95, 13.07] },
-      ],
-    },
-  ];
-
-  let active = SCENARIOS[0];
-  const btns = document.getElementById('chartBtns');
-  const canvas = document.getElementById('waitChart');
-  const ctx = canvas.getContext('2d');
-  const legend = document.getElementById('chartLegend');
-  const note = document.getElementById('chartNote');
-
-  function fmt(v) { return v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2); }
-
-  function draw() {
-    const W = canvas.width, H = canvas.height;
-    const pad = { l: 52, r: 22, t: 18, b: 28 };
-    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
-    ctx.clearRect(0, 0, W, H);
-
-    const allVals = active.series.flatMap(s => s.vals);
-    const minExp = Math.floor(Math.log10(Math.min(...allVals, 0.05)));
-    const maxExp = Math.ceil(Math.log10(Math.max(...allVals, 10)));
-    const yOf = v => pad.t + ph * (1 - (Math.log10(Math.max(v, 1e-3)) - minExp) / (maxExp - minExp));
-
-    ctx.strokeStyle = '#232c3b';
-    ctx.fillStyle = '#8b949e';
-    ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.textAlign = 'right';
-    for (let e = minExp; e <= maxExp; e++) {
-      const val = Math.pow(10, e);
-      const y = yOf(val);
-      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
-      ctx.fillText((val >= 1 ? val : val.toFixed(Math.max(0, -e))) + ' ms', pad.l - 6, y + 4);
-    }
-
-    const xs = PCTS.map((_, i) => pad.l + (pw * i) / (PCTS.length - 1));
-    ctx.textAlign = 'center';
-    PCTS.forEach((p, i) => ctx.fillText(p, xs[i], H - 8));
-
-    active.series.forEach(s => {
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath();
-      s.vals.forEach((v, i) => i === 0 ? ctx.moveTo(xs[i], yOf(v)) : ctx.lineTo(xs[i], yOf(v)));
-      ctx.stroke();
-      s.vals.forEach((v, i) => {
-        ctx.fillStyle = s.color;
-        ctx.beginPath(); ctx.arc(xs[i], yOf(v), 3.6, 0, Math.PI * 2); ctx.fill();
-      });
-    });
-
-    legend.innerHTML = active.series.map(s =>
-      `<span><i style="background:${s.color}"></i>${s.name}: p99 ${fmt(s.vals[2])} ms · p99.9 ${fmt(s.vals[3])} ms · max ${fmt(s.vals[5])} ms</span>`
-    ).join('');
-    note.textContent = active.note;
-  }
-
-  SCENARIOS.forEach(sc => {
-    const b = document.createElement('button');
-    b.className = 'chart-btn' + (sc === active ? ' active' : '');
-    b.textContent = sc.label;
-    b.onclick = () => {
-      active = sc;
-      [...btns.children].forEach(c => c.classList.remove('active'));
-      b.classList.add('active');
-      draw();
-    };
-    btns.appendChild(b);
-  });
-  draw();
 })();
 </script>
 </body>

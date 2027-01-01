@@ -9,9 +9,9 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
   does 20,000 a second on local NVMe, against 18,200, and 11,300 on EBS, against 9,100.
 - **On a store that was just filled, RocksDB was ahead** when we last measured it: by 5 to 9% on
   NVMe, and 16 to 27% on EBS. It is also not done when the clock stops.
-- **RocksDB fills a store twice as fast.** `xf` takes 122 seconds on NVMe for what RocksDB does in
-  66, and 12% more CPU time. On EBS it is 174 against 71. With one partition this is the largest
-  gap.
+- **On `i7i.4xlarge` (`09c47fe`), RocksDB filled a store twice as fast.** `xf` took 122 seconds on
+  NVMe for what RocksDB did in 66, and 12% more CPU time (174 against 71 on EBS). On `m9gd.2xlarge`
+  with `dc4a3a9` and the smaller level 1, fill times are nearly equal (55.5 against 53.3 seconds).
 - **After that, `xf` takes 31% less CPU time,** writes 27 to 33% less and reads a third as much from
   the disk. That holds with its second thread counted.
 - **Values that do not compress change little.** `xf` is then 13% faster than RocksDB on NVMe and 19%
@@ -40,6 +40,88 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 - **0.0.3 writes 19% less, because level 1 is half as large.** On the same machine as 0.0.2, one store
   does 27 to 33% more records a second. 24 stores at a fixed rate fill 17% faster, but one record in a
   hundred waits 1.18 ms or more, against 0.77. See [the runs](#003-with-a-smaller-level-1).
+- **On AWS Graviton5 local NVMe (`m9gd.2xlarge`, Blood 0.0.30, `XFM8`/`XFT5`), one store does 44,860
+  records a second against RocksDB's 30,093 (+49%)** with 47% less CPU after fill and 5.6× fewer
+  disk reads. Across 24 aligned partitions (`stagger=0`), `Config::staggered(i, 24)` cuts arrival-to-commit
+  p99.9 by 14–23× in paired runs (`27.8 → 1.93 ms` and `23.1 → 1.02 ms`) and flattens peak write
+  seconds ~10× (`1,228–1,412` → `131–136 MB/s`). See [the runs](#007-on-aws-graviton5-nvme-m9gd2xlarge).
+
+## 0.0.7 on AWS Graviton5 NVMe (`m9gd.2xlarge`)
+
+*Measured* on 2027-01-01, on `dc4a3a9` (same engine as `v0.0.7`, formats `XFM8`/`XFT5`, Blood
+`0.0.30`, Clang `18.1.3`), beside RocksDB `11.14.0`. The machine is `devbox-arm`, an AWS
+`m9gd.2xlarge` (8-core ARM Neoverse-V3, 7 vCPUs usable under cgroup `CPUQuota=700%`, 32 GiB RAM /
+28 GiB usable, 474 GB local NVMe SSD with `ext4`). **Do not compare these figures with those of
+`i7i.4xlarge` or `EPYC 9R45` below.** Each figure is from a single run, except the paired
+`Config::staggered` test which ran twice in A-B-B-A order. Both engines returned identical read and
+content digests in every pair.
+
+### One store, `dc4a3a9` on local NVMe
+
+With 1 GiB cgroup memory, `retained=200000`, `records=2000000`, `batch=2` (`long`), and paced at
+4,000 rec/s (`records=400000`, `batch=32`):
+
+| | `long`, `xf` | `long`, RocksDB | `paced`, `xf` | `paced`, RocksDB |
+|---|---|---|---|---|
+| records a second | **44,860** | 30,093 | 4,000 | 4,000 |
+| seconds to fill / to settle afterwards | 55.5 / **0.0** | **53.3** / 10.5 | 57.5 / **0.0** | **47.6** / 0.0 |
+| CPU seconds, filling / after | **73.5 / 64.5** | 110.0 / 122.6 | **76.6 / 15.0** | 103.4 / 21.3 |
+| read from the disk after fill, MiB | **1,510** | 8,430 | **253** | 758 |
+| written for each byte received, settled | **3.72** | 5.45 | 3.75 | **3.27** |
+| files at the end, MiB | 1,081 | **787** | 1,032 | **828** |
+| memory of the process at most, MiB | **185** | 235 | **180** | 228 |
+| transaction 99% / 99.9% / worst, ms | **0.39** / 0.87 / 3.10 | 0.44 / **0.69 / 2.42** | **0.22 / 0.34** / 1.77 | 0.34 / 0.43 / **1.38** |
+| arrival to commit 99% / 99.9% / worst, ms | — | — | **0.28 / 0.46** / 3.26 | 0.39 / 0.51 / **1.49** |
+
+- **`xf` processes 49% more records a second than RocksDB** in `long`, using 47% less CPU after fill,
+  32% less write amplification, 5.6× fewer disk reads, 50 MiB less peak RSS, and 0 s post-run settle
+  time (versus 10.5 s for RocksDB).
+- **RocksDB still has the lower single-store tail maximum** (`2.42` vs `3.10 ms` in `long`, `1.49` vs
+  `3.26 ms` in `paced`).
+
+### 24 stores at 24,000 rec/s (`retained=100000`, 13 GiB cgroup)
+
+To fit the run window while keeping files larger than page cache, these runs halve `retained` from
+200,000 to 100,000 and cut the cgroup memory limit from 24 GiB to 13 GiB (`batch=32`, `rate=1000`,
+`records=200000`, `stagger=140000`, `memory=96`, `helper=1` vs RocksDB `split=1`). **Do not compare
+with the 200k-retained 24-store rows below.**
+
+| | `xf` | RocksDB, split |
+|---|---|---|
+| arrival to commit 99% / 99.9% / worst, ms | 0.48 / **1.87 / 16.8** | **0.41** / 2.03 / 25.4 |
+| CPU seconds, filling / after | **907 / 226** | 995 / 290 |
+| written for each byte received, settled | **3.41** | 4.33 |
+| read from the disk after fill, MiB | 4,020 | **3,256** |
+| memory of the process at most, MiB | **2,640** | 3,062 |
+| files at the end, MiB | 13,760 | **10,072** |
+| seconds to fill / to settle afterwards | 222 / **0.0** | **198** / 19.4 |
+
+### 24 stores, `stagger=0`: unstaggered vs. `Config::staggered(i, 24)` (A-B-B-A)
+
+With the benchmark's own fill stagger disabled (`stagger=0`), all 24 partitions start empty together.
+The unmodified `compare/` binary at `dc4a3a9` uses `first_cycle_from: 0`; the staggered runs used a
+temporary local harness patch (`XF_STAGGER_OF=24` calling `Config::default().staggered(i, 24)`),
+alternating unstaggered (`a1`, `a2`) and staggered (`b1`, `b2`):
+
+| | unstaggered (`a1` / `a2`) | `Config::staggered` (`b1` / `b2`) |
+|---|---|---|
+| arrival to commit 99%, ms | 4.72 / 2.36 | **0.48 / 0.39** |
+| arrival to commit 99.9%, ms | 27.8 / 23.1 | **1.93 / 1.02** |
+| arrival to commit worst, ms | 133 / 111 | **22.1 / 22.8** |
+| busiest disk-write second after fill, MB/s | 1,228 / 1,412 | **131 / 136** |
+| seconds to fill | 216.1 / 216.5 | 224.6 / 214.8 |
+| CPU seconds after fill | 202.1 / 215.1 | 214.4 / 210.1 |
+| written for each byte received (200 s window) | 3.02 / 3.02 | 3.36 / 3.36 |
+| memory of the process at most, MiB | 2,543 / 2,539 | 2,540 / 2,537 |
+
+- **`Config::staggered` cuts paired p99 by 6–10× (`9.9×` / `6.0×`), paired p99.9 by 14–23×
+  (`14.4×` / `22.7×`), worst wait by ~5–6×, and peak disk-write seconds by ~10×**, with similar
+  fill time and peak RSS across the two runs.
+- **The 3.36 vs 3.02 write-amp difference likely reflects window alignment:** the 200 s steady window
+  captured 163 cycle ends when staggered versus 144 when aligned, and written bytes scale with cycle
+  ends inside a fixed window.
+
+[`summary.tsv`](summary.tsv) has all ten lines under `dc4a3a9/m9gd-nvme`.
 
 ## 0.0.3, with a smaller level 1
 

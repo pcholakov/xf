@@ -1,0 +1,723 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>xf — Benchmarks &amp; Performance Comparison</title>
+<meta name="description" content="Verified benchmarks of xf against RocksDB, fjall, and LMDB on AWS Graviton5 (m9gd.2xlarge) local NVMe and historical x86-64 NVMe/EBS cohorts." />
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --border: #232c3d;
+    --text: #e6edf3;
+    --muted: #8b98ad;
+    --accent: #58a6ff;
+    --green: #3fb950;
+    --amber: #d29922;
+    --purple: #bc8cff;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.55; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 30px 20px 64px; }
+
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 32px; font-family: var(--mono); font-size: 13px; flex-wrap: wrap; gap: 12px;
+  }
+  .brand { font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
+  .brand span { color: var(--accent); }
+  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover, .nav-links a.active { color: var(--text); text-decoration: none; }
+
+  .eyebrow {
+    display: inline-block; font-family: var(--mono); font-size: 12px;
+    color: var(--accent); border: 1px solid #264266; background: #102033;
+    padding: 3px 10px; border-radius: 999px; margin-bottom: 12px;
+  }
+  h1 { margin: 0 0 10px; font-size: clamp(26px, 4vw, 36px); line-height: 1.15; letter-spacing: -0.03em; font-weight: 700; }
+  .lead { font-size: 15.5px; color: var(--muted); max-width: 780px; margin: 0 0 26px; }
+  .lead strong { color: var(--text); }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 20px; margin-bottom: 22px;
+  }
+  .card h2 {
+    margin: 0 0 6px; font-family: var(--mono); font-size: 12.5px;
+    text-transform: uppercase; letter-spacing: 0.06em; color: var(--accent);
+  }
+  .card h3 { margin: 16px 0 8px; font-size: 16px; font-weight: 650; }
+  .card p { margin: 0 0 10px; font-size: 14px; color: var(--muted); }
+  .meta-line {
+    font-family: var(--mono); font-size: 11.5px; color: var(--muted);
+    margin-bottom: 14px; display: block;
+  }
+
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  @media (max-width: 860px) { .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; } }
+
+  .metric { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+  .metric .k { font-size: 12px; color: var(--muted); }
+  .metric .v { font-family: var(--mono); font-size: 20px; font-weight: 650; margin-top: 3px; }
+  .metric .d { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+  .chart-wrap { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin: 12px 0; }
+  .chart-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+  .chart-btn {
+    background: #121722; border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono); font-size: 11.5px; padding: 5px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .chart-btn.active { border-color: var(--accent); color: var(--text); background: #142238; }
+  .chart-legend { display: flex; gap: 16px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 8px; }
+  .chart-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .chart-note { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+
+  .tbl-wrap { overflow-x: auto; margin: 10px 0 6px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; white-space: normal; }
+  th { font-family: var(--mono); font-size: 11.5px; color: var(--muted); font-weight: 600; background: #0d121b; }
+  td { font-family: var(--mono); font-size: 12.5px; color: var(--text); }
+  td:first-child { font-family: var(--sans); font-size: 13px; color: var(--text); }
+  td.win { color: var(--green); font-weight: 650; }
+  td.warn { color: var(--amber); }
+  td.muted { color: var(--muted); }
+
+  .callout {
+    background: #0d121b; border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0;
+    padding: 12px 14px; font-size: 13px; color: var(--muted); margin-top: 12px;
+  }
+  .callout strong { color: var(--text); }
+  .callout.amber { border-left-color: var(--amber); }
+
+  footer {
+    margin-top: 40px; padding-top: 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <a class="brand" href="index.html">xf <span>· deterministic kv</span></a>
+    <div class="nav-links">
+      <a href="index.html#quickstart">Quick Start</a>
+      <a href="pacing.html">Pacing</a>
+      <a href="memory.html">Memory</a>
+      <a href="crash.html">Crash</a>
+      <a href="bench.html" class="active">Benchmarks</a>
+      <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
+      <a href="https://github.com/pcholakov/xf">GitHub</a>
+    </div>
+  </nav>
+
+  <span class="eyebrow">Verified Benchmarks · Digest-Checked</span>
+  <h1>Performance Comparison</h1>
+  <p class="lead">
+    Every partition-replay pair below verifies identical reads and final contents, and every four-engine
+    <code>kv-bench</code> phase matches digests across all four engines (mixed reads are validated per-read for freshness
+    and final contents compared). <strong>Do not compare figures across hardware cohorts.</strong> Cohorts differ in CPU,
+    disk, cgroup RAM, Blood compiler, and on-disk format.
+  </p>
+
+  <!-- COHORT A: ARM Graviton5 NVMe -->
+  <section class="card" id="arm-nvme">
+    <h2>Cohort 1 · AWS Graviton5 Local NVMe (<code>m9gd.2xlarge</code>)</h2>
+    <span class="meta-line">
+      8-core ARM Neoverse-V3 (7 vCPUs usable under agent cgroup) · 32 GiB RAM (28 GiB usable) · 474 GB local NVMe ext4 · Blood 0.0.30 · XFM8/XFT5
+    </span>
+
+    <div class="grid-4">
+      <div class="metric">
+        <div class="k">1 Store Replay (2M rec)</div>
+        <div class="v" style="color: var(--green);">44,860 rec/s</div>
+        <div class="d">RocksDB 11.14: 30,093 (+49%) · 0 s vs 10.5 s settle</div>
+      </div>
+      <div class="metric">
+        <div class="k">CPU After Fill (1 Store)</div>
+        <div class="v" style="color: var(--green);">64.5 s</div>
+        <div class="d">RocksDB: 122.6 s (−47%) · 5.6× fewer disk reads</div>
+      </div>
+      <div class="metric">
+        <div class="k">24-Store <code>Config::staggered</code></div>
+        <div class="v" style="color: var(--green);">1.0–1.9 ms p99.9</div>
+        <div class="d">Unstaggered: 23–28 ms (14–23× paired) · peak write ~10× flatter</div>
+      </div>
+      <div class="metric">
+        <div class="k"><code>kv-bench</code> Missing-Get 8T</div>
+        <div class="v" style="color: var(--purple);">12.75M/s</div>
+        <div class="d">0.55 µs p99 (lowest of 4) · 45.6 MiB read</div>
+      </div>
+    </div>
+
+    <h3>1A. Partition Replay vs. RocksDB 11.14.0 (<code>compare/</code>, <code>dc4a3a9</code>)</h3>
+    <p>
+      Replays a recorded log-backed partition workload (~912 B records, point gets, prefix scans, merges, read-your-own-writes)
+      inside memory-capped cgroups. Single run per row; both engines produced identical read and content digests.
+    </p>
+    <div class="grid-2">
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>1 Store (1 GiB cgroup, 200k retained)</th><th><code>xf</code></th><th>RocksDB</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Throughput, 2M records (rec/s)</td><td class="win">44,860</td><td>30,093</td></tr>
+            <tr><td>Transaction p99 / p99.9 / max (ms)</td><td><span style="color:var(--green)">0.39</span> / 0.87 / 3.10</td><td>0.44 / <span style="color:var(--green)">0.69</span> / <span style="color:var(--green)">2.42</span></td></tr>
+            <tr><td>CPU seconds, fill / after fill</td><td class="win">73.5 / 64.5</td><td>110.0 / 122.6</td></tr>
+            <tr><td>Settled write amplification</td><td class="win">3.72×</td><td>5.45×</td></tr>
+            <tr><td>Disk reads after fill (MiB)</td><td class="win">1,510</td><td>8,430</td></tr>
+            <tr><td>Peak RSS / files at end (MiB)</td><td><span style="color:var(--green)">185</span> / 1,081</td><td>235 / <span style="color:var(--green)">787</span></td></tr>
+            <tr><td>Fill time / post-run settle (s)</td><td>55.5 / <span style="color:var(--green)">0.0</span></td><td><span style="color:var(--green)">53.3</span> / 10.5</td></tr>
+            <tr><td>Paced 4k/s wait p99 / p99.9 / max (ms)</td><td><span style="color:var(--green)">0.28 / 0.46</span> / 3.26</td><td>0.39 / 0.51 / <span style="color:var(--green)">1.49</span></td></tr>
+            <tr><td>Paced 4k/s CPU after fill / WA</td><td><span style="color:var(--green)">15.0 s</span> / 3.75×</td><td>21.3 s / <span style="color:var(--green)">3.27×</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>24 Stores at 24k/s (13 GiB, 100k retained*)</th><th><code>xf</code></th><th>RocksDB split</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Arrival-to-commit p99 (ms)</td><td>0.48</td><td class="win">0.41</td></tr>
+            <tr><td>Arrival-to-commit p99.9 / max (ms)</td><td class="win">1.87 / 16.8</td><td>2.03 / 25.4</td></tr>
+            <tr><td>CPU seconds, fill / after fill</td><td class="win">907 / 226</td><td>995 / 290</td></tr>
+            <tr><td>Settled write amplification</td><td class="win">3.41×</td><td>4.33×</td></tr>
+            <tr><td>Disk reads after fill (MiB)</td><td>4,020</td><td class="win">3,256</td></tr>
+            <tr><td>Peak RSS (MiB)</td><td class="win">2,640</td><td>3,062</td></tr>
+            <tr><td>Files at end (MiB)</td><td>13,760</td><td class="win">10,072</td></tr>
+            <tr><td>Fill time / post-run settle (s)</td><td>222 / <span style="color:var(--green)">0.0</span></td><td><span style="color:var(--green)">198</span> / 19.4</td></tr>
+            <tr><td>RocksDB write stalls (all phases, engine counter)</td><td class="muted">n/a</td><td class="warn">2,895 s total</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="chart-note">
+      *The 24-store ARM run halves <code>retained</code> from 200,000 to 100,000 and cuts the cgroup limit from 24 GiB to 13 GiB so files still exceed page cache; do not compare it directly with the 200k-retained 24-store rows in Cohorts 2 and 3.
+    </p>
+
+    <h3>1B. 24-Store Cycle Staggering: Unstaggered vs. <code>Config::staggered(i, 24)</code></h3>
+    <p>
+      When 24 partitions start empty on one disk without staggering (<code>stagger=0</code>), every store ends its cycle in the same second,
+      creating periodic 1.2–1.4 GB/s NVMe write spikes. <code>Config::staggered(partition, 24)</code> offsets each partition's first cycle
+      deterministically in the manifest—flattening peak write traffic ~10× and cutting p99.9 arrival-to-commit latency 14–23× in paired runs with identical contents.
+      Measured in A-B-B-A order on <code>dc4a3a9</code> (using a local harness patch enabling <code>Config::staggered</code> via <code>XF_STAGGER_OF=24</code>).
+    </p>
+    <div class="chart-wrap">
+      <div class="chart-bar" id="staggerBtns">
+        <button class="chart-btn active" data-mode="writes">Steady-state Disk Writes (MB/s over 200 s)</button>
+        <button class="chart-btn" data-mode="latency">Arrival-to-Commit Latency (ms, log scale)</button>
+      </div>
+      <canvas id="staggerChart" width="960" height="230" style="width:100%; height:auto; display:block;"></canvas>
+      <div class="chart-legend" id="staggerLegend"></div>
+      <div class="chart-note" id="staggerNote"></div>
+    </div>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr><th>24 Stores, <code>stagger=0</code> (A-B-B-A)</th><th>Unstaggered (run 1 / 2)</th><th><code>Config::staggered</code> (run 1 / 2)</th><th>Delta</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Arrival-to-commit p99 (ms)</td><td>4.72 / 2.36</td><td class="win">0.48 / 0.39</td><td class="win">6–10× lower (paired)</td></tr>
+          <tr><td>Arrival-to-commit p99.9 (ms)</td><td>27.8 / 23.1</td><td class="win">1.93 / 1.02</td><td class="win">14–23× lower (paired)</td></tr>
+          <tr><td>Worst arrival-to-commit (ms)</td><td>133 / 111</td><td class="win">22.1 / 22.8</td><td class="win">~5–6× lower</td></tr>
+          <tr><td>Busiest disk-write second after fill (MB/s)</td><td>1,228 / 1,412</td><td class="win">131 / 136</td><td class="win">~10× flatter</td></tr>
+          <tr><td>Fill time (s) / Peak RSS (MiB)</td><td>216.1–216.5 / 2,539–2,543</td><td>214.8–224.6 / 2,537–2,540</td><td class="muted">similar across 2 runs</td></tr>
+          <tr><td>Settled write amp (200 s window)*</td><td>3.02 / 3.02</td><td>3.36 / 3.36</td><td class="muted">163 vs 144 cycle ends</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="chart-note">
+      *The 200 s steady window caught 163 cycle ends with <code>Config::staggered</code> vs. 144 aligned cycle ends, which likely explains most of the difference in bytes written inside the fixed window.
+    </p>
+
+    <h3>1C. Four-Engine Microbenchmarks (<code>kv-bench --scale full</code>, <code>aed53f6</code>)</h3>
+    <p>
+      Median of 3 interleaved runs per engine (starting engine rotated each round), 4 KiB blocks, 16 B keys + 128 B half-compressible values,
+      64 MiB cache (8 MiB on cold/missing gets), 32 MiB memtables. RocksDB is 11.8.1 (via Rust crate <code>rocksdb</code> 0.25.0). All 14 phase digests matched across all 4 engines.
+    </p>
+    <div class="chart-wrap">
+      <div class="chart-bar" id="kvBtns"></div>
+      <canvas id="kvChart" width="960" height="240" style="width:100%; height:auto; display:block;"></canvas>
+      <div class="chart-legend">
+        <span><i style="background:#58a6ff"></i><code>xf</code> aed53f6</span>
+        <span><i style="background:#3fb950"></i>RocksDB 11.8.1 (crate 0.25)</span>
+        <span><i style="background:#d29922"></i>fjall 3.1.13</span>
+        <span><i style="background:#bc8cff"></i>LMDB (heed 0.23.1)</span>
+      </div>
+      <div class="chart-note" id="kvNote"></div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Phase</th>
+            <th><code>xf</code> ops/s (p99)</th>
+            <th>RocksDB ops/s (p99)</th>
+            <th>fjall ops/s (p99)</th>
+            <th>LMDB ops/s (p99)</th>
+            <th><code>xf</code> RSS / Disk</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>memtable-get/1T</code></td><td class="win">1.52M (0.82 µs)</td><td>1.46M (1.10 µs)</td><td>1.41M (1.04 µs)</td><td>2.46M (0.54 µs)</td><td>22.4 / 0.01 MiB</td></tr>
+          <tr><td><code>memtable-get/8T</code></td><td>10.98M (<span style="color:var(--green)">0.70 µs</span>)</td><td>11.00M (0.90 µs)</td><td>6.28M (1.73 µs)</td><td>18.85M (0.41 µs)</td><td>24.5 / 0.01 MiB</td></tr>
+          <tr><td><code>cached-get/1T</code></td><td class="win">921k (8.47 µs)</td><td>678k (2.05 µs)</td><td>751k (1.87 µs)</td><td>1.87M (0.71 µs)</td><td>80.4 / <span style="color:var(--green)">16.3 MiB</span></td></tr>
+          <tr><td><code>cached-get/8T</code></td><td class="win">6.48M (9.87 µs)</td><td>5.26M (1.82 µs)</td><td>4.16M (2.47 µs)</td><td>16.16M (0.55 µs)</td><td>82.6 / <span style="color:var(--green)">16.3 MiB</span></td></tr>
+          <tr><td><code>cold-get/1T</code></td><td>14.0k (105 µs)</td><td>15.4k (91.6 µs)</td><td>15.5k (95.9 µs)</td><td>29.9k (248 µs)</td><td><span style="color:var(--green)">59.4</span> / 113 MiB</td></tr>
+          <tr><td><code>cold-get/8T</code></td><td>316k (105 µs)</td><td>329k (93.8 µs)</td><td>448k (96.7 µs)</td><td>1.19M (163 µs)</td><td><span style="color:var(--green)">59.3</span> / 113 MiB</td></tr>
+          <tr><td><code>missing-get/1T</code></td><td>1.16M (0.70 µs)</td><td>1.17M (1.24 µs)</td><td>1.42M (0.61 µs)</td><td>926k (1.14 µs)</td><td><span style="color:var(--green)">59.2 MiB · 25.5 rd</span></td></tr>
+          <tr><td><code>missing-get/8T</code></td><td class="win">12.75M (0.55 µs)</td><td>16.00M (1.21 µs)</td><td>6.23M (2.40 µs)</td><td>10.06M (0.91 µs)</td><td><span style="color:var(--green)">59.2 MiB · 45.6 rd</span></td></tr>
+          <tr><td><code>scan-short</code> (100 pairs)</td><td>49.1k (37.9 µs)</td><td>62.2k (22.2 µs)</td><td>44.7k (26.7 µs)</td><td>203k (5.66 µs)</td><td>80.1 / <span style="color:var(--green)">16.3 MiB</span></td></tr>
+          <tr><td><code>scan-full</code> (pairs/s)</td><td class="win">9.75M (20.9 ms)</td><td>7.95M (25.3 ms)</td><td>5.18M (38.9 ms)</td><td>24.25M (8.55 ms)</td><td>80.1 / <span style="color:var(--green)">16.3 MiB</span></td></tr>
+          <tr><td><code>insert-random</code> (ckpt/10k)</td><td class="warn">317k (1.10 ms)</td><td>820k (24.5 µs)</td><td>747k (36.1 µs)</td><td>475k (77.8 µs)</td><td>55.4 / 201 MiB</td></tr>
+          <tr><td><code>insert-sequential</code></td><td class="warn">727k (0.99 ms)</td><td>1.95M (6.41 µs)</td><td>1.67M (13.4 µs)</td><td>3.66M (19.7 µs)</td><td>51.5 / 142 MiB</td></tr>
+          <tr><td><code>mixed-open-loop/read</code></td><td>40.0k (19.5 µs)</td><td>40.0k (7.71 µs)</td><td>40.0k (18.2 ms)</td><td>40.0k (1.44 µs)</td><td><span style="color:var(--green)">92.0</span> / 88.8 MiB</td></tr>
+          <tr><td><code>mixed-open-loop/write</code></td><td class="warn">63.8k (69.1 ms)</td><td>63.9k (36.6 ms)</td><td>64.0k (33.0 ms)</td><td>63.9k (28.8 ms)</td><td><span style="color:var(--green)">91.9</span> / 88.8 MiB</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="callout amber">
+      <strong>Honest trade-offs in <code>kv-bench</code>:</strong>
+      <strong>1)</strong> <code>xf</code> trails on <code>insert-*</code> and <code>mixed-open-loop/write</code> p99 because <code>kv-bench</code> forces an explicit early checkpoint every 10,000 batches; <code>xf</code> finishes its cycle compaction synchronously on early checkpoints (p50 checkpoint: 96.1 ms random, 75.0 ms sequential, 94.0 ms mixed) to keep replicas deterministic, and has no L0 tier (writing 527 MiB vs. RocksDB's 257 MiB on random inserts). Insert throughput includes checkpoints, while batch latencies exclude them (batch p50 is lowest in <code>xf</code>: 9.18 µs random, 2.74 µs sequential); peak RSS in mixed load is also lowest in <code>xf</code> (92 MiB vs. 101–195 MiB).
+      <strong>2)</strong> LMDB (<code>heed</code>) runs with <code>NO_SYNC</code> + <code>WRITE_MAP</code> (a power cut can corrupt the whole store) and bypasses the 8 MiB cache cap via mmap over OS page cache (321 MiB RSS on cold-get/8T, 325 MiB on missing-get/8T vs. <code>xf</code>'s 59 MiB).
+    </div>
+  </section>
+
+  <!-- COHORT B: Historical i7i.4xlarge -->
+  <section class="card" id="x86-i7i">
+    <h2>Cohort 2 · Historical x86-64 NVMe &amp; EBS (<code>i7i.4xlarge</code>)</h2>
+    <span class="meta-line">
+      16 vCPUs · ext4 on local NVMe &amp; gp3 EBS (16k IOPS, 500 MiB/s) · single runs · engine 09c47fe · Blood 0.0.22 · predates Env, slab memtables, and 64 MiB L1
+    </span>
+
+    <div class="chart-wrap">
+      <div class="chart-bar" id="waitBtns"></div>
+      <canvas id="waitChart" width="960" height="210" style="width:100%; height:auto; display:block;"></canvas>
+      <div class="chart-legend" id="waitLegend"></div>
+      <div class="chart-note" id="waitNote"></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>1 Store, 8M rec (1 GiB cgroup)</th><th>NVMe <code>xf</code> / RDB</th><th>EBS <code>xf</code> / RDB</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Throughput (rec/s)</td><td><span style="color:var(--green)">20,000</span> / 18,200</td><td><span style="color:var(--green)">11,300</span> / 9,100</td></tr>
+            <tr><td>Incompressible values (rec/s)</td><td><span style="color:var(--green)">15,400</span> / 13,700</td><td><span style="color:var(--green)">6,100</span> / 5,100</td></tr>
+            <tr><td>CPU after fill (s)</td><td><span style="color:var(--green)">492</span> / 714</td><td><span style="color:var(--green)">533</span> / 771</td></tr>
+            <tr><td>Write amplification</td><td><span style="color:var(--green)">4.3×</span> / 5.8×</td><td><span style="color:var(--green)">4.3×</span> / 6.4×</td></tr>
+            <tr><td>Disk reads (GiB)</td><td><span style="color:var(--green)">14</span> / 43</td><td><span style="color:var(--green)">14</span> / 41</td></tr>
+            <tr><td>Initial fill time (s)</td><td>122 / <span style="color:var(--green)">66</span></td><td>174 / <span style="color:var(--green)">71</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr><th>24 Stores (24 GiB) &amp; &gt;RAM (1 GiB)</th><th><code>xf</code></th><th>RocksDB split</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>24 stores NVMe, 48M rec (incl. settle)</td><td class="win">206k / 206k</td><td>196k / 164k</td></tr>
+            <tr><td>24 stores EBS, 24M rec (incl. settle)</td><td class="warn">91k / 91k</td><td class="win">164k / 136k</td></tr>
+            <tr><td>24 stores NVMe 96k/s p99 / p99.9 (ms)</td><td class="win">0.6 / 1.5</td><td>4.6 / 10.0</td></tr>
+            <tr><td>&gt;RAM (8–9 GiB in 1 GiB) NVMe, 25M rec*</td><td>6,920 rec/s</td><td class="win">7,150 rec/s</td></tr>
+            <tr><td>&gt;RAM NVMe CPU / WA / reads*</td><td class="win">2,400 s / 5.6× / 324G</td><td>3,710 s / 10.0× / 563G</td></tr>
+            <tr><td>&gt;RAM EBS, 4M rec (rec/s)*</td><td class="warn">1,850</td><td class="win">2,390</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <p class="chart-note">
+      *Large-store (&gt;RAM) rows ran on earlier commits <code>55f17e2</code> (EBS 4M) and <code>f820499</code> (NVMe 25M). On 24-store EBS, 24 unshared <code>xf</code> caches used 6.0 GiB RSS vs. 3.2 GiB for split RocksDB, starving Linux page cache.
+    </p>
+  </section>
+
+  <!-- COHORT C: Faster EBS EPYC 9R45 -->
+  <section class="card" id="x86-ebs">
+    <h2>Cohort 3 · Historical Shared <code>Env</code> on Faster EBS (EPYC 9R45)</h2>
+    <span class="meta-line">
+      16 cores · 61 GiB RAM · gp3 EBS (~600 MiB/s) · single runs · a91f37b (64 MiB L1) &amp; 00b32c7 (128 MiB L1) · Blood 0.0.23 · do not compare with Cohorts 1–2
+    </span>
+    <div class="grid-3">
+      <div class="metric">
+        <div class="k">1 Store, 2M records (<code>a91f37b</code>)</div>
+        <div class="v" style="color: var(--green);">33,601 rec/s</div>
+        <div class="d">4b6e164: 25,353 · RocksDB: 14,119 (95% more CPU after fill)</div>
+      </div>
+      <div class="metric">
+        <div class="k">1 Store at 4k/s, p99 / p99.9</div>
+        <div class="v" style="color: var(--green);">0.79 / 1.31 ms</div>
+        <div class="d">RocksDB: 2.23 / 51.38 ms · paced WA 3.73× both (unpaced 2M: 3.70× vs 6.33×)</div>
+      </div>
+      <div class="metric">
+        <div class="k">24 Stores full speed (<code>00b32c7</code>, 128M L1)</div>
+        <div class="v" style="color: var(--amber);">129k rec/s</div>
+        <div class="d">RocksDB split: 204k incl. settle (309k raw) · RSS 3.08 vs 3.16 GiB</div>
+      </div>
+    </div>
+    <p class="chart-note">
+      At 24 stores paced at 24k/s (24 GiB cgroup, 768 MiB shared cache), <code>a91f37b</code> used 2,838 MiB peak RSS vs. 3,233 MiB for split RocksDB and 29% less CPU after fill (188 s vs. 266.4 s; RocksDB used 42% more), while RocksDB led on wait latency (0.28 / 0.37 ms vs. 1.18 / 1.93 ms). See <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#003-with-a-smaller-level-1"><code>compare/FINDINGS.md</code></a> for full details.
+    </p>
+  </section>
+
+  <!-- LONGEVITY SOAKS -->
+  <section class="card" id="soaks">
+    <h2>Crash &amp; Power-Cut Soaks</h2>
+    <div class="grid-2">
+      <div class="metric">
+        <div class="k">6-Hour LazyFS Power-Cut Disk Soak (<code>487f668</code>, 2027-01-01)</div>
+        <div class="v" style="color: var(--green);">PASSED · 758 power cuts</div>
+        <div class="d">1,560,516 records · 31,860 roots · 25,271 equal across replicas a &amp; b · 0 errors (1/64-scale, 2 GiB cgroup, judge=0)</div>
+      </div>
+      <div class="metric">
+        <div class="k">24-Hour &gt;RAM Soaks (<code>a8d1c93</code> &amp; <code>721945b</code>, historical)</div>
+        <div class="v" style="color: var(--green);">PASSED · 15,083 / 13,747 equal roots</div>
+        <div class="d">a8d1c93: 50.8M rec, 93 kills, 108 power cuts, 78 GiB in 16 GiB RAM (721945b: 48.7M rec, 94 kills) · no release has had a 24h soak yet</div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span><code>xf</code> · Partition-replay runs in <a href="https://github.com/pcholakov/xf/blob/main/compare/summary.tsv"><code>compare/summary.tsv</code></a></span>
+    <span><a href="index.html">Home</a> · <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">FINDINGS.md</a> · <a href="https://github.com/pcholakov/xf/blob/main/docs/FAULTS.md">FAULTS.md</a> · <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a></span>
+  </footer>
+</div>
+
+<script>
+(() => {
+  // 1. Stagger chart (200s steady-state disk write timeline vs arrival-to-commit latency)
+  const A1_WRITES = [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.3,1217.6,566.3,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.7,975.1,450.9,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.8,1227.6,115.6,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.7,796.0,791.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.8,1046.4,799.1,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,180.7,953.4,345.9,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0];
+  const B2_WRITES = [89.9,81.9,104.0,101.3,100.5,69.0,73.7,82.3,58.9,109.1,85.8,89.3,107.7,85.3,94.9,82.9,76.7,100.8,89.5,98.0,136.3,73.2,91.8,76.6,81.1,105.3,83.8,86.0,105.3,89.4,95.3,82.9,56.6,93.1,91.8,92.1,98.5,86.8,114.3,121.2,71.8,74.2,107.2,64.6,94.3,82.8,56.1,89.3,93.2,83.7,103.8,80.6,89.7,72.8,95.9,91.4,83.0,102.9,76.7,61.1,74.7,93.2,84.0,84.0,113.8,84.4,69.6,69.5,90.9,87.6,56.2,65.1,86.4,77.5,121.8,86.5,73.5,89.4,71.8,90.7,94.0,75.8,123.1,101.0,88.3,95.9,81.1,76.8,85.6,53.5,125.6,105.7,83.9,90.8,92.8,95.2,91.9,57.7,87.4,91.0];
+
+  const staggerCanvas = document.getElementById('staggerChart');
+  const sCtx = staggerCanvas.getContext('2d');
+  const sLegend = document.getElementById('staggerLegend');
+  const sNote = document.getElementById('staggerNote');
+  let staggerMode = 'writes';
+
+  function drawStagger() {
+    const W = staggerCanvas.width, H = staggerCanvas.height;
+    const pad = { l: 68, r: 22, t: 18, b: 28 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    sCtx.clearRect(0, 0, W, H);
+    sCtx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+
+    if (staggerMode === 'writes') {
+      const yMax = 1400;
+      const yOf = v => pad.t + ph * (1 - v / yMax);
+      sCtx.strokeStyle = '#232c3b';
+      sCtx.fillStyle = '#8b949e';
+      sCtx.textAlign = 'right';
+      [0, 350, 700, 1050, 1400].forEach(v => {
+        const y = yOf(v);
+        sCtx.beginPath(); sCtx.moveTo(pad.l, y); sCtx.lineTo(W - pad.r, y); sCtx.stroke();
+        sCtx.fillText(v + ' MB/s', pad.l - 6, y + 4);
+      });
+      sCtx.textAlign = 'center';
+      [0, 40, 80, 120, 160, 200].forEach(sec => {
+        const x = pad.l + (pw * sec) / 200;
+        sCtx.fillText(sec + ' s', x, H - 8);
+      });
+
+      const plot = (arr, color, fill) => {
+        sCtx.beginPath();
+        arr.forEach((v, i) => {
+          const x = pad.l + (pw * i) / (arr.length - 1);
+          const y = yOf(v);
+          if (i === 0) sCtx.moveTo(x, y); else sCtx.lineTo(x, y);
+        });
+        sCtx.strokeStyle = color;
+        sCtx.lineWidth = 2.0;
+        sCtx.stroke();
+        sCtx.lineTo(pad.l + pw, yOf(0));
+        sCtx.lineTo(pad.l, yOf(0));
+        sCtx.closePath();
+        sCtx.fillStyle = fill;
+        sCtx.fill();
+      };
+      plot(A1_WRITES, '#f85149', 'rgba(248,81,73,0.16)');
+      plot(B2_WRITES, '#3fb950', 'rgba(63,185,80,0.22)');
+
+      sLegend.innerHTML =
+        '<span><i style="background:#f85149"></i>Unstaggered (run a1): 6 lockstep bursts, peak 1,228 MB/s</span>' +
+        '<span><i style="background:#3fb950"></i><code>Config::staggered(i, 24)</code> (run b2): steady stream, peak 136 MB/s</span>';
+      sNote.textContent = 'Each point is the maximum per-second NVMe write rate in a 2-second bucket across all 24 partitions during the 200 s steady phase (m9gd.2xlarge, 24,000 rec/s total).';
+    } else {
+      const pcts = ['p50', 'p90', 'p99', 'p99.9', 'p99.99', 'max'];
+      const series = [
+        { name: 'Unstaggered a1', color: '#f85149', vals: [0.068, 0.188, 4.72, 27.79, 73.40, 132.93] },
+        { name: 'Unstaggered a2', color: '#ffa198', vals: [0.068, 0.180, 2.36, 23.07, 60.82, 111.49] },
+        { name: 'Config::staggered b1', color: '#58a6ff', vals: [0.074, 0.225, 0.475, 1.93, 6.29, 22.10] },
+        { name: 'Config::staggered b2', color: '#3fb950', vals: [0.070, 0.197, 0.393, 1.02, 3.15, 22.84] },
+      ];
+      const minExp = -2, maxExp = 3;
+      const yOf = v => pad.t + ph * (1 - (Math.log10(Math.max(v, 0.01)) - minExp) / (maxExp - minExp));
+      sCtx.strokeStyle = '#232c3b';
+      sCtx.fillStyle = '#8b949e';
+      sCtx.textAlign = 'right';
+      for (let e = minExp; e <= maxExp; e++) {
+        const val = Math.pow(10, e);
+        const y = yOf(val);
+        sCtx.beginPath(); sCtx.moveTo(pad.l, y); sCtx.lineTo(W - pad.r, y); sCtx.stroke();
+        sCtx.fillText((val >= 1 ? val : val.toFixed(-e)) + ' ms', pad.l - 6, y + 4);
+      }
+      const xs = pcts.map((_, i) => pad.l + (pw * i) / (pcts.length - 1));
+      sCtx.textAlign = 'center';
+      pcts.forEach((p, i) => sCtx.fillText(p, xs[i], H - 8));
+      series.forEach(s => {
+        sCtx.strokeStyle = s.color;
+        sCtx.lineWidth = 2.2;
+        sCtx.beginPath();
+        s.vals.forEach((v, i) => i === 0 ? sCtx.moveTo(xs[i], yOf(v)) : sCtx.lineTo(xs[i], yOf(v)));
+        sCtx.stroke();
+        s.vals.forEach((v, i) => {
+          sCtx.fillStyle = s.color;
+          sCtx.beginPath(); sCtx.arc(xs[i], yOf(v), 3.4, 0, Math.PI * 2); sCtx.fill();
+        });
+      });
+      sLegend.innerHTML = series.map(s => `<span><i style="background:${s.color}"></i>${s.name}: p99 ${s.vals[2]} ms · p99.9 ${s.vals[3]} ms · max ${s.vals[5]} ms</span>`).join('');
+      sNote.textContent = 'Both A-B-B-A replicates show paired p99 dropping 6–10× (9.9× / 6.0×) and p99.9 dropping 14–23× (14.4× / 22.7×) with Config::staggered(i, 24).';
+    }
+  }
+  document.querySelectorAll('#staggerBtns .chart-btn').forEach(b => {
+    b.addEventListener('click', () => {
+      staggerMode = b.dataset.mode;
+      document.querySelectorAll('#staggerBtns .chart-btn').forEach(c => c.classList.toggle('active', c === b));
+      drawStagger();
+    });
+  });
+  drawStagger();
+
+  // 2. Four-engine kv-bench bar chart
+  const KV_GROUPS = [
+    {
+      label: 'Cached & Memtable Reads (M ops/s)',
+      unit: 'M/s',
+      note: 'Higher is better. xf is the fastest LSM tree on cached-get/1T (+36% vs RocksDB), cached-get/8T (+23%), and memtable-get/1T, and ties RocksDB on memtable-get/8T with 22% lower p99.',
+      items: [
+        { name: 'memtable/1T', vals: [1.52, 1.46, 1.41, 2.46] },
+        { name: 'memtable/8T', vals: [10.98, 11.00, 6.28, 18.85] },
+        { name: 'cached/1T', vals: [0.92, 0.68, 0.75, 1.87] },
+        { name: 'cached/8T', vals: [6.48, 5.26, 4.16, 16.16] },
+      ],
+    },
+    {
+      label: 'Missing-Get & Full Scan (M ops/s)',
+      unit: 'M/s',
+      note: 'Higher is better. On missing-get/8T, xf reaches 12.75M/s (+27% vs LMDB, 2.0× fjall) with the lowest p99 of all 4 engines (0.55 µs) and fewest disk reads (45.6 MiB). On scan-full, xf beats RocksDB by 23% and fjall by 88%.',
+      items: [
+        { name: 'missing/1T', vals: [1.16, 1.17, 1.42, 0.93] },
+        { name: 'missing/8T', vals: [12.75, 16.00, 6.23, 10.06] },
+        { name: 'scan-full (pairs/s)', vals: [9.75, 7.95, 5.18, 24.25] },
+      ],
+    },
+    {
+      label: 'Cold Gets & Short Scans (k ops/s)',
+      unit: 'k/s',
+      note: 'Higher is better. On cold-get/8T, xf stays within 4% of RocksDB while holding the lowest peak RSS of all 4 engines (59.3 MiB vs. 74.4 / 143 / 321 MiB). LMDB ignores the 8 MiB cache limit via OS page cache.',
+      items: [
+        { name: 'cold/1T', vals: [14.0, 15.4, 15.5, 29.9] },
+        { name: 'cold/8T', vals: [315.9, 328.7, 448.3, 1189.4] },
+        { name: 'scan-short (100p)', vals: [49.1, 62.2, 44.7, 203.0] },
+      ],
+    },
+    {
+      label: 'Forced-Checkpoint Inserts (k keys/s)',
+      unit: 'k/s',
+      note: 'Higher is better. Forced early checkpoints every 10k batches are xf\'s worst case: xf finishes compaction synchronously for deterministic roots and has no L0 tier. Batch p50 is still lowest in xf (9.2 / 2.7 µs).',
+      items: [
+        { name: 'insert-random', vals: [317, 820, 747, 475] },
+        { name: 'insert-sequential', vals: [727, 1954, 1669, 3658] },
+      ],
+    },
+  ];
+  const KV_COLORS = ['#58a6ff', '#3fb950', '#d29922', '#bc8cff'];
+  const kvBtns = document.getElementById('kvBtns');
+  const kvCanvas = document.getElementById('kvChart');
+  const kCtx = kvCanvas.getContext('2d');
+  const kvNote = document.getElementById('kvNote');
+  let kvActive = KV_GROUPS[0];
+
+  function drawKv() {
+    const W = kvCanvas.width, H = kvCanvas.height;
+    const pad = { l: 56, r: 20, t: 20, b: 30 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    kCtx.clearRect(0, 0, W, H);
+    kCtx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+
+    const maxVal = Math.max(...kvActive.items.flatMap(it => it.vals)) * 1.15;
+    const yOf = v => pad.t + ph * (1 - v / maxVal);
+    kCtx.strokeStyle = '#232c3b';
+    kCtx.fillStyle = '#8b949e';
+    kCtx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+      const v = (maxVal * i) / 4;
+      const y = yOf(v);
+      kCtx.beginPath(); kCtx.moveTo(pad.l, y); kCtx.lineTo(W - pad.r, y); kCtx.stroke();
+      const lbl = maxVal >= 100 ? Math.round(v) : v.toFixed(1);
+      kCtx.fillText(lbl + ' ' + kvActive.unit, pad.l - 6, y + 4);
+    }
+
+    const n = kvActive.items.length;
+    const groupW = pw / n;
+    const barW = Math.min(34, (groupW * 0.72) / 4);
+    const gap = 5;
+    const totalBarsW = barW * 4 + gap * 3;
+
+    kvActive.items.forEach((it, gi) => {
+      const gx = pad.l + gi * groupW + (groupW - totalBarsW) / 2;
+      it.vals.forEach((v, bi) => {
+        const x = gx + bi * (barW + gap);
+        const y = yOf(v);
+        const h = yOf(0) - y;
+        kCtx.fillStyle = KV_COLORS[bi];
+        kCtx.fillRect(x, y, barW, Math.max(h, 2));
+        kCtx.fillStyle = '#e6edf3';
+        kCtx.textAlign = 'center';
+        const txt = v >= 100 ? Math.round(v) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+        kCtx.fillText(txt, x + barW / 2, y - 5);
+      });
+      kCtx.fillStyle = '#8b98ad';
+      kCtx.textAlign = 'center';
+      kCtx.fillText(it.name, pad.l + gi * groupW + groupW / 2, H - 8);
+    });
+    kvNote.textContent = kvActive.note;
+  }
+
+  KV_GROUPS.forEach(g => {
+    const b = document.createElement('button');
+    b.className = 'chart-btn' + (g === kvActive ? ' active' : '');
+    b.textContent = g.label;
+    b.onclick = () => {
+      kvActive = g;
+      [...kvBtns.children].forEach(c => c.classList.remove('active'));
+      b.classList.add('active');
+      drawKv();
+    };
+    kvBtns.appendChild(b);
+  });
+  drawKv();
+
+  // 3. Historical i7i.4xlarge arrival-to-commit log chart
+  const PCTS = ['p50', 'p90', 'p99', 'p99.9', 'p99.99', 'max'];
+  const WAIT_SCENARIOS = [
+    {
+      label: '24 Stores · NVMe · 96k/s',
+      note: '4,000 rec/s per partition (16 CPUs, 24 GiB RAM). Shared RocksDB falls 5.5 s behind; xf stays at 0.6 ms p99 / 1.5 ms p99.9 vs. 4.6 / 10.0 ms for split RocksDB.',
+      series: [
+        { name: 'xf (helper)', color: '#58a6ff', vals: [0.078, 0.221, 0.557, 1.54, 4.85, 11.04] },
+        { name: 'RocksDB split', color: '#3fb950', vals: [0.102, 1.18, 4.59, 9.96, 16.52, 34.76] },
+        { name: 'RocksDB shared (stalls 5.5 s)', color: '#f85149', vals: [394.3, 3087, 4832, 5369, 5503, 5519] },
+      ],
+    },
+    {
+      label: '24 Stores · NVMe · 24k/s',
+      note: '1,000 rec/s per partition. Split RocksDB has the lowest maximum latency (1.8 ms); xf is 0.5 ms p99 / 0.7 ms p99.9 / 3.8 ms max.',
+      series: [
+        { name: 'xf (helper)', color: '#58a6ff', vals: [0.074, 0.125, 0.451, 0.672, 1.02, 3.84] },
+        { name: 'RocksDB split', color: '#3fb950', vals: [0.074, 0.160, 0.401, 0.516, 1.08, 1.79] },
+        { name: 'RocksDB shared', color: '#f85149', vals: [0.086, 0.201, 0.467, 1.41, 2.95, 7.82] },
+      ],
+    },
+    {
+      label: '24 Stores · EBS · 24k/s',
+      note: '1,000 rec/s per partition on 16k-IOPS gp3 EBS. Split RocksDB leads (0.4 / 0.5 / 8.1 ms vs. xf 1.1 / 2.1 / 15.3 ms) because unshared xf caches left less Linux page cache.',
+      series: [
+        { name: 'xf (helper)', color: '#58a6ff', vals: [0.074, 0.127, 1.08, 2.10, 3.54, 15.26] },
+        { name: 'RocksDB split', color: '#3fb950', vals: [0.074, 0.160, 0.410, 0.541, 1.18, 8.15] },
+        { name: 'RocksDB shared', color: '#f85149', vals: [0.088, 0.213, 0.451, 1.28, 1.90, 7.34] },
+      ],
+    },
+    {
+      label: '1 Store · NVMe · 1k/s',
+      note: 'Single partition (1 GiB cgroup). Both round to 0.7 ms at p99; RocksDB has lower p99.9 (1.1 vs. 1.4 ms) and max (1.9 vs. 3.8 ms).',
+      series: [
+        { name: 'xf (helper)', color: '#58a6ff', vals: [0.096, 0.160, 0.721, 1.38, 2.10, 3.78] },
+        { name: 'RocksDB', color: '#3fb950', vals: [0.102, 0.221, 0.705, 1.08, 1.44, 1.87] },
+      ],
+    },
+    {
+      label: '1 Store · EBS · 1k/s',
+      note: 'Single partition on gp3 EBS. xf leads at p90/p99 (1.9 vs. 2.0 ms); RocksDB has lower p99.9 (3.5 vs. 4.7 ms) and max (13.1 vs. 19.9 ms).',
+      series: [
+        { name: 'xf (helper)', color: '#58a6ff', vals: [0.072, 0.225, 1.90, 4.72, 11.01, 19.91] },
+        { name: 'RocksDB', color: '#3fb950', vals: [0.076, 0.360, 2.00, 3.47, 6.95, 13.07] },
+      ],
+    },
+  ];
+  let wActive = WAIT_SCENARIOS[0];
+  const wBtns = document.getElementById('waitBtns');
+  const wCanvas = document.getElementById('waitChart');
+  const wCtx = wCanvas.getContext('2d');
+  const wLegend = document.getElementById('waitLegend');
+  const wNote = document.getElementById('waitNote');
+  const fmt = v => v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2);
+
+  function drawWait() {
+    const W = wCanvas.width, H = wCanvas.height;
+    const pad = { l: 52, r: 22, t: 18, b: 28 };
+    const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
+    wCtx.clearRect(0, 0, W, H);
+    const allVals = wActive.series.flatMap(s => s.vals);
+    const minExp = Math.floor(Math.log10(Math.min(...allVals, 0.05)));
+    const maxExp = Math.ceil(Math.log10(Math.max(...allVals, 10)));
+    const yOf = v => pad.t + ph * (1 - (Math.log10(Math.max(v, 1e-3)) - minExp) / (maxExp - minExp));
+    wCtx.strokeStyle = '#232c3b';
+    wCtx.fillStyle = '#8b949e';
+    wCtx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+    wCtx.textAlign = 'right';
+    for (let e = minExp; e <= maxExp; e++) {
+      const val = Math.pow(10, e);
+      const y = yOf(val);
+      wCtx.beginPath(); wCtx.moveTo(pad.l, y); wCtx.lineTo(W - pad.r, y); wCtx.stroke();
+      wCtx.fillText((val >= 1 ? val : val.toFixed(Math.max(0, -e))) + ' ms', pad.l - 6, y + 4);
+    }
+    const xs = PCTS.map((_, i) => pad.l + (pw * i) / (PCTS.length - 1));
+    wCtx.textAlign = 'center';
+    PCTS.forEach((p, i) => wCtx.fillText(p, xs[i], H - 8));
+    wActive.series.forEach(s => {
+      wCtx.strokeStyle = s.color;
+      wCtx.lineWidth = 2.4;
+      wCtx.beginPath();
+      s.vals.forEach((v, i) => i === 0 ? wCtx.moveTo(xs[i], yOf(v)) : wCtx.lineTo(xs[i], yOf(v)));
+      wCtx.stroke();
+      s.vals.forEach((v, i) => {
+        wCtx.fillStyle = s.color;
+        wCtx.beginPath(); wCtx.arc(xs[i], yOf(v), 3.6, 0, Math.PI * 2); wCtx.fill();
+      });
+    });
+    wLegend.innerHTML = wActive.series.map(s => `<span><i style="background:${s.color}"></i>${s.name}: p99 ${fmt(s.vals[2])} ms · p99.9 ${fmt(s.vals[3])} ms · max ${fmt(s.vals[5])} ms</span>`).join('');
+    wNote.textContent = wActive.note;
+  }
+
+  WAIT_SCENARIOS.forEach(sc => {
+    const b = document.createElement('button');
+    b.className = 'chart-btn' + (sc === wActive ? ' active' : '');
+    b.textContent = sc.label;
+    b.onclick = () => {
+      wActive = sc;
+      [...wBtns.children].forEach(c => c.classList.remove('active'));
+      b.classList.add('active');
+      drawWait();
+    };
+    wBtns.appendChild(b);
+  });
+  drawWait();
+})();
+</script>
+</body>
+</html>

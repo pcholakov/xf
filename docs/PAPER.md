@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.6`, with formats `XFM8` and `XFT5` · Benchmarks, all with older formats, on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
+*`v0.0.6`, with formats `XFM8` and `XFT5` · Benchmarks on AWS Graviton5 local NVMe (`m9gd.2xlarge`) of `dc4a3a9` (`compare/`) and `aed53f6` (`kv-bench`), plus historical x86-64 cohorts (`09c47fe` on `i7i.4xlarge` NVMe/EBS; `4b6e164`, `00b32c7`, and `a91f37b` on faster EBS) · Two 24-hour soaks passed (`721945b`, `a8d1c93`) and a 6-hour LazyFS power-cut soak passed (`487f668`); no release has had a 24-hour soak yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -361,7 +361,33 @@ The gates check only specified rules. Lean proves properties of a mathematical m
 
 We replay a recorded log-backed workload modeled on [Restate](https://restate.dev)'s partition store (`compare/`). Restate is a reference workload; this comparison implies neither adoption nor endorsement. Each log record is ~900 bytes. The store retains 200,000 completed requests (~10 KiB each, ~1.1–1.2 GiB compressed). The workload mixes point lookups, range scans, merge operators, and transactions that read their own writes.
 
-There are two main sets of runs, on different machines and disks. **Do not compare figures across them.** The older set measures `09c47fe` on NVMe and EBS. The newer set uses one faster EBS volume. It measures [`a91f37b`](#v003-on-a-faster-ebs-volume-a91f37b), which has the engine of `v0.0.3` except for a later fix to the levels' shares (Section 3), and [`4b6e164` and `00b32c7`](#v002-on-the-same-volume-4b6e164-and-00b32c7), shortly before `v0.0.2`.
+There are three sets of runs, on different machines and disks. **Do not compare figures across them.** The newest set measures `dc4a3a9` (`XFM8`/`XFT5`, Blood `0.0.30`) on [AWS Graviton5 local NVMe (`m9gd.2xlarge`)](#aws-graviton5-local-nvme-dc4a3a9-and-aed53f6), alongside a four-engine `kv-bench` comparison (`aed53f6`). Two historical x86-64 sets remain for reference: [`a91f37b`](#v003-on-a-faster-ebs-volume-a91f37b) and [`4b6e164` / `00b32c7`](#v002-on-the-same-volume-4b6e164-and-00b32c7) on a faster EBS volume, and `09c47fe` on `i7i.4xlarge` NVMe and EBS.
+
+### AWS Graviton5 local NVMe (`dc4a3a9` and `aed53f6`)
+
+*Measured* on 2027-01-01 on an AWS `m9gd.2xlarge` (8-core ARM Neoverse-V3, 7 vCPUs usable under agent cgroup, 32 GiB RAM / 28 GiB usable, 474 GB local NVMe SSD, `ext4`), compiled by Blood `0.0.30` and Clang `18.1.3`. Every pair verified identical read and content digests ([compare/FINDINGS.md](../compare/FINDINGS.md#007-on-aws-graviton5-nvme-m9gd2xlarge)).
+
+**Partition replay (`compare/`, `dc4a3a9` vs. RocksDB `11.14.0`, single runs):**
+
+| Metric | 1 Store `xf` (2M rec) | 1 Store RocksDB | 24 Stores `xf` (100k ret., 13 GiB*) | 24 Stores RocksDB split |
+|---|---:|---:|---:|---:|
+| Throughput (rec/s) | **44,860** | 30,093 | 24,000 *(paced)* | 23,999 *(paced)* |
+| Latency p99 / p99.9 / max (ms) | **0.39** / 0.87 / 3.10 *(tx)* | 0.44 / **0.69 / 2.42** *(tx)* | 0.48 / **1.87 / 16.8** *(wait)* | **0.41** / 2.03 / 25.4 *(wait)* |
+| CPU seconds, fill / after fill | **73.5 / 64.5** | 110.0 / 122.6 | **907 / 226** | 995 / 290 |
+| Settled write amplification | **3.72×** | 5.45× | **3.41×** | 4.33× |
+| Disk reads after fill (MiB) | **1,510** | 8,430 | 4,020 | **3,256** |
+| Peak process RSS (MiB) | **185** | 235 | **2,640** | 3,062 |
+| Fill time / post-run settle (s) | 55.5 / **0.0** | **53.3** / 10.5 | 222 / **0.0** | **198** / 19.4 |
+
+*\*The 24-store ARM run halves `retained` from 200k to 100k and cuts the cgroup cap from 24 GiB to 13 GiB so files still exceed page cache; do not compare directly with the 200k-retained 24-store rows below.* On a paced single store (`4,000` rec/s, `batch=32`), `xf` reaches **0.28 / 0.46 / 3.26 ms** arrival-to-commit latency versus RocksDB's **0.39 / 0.51 / 1.49 ms**, with 15.0 vs. 21.3 CPU seconds after fill.
+
+**Deterministic cycle staggering (`stagger=0`, 24 stores at 24k rec/s, A-B-B-A order):** Without staggering, all 24 partitions flush in lockstep every ~29 s, hitting **1,228 / 1,412 MB/s** peak write seconds and **4.72 / 2.36 ms** p99 (**27.8 / 23.1 ms** p99.9, **133 / 111 ms** max). Creating each store with `Config::default().staggered(i, 24)` (via a local `compare/` harness patch `XF_STAGGER_OF=24`) cuts p99 to **0.48 / 0.39 ms** (6–10× lower paired), p99.9 to **1.93 / 1.02 ms** (14–23× lower paired), worst wait to **22.1 / 22.8 ms**, and peak write seconds to **131 / 136 MB/s** (~10× flatter) with similar fill time (~215–225 s) and peak RSS (~2,540 MiB).
+
+**Four-engine microbenchmark (`kv-bench --scale full`, `aed53f6`, median of 3 interleaved runs, 4 KiB blocks, 14/14 matching phase digests):** Against RocksDB `11.8.1` (Rust crate `rocksdb` `0.25.0`), fjall `3.1.13`, and LMDB (`heed` `0.23.1`) on the same `m9gd.2xlarge` NVMe:
+- **Reads & scans:** `xf` is the fastest LSM tree on `cached-get/1T` (**921k/s**, +36% vs. RocksDB `678k`, +23% vs. fjall `751k`), `cached-get/8T` (**6.48M/s**, +23% vs. RocksDB `5.26M`, +56% vs. fjall `4.16M`), `memtable-get/1T` (**1.52M/s**, 0.82 µs p99), and `scan-full` (**9.75M pairs/s**, +23% vs. RocksDB `7.95M`, +88% vs. fjall `5.18M`), with the smallest disk footprint (16.3 vs. 20.3–48.8 MiB). On `missing-get/8T`, `xf` reaches **12.75M/s** (+27% vs. LMDB `10.06M`, 2.0× fjall `6.23M`; RocksDB `16.00M`) with the **lowest p99 of all four engines (0.55 µs)**, fewest disk reads (45.6 vs. 54.9–312 MiB), and lowest peak RSS (59.2 MiB). On `cold-get/8T` (316k vs. RocksDB 329k/s), `xf` again holds the lowest peak RSS (59.3 vs. 74.4–321 MiB).
+- **Writes & trade-offs:** On `insert-random` (317k vs. RocksDB 820k/s) and `insert-sequential` (727k vs. 1.95M/s), `xf` trails because `kv-bench` triggers explicit early checkpoints every 10,000 batches—which compact synchronously in `xf` (p50 checkpoint: 96.1 ms random, 75.0 ms sequential, 94.0 ms mixed) to guarantee deterministic roots—and `xf` has no L0 tier. Throughput includes checkpoints while insert batch latencies exclude them (batch p50 is lowest in `xf`: 9.18 µs random, 2.74 µs sequential). On `mixed-open-loop` (40k reads/s + 64k writes/s), `xf` holds the lowest peak RSS (92.0 vs. 101–195 MiB) and 19.5 µs read p99 (vs. fjall's 18.2 ms), while forced checkpoints push write p99 to 69.1 ms. LMDB runs with `NO_SYNC` + `WRITE_MAP` over the OS page cache (321 MiB RSS on cold-get/8T, 325 MiB on missing-get/8T).
+
+### Historical x86-64 cohorts (`09c47fe`, `a91f37b`, `4b6e164`, `00b32c7`)
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
@@ -537,7 +563,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, `try_seal` in `0.0.5`, formats `XFM8`/`XFT5`, concurrent read-mostly locks, lock-free `Reader` clones, and chunked compaction reads in `0.0.6`, and Blood `0.0.30` and `Store::read_config` after `0.0.6`. **No release has had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). More recently (2027-01-01), a **6-hour LazyFS power-cut disk soak** on `487f668` (`trial/soak/small.sh disk`, 1/64 scale, 2 GiB cgroup, `judge=0` so performance/resource limits were not judged) passed cleanly across **1,560,516 records, 31,860 roots (25,271 equal in both replicas), and 758 simulated power cuts** on replica `b` with zero errors. However, all releases are newer than both 24-hour runs, and neither 24-hour run covers the post-`a8d1c93` changes (`Env`, slab memtables, packed indexes, `XFM8`/`XFT5`, concurrent read-mostly locks, lock-free `Reader` clones, chunked compaction reads, Blood `0.0.30`, and `Store::read_config`). **No release has had a 24-hour soak yet.**
 
 ---
 

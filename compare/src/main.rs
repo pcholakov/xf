@@ -254,6 +254,8 @@ impl Tally {
             }
         }
         self.slowest.extend(other.slowest);
+        self.slowest.sort_by_key(|slow| std::cmp::Reverse(slow.1));
+        self.slowest.truncate(SLOWEST);
         self.received += other.received;
         // Partitions are joined in order.
         self.read.hash = self.read.hash.rotate_left(1) ^ other.read.hash;
