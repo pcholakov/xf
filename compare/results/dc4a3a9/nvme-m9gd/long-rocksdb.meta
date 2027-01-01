@@ -1,0 +1,3 @@
+start 2027-01-01 11:57:33 load 1.34 1.67 2.27
+cmd: trial/run.sh 1G /nvme/scratch/bench xf-compare rocksdb /nvme/scratch/bench/store retained=200000 records=2000000 batch=2 timeline=/nvme/scratch/results/long-rocksdb.csv
+end 2027-01-01 11:59:46 load 2.02 1.86 2.26

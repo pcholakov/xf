@@ -1,0 +1,21 @@
+diff --git a/compare/src/xf.rs b/compare/src/xf.rs
+index 67e2f89..d3f0873 100644
+--- a/compare/src/xf.rs
++++ b/compare/src/xf.rs
+@@ -121,7 +121,15 @@ impl Xf {
+         has_helper: bool,
+         checkpoint: u64,
+     ) -> Result<Xf, Failure> {
+-        let store = Store::create_in(env, dir, LogRange::default(), CONFIG, options, Gauges);
++        let partition = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse().ok());
++        let config = match std::env::var("XF_STAGGER_OF") {
++            Ok(n) => CONFIG
++                .staggered(partition.expect("a number"), n.parse().expect("a number"))
++                .map_err(failure)?,
++            Err(_) => CONFIG,
++        };
++        eprintln!("{} first_cycle_from {}", dir.display(), config.first_cycle_from);
++        let store = Store::create_in(env, dir, LogRange::default(), config, options, Gauges);
+         let mut store = store.map_err(failure)?;
+         if has_helper {
+             store.start_helper()?;
