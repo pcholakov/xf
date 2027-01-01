@@ -195,9 +195,9 @@
         <div class="d">RocksDB: 0.39 / 0.51 ms · max 3.26 vs 1.49 ms</div>
       </div>
       <div class="metric">
-        <div class="k">24 Stores <code>Config::staggered</code></div>
-        <div class="v" style="color: var(--green);">1.0–1.9 ms p99.9</div>
-        <div class="d">Unstaggered: 23–28 ms (14–23× paired) · peak write ~10× flatter</div>
+        <div class="k">24 Stores at 24k/s (13 GiB, &gt;page cache)</div>
+        <div class="v" style="color: var(--green);">1.87 ms p99.9</div>
+        <div class="d">Split RocksDB: 2.03 ms (max 16.8 vs 25.4) · flat ~135 MB/s writes with <code>Config::staggered</code></div>
       </div>
       <div class="metric">
         <div class="k">1 Store CPU &amp; Disk Reads After Fill</div>

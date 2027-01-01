@@ -288,14 +288,14 @@
     </p>
     <div class="grid-2">
       <div class="metric">
-        <div class="k">24 Aligned Partitions · <code>Config::staggered(i, 24)</code> (2 paired runs)</div>
-        <div class="v" style="color: var(--green);">1.0–1.9 ms p99.9 <span style="font-size: 13px; color: var(--muted); font-weight: 400;">vs. 23–28 ms aligned</span></div>
-        <div class="d">Paired p99.9 cut 14–23× · busiest write second flattened ~10× (131–136 vs. 1,228–1,412 MB/s)</div>
-      </div>
-      <div class="metric">
-        <div class="k">1 Store Partition Replay · 2M records (single run)</div>
+        <div class="k">1 Store Partition Replay · 2M records (1 GiB cgroup, single run)</div>
         <div class="v" style="color: var(--green);">44,860 rec/s <span style="font-size: 13px; color: var(--muted); font-weight: 400;">vs. RocksDB 30,093 (+49%)</span></div>
         <div class="d">47% less CPU after fill (64.5 vs. 122.6 s) · 5.6× fewer disk reads · 0 s vs. 10.5 s settle</div>
+      </div>
+      <div class="metric">
+        <div class="k">24 Concurrent Partitions · 24k rec/s total (13 GiB cgroup, &gt;page cache)</div>
+        <div class="v" style="color: var(--green);">1.87 ms p99.9 <span style="font-size: 13px; color: var(--muted); font-weight: 400;">vs. split RocksDB 2.03 ms</span></div>
+        <div class="d">22% less CPU after fill · 422 MiB less peak RSS · 0 s vs. 19.4 s settle · flat ~135 MB/s writes with <code>Config::staggered</code></div>
       </div>
     </div>
     <p class="chart-note" style="margin-top: 0;">
