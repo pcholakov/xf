@@ -8,7 +8,7 @@ technique, or a stronger one, for every claim it covers.
 
 | tool | use it for | status |
 |---|---|---|
-| Blood 0.0.28 | the whole system | chosen |
+| Blood 0.0.30 | the whole system | chosen |
 | `pkg/verify` | protocol models, conformance with the code, property tests | default; start here |
 | Quint | a specification that must stand on its own, or that needs TLA+ tools such as TLC | when needed |
 | Lean 4.35 | deductive proof of an algorithm or a model: `proof/run.sh`, which gets it from Nix | when needed |
@@ -41,7 +41,11 @@ busy machine, in nanoseconds a call:
 - **BLAKE3 is still slow for short inputs,** and slower than before at two of the sizes we tried: 1.0
   GB/s for 4 KiB, from 1.9, and 1.3 for 15 KiB, from 1.5. Below 4 KiB it does about 0.6, as before.
 
-We have not repeated the runs of `compare/` with 0.0.28.
+**0.0.30 recovers part of that scan cost.** `trial cost`, medians of 5 interleaved runs on devbox,
+in nanoseconds a call: `apply` 1,339 → 1,312 (−2.0%), `table` 735 → 735 (+0.1%), `memtable` 486 →
+474 (−2.5%), `merge` 2,383 → 2,387 (+0.2%), `scan` (20,000 pairs) 1,049,369 → 886,041 (−15.6%).
+
+We have not repeated the runs of `compare/` with 0.0.28 or 0.0.30.
 
 ### Choosing a verification tool
 

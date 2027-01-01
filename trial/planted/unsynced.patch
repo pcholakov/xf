@@ -2,9 +2,9 @@ A table shorter than 4 KiB is not synced before its file is closed.
 
 --- a/disk/table_file.blood
 +++ b/disk/table_file.blood
-@@ -56,12 +56,20 @@
-     let .Some(raw) = std.mem.take(mut u.raw) else { assert false }
-     let fd = std.os.from_raw(raw)
+@@ -78,12 +78,20 @@
+ {
+     let .Some(fd) = move std.mem.replace(mut u.fd, .None) else { assert false }
      // Before closing, since Linux can forget a failed write after that (rule 2).
 -    std.sys.Fs.sync(fd, .Stable) catch {
 +    let stat = std.sys.Fs.stat_fd(fd) catch {

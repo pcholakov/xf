@@ -47,10 +47,12 @@ xf.TableSet.new
 xf.block_builder_add_tail
 xf.block_entries_end
 xf.block_unpack_into
+xf.blockcache_new
 xf.bytes_copy
 xf.choose
 xf.compressor_add
 xf.compressor_new
+xf.decompress
 xf.drop_unused_of
 xf.entry_combine
 xf.env_slots_new

@@ -28,9 +28,7 @@ pub linear struct DiskPermit {
 /// Gives up the permit, and closes the unfinished file, if there is one.
 priv fn DiskPermit.close(move p: DiskPermit) needs { std.sys.Fs } {
     let DiskPermit { dir: _, unfinished } = move p
-    let last = unfinished
-    unfinished_close(mut last)
-    assert unfinished_is_closed(last)
+    unfinished_release(move unfinished)
 }
 
 /// A store's directory, locked against every other user until it is closed. Whoever has it is the
@@ -190,7 +188,7 @@ pub fn Directory.close(move d: Directory) needs { std.sys.Fs } {
 
 /// What the lock of a `DiskTurn` guards. Only `Directory.share` makes one, so a permit that is lent
 /// for it is for the right directory.
-pub struct TurnState {
+pub linear struct TurnState {
     /// The directory whose files change.
     priv dir: str,
     /// The first failure.
@@ -268,7 +266,11 @@ priv fn turn_release_shared(move t: DiskTurn) {
     let DiskTurn { state, newest } = move t
     let DiskTurnLock { state } = move state
     let was_last = false
-    std.sync.Shared.release_mutex_with(move state, |move _s| { was_last = true })
+    std.sync.Shared.release_mutex_with(move state, |move s| {
+        let TurnState { unfinished, .. } = move s
+        unfinished_drop_closed(move unfinished)
+        was_last = true
+    })
     assert !was_last
     std.sync.Shared.release_mutex(move newest)
 }
@@ -277,9 +279,12 @@ priv fn turn_release_shared(move t: DiskTurn) {
 pub fn DiskTurn.release(move t: DiskTurn) needs { std.sys.Fs } {
     let DiskTurn { state, newest } = move t
     let DiskTurnLock { state } = move state
-    let unfinished: Unfinished = unfinished_closed()
-    std.sync.Shared.release_mutex_with(move state, |move s| { unfinished = s.unfinished })
-    unfinished_close(mut unfinished)
+    let unfinished = unfinished_closed()
+    std.sync.Shared.release_mutex_with(move state, |move s| {
+        let TurnState { unfinished: u, .. } = move s
+        unfinished_drop_closed(std.mem.replace(mut unfinished, move u))
+    })
+    unfinished_release(move unfinished)
     std.sync.Shared.release_mutex(move newest)
 }
 
@@ -338,7 +343,8 @@ priv fn lend_permit(
         if f(mut permit) is .Err(e) {
             state.failure = .Some(e)
         } else {
-            state.unfinished = std.mem.replace(mut permit.unfinished, unfinished_closed())
+            let next = std.mem.replace(mut permit.unfinished, unfinished_closed())
+            unfinished_release(std.mem.replace(mut state.unfinished, move next))
         }
         DiskPermit.close(move permit)
     }

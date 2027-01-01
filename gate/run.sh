@@ -231,6 +231,16 @@ blood_shards() {
     fi
 }
 
+# Stages the full workspace once into `$scratch/db-base` so per-shard Blood 0.0.30 stores have
+# `engine/tests/` helpers available when running `disk/` test shards.
+blood_stage_base() {
+    [ -d "$scratch/db-base" ] && return 0
+    if ! BLOOD_DB="$scratch/db-base" blood check > "$scratch/stage" 2>&1; then
+        cat "$scratch/stage" >&2
+        return 1
+    fi
+}
+
 # Runs one Blood shard, given its number, with its own verdict database.
 run_blood_shard() {
     local n=$1
@@ -240,6 +250,7 @@ run_blood_shard() {
         : > "$scratch/shard-$n.log"
         return 0
     fi
+    cp -a "$scratch/db-base" "$scratch/db-s$n" || return 1
     local -a args=(--slowest 5)
     if [ "$n" -le 4 ]; then
         args+=(--release)
@@ -251,6 +262,9 @@ run_blood_shard() {
 # Prints how many tests `blood test --list` lists for the targets, failing if none are listed.
 blood_expected() {
     local expected
+    blood_stage_base || return 1
+    rm -rf "$scratch/db-list"
+    cp -a "$scratch/db-base" "$scratch/db-list" || return 1
     if ! BLOOD_DB="$scratch/db-list" blood test --list "$@" > "$scratch/list" 2>&1; then
         cat "$scratch/list"
         return 1

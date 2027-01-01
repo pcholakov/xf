@@ -1,15 +1,14 @@
 A reader puts a file back that was deleted while it read, and it stays open.
 
 diff --git a/disk/open_files.blood b/disk/open_files.blood
-index 98e24fa..b321b8e 100644
 --- a/disk/open_files.blood
 +++ b/disk/open_files.blood
-@@ -93,7 +93,7 @@ pub fn read_file(
-     let _ = std.os.into_raw(move fd)
-     let extra: Option<HeldFile> = .Some(file)
+@@ -146,7 +146,7 @@ priv fn read_file(
+     assert bytes.len() == end - start
+     let extra: Option<HeldFile> = .Some(move file)
      std.sync.Shared.with_mutex(held) { mut h =>
--        if h.forgotten == forgotten { extra = h.put(file) }
-+        if h.forgotten >= forgotten { extra = h.put(file) }
-     }
-     if extra is .Some(unwanted) { unwanted.close() }
-     bytes
+-        if h.forgotten == forgotten {
++        if h.forgotten >= forgotten {
+             let .Some(putting) = move std.mem.replace(mut extra, .None) else { assert false }
+             let evicted = h.put(move putting)
+             if move std.mem.replace(mut extra, move evicted) is .Some(old) {

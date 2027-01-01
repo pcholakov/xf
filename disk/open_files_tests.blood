@@ -41,10 +41,13 @@ test "files stay open up to the limit, the ones used last" {
         assert paths_open() == [table_path(DIR, file_id(2))]
         // Nor does the old file of a table that is written again.
         let fresh = TurnState { dir: DIR, failure: .None, unfinished: unfinished_closed() }
-        let turn = DiskTurnLock { state: std.sync.Shared.new_mutex(fresh) }
+        let turn = DiskTurnLock { state: std.sync.Shared.new_mutex(move fresh) }
         defer {
             let DiskTurnLock { state } = move turn
-            std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.release_mutex_with(move state, |move s| {
+                let TurnState { unfinished, .. } = move s
+                unfinished_release(move unfinished)
+            })
         }
         provide { DiskLock.Real, SharedTables(DIR, files.held, turn) } {
             xf.table_write(file_id(2), [2])?
@@ -103,7 +106,7 @@ test "a deleted file does not stay open, whoever was reading it" (seed: u64) {
                 let files = OpenFiles.new(DIR, 4)
                 defer OpenFiles.release(move files)
                 let held = files.held.share()
-                defer std.sync.Shared.release_mutex(move held)
+                defer held_files_release(move held)
                 Turns.open(3)
                 scope {
                     let a = fork { keep_reading(0, held, seed + i) }

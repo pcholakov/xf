@@ -521,10 +521,14 @@ priv fn add_locked(
 test "the lock keeps out whoever asks for it, and nobody else" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
         let fresh = TurnState { dir: "", failure: .None, unfinished: unfinished_closed() }
-        let lock = DiskTurnLock { state: std.sync.Shared.new_mutex(fresh) }
+        let lock = DiskTurnLock { state: std.sync.Shared.new_mutex(move fresh) }
         defer {
             let DiskTurnLock { state } = move lock
-            std.sync.Shared.release_mutex(move state)
+            std.sync.Shared.release_mutex_with(move state, |move s| {
+                let TurnState { unfinished, .. } = move s
+                let Unfinished { fd } = move unfinished
+                if move fd is .Some(open) { let _ = std.os.into_raw(move open) }
+            })
         }
         let sum = std.sync.Shared.new_mutex<u64>(0)
         defer std.sync.Shared.release_mutex(move sum)

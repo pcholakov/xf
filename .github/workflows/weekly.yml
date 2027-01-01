@@ -59,10 +59,10 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL -o "$RUNNER_TEMP/install.sh" \
-              https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e" \
               "$RUNNER_TEMP/install.sh" | sha256sum --check
-          sh "$RUNNER_TEMP/install.sh" --version 0.0.28
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
       - name: Run simulation on fresh seeds
@@ -86,10 +86,10 @@ jobs:
       - name: Install Blood and Rust
         run: |
           curl -fsSL -o "$RUNNER_TEMP/install.sh" \
-              https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e" \
               "$RUNNER_TEMP/install.sh" | sha256sum --check
-          sh "$RUNNER_TEMP/install.sh" --version 0.0.28
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
           rustup toolchain install 1.96.1 --profile minimal
@@ -107,10 +107,10 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL -o "$RUNNER_TEMP/install.sh" \
-              https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e" \
               "$RUNNER_TEMP/install.sh" | sha256sum --check
-          sh "$RUNNER_TEMP/install.sh" --version 0.0.28
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
       - name: Run coverage-guided fuzzers
@@ -134,10 +134,10 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL -o "$RUNNER_TEMP/install.sh" \
-              https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-          echo "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251" \
+              https://raw.githubusercontent.com/anomalyco/blood/v0.0.30/tools/install/install.sh
+          echo "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e" \
               "$RUNNER_TEMP/install.sh" | sha256sum --check
-          sh "$RUNNER_TEMP/install.sh" --version 0.0.28
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" pkg fetch
       - name: Run mutation shard ${{ matrix.shard }} of 18

@@ -69,7 +69,7 @@ implied.
 
 Each figure in this table is one run of `xf` at `09c47fe`, compiled by Blood 0.0.22. Versions
 0.0.1 and 0.0.2 use Blood 0.0.23, which took 3.5% longer on a store that fits in memory. Later ones
-use 0.0.28, and [we have not repeated these runs with it](docs/TOOLCHAIN.md#blessed-tools). The
+use 0.0.28 or 0.0.30, and [we have not repeated these runs with them](docs/TOOLCHAIN.md#blessed-tools). The
 [findings](compare/FINDINGS.md) have the rest, also for a store larger than memory.
 
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the

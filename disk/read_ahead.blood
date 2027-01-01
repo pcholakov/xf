@@ -5,7 +5,7 @@ namespace xf.disk
 /// a read returns the same bytes.
 pub shareable service ReadAhead {
     /// Starts to read `len` bytes of a file from `at` on, without waiting for them.
-    fn start(fd: i32, at: u64, len: u64)
+    fn start(fd: std.os.Fd, at: u64, len: u64)
 }
 
 /// The call in `read_ahead.c`, since each operating system has its own.
@@ -15,8 +15,8 @@ pub shareable extern service AheadCall {
 
 /// Reads into the cache that the operating system keeps of files.
 pub layer AheadOfReads: ReadAhead needs { AheadCall } {
-    fn start(fd: i32, at: u64, len: u64) {
+    fn start(fd: std.os.Fd, at: u64, len: u64) {
         // If the system refuses, the read itself waits a little longer.
-        let _ = AheadCall.start(fd, at.to_i64(), len.to_i64())
+        let _ = AheadCall.start(fd.borrow().raw_fd(), at.to_i64(), len.to_i64())
     }
 }

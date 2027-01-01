@@ -11,6 +11,7 @@ cd "$(dirname "$0")/.."
 title="simulation: whatever the order of turns, stores and their readers are right"
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+blood check > /dev/null
 
 run() {
     XF_SIMULATE=$1:$2 blood test --release disk/tests/simulation_tests.blood -k "$title" --seed 0 \

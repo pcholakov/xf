@@ -23,7 +23,7 @@ const SLAB_HEADER_BYTES: i64 = 384;
 /// The words that a slab or a chunk begins with.
 type Words = [i64; 9];
 
-/// Reads the headers of the slabs, whose layout is that of `std.rt` in Blood 0.0.28. There is no
+/// Reads the headers of the slabs, whose layout is that of `std.rt` in Blood 0.0.30. There is no
 /// call for this. `limits` fails if it finds nothing, as it would after a change of the layout.
 pub fn slabs() -> Slabs {
     slabs_in(&read_to_string("/proc/self/maps").expect("Linux"))

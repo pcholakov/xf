@@ -1042,7 +1042,7 @@ test "the tables of a snapshot keep their files until its last share is released
 
 /// Counts what the disk is asked to start on.
 priv layer CountedAhead(count: std.sync.Shared<std.sync.Mutex<u64>>): ReadAhead {
-    fn start(_fd: i32, _at: u64, _len: u64) {
+    fn start(_fd: std.os.Fd, _at: u64, _len: u64) {
         std.sync.Shared.with_mutex(count) { mut n => n += 1 }
     }
 }
