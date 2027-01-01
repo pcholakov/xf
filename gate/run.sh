@@ -391,12 +391,15 @@ rust_prepare() {
     (
         cd trial/soak &&
             cargo check --quiet --all-targets &&
-            cargo clippy --quiet --all-targets -- -D warnings
+            cargo clippy --quiet --all-targets -- -D warnings &&
+            cargo test --quiet --bin xf-soak -- \
+                --skip a_map_that_gets_the_records_holds_what_the_model_says
     ) &&
         (
             cd rust &&
                 cargo test --quiet --release --no-run --all-targets &&
                 cargo build --quiet --release --examples &&
+                RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --quiet &&
                 cargo clippy --quiet --all-targets -- -D warnings
         )
 }

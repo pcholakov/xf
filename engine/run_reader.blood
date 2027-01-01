@@ -127,7 +127,7 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle, mut share: TableShare
         } else if r.tables_low < r.tables_high {
             r.open_table(state, mut share)?
         } else {
-            r.clear_chunk()
+            assert r.chunk.len() == 0
             table_share_end(mut share)
             return
         }
@@ -195,6 +195,7 @@ pub fn RunReader.next_blocks(
 )
     fails { Corrupt }
 {
+    assert r.is_cached
     r.place = .None
     if !r.needs_block() { return }
     if r.blocks_low == r.blocks_high { r.open_table(state, mut share)? }
@@ -219,7 +220,7 @@ pub fn RunReader.next_blocks(
 priv fn RunReader.open_table(mut r: RunReader, state: ReadHandle, mut share: TableShare)
     fails { Corrupt }
 {
-    r.clear_chunk()
+    assert r.chunk.len() == 0
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.tables_low } else { r.tables_high - 1 }
     run_reader_share(state, r.run[next], mut share)?
@@ -248,13 +249,15 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: Tab
 {
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.blocks_low } else { r.blocks_high - 1 }
-    if !r.is_cached && is_forward && r.to is .None && r.place is .None {
+    if !r.is_cached {
+        assert is_forward
+        assert r.to is .None
+        assert r.place is .None
         run_reader_share(state, r.run[r.table], mut share)?
         let block = table_share_block_bytes(share, next)
         r.read_block_buffered(block, next, state, share)?
         block_seek_into(mut r.position, r.block, r.from)
         r.blocks_low = next + 1
-        if r.blocks_low == r.blocks_high { r.clear_chunk() }
         return
     }
     let found = std.mem.take(mut r.place)
@@ -268,20 +271,8 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: Tab
         r.blocks_high = next
         return
     }
-    if r.is_cached {
-        let .Some(to) = r.to else { assert false } // `between` sets both.
-        r.block = read_handle_block_between(state, place, r.from, to)?
-    } else {
-        r.read_block_direct(
-            BlockBytes {
-                table: place.table,
-                block: place.block.id,
-                start: place.block.start,
-                end: place.block.end,
-            },
-            state,
-        )?
-    }
+    let .Some(to) = r.to else { assert false } // `between` sets both.
+    r.block = read_handle_block_between(state, place, r.from, to)?
     if is_forward {
         block_seek_into(mut r.position, r.block, r.from)
         r.blocks_low = next + 1
@@ -313,12 +304,11 @@ priv fn RunReader.read_block_buffered(
     assert block.end > block.start
     errdefer r.clear_chunk()
     if block.end - block.start > READ_CHUNK_BYTES {
-        r.clear_chunk()
+        assert r.chunk.len() == 0
         r.read_block_direct(block, state)?
         return
     }
-    let chunk_end = r.chunk_start + r.chunk.len()
-    if r.chunk.len() == 0 || block.start < r.chunk_start || block.end > chunk_end {
+    if r.chunk.len() == 0 {
         let want_end = table_share_chunk_end(share, index, r.blocks_high, READ_CHUNK_BYTES)
         assert want_end >= block.end
         assert want_end - block.start <= READ_CHUNK_BYTES
@@ -327,6 +317,8 @@ priv fn RunReader.read_block_buffered(
         r.chunk = bytes
         r.chunk_start = block.start
     }
+    assert block.start >= r.chunk_start
+    assert block.end <= r.chunk_start + r.chunk.len()
     let from = block.start - r.chunk_start
     let to = block.end - r.chunk_start
     let packed = r.chunk[from..to]

@@ -325,14 +325,14 @@ The list of exceptions to the source rules, `gate/exceptions.tsv`, is empty. The
 
 | Check | Where it lives | What it blocks |
 |---|---|---|
-| Acyclic module dependencies | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 20 layers of `engine/`, `disk/`, and `embed/`, plus source files missing from their package's `README.md` |
+| Acyclic module dependencies | `gate/layers.tsv`, `gate/layers.blood` | Upward or cyclic imports across the 21 layers of `engine/`, `disk/`, and `embed/`, plus source files missing from their package's `README.md` |
 | Public API size and file length | `gate/surface.tsv` | Exceeding the cap on total public items or longest non-test file; raising a cap needs a `Checks:` line, and maintainers lower caps by hand when they simplify code |
 | Assertion density | `gate/density.tsv` | Letting the density of assertions active in release builds fall below the floor per 100 non-trivial functions (`engine` ≥ 51, `disk` ≥ 41, `embed` ≥ 9) or packing multiple conditions into one `assert` |
 | Allocation & step budgets | `gate/allocating.tsv`, `@budget` | Introducing a new allocating function in `engine/` or breaking zero-allocation / zero-copy / step budgets on hot-path functions |
 | Structural & safety rules | `gate/rules.blood`, `gate/run.sh` | Functions over 70 executable lines (tests included), recursion of any cycle length (`blood show --callers`), unchecked narrowing casts, missing visibility declarations, or creating a `DiskPermit` outside `disk/directory.blood` and `disk/turn.blood` |
 | Dead code and work under shared locks | `gate/ratchets.blood`, `gate/api.tsv` | Code that only tests use, `pub` items that only their own package uses, and allocation, parsing, or decompression under a lock that stores share in an `Env` |
 | Anti-weakening commit check | `gate/commit.blood` | Removing or relaxing an assertion, lowering a test count/threshold, or adding a mutation survivor without an explicit `Checks:` explanation in the commit message |
-| Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (38 entries) or letting a documented mutation that tests did not catch drift from its source line |
+| Bug ledger & mutation pins | `gate/bugs.tsv`, `gate/survivors.tsv` | Losing a regression test for a historical bug (45 entries) or letting a documented mutation that tests did not catch drift from its source line |
 | Accelerated soak & allocation ratchet | `trial/soak/limits.tsv`, `trial/soak/small.sh`, `trial/soak/planted.sh` | Memory growth, orphan files, file-descriptor leaks, or checkpoint write regressions across 17 hours' worth of cycles. The run takes 19 minutes, 3 of them on many small stores. Planted faults check that the soak detects these problems. Maintainers run the soak before each release. |
 
 ### Independent review and limits

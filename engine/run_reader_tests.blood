@@ -183,17 +183,20 @@ test "uncached RunReader reads sequential blocks in chunks and checks hashes" {
         let reader = RunReader.new([id])
         let share = table_share_none()
         defer table_share_release(move share)
+        let saw_chunk_clear = false
         provide { CountedReads(count) } {
             for i in 0..entries.len() {
                 reader.load(state, mut share)?
                 assert !reader.is_end()
                 assert std.bytes.eq(reader.key(), entries[i].key)
                 assert std.bytes.eq(reader.body(), entries[i].body)
+                if reader.chunk.len() == 0 && i + 1 < entries.len() { saw_chunk_clear = true }
                 reader.skip()
             }
             reader.load(state, mut share)?
             assert reader.is_end()
         }
+        assert saw_chunk_clear
         assert reader.chunk.len() == 0
         let seen = std.sync.Shared.with_mutex(count) { mut c => c }
         assert seen.calls == 2
@@ -410,5 +413,33 @@ test "transient hash damage clears the buffered chunk so retrying load succeeds"
             assert reader.is_end()
         }
         assert saw_transient
+    }
+}
+
+test "run_reader_wanted names the next table once the current table is exhausted" {
+    provide { MemoryTables } {
+        let entries = many_entries(40)
+        let first = build_table(entries[0..20], 128)
+        let second = build_table(entries[20..40], 128)
+        let (id0, id1) = (first.table.row.id, second.table.row.id)
+        table_write(id0, first.bytes)?
+        table_write(id1, second.bytes)?
+        let tables: Map<ContentId, Table> = Map.new()
+        tables.insert(id0, first.table)
+        tables.insert(id1, second.table)
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+
+        let reader = RunReader.between([id0, id1], [], key_of(40), .Forward)
+        let share = table_share_none()
+        defer table_share_release(move share)
+        assert run_reader_wanted(reader) == .Some(id0)
+        for _ in 0..20u64 {
+            reader.load(state, mut share)?
+            reader.skip()
+        }
+        // Exhausted table 0: blocks_low == blocks_high, so wanted must point to table 1.
+        assert reader.blocks_low == reader.blocks_high
+        assert run_reader_wanted(reader) == .Some(id1)
     }
 }
