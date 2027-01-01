@@ -480,7 +480,7 @@ test "entry pressure keeps a promoted hot block instead of evicting proven" {
     let hot_id = ContentId.of(hot)
     add_to_cache(mut c, hot_id, unchecked(hot))
     assert use_cached(mut c, hot_id)
-    for n in 2..200u64 {
+    for n in 2..400u64 {
         let raw: [u8; 32] = [0; 32]
         raw[0] = (n % 256).to_u8() // Fits: below 256.
         raw[8] = (n % 256).to_u8() // Fits: below 256.
@@ -488,8 +488,35 @@ test "entry pressure keeps a promoted hot block instead of evicting proven" {
         let block = Vec.filled(100, (n % 256).to_u8()) // Fits: below 256.
         add_to_cache(mut c, ContentId { raw }, unchecked(block))
     }
+    assert c.blocks.count == c.entries_max
     assert blockcache_contains(c, hot_id)
     check_invariants(c)
+}
+
+test "a 64 MiB sharded cache keeps 8,000 4 KiB blocks without entry-cap thrashing" {
+    // Power-of-two entry caps keep half load without doubling for the single transient add slot.
+    assert cache_slots_for(0) == 0
+    assert cache_slots_for(1) == 4
+    assert cache_slots_for(2) == 4
+    assert cache_slots_for(3) == 8
+    assert cache_slots_for(64) == 128
+    assert cache_slots_for(128) == 256
+    assert cache_slots_for(256) == 512
+    for entries in [1u64, 2, 3, 63, 64, 65, 127, 128, 129, 255, 256, 257] {
+        let slots = cache_slots_for(entries)
+        assert slots > cache_room_for(entries)
+        assert (slots & (slots - 1)) == 0
+    }
+    let shard = blockcache_new(1_048_576)
+    defer blockcache_release(move shard)
+    for n in 0..200u64 { add_to_cache(mut shard, name_of(n), unchecked(Vec.filled(4096, 1))) }
+    assert shard.blocks.count == 200
+    for n in 0..200u64 { assert blockcache_contains(shard, name_of(n)) }
+    check_invariants(shard)
+    let c = sharded_cache_new(64 * 1_048_576)
+    defer sharded_cache_release(move c)
+    fill_shards(c, 8000, 4096)
+    for n in 0..8000u64 { assert sharded_cache_contains(c, name_of(n)) }
 }
 
 test "realistic sharded caches keep metadata plus blocks within budget" {

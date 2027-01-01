@@ -25,11 +25,11 @@ priv const CACHE_NEW_SHARE: u64 = 10
 /// Further uses do not count. It bounds how often a block can go round before it leaves.
 priv const CACHE_USES_MAX: u8 = 3
 
-/// Small budgets size tables from the minimum block cost, capped at 32 entries up to 256 KiB.
+/// Small budgets size tables from the minimum block cost, capped at 64 entries up to 256 KiB.
 priv const CACHE_SMALL_BUDGET_MAX: u64 = 16_384
-priv const CACHE_SMALL_ENTRIES_MAX: u64 = 32
-/// Realistic budgets expect blocks of at least this many bytes on average.
-priv const CACHE_BYTES_PER_ENTRY: u64 = 8_192
+priv const CACHE_SMALL_ENTRIES_MAX: u64 = 64
+/// Realistic budgets expect blocks of at least 4 KiB on average (the smallest common block target).
+priv const CACHE_BYTES_PER_ENTRY: u64 = 4_096
 
 @derive(Copy)
 priv enum SlotState { Empty, Full }
@@ -310,6 +310,13 @@ priv fn next_power_of_two(n: u64) -> u64 {
 /// How many blocks the tables need room for to keep `entries`: one more, added before one leaves.
 priv fn cache_room_for(entries: u64) -> u64 { if entries == 0 { 0 } else { entries + 1 } }
 
+/// Power-of-two table capacity for `entries` live blocks (with room for one transient add).
+priv fn cache_slots_for(entries: u64) -> u64 {
+    if entries == 0 { return 0 }
+    let room = cache_room_for(entries)
+    next_power_of_two(std.num.max(2 * entries, room + 1))
+}
+
 /// Fixed overhead per shard outside its slot arrays (mutex, cache padding, and struct fields).
 priv const CACHE_SHARD_OVERHEAD: u64 = 1600
 
@@ -317,7 +324,7 @@ priv const CACHE_SHARD_OVERHEAD: u64 = 1600
 priv fn cache_metadata_bytes(entries: u64) -> u64 {
     if entries == 0 { return 0 }
     let room = cache_room_for(entries)
-    let slots = next_power_of_two(2 * room)
+    let slots = cache_slots_for(entries)
     let blocks_bytes = slots * std.mem.size_of<CacheSlot>()
     let keys_bytes = slots * std.mem.size_of<KeySlot>()
     let id_rings = 2 * room * std.mem.size_of<ContentId>()
@@ -328,8 +335,8 @@ priv fn cache_metadata_bytes(entries: u64) -> u64 {
 /// Bytes left for cached blocks after fixed table metadata, on realistic budgets: non-decreasing
 /// in `bytes_max`; `data_bytes_max + metadata <= bytes_max` for them holds strictly.
 priv fn cache_data_bytes_max(bytes_max: u64, entries: u64) -> u64 {
-    if bytes_max <= CACHE_SMALL_BUDGET_MAX { return bytes_max }
-    std.num.max(CACHE_SMALL_BUDGET_MAX, bytes_max.saturating_sub(cache_metadata_bytes(entries)))
+    let fitted = bytes_max.saturating_sub(cache_metadata_bytes(entries))
+    std.num.min(bytes_max, std.num.max(CACHE_SMALL_BUDGET_MAX, fitted))
 }
 
 /// Blocks read before, up to a byte budget. One used again stays longer than one a scan passed.
@@ -357,8 +364,8 @@ priv struct BlockCache {
 priv fn blockcache_new(bytes_max: u64) -> BlockCache {
     let entries = cache_entries_max(bytes_max)
     let room = cache_room_for(entries)
-    // At half load or below.
-    let slots = if room == 0 { 0 } else { next_power_of_two(2 * room) }
+    // At ~half load or below, always strictly more slots than `room`.
+    let slots = cache_slots_for(entries)
     let no_id = ContentId { raw: [0; 32] }
     BlockCache {
         bytes_max,
