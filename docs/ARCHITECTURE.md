@@ -12,30 +12,31 @@ This document maps the codebase from top to bottom: the four packages, the 20 de
 flowchart TD
     B["Blood callers"]
     C["C / other callers"]
-    R["rust/ (Optional Rust crate: Store, Snapshot, Scan, Transaction, Export)"]
-    E["embed/ (xf.embed: C ABI handles, trap containment, host operator callbacks)"]
-    D["disk/ (xf.disk: Directory lock, publish order, fsync, read-ahead, open-file cache, exports)"]
-    N["engine/ (xf: Pure state machine, caps: [] — no clock, RNG, threads, or OS I/O)"]
+    R["rust/ — Optional Rust crate (Store, Snapshot, Scan, Transaction, Export)"]
+    E["embed/ — xf.embed (C ABI handles, trap containment, host operator callbacks)"]
+    D["disk/ — xf.disk (Directory lock, publish order, fsync, read-ahead, open-file cache, exports)"]
+    N["engine/ — xf (Pure state machine, zero OS capabilities: no clock, RNG, threads, or I/O)"]
     B --> D
     C --> E
     R --> E
-    E --> D --> N
+    E --> D
+    D --> N
 ```
 
 | Package | Layers | Allowed capabilities | Responsibility |
 |---|---:|---|---|
 | [`engine/`](../engine/README.md) (`xf`) | 0–11 | `caps: []` (only `TableFiles` and `Operators` services) | Byte formats, LZ4, Bloom filters, memtable, cycle pacing, compaction planning, snapshots, block cache |
-| [`disk/`](../disk/README.md) (`xf.disk`) | 11–16 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
-| [`embed/`](../embed/README.md) (`xf.embed`) | 17–19 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
+| [`disk/`](../disk/README.md) (`xf.disk`) | 11–17 | `caps: [.Fs]`, `ffi`: `fsync` (`SyncCall`), `xf_read_ahead` (`AheadCall`) | Directory locking, crash-safe publish order, Rule 2 failure poisoning, recovery, open-file pool, scan read-ahead, live exports |
+| [`embed/`](../embed/README.md) (`xf.embed`) | 18–20 | `caps: [.Fs]`, `ffi`: `xf_*` (`extern service Host`) | Boxed `u64` handles, `XF_BUSY` single-use guards, trap catching, zero-copy read lending |
 | [`rust/`](../rust/README.md) (`xf` crate) | — | Rust std + FFI | Borrow-checked reads lent from Blood's memory, `Transaction` buffering, background `Helper` thread, panic containment |
 
 Because `engine/` declares `caps: []`, the Blood compiler rejects any direct clock read, random source, or filesystem call inside `engine/` (layers 0–11). Code in `engine/` reaches external state only through `TableFiles` and `Operators`.
 
 ---
 
-## 2. The 20 dependency layers (`gate/layers.tsv`)
+## 2. The 21 dependency layers (`gate/layers.tsv`)
 
-[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `19`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 11 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
+[`gate/layers.tsv`](../gate/layers.tsv) assigns each non-test file in `engine/`, `disk/`, and `embed/` an integer layer from `0` to `20`. A file may only use definitions from lower layers (`engine/loan.blood` and `disk/read_ahead.blood` share layer 11 because neither uses the other). `gate/run.sh quick` reads the compiler's call graph (`blood show --callers`) and fails on any upward or circular edge.
 
 This lets a reader understand any file by reading only files below it.
 

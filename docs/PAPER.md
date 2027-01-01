@@ -110,9 +110,9 @@ When a cycle ends, its memtable freezes and the next cycle begins immediately. A
 flowchart LR
     R["Cycle n: records"] --> AM["Active memtable n"]
     AM -->|"cycle ends"| FM["Frozen memtable n"]
-    FM -->|"Cycle n+1: 0 to 1/16"| FL["Flush table n (defines root n)"]
-    FL -->|"1/16 to 1/2 (First half)"| H1["flush n -> L1, L2 -> L3, L4 -> L5"]
-    H1 -->|"1/2 to 1 (Second half)"| H2["L1 -> L2, L3 -> L4"]
+    FM -->|"Cycle n+1, 0 to 1/16"| FL["Flush table n (defines root n)"]
+    FL -->|"First half, 1/16 to 1/2"| H1["flush n → L1, L2 → L3, L4 → L5"]
+    H1 -->|"Second half, 1/2 to 1"| H2["L1 → L2, L3 → L4"]
 ```
 
 Odd and even halves keep each level from acting as both source and target in the same half. All jobs in a half are independent and depend only on the prior root.
@@ -153,11 +153,15 @@ A table (`XFT5`, `engine/table.blood`) is one immutable file:
 
 ```mermaid
 flowchart LR
-    B["Compressed blocks (block 0 .. block n)"] --- IDX
-    subgraph TAIL["Table tail (BLAKE3 hash = 64-hex.table filename)"]
-        direction LR
-        IDX["Block index: (block hash, end, low key)*"] --- BF["Split-block Bloom filter (12.8 bits/key, 32 B blocks)"] --- FT["Footer (12 B)"]
+    B["Compressed blocks (block 0 .. block n)"]
+    subgraph TAIL["Table tail (BLAKE3 hash names the .table file)"]
+        IDX["Block index: hash, end, low key per block"]
+        BF["Split-block Bloom filter (12.8 bits/key, 32 B blocks)"]
+        FT["Footer (12 B)"]
+        IDX --- BF
+        BF --- FT
     end
+    B --- TAIL
 ```
 
 - **Tail-hashed naming.** The filename is the BLAKE3 hash of the tail (index + filter + footer). Because the index stores the 32-byte BLAKE3 hash of each compressed block, the filename cryptographically commits to every byte of the file. A point read can fetch and verify one block without reading the rest. Unlike a short per-block cyclic redundancy check (CRC), this catches a valid block read from the wrong offset or a stale table.
