@@ -357,6 +357,28 @@ pub fn c_store_config(store: u64, mut config: [u64]) -> i32 {
     }
 }
 
+/// The configuration recorded in the verified manifest at `path`, as its nine fields in order.
+/// Reads the manifest without locking or opening the store.
+@export("xf_read_config")
+pub fn c_read_config(path: [u8], mut config: [u64]) -> i32 {
+    if config.len != 9 { return INVALID }
+    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return INVALID }
+    provide { xf.disk.RealFiles } {
+        let parsed = xf.disk.Store.read_config(name) catch {
+            xf.disk.StoreRefused.NoManifest => return NO_MANIFEST
+            xf.disk.StoreRefused.Corrupt => return CORRUPT
+            xf.disk.StoreRefused.Locked | xf.disk.StoreRefused.Exists
+                | xf.disk.StoreRefused.LogTrimmed | xf.disk.StoreRefused.LogBehind
+                | xf.disk.StoreRefused.WrongOperators | xf.disk.StoreRefused.MemoryFull => {
+                return INVALID
+            }
+            std.sys.IoError { .. } => return IO
+        }
+        put_config(parsed, mut config)
+        OK
+    }
+}
+
 /// The memory that the store's own memtables take now: see `xf.Store.memtable_bytes`.
 @export("xf_store_memtable_bytes")
 pub fn c_store_memtable_bytes(store: u64, mut bytes: u64) -> i32 {

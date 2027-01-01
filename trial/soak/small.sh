@@ -16,9 +16,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all} dir=${2:-/dev/shm/xf-small-soak}
 [[ $part =~ ^(profile|cases|soak|all|disk)$ ]] || { sed -n '4,5p' "$0" >&2; exit 2; }
-cargo build --release --features small --target-dir target/small
-soak=$PWD/target/small/release/xf-soak
+target_dir=${SOAK_TARGET_DIR:-target/small}
+cargo build --release --features small --target-dir "$target_dir"
 mkdir "$dir"
+cp "$PWD/$target_dir/release/xf-soak" "$dir/xf-soak"
+soak=$dir/xf-soak
 trap '[ $? = 0 ] || echo "everything is in $dir" >&2' EXIT
 
 # As fast as it can. The minutes are only for a machine that is far too slow.

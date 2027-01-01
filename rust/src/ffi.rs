@@ -115,6 +115,8 @@ unsafe extern "C" {
         root_len: usize,
     ) -> i32;
     fn xf_store_config(store: u64, config: *mut u64, config_len: usize) -> i32;
+    fn xf_read_config(path: *const u8, path_len: usize, config: *mut u64, config_len: usize)
+    -> i32;
     fn xf_store_memtable_bytes(store: u64, bytes: *mut u64) -> i32;
     fn xf_store_trim_free_slabs(store: u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
@@ -911,6 +913,17 @@ pub fn store_config(shared: &Shared, store: u64) -> Result<Config, Error> {
     call(shared, || unsafe {
         xf_store_config(store, fields.as_mut_ptr(), fields.len())
     })?;
+    Ok(config_of(fields))
+}
+
+/// Reads the verified manifest configuration at `path` without opening or locking the store.
+pub fn read_config(path: &Path) -> Result<Config, Error> {
+    let path = path_bytes(path)?;
+    let mut fields = [0u64; 9];
+    // SAFETY: the pointers cover `path` and `fields`.
+    let status =
+        unsafe { xf_read_config(path.as_ptr(), path.len(), fields.as_mut_ptr(), fields.len()) };
+    status_result(status)?;
     Ok(config_of(fields))
 }
 

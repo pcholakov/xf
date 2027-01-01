@@ -360,6 +360,17 @@ impl Store {
         self.config
     }
 
+    /// Reads the verified [`Config`] from the manifest in `path` without locking or opening the
+    /// store.
+    ///
+    /// Useful before [`Store::open_in`] when sizing a custom [`Env`] with
+    /// [`EnvConfig::for_store`]. Fails with [`Error::NoManifest`] if `path` has no manifest,
+    /// [`Error::Corrupt`] if the manifest is damaged or of another format, [`Error::Io`] on a
+    /// disk read error, or [`Error::BadPath`] if `path` is not UTF-8.
+    pub fn read_config(path: &Path) -> Result<Config, Error> {
+        ffi::read_config(path)
+    }
+
     /// Applies the record at `lsn`, and does a share of compaction. The record is not durable yet.
     ///
     /// LSNs rise, but may skip numbers. `is_checkpoint` ends the cycle, so that a root covers just

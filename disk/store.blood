@@ -531,6 +531,17 @@ pub fn Store.snapshot(s: Store) -> Snapshot fails { xf.TooBusy } {
     Snapshot { inner: s.engine.snapshot()?, files: s.files.share() }
 }
 
+/// Reads the `Config` from `path`'s verified manifest without locking or opening the store.
+pub fn Store.read_config(path: str) -> xf.Config
+    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
+{
+    (read_manifest_file(std.path.join(std.sys.Fs.resolve(path)?, MANIFEST_NAME)) catch {
+        xf.Corrupt.Missing => fail StoreRefused.NoManifest
+        xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
+        e => if e.kind is .NotDir { fail StoreRefused.NoManifest } else { fail e }
+    }).config
+}
+
 /// Reads on other threads. Release it when done.
 pub fn Store.reader(s: Store) -> Reader {
     Reader { inner: s.engine.reader(), files: s.files.share() }

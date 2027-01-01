@@ -85,14 +85,14 @@ When `xf_snapshot_get`, `xf_reader_get` or `xf_scan_next` returns `XF_OK`, the p
 ## 6. Exported Functions Summary
 
 - **Environment:** `xf_env_new`, `xf_env_share`, `xf_env_release`, `xf_env_resize_cache`, `xf_env_resize_metadata`, `xf_env_stats`, `xf_env_reclaim`, `xf_env_release_oversize`, `xf_env_for_store`
-- **Lifecycle:** `xf_defaults`, `xf_config_staggered`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
+- **Lifecycle:** `xf_defaults`, `xf_config_staggered`, `xf_read_config`, `xf_create`, `xf_open`, `xf_import`, `xf_close`
 - **Writes & Helper:** `xf_apply`, `xf_publish`, `xf_progress`, `xf_stop_cause`, `xf_store_config`, `xf_store_memtable_bytes`, `xf_store_trim_free_slabs`, `xf_lend`, `xf_loan_advance`, `xf_take_back`
 - **Reads:** `xf_snapshot`, `xf_snapshot_share`, `xf_reader`, `xf_reader_share`, `xf_reader_get`, `xf_reader_snapshot`, `xf_reader_release`, `xf_snapshot_get`, `xf_snapshot_release`, `xf_scan`, `xf_scan_next`, `xf_scan_expect`, `xf_scan_close`
 - **Exports:** `xf_export`, `xf_export_root`, `xf_export_copy_to`, `xf_export_release`, `xf_exports_in`
 
 ### Making a configuration
 
-Calls that take a configuration take the nine fields of `xf.Config` in order, as `uint64_t`: `memtable_bytes_max`, `cycle_records_max`, `record_bytes_max`, `table_bytes_target`, `block_bytes_target`, `level_1_bytes_max`, `level_growth`, `levels`, and `first_cycle_from`. `xf_defaults` writes the defaults. `xf_store_config(store, config, config_len)` writes the nine fields that `store` was created with, and returns `XF_INVALID` if `config_len` is not 9.
+Calls that take a configuration take the nine fields of `xf.Config` in order, as `uint64_t`: `memtable_bytes_max`, `cycle_records_max`, `record_bytes_max`, `table_bytes_target`, `block_bytes_target`, `level_1_bytes_max`, `level_growth`, `levels`, and `first_cycle_from`. `xf_defaults` writes the defaults. `xf_store_config(store, config, config_len)` writes the nine fields that `store` was created with, and returns `XF_INVALID` if `config_len` is not 9. `xf_read_config(path, path_len, config, config_len)` reads and verifies the manifest at `path` without locking or opening the store, writing its nine fields; it returns `XF_NO_MANIFEST` if there is no manifest, `XF_CORRUPT` if the manifest is damaged or of another format, `XF_IO` on a disk error, and `XF_INVALID` if `path` is not UTF-8 or `config_len` is not 9.
 
 `xf_config_staggered(config, config_len, partition, partitions)` changes such an array for the store of one partition, so that stores on one disk take turns to write: see [Many stores on one disk](INTEGRATING.md#many-stores-on-one-disk). `partitions` must be at most 2<sup>32</sup>; the head start is quantized to a 16-bit offset, so more than 65,536 partitions or more than `cycle_records_max` partitions may share a starting point. Every replica must pass the same numbers. It returns `XF_CONFIG` if `partition` is not below `partitions` or if `partitions` exceeds 2<sup>32</sup>, and `XF_INVALID` if `config_len` is not 9. Either way, the array stays as it was.
 

@@ -1050,15 +1050,15 @@ fn store_config_round_trips_across_create_open_import_and_env_sizing() {
     drop(export);
     drop(store);
 
-    // Logless reopen + inspect config + size a custom Env from it.
-    let opened = Store::open(&dir.store(), log, OPTIONS, xf::NoOperators).unwrap();
-    assert_eq!(opened.config(), custom);
-    let env_cfg = xf::EnvConfig::for_store(opened.config(), OPTIONS).unwrap();
-    drop(opened);
-
+    // Read config from disk without opening, size a custom Env, and open in one pass.
+    let on_disk = Store::read_config(&dir.store()).unwrap();
+    assert_eq!(on_disk, custom);
+    let env_cfg = xf::EnvConfig::for_store(on_disk, OPTIONS).unwrap();
     let env = xf::Env::new(env_cfg).unwrap();
     let reopened = Store::open_in(&env, &dir.store(), log, OPTIONS, xf::NoOperators).unwrap();
     assert_eq!(reopened.config(), custom);
+    // Also works while the store is open and locked.
+    assert_eq!(Store::read_config(&dir.store()).unwrap(), custom);
     drop(reopened);
     drop(env);
 
@@ -1073,4 +1073,35 @@ fn store_config_round_trips_across_create_open_import_and_env_sizing() {
     )
     .unwrap();
     assert_eq!(imported.config(), custom);
+}
+
+#[test]
+fn read_config_reports_missing_corrupt_and_old_format() {
+    let dir = Dir::new("read-config-errors");
+    assert_eq!(
+        Store::read_config(&dir.0.join("missing")).unwrap_err(),
+        Error::NoManifest
+    );
+    let empty_dir = dir.0.join("empty");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    assert_eq!(
+        Store::read_config(&empty_dir).unwrap_err(),
+        Error::NoManifest
+    );
+    let plain_file = dir.0.join("not-a-dir");
+    std::fs::write(&plain_file, b"file").unwrap();
+    assert_eq!(
+        Store::read_config(&plain_file).unwrap_err(),
+        Error::NoManifest
+    );
+
+    let corrupt_dir = dir.0.join("corrupt");
+    std::fs::create_dir_all(&corrupt_dir).unwrap();
+    std::fs::write(corrupt_dir.join("manifest"), b"not a manifest").unwrap();
+    assert_eq!(
+        Store::read_config(&corrupt_dir).unwrap_err(),
+        Error::Corrupt
+    );
+    let old_golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("../disk/golden/XFM7-XFT4/store");
+    assert_eq!(Store::read_config(&old_golden).unwrap_err(), Error::Corrupt);
 }

@@ -198,6 +198,54 @@ fn store_config_refuses_bad_lengths_and_invalid_handles() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn read_config_refuses_bad_lengths_and_bad_utf8() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-readcfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store_dir = dir.join("s");
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let config = Config::default().staggered(5, 24).unwrap();
+    let (store, _lock, _) = create(
+        0,
+        &shared,
+        &store_dir,
+        LogRange::default(),
+        config,
+        LocalOptions::default(),
+    )
+    .unwrap();
+    let path_str = store_dir.to_str().unwrap().as_bytes();
+    let mut fields = [55u64; 10];
+    for bad_len in [0usize, 8, 10] {
+        // SAFETY: `path_str` and `fields[..bad_len]` are valid.
+        let status = unsafe {
+            xf_read_config(
+                path_str.as_ptr(),
+                path_str.len(),
+                fields.as_mut_ptr(),
+                bad_len,
+            )
+        };
+        assert_eq!(status, INVALID);
+        assert_eq!(fields, [55u64; 10]);
+    }
+    let bad_utf8 = [0xffu8, 0xfe];
+    // SAFETY: `bad_utf8` and `fields[..9]` are valid.
+    let status =
+        unsafe { xf_read_config(bad_utf8.as_ptr(), bad_utf8.len(), fields.as_mut_ptr(), 9) };
+    assert_eq!(status, INVALID);
+    assert_eq!(fields, [55u64; 10]);
+    // Succeeds even while the store is still open and locked.
+    assert_eq!(read_config(&store_dir).unwrap(), config);
+    assert!(close(&shared, store));
+    assert_eq!(read_config(&store_dir).unwrap(), config);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another store's loan would put that one's tables in the place of the writes here.
 #[test]
 fn a_store_does_not_take_the_loan_of_another() {
