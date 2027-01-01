@@ -120,6 +120,10 @@ quick() {
     # With no verdicts, this only finds survivors whose line is gone.
     "$scratch/gate" verdicts /dev/null > "$scratch/survivors" ||
         { cat "$scratch/survivors"; fail survivors; }
+    (cd rust && cargo fmt --check) || fail "rust fmt"
+    if git rev-parse --verify origin/main > /dev/null 2>&1 && has_changed '^(rust|embed)/'; then
+        (cd rust && cargo clippy --quiet --all-targets -- -D warnings) || fail "rust clippy"
+    fi
 }
 
 # Whether a file whose path matches the pattern differs from `origin/main`, committed or not.
@@ -484,7 +488,7 @@ rust_fast() {
         fail rust
         return
     fi
-    rust_tests 30 2 lib int-env int-handles int-os_faults doc
+    rust_tests 40 2 lib int-env int-handles int-os_faults int-staggered int-transactions doc
 }
 
 # Runs each example of the crate, and shows what it printed if it fails.

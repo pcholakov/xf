@@ -5,6 +5,8 @@ namespace xf.gate
 /// The Blood library API items that no non-test code in this workspace calls. Each line has the
 /// full name and the reason it is public, with a tab between them.
 pub const API_PATH: str = "gate/api.tsv"
+/// The C interface reference that must stay in sync with `@export("xf_*")` in `embed/`.
+pub const C_API_PATH: str = "docs/C_API.md"
 
 /// A function definition from `blood map --all --json`.
 priv struct Def {
@@ -629,5 +631,108 @@ pub fn check_lock_calls(
                 }
             }
         }
+    }
+}
+
+/// Reports stale or duplicate entries in `gate/allocating.tsv` whose base function no longer
+/// exists as a non-test function in `engine/`.
+pub fn check_allocating_names(
+    map: str,
+    allocating_text: str,
+    mut out: Vec<Finding>,
+) fails { std.json.Bad } {
+    let engine_fns: Set<str> = Set.new()
+    for d in defs_of(map)? {
+        if !d.file.starts_with("engine/") || is_test_file(d.file) { continue }
+        engine_fns.insert(d.name.clone())
+    }
+    assert !allocating_text.is_empty()
+    let seen: Set<str> = Set.new()
+    let line: u64 = 0
+    for row in allocating_text.lines() {
+        line += 1
+        let name = row.trim().clone()
+        if name.is_empty() || name.starts_with("#") { continue }
+        if !seen.insert(name.clone()) {
+            let what = "is listed more than once in gate/allocating.tsv"
+            out.push(Finding { rule: "allocating", path: ALLOCATING_PATH, line, item: name, what })
+            continue
+        }
+        let base = if name.contains("$") { before(name, "$") } else { name.clone() }
+        if engine_fns.contains(base) { continue }
+        let what = "is not a function in engine/; remove stale entry"
+        out.push(Finding { rule: "allocating", path: ALLOCATING_PATH, line, item: name, what })
+    }
+}
+
+/// All C function names exported via `@export("xf_...")` in `embed/*.blood`.
+priv fn c_exports_of(sources: Map<str, str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for path in sources.keys_view().to_vec() {
+        if !path.starts_with("embed/") || !path.ends_with(".blood") { continue }
+        if is_test_file(path) { continue }
+        let text = sources.get_cloned(path) ?? ""
+        for row in text.lines() {
+            let trimmed = row.trim()
+            if !trimmed.starts_with("@export(\"xf_") { continue }
+            let rest = trimmed["@export(\"".len()..trimmed.len()].clone()
+            let end = rest.find("\"") ?? continue
+            let sym = rest[0..end].clone()
+            if !sym.is_empty() { out.insert(sym) }
+        }
+    }
+    out
+}
+
+/// Backticked `xf_*` function names in `doc_text` (excluding wildcards and `xf_host_*` callbacks),
+/// mapped to the first 1-based line where each appears.
+priv fn c_doc_symbols(doc_text: str) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let line: u64 = 0
+    for row in doc_text.lines() {
+        line += 1
+        let at: u64 = 0
+        while find_from(row, "`xf_", at) is .Some(open) {
+            let start = open + 1
+            let close = find_from(row, "`", start) ?? break
+            at = close + 1
+            let span = row[start..close].clone()
+            if span.contains("*") { continue }
+            let end: u64 = 0
+            while end < span.len() && is_name_byte(span.byte(end)) { end += 1 }
+            let sym = span[0..end].clone()
+            if sym.starts_with("xf_host_") || sym.len() <= 3 { continue }
+            if !out.contains(sym) { out.insert(sym, line) }
+        }
+    }
+    out
+}
+
+/// Checks that every `@export("xf_...")` in `embed/` is documented in `docs/C_API.md`, and that
+/// `docs/C_API.md` names no removed `xf_*` export.
+pub fn check_c_api_docs(sources: Map<str, str>, doc_text: str, mut out: Vec<Finding>) {
+    let exported = c_exports_of(sources)
+    assert !exported.is_empty()
+    let documented = c_doc_symbols(doc_text)
+    let missing: Vec<str> = []
+    for sym in exported.items_view() {
+        if !documented.contains(sym) { missing.push(sym.clone()) }
+    }
+    missing.sort_by_key { s => s.clone() }
+    for sym in missing {
+        let what = "is exported in embed/ but missing from docs/C_API.md"
+        out.push(Finding {
+            rule: "c-api-docs", path: C_API_PATH, line: 0, item: sym.clone(), what,
+        })
+    }
+    let extra: Vec<(u64, str)> = []
+    for sym in documented.keys_view().to_vec() {
+        if exported.contains(sym) { continue }
+        extra.push((documented.get_cloned(sym) ?? 0, sym.clone()))
+    }
+    extra.sort_by_key { e => e.0 }
+    for (line, sym) in extra {
+        let what = "is named in docs/C_API.md but not exported in embed/"
+        out.push(Finding { rule: "c-api-docs", path: C_API_PATH, line, item: sym.clone(), what })
     }
 }

@@ -103,7 +103,10 @@ priv fn check_structure(map: str, callers: str, list: str) -> Vec<Finding>
     let allowed = api_of(map_text, callers_text, std.sys.Fs.read_text(API_PATH)?, mut found)?
     check_dead_code(map_text, callers_text, allowed, texts, mut found)?
     check_internal_pub(map_text, callers_text, allowed, mut found)?
-    check_lock_calls(callers_text, std.sys.Fs.read_text(ALLOCATING_PATH)?, texts, mut found)?
+    let allocating_text = std.sys.Fs.read_text(ALLOCATING_PATH)?
+    check_allocating_names(map_text, allocating_text, mut found)?
+    check_lock_calls(callers_text, allocating_text, texts, mut found)?
+    check_c_api_docs(texts, std.sys.Fs.read_text(C_API_PATH)?, mut found)
     let readmes: Map<str, str> = Map.new()
     for path in files {
         if path != "${package_of(path)}/README.md" { continue }
@@ -135,7 +138,7 @@ priv const ALLOCATING_PATH: str = "gate/allocating.tsv"
 /// Whether a rule reports through `structure` instead of `files`.
 priv fn is_structure_rule(rule: str) -> bool {
     rule == "dead-code" || rule == "internal-pub" || rule == "env-lock-calls" || rule == "api"
-        || rule == "mutants-coverage"
+        || rule == "mutants-coverage" || rule == "allocating" || rule == "c-api-docs"
 }
 
 priv fn check_documents(list: str) -> Vec<Finding>

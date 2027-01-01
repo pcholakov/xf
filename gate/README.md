@@ -9,7 +9,7 @@ rules.
 | What `run.sh` calls | `main.blood` |
 | Rules for a file, and how it reads one | `rules.blood`, `source.blood` |
 | Rules for how files use each other, and what the compiler reports | `layers.blood`, `reports.blood` |
-| Dead code, internal-only `pub`, and shared-`Env` lock calls | `ratchets.blood` |
+| Dead code, internal-only `pub`, shared-`Env` lock calls, C API docs, and stale `allocating.tsv` entries | `ratchets.blood` |
 | Links in the documents | `links.blood` |
 | Copies of `Config.default` outside the engine | `presets.blood` |
 | Rules for a commit | `commit.blood` |

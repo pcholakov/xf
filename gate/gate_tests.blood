@@ -1024,3 +1024,38 @@ test "rust test floor rejects zero-work runs and ignored tests" {
     check_rust_tests(with_ign, 10, mut ignored)
     assert ignored.len() == 1
 }
+
+test "allocating names rejects stale, test-only, and duplicate entries" {
+    let a = "{\"kind\":\"fn\",\"name\":\"xf.foo\",\"file\":\"engine/a.blood\",\"sig\":\"\"}"
+    let b = "{\"kind\":\"fn\",\"name\":\"xf.bar\",\"file\":\"engine/a_tests.blood\",\"sig\":\"\"}"
+    let map = "[$a,$b]"
+    let ok: Vec<Finding> = []
+    check_allocating_names(map, "# comment\nxf.foo\nxf.foo$$clos0\n", mut ok)?
+    assert ok.is_empty()
+
+    let bad: Vec<Finding> = []
+    check_allocating_names(map, "xf.foo\nxf.foo\nxf.bar\nxf.gone\n", mut bad)?
+    assert bad.len() == 3
+}
+
+test "c api docs catches undocumented exports and stale doc symbols" {
+    let sources: Map<str, str> = Map.new()
+    sources.insert(
+        "embed/store.blood",
+        "@export(\"xf_open\")\npub fn c_open() {}\n@export(\"xf_close\")\npub fn c_close() {}\n",
+    )
+    let ok: Vec<Finding> = []
+    let good_doc = "Use `xf_open(a, b)` and `xf_close`. Wildcards `xf_*` and `xf_host_id` stay.\n"
+    check_c_api_docs(sources, good_doc, mut ok)
+    assert ok.is_empty()
+
+    let missing: Vec<Finding> = []
+    check_c_api_docs(sources, "Only `xf_open` is listed.\n", mut missing)
+    assert missing.len() == 1
+    assert missing[0].item == "xf_close"
+
+    let stale: Vec<Finding> = []
+    check_c_api_docs(sources, "`xf_open`, `xf_close`, and `xf_old_removed`.\n", mut stale)
+    assert stale.len() == 1
+    assert stale[0].item == "xf_old_removed"
+}
