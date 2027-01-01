@@ -11,4 +11,4 @@ on it.
 | Reader, snapshot and scan calls | `read.blood` |
 | Status codes | `status.blood` |
 | Environment and store lifecycle calls | `env.blood` |
-| The operators that the host program provides | `operators.blood` |
+| The operators that the host program provides | `operators.blood`, `xf_host.h` |

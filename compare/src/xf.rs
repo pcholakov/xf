@@ -4,9 +4,8 @@ use std::mem::take;
 use std::path::Path;
 use std::time::Instant;
 
-use xf::{
-    Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction,
-};
+pub use xf::Config;
+use xf::{Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Store, Transaction};
 
 use crate::engine::{Digest, Engine, Failure};
 use crate::gauge;
@@ -113,15 +112,16 @@ pub fn env_for(
 }
 
 impl Xf {
-    /// Makes a store in `env`, which has room for one with `CONFIG` and these `options`.
+    /// Makes a store in `env`, which has room for one with `config` and these `options`.
     pub fn create(
         env: &Env,
         dir: &Path,
+        config: Config,
         options: LocalOptions,
         has_helper: bool,
         checkpoint: u64,
     ) -> Result<Xf, Failure> {
-        let store = Store::create_in(env, dir, LogRange::default(), CONFIG, options, Gauges);
+        let store = Store::create_in(env, dir, LogRange::default(), config, options, Gauges);
         let mut store = store.map_err(failure)?;
         if has_helper {
             store.start_helper()?;

@@ -21,7 +21,8 @@ impl Scratch {
     fn engines(&self) -> (xf::Xf, rocks::Rocks) {
         let options = xf::options(4);
         let env = xf::env_for([(xf::CONFIG, options)], 1 << 20, false).expect("is valid");
-        let xf = xf::Xf::create(&env, &self.0.join("xf"), options, true, 0).expect("opens");
+        let xf =
+            xf::Xf::create(&env, &self.0.join("xf"), xf::CONFIG, options, true, 0).expect("opens");
         (xf, self.rocks(rocks::Layout::Shared))
     }
 
@@ -29,7 +30,8 @@ impl Scratch {
     fn sharing(&self) -> xf::Xf {
         let options = xf::options(4);
         let env = xf::env_for([(xf::CONFIG, options)], 1 << 20, true).expect("is valid");
-        let xf = xf::Xf::create(&env, &self.0.join("sharing"), options, true, 0).expect("opens");
+        let xf = xf::Xf::create(&env, &self.0.join("sharing"), xf::CONFIG, options, true, 0)
+            .expect("opens");
         let stats = env.stats().expect("answers");
         assert_eq!((stats.stores_open, stats.reserved_memtable_bytes), (1, 0));
         xf
@@ -217,4 +219,21 @@ fn joining_tallies_keeps_the_overall_slowest_transactions() {
             .any(|(at, _)| *at == Duration::from_secs(2))
     );
     assert!(first.slowest.windows(2).all(|w| w[0].1 >= w[1].1));
+}
+
+#[test]
+fn stagger_cycles_option_parses() {
+    let args = |extra: &[&str]| {
+        ["xf", "/tmp/dir"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let default = crate::options(&args(&[])).expect("default options");
+    assert!(!default.stagger_cycles);
+    let staggered = crate::options(&args(&["stagger_cycles=1"])).expect("stagger_cycles=1");
+    assert!(staggered.stagger_cycles);
+    let off = crate::options(&args(&["stagger_cycles=0"])).expect("stagger_cycles=0");
+    assert!(!off.stagger_cycles);
 }

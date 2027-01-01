@@ -78,6 +78,14 @@ A standalone host with no separate log can still open and use `xf`:
 - Call `store.apply(lsn, writes, true)` and `store.publish()` when a write must survive a crash. Because `xf` has no WAL, each durable commit flushes and `fsync`s a cycle rather than appending to a sequential log; group writes or use a separate WAL when single-commit latency matters.
 - Call `Store::read_config(&dir)` before `Store::open_in` to read an existing store's `Config` without locking or opening it (for example, to size a custom `Env` with `EnvConfig::for_store`), or call `store.config()` on an open store.
 
+### Exporting and installing snapshots under consensus
+
+`Store::export` captures the store at its newest durable root (`progress().durable`), **not** at `progress().applied`. When bootstrapping or catching up a lagging replica from an export:
+
+1. Transfer the exported directory and install it with `Store::import` (or `Store::import_in`), which verifies every table and the manifest against the trusted root hash.
+2. Replay every log record with `lsn > exported_root.lsn`, preserving each record's original `is_checkpoint` flag so the receiver reaches the same future roots.
+3. **If your consensus library tracks only a single applied index** (for example, Raft state-machine interfaces whose `SaveSnapshot` assumes the snapshot covers up to the sender's last applied index and does not resend entries after `exported_root.lsn`), bundle the post-root tail records `(exported_root.lsn, applied]` alongside the export and replay them on the receiver after `Store::import`. Never force a local checkpoint on the sender to make `durable == applied`: ending a cycle locally diverges that replica's roots from its peers.
+
 ---
 
 ## Many Stores on One Disk

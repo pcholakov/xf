@@ -60,6 +60,8 @@ Otherwise DIR must not exist, and belongs on the disk to measure.
                        starts only as many background threads as Restate then does (rocksdb)
   files=64             the files that each store keeps open between reads (xf)
   helper=0             1 gives each store a thread that writes its tables (xf)
+  stagger_cycles=0     1 creates partition i with Config::staggered(i, partitions) so cycles do
+                       not flush in lockstep (xf)
   shared=0             1 lets stores share memory for memtables instead of reserving it (xf, group)
   checkpoint=0         records from one that asks for a checkpoint to the next; 0 asks for none (xf)
   memory=0             MiB for memtables and cache together; 0 is the default of each engine
@@ -87,6 +89,7 @@ struct Options {
     layout: rocks::Layout,
     open_files_max: u64,
     has_helper: bool,
+    stagger_cycles: bool,
     is_shared: bool,
     checkpoint: u64,
     filled: u64,
@@ -126,6 +129,7 @@ fn options(args: &[String]) -> Option<Options> {
         layout: rocks::Layout::Shared,
         open_files_max: 64,
         has_helper: false,
+        stagger_cycles: false,
         is_shared: false,
         checkpoint: 0,
         filled: 0,
@@ -166,6 +170,7 @@ fn options(args: &[String]) -> Option<Options> {
             }
             "files" => o.open_files_max = number()?,
             "helper" => o.has_helper = number()? != 0,
+            "stagger_cycles" => o.stagger_cycles = number()? != 0,
             "shared" => o.is_shared = number()? != 0,
             "checkpoint" => o.checkpoint = number()?,
             "together" => o.is_together = number()? != 0,
@@ -728,16 +733,27 @@ fn compare(o: &Options) -> Result<(), Failure> {
             o.memory_mib.saturating_sub(64).max(1)
         };
         let options = xf::options(o.open_files_max);
+        let configs: Vec<xf::Config> = (0..o.partitions)
+            .map(|i| {
+                if o.stagger_cycles {
+                    xf::CONFIG
+                        .staggered(i as u64, o.partitions as u64)
+                        .map_err(xf::failure)
+                } else {
+                    Ok(xf::CONFIG)
+                }
+            })
+            .collect::<Result<_, _>>()?;
         let env = xf::env_for(
-            vec![(xf::CONFIG, options); o.partitions],
+            configs.iter().copied().map(|config| (config, options)),
             (cache * MIB * o.partitions) as u64,
             o.is_shared,
         )?;
-        let store = |i| {
+        let store = |(i, config)| {
             let dir = o.dir.join(format!("{i}"));
-            xf::Xf::create(&env, &dir, options, o.has_helper, o.checkpoint)
+            xf::Xf::create(&env, &dir, config, options, o.has_helper, o.checkpoint)
         };
-        let engines: Result<Vec<_>, _> = (0..o.partitions).map(store).collect();
+        let engines: Result<Vec<_>, _> = configs.into_iter().enumerate().map(store).collect();
         run(o, engines?, &live)?
     } else if o.engine == "group" {
         let settings = group::Settings {

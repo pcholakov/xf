@@ -57,9 +57,11 @@ Positive codes report outcomes; `0` reports a trap; negative codes report errors
 
 ---
 
-## 4. Required Host Callbacks (`embed/operators.blood`)
+## 4. Required Host Callbacks (`embed/operators.blood`, `embed/xf_host.h`)
 
-The host links five C symbols that Blood invokes during writes, compaction, and reads. **None may unwind into Blood.**
+The host links five C symbols that Blood invokes during writes, compaction, and reads. **None may unwind into Blood.** Because `blood build --emit-header` emits only exported `xf_*` functions, include [`embed/xf_host.h`](../embed/xf_host.h) alongside the generated `xf.h` so the C compiler checks all five callback signatures at compile time.
+
+Note on `blood_thread_enter`: the Blood-generated header declares `blood_thread_enter` for runtime internals, but C/Go/Java hosts calling `xf_*` entry points do not need to call it on foreign threads.
 
 | Symbol | Purpose |
 |---|---|
@@ -152,9 +154,11 @@ Either way, make two more handles at the start, each with a mutex of its own: on
 
 `xf_create`, `xf_open` and `xf_import` need room for the store's handle, and find out only at the end. If one returns `XF_TOO_MANY`, what it made on disk stays, so another `xf_create` in that place returns `XF_EXISTS`: use `xf_open`. A pre-call probe (such as `xf_env_share`) checks for room but reserves no slot; another thread can still take the last handle before the store is boxed, leaving the directory on disk to be opened with `xf_open`.
 
-### Snapshots
+### Snapshots and scans
 
 `xf_snapshot_share(snapshot, out)` makes another handle on the same snapshot point and writes its number to `*out`. The new handle takes one of the shared reader snapshot slots; it never takes a writer's reserved slot. Calls on the two handles may run concurrently, and each handle keeps its own lent buffer. A null `out` returns `XF_INVALID`. On any failure, `*out` is unchanged. It returns `XF_SNAPSHOT_TOO_OLD` if the snapshot has expired or its store is closed, `XF_TOO_BUSY` if every shared snapshot slot is in use, and `XF_TOO_MANY` if the handle table is full; in the last case the new snapshot is released.
+
+`xf_scan(snapshot, from, from_len, to, to_len, is_backward, *scan)` opens a scan over the half-open range `[from, to)`. Both bounds are byte-slice keys; an empty `to` slice (`to_len == 0`) is the lowest possible key and therefore yields an empty range rather than an unbounded scan. Hosts that need an unbounded scan pass an upper key strictly above every valid key in their keyspace.
 
 ### Readers
 

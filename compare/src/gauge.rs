@@ -11,7 +11,7 @@ const ENTRY: usize = BUCKET + 8;
 /// Calls of the operators, by any engine.
 pub static CALLS: AtomicU64 = AtomicU64::new(0);
 
-fn count(entry: &[u8]) -> i64 {
+fn count(entry: &[u8; ENTRY]) -> i64 {
     i64::from_be_bytes(entry[BUCKET..].try_into().expect("eight bytes"))
 }
 
@@ -20,8 +20,8 @@ pub fn sum(a: &[u8], b: &[u8]) -> Vec<u8> {
     CALLS.fetch_add(1, Ordering::Relaxed);
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut a, mut b) = (
-        a.chunks_exact(ENTRY).peekable(),
-        b.chunks_exact(ENTRY).peekable(),
+        a.as_chunks::<ENTRY>().0.iter().peekable(),
+        b.as_chunks::<ENTRY>().0.iter().peekable(),
     );
     loop {
         let (bucket, count) = match (a.peek(), b.peek()) {
@@ -54,7 +54,9 @@ pub fn sum(a: &[u8], b: &[u8]) -> Vec<u8> {
 /// Puts an operand into the form that `sum` returns. Recorded operands are not sorted.
 pub fn sorted(operand: &[u8]) -> Vec<u8> {
     operand
-        .chunks_exact(ENTRY)
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
         .fold(Vec::new(), |all, entry| sum(&all, entry))
 }
 

@@ -56,13 +56,10 @@ impl Digest {
             self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         };
         mix(bytes.len() as u64);
-        let mut words = bytes.chunks_exact(8);
-        for word in &mut words {
-            mix(u64::from_le_bytes(word.try_into().expect("eight bytes")));
+        let (words, remainder) = bytes.as_chunks::<8>();
+        for word in words {
+            mix(u64::from_le_bytes(*word));
         }
-        words
-            .remainder()
-            .iter()
-            .for_each(|byte| mix(u64::from(*byte)));
+        remainder.iter().for_each(|byte| mix(u64::from(*byte)));
     }
 }
