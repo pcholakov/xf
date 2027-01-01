@@ -9,7 +9,7 @@ priv fn read_state_now_set(s: ReadState) -> RunSet {
 /// Names the current visible set.
 priv fn read_handle_current_set(h: ReadHandle) -> RunSet {
     let out = run_set_new(0)
-    h.with { mut s => { out = read_state_now_set(s) } }
+    read_handle_read(h) { s => { out = read_state_now_set(s) } }
     out
 }
 
@@ -50,7 +50,7 @@ priv fn read_state_show_flush_set(mut s: ReadState, set: RunSet, move added: Vec
     read_state_show_set(mut s, set, move added)
     s.now.cycle_oldest = s.now.cycle
     let now = s.now
-    s.pins.for_each_mut { _, mut pin =>
+    s.pins.with { mut p => p.held.for_each_mut { _, mut pin =>
         // An older pin stays as it is, since the tables have writes from after its LSN.
         if pin.point.cycle == now.cycle {
             // No compaction shows its tables during a flush. So the new set is the old one with
@@ -59,7 +59,7 @@ priv fn read_state_show_flush_set(mut s: ReadState, set: RunSet, move added: Vec
             assert pin.point.cycle_oldest == before.cycle_oldest
             pin.point = ReadPoint { lsn: pin.point.lsn, ..now }
         }
-    }
+    } }
 }
 
 /// The tables that a run set names. Copies them out of the state.
@@ -86,7 +86,7 @@ priv fn read_state_table_set(s: ReadState, set: RunSet) -> TableSet {
 /// The tables of a run set.
 priv fn read_handle_table_set(h: ReadHandle, set: RunSet) -> TableSet {
     let out: Option<TableSet> = .None
-    h.with { mut s => { out = .Some(read_state_table_set(s, set)) } }
+    read_handle_read(h) { s => { out = .Some(read_state_table_set(s, set)) } }
     let .Some(tables) = out else { assert false }
     tables
 }

@@ -24,7 +24,9 @@ pub fn RootHold.manifest(h: RootHold) -> Manifest { h.manifest.clone() }
 /// Whether the store still keeps the tables. It does not once it is closed. A table that cannot be
 /// read is damaged only if this still holds afterwards.
 pub fn RootHold.is_kept(h: RootHold) -> bool {
-    h.state.with { mut s => read_state_is_root_held(s) }
+    let is_kept = false
+    read_handle_read(h.state) { s => { is_kept = read_state_is_root_held(s) } }
+    is_kept
 }
 
 /// Ends the hold. The store then drops the tables that nothing else needs.

@@ -1,15 +1,14 @@
 Releasing one of two shares of a snapshot releases it for both, so a scan can expire.
 
-diff --git a/engine/read_state.blood b/engine/read_state.blood
-index 4ce3b02..c700d74 100644
---- a/engine/read_state.blood
-+++ b/engine/read_state.blood
-@@ -460,7 +460,7 @@ priv fn read_state_unpin_old(mut s: ReadState, id: u64, holds_older: bool) -> bo
-     let old_scans = if holds_older { pin.old_scans - 1 } else { pin.old_scans }
-     let left = Pin { holders: pin.holders - 1, old_scans, ..pin }
-     assert left.holders >= left.old_scans
--    if left.holders > 0 {
-+    if left.holders > 1 {
-         s.pins.insert(id, left)
-         if left.oldest_cycle() == pin.oldest_cycle() { return false }
-     }
+diff --git a/engine/read_handle.blood b/engine/read_handle.blood
+--- a/engine/read_handle.blood
++++ b/engine/read_handle.blood
+@@ -308,7 +308,7 @@
+             let old_scans = if holds_older { pin.old_scans - 1 } else { pin.old_scans }
+             let left = Pin { holders: pin.holders - 1, old_scans, ..pin }
+             assert left.holders >= left.old_scans
+-            let is_held = left.holders > 0
++            let is_held = left.holders > 1
+             if is_held { p.held.insert(id, left) }
+             let oldest = pin_oldest_cycle(pin)
+             let is_same = is_held && pin_oldest_cycle(left) == oldest

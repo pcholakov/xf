@@ -818,16 +818,18 @@ priv struct Turns {
 /// Holds the lock that `apply` needs until the scan is through. Returns false if it does not get
 /// there, because it waits for the same lock.
 priv fn hold_lock(
-    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    state: std.sync.Shared<ReadMostly<ReadState>>,
     turns: std.sync.Shared<Turns>,
 ) -> bool {
     turns.with { t => t.may_lock.acquire(1) }
-    std.sync.Shared.with_mutex(state) { mut _s =>
+    let is_in_time = false
+    state.with { lock => read_mostly_change(lock) { mut _s =>
         turns.with { t =>
             t.has_locked.release(1)
-            t.is_through.acquire_timeout(1, std.time.seconds(10))
+            is_in_time = t.is_through.acquire_timeout(1, std.time.seconds(10))
         }
-    }
+    } }
+    is_in_time
 }
 
 test "a scan takes the lock that apply needs for a block, not for a pair" {
@@ -853,8 +855,8 @@ test "a scan takes the lock that apply needs for a block, not for a pair" {
         let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
         defer Scan.close(move scan)
         let state = s.state.shared.share()
-        defer std.sync.Shared.release_mutex_with(move state) { move last =>
-            read_state_release(move last)
+        defer std.sync.Shared.release_with(move state) { move last =>
+            read_state_release(read_mostly_into(move last))
         }
         let turns = std.sync.Shared.new(Turns {
             may_lock: std.sync.Semaphore.new(0),
@@ -883,13 +885,15 @@ test "a scan takes the lock that apply needs for a block, not for a pair" {
 
 /// The files are gone by the time a read asks for them, because every snapshot has just expired.
 priv layer ExpiringTables(
-    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    state: std.sync.Shared<ReadMostly<ReadState>>,
 ): TableFiles {
     fn start() -> u64 fails { std.sys.IoError } { 0 }
     fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {}
     fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {}
     fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex(state) { mut s => { s.pins = Map.new() } }
+        state.with { lock =>
+            read_mostly_read(lock, 0) { s => { let _ = read_state_take_pins(s) } }
+        }
         fail std.sys.io(std.sys.IoKind.NotFound, "")
     }
     fn expect(_id: ContentId, _start: u64, _end: u64) {}
@@ -921,23 +925,23 @@ test "a read that loses its file to expiry says that the snapshot is too old" {
 /// `Tail`, but no call may come while the store's lock is held: the host's code takes as long as it
 /// likes, and the thread that applies would wait for it.
 priv layer TailOutsideLock(
-    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    state: std.sync.Shared<ReadMostly<ReadState>>,
     keep_calls: std.sync.Shared<std.sync.Atomic<u64>>,
 ): Operators {
     fn id() -> u64 {
-        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        assert !state.with { lock => read_mostly_is_held(lock) }
         1
     }
     fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
-        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        assert !state.with { lock => read_mostly_is_held(lock) }
         if value is .Some(v) { tail_of(v, operand) } else { tail_of([], operand) }
     }
     fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
-        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        assert !state.with { lock => read_mostly_is_held(lock) }
         tail_of(older, newer)
     }
     fn keep(_key: [u8], value: [u8]) -> bool {
-        assert std.sync.Shared.try_with_mutex(state) { mut _s => } is .Some(_)
+        assert !state.with { lock => read_mostly_is_held(lock) }
         let _ = keep_calls.with { calls => calls.fetch_add(1, .Relaxed) }
         value.len() > 0
     }

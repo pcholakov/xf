@@ -905,7 +905,7 @@ test "stores on threads of their own write what each writes alone" (seed: u64) {
 /// Holds the lock of `env` for as long as it takes to look at a store that waits for it.
 priv fn read_beside(
     env: Env,
-    state: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    state: std.sync.Shared<ReadMostly<ReadState>>,
     is_held: std.sync.Shared<std.sync.Semaphore>,
 ) -> bool
     needs { std.tasks.Tasks }
@@ -918,9 +918,9 @@ priv fn read_beside(
             let is_awake = try { std.tasks.sleep(std.time.millis(50))?; true } catch {
                 std.tasks.Cancelled {} => false
             }
-            std.sync.Shared.with_mutex(state) { mut s =>
+            state.with { lock => read_mostly_read(lock, 0) { s =>
                 is_seen = is_awake && read_state_now(s).lsn.raw == 0
-            }
+            } }
         }
     }
     is_seen
@@ -933,8 +933,8 @@ test "a store that waits for its env keeps no reader waiting" {
         let s = Store.create_in(env, tiny(), local())?
         defer Store.close(move s)
         let state = s.state.shared.share()
-        defer std.sync.Shared.release_mutex_with(move state) { move last =>
-            read_state_release(move last)
+        defer std.sync.Shared.release_with(move state) { move last =>
+            read_state_release(read_mostly_into(move last))
         }
         let is_held = std.sync.Shared.new(std.sync.Semaphore.new(0))
         defer std.sync.Shared.release(move is_held)

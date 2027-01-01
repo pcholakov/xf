@@ -73,7 +73,7 @@ priv fn read_state_find(s: ReadState, point: ReadPoint, key: [u8]) -> Lookup {
 /// Looks `key` up after the last applied record, under one lock. `None` if the store is closed.
 priv fn lookup_now(state: ReadHandle, key: [u8]) -> Option<Lookup> {
     let found: Option<Lookup> = .None
-    state.with { mut s =>
+    read_handle_read(state) { s =>
         if !read_state_is_cleared(s) {
             found = .Some(read_state_find(s, read_state_now(s), key))
         }
@@ -182,7 +182,7 @@ priv fn lookup_add_older(
     // Bounded: each pass copies a version at least, and there are no new ones before `cut`.
     while next is .Some(from) {
         let is_served = false
-        h.with { mut s =>
+        read_handle_read(h) { s =>
             is_served = if pin is .Some(id) { read_state_pinned(s, id) is .Some(_) } else { true }
             if is_served {
                 let .Some(m) = s.memtables.get_view(cycle) else { assert false }

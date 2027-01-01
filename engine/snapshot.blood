@@ -22,7 +22,7 @@ priv fn snapshot_new(state: ReadHandle, is_writer: bool) -> Snapshot
     let slot = read_handle_take_slot(state, .Snapshot, is_writer)?
     errdefer read_handle_return_slot(state, .Snapshot, slot)
     let .Some((pin, lsn)) = read_handle_pin(state) else { fail StoreClosed {} }
-    Snapshot { lsn, state: state.share(), pin, is_writer, slot }
+    Snapshot { lsn, state: read_handle_share_seat(state), pin, is_writer, slot }
 }
 
 /// Reads a store from any thread, while another one applies records.
@@ -67,7 +67,8 @@ priv fn reader_get_pinned(r: Reader, key: [u8]) -> Option<Vec<u8>>
     defer Snapshot.release(move snapshot)
     snapshot.get(key) catch {
         SnapshotTooOld {} => {
-            let is_closed = r.state.with { mut state => read_state_is_cleared(state) }
+            let is_closed = false
+            read_handle_read(r.state) { state => { is_closed = read_state_is_cleared(state) } }
             if is_closed { fail StoreClosed {} }
             fail SnapshotTooOld {}
         }
@@ -123,7 +124,8 @@ pub fn Snapshot.share(s: Snapshot) -> Snapshot fails { SnapshotTooOld, TooBusy }
     let pin = s.pin
     let slot = take_slot_of(s.state, pin, .Snapshot, false)?
     errdefer read_handle_return_slot(s.state, .Snapshot, slot)
-    let is_held = s.state.with { mut state => read_state_pin_again(mut state, pin) }
+    let is_held = false
+    read_handle_read(s.state) { state => { is_held = read_state_pin_again(state, pin) } }
     if !is_held { fail SnapshotTooOld {} }
     Snapshot { lsn: s.lsn, state: s.state.share(), pin, is_writer: false, slot }
 }
@@ -158,11 +160,11 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
     let found: Option<Lookup> = .None
     // Whether it goes on after this lock, and then whether that takes the older memtable.
     let held: Option<bool> = .None
-    s.state.with { mut state =>
+    read_handle_read(s.state) { state =>
         if read_state_pinned(state, pin) is .Some(point) {
             let lookup = read_state_find(state, point, key)
             if lookup_is_cut(lookup) {
-                let _ = read_state_pin_memtables(mut state, pin)
+                let _ = read_state_pin_memtables(state, pin)
                 held = .Some(has_older(point))
             }
             found = .Some(lookup)
@@ -218,7 +220,7 @@ priv fn Snapshot.scan_towards(
     let slot = take_slot_of(s.state, pin, .Scan, s.is_writer)?
     errdefer read_handle_return_slot(s.state, .Scan, slot)
     let found: Option<(ReadPoint, Vec<Vec<ContentId>>)> = .None
-    s.state.with { mut state => { found = read_state_pin_scan(mut state, pin, from, to) } }
+    read_handle_read(s.state) { state => { found = read_state_pin_scan(state, pin, from, to) } }
     let .Some((point, runs)) = move found else { fail SnapshotTooOld {} }
     let memtables: Vec<MemtableReader> = []
     for age in 0..point.cycle - point.cycle_oldest + 1 {
@@ -232,7 +234,7 @@ priv fn Snapshot.scan_towards(
     let shares = table_shares_none(runs.len())
     for run in move runs { readers.push(RunReader.between(run, from, to, direction)) }
     Scan {
-        state: s.state.share(),
+        state: read_handle_share_seat(s.state),
         pin,
         holds_older: has_older(point),
         slot,

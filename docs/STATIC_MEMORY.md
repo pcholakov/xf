@@ -49,7 +49,8 @@ Memory falls into three groups:
    cache.
 3. **Per store, not charged to an `Env` pool:** the reusable `WorkBuffers` that a store grows at
    first use. *Measured* with the default configuration, a store keeps 5.0 MiB after an ordinary
-   flush. A buffer that a rare large record made too big is freed after its use (section 4).
+   flush. A buffer that a rare large record made too big is freed after its use (section 4). The
+   lock of a store has eight seats of 128 bytes for its readers, allocated at `open`.
 
 Two rules keep one store from hurting another:
 

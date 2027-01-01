@@ -1,0 +1,210 @@
+/// A lock for a value that many threads read and one thread changes.
+///
+/// It has two forms. While the value is changed often, its owner has it behind one mutex, and a
+/// read takes that too. After `READS_BEFORE_LENDING` reads without a change in between, the owner
+/// lends it out: each seat gets a share, on cache lines of its own, and a read then takes only the
+/// mutex of one seat. The next change takes all shares back first. So a store that only writes pays
+/// for no seat, and readers on different seats do not wait for each other.
+///
+/// Order of locks: the owner's, then that of one seat at a time. A read never waits for the owner's
+/// while it has a seat, so there is no cycle.
+namespace xf
+
+/// How many reads can run at once. A change after such reads takes the mutex of every seat once.
+priv const SEATS: u64 = 8
+
+/// The reads after a change that take the owner's mutex. They pay for lending the value and for
+/// taking it back, so that turns of a few reads and one change cost what they do with one mutex.
+priv const READS_BEFORE_LENDING: u64 = 64
+
+/// The value, in a list of one, so that lending it moves the list and not the value.
+priv struct Owner<T> {
+    /// Empty while the value is lent.
+    priv own: Vec<T>,
+    priv lent: Option<std.sync.Shared<Vec<T>>>,
+    /// Reads since the last change, while the value is not lent.
+    priv reads: u64,
+}
+
+/// What one seat has: a share while the value is lent, and nothing otherwise.
+priv struct Seat<T> { priv share: std.sync.Mutex<Option<std.sync.Shared<Vec<T>>>> }
+
+/// Runs `f` with the value if the seat has a share of it. Returns whether it did.
+priv fn seat_read<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    s: Seat<T>,
+    f: |T| -> (),
+) -> bool {
+    let is_done = false
+    s.share.with { mut share =>
+        if share is .Some(lent) {
+            lent.with { list => f(list[0]) }
+            is_done = true
+        }
+    }
+    is_done
+}
+
+/// Gives the seat `next` for what it has, once nobody reads there.
+priv fn seat_put<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    s: Seat<T>,
+    move next: Option<std.sync.Shared<Vec<T>>>,
+) {
+    s.share.with { mut share => std.mem.swap(mut share, mut next) }
+    read_mostly_drop(move next)
+}
+
+priv struct ReadMostly<T> {
+    priv owner: std.sync.Mutex<Owner<T>>,
+    /// Padded, so that no two share a cache line.
+    priv seats: Vec<std.sync.CachePadded<Seat<T>>>,
+    /// Whether to look at a seat first. Only a hint: a read finds the value either way.
+    priv is_lent: std.sync.Atomic<bool>,
+    /// How many times `read_mostly_seat` has given one out.
+    priv seats_given: std.sync.Atomic<u64>,
+}
+
+priv fn read_mostly_new<T: ?Discard + std.Portable + std.Shareable + std.Storable>(move value: T)
+    -> ReadMostly<T>
+{
+    let own = Vec.new_linear<T>()
+    own.push_linear(move value)
+    let seats = Vec.new_linear<std.sync.CachePadded<Seat<T>>>()
+    for _ in 0..SEATS {
+        let nothing: Option<std.sync.Shared<Vec<T>>> = .None
+        let seat = Seat { share: std.sync.Mutex.new(move nothing) }
+        seats.push_linear(std.sync.CachePadded.new(seat))
+    }
+    ReadMostly {
+        owner: std.sync.Mutex.new(Owner { own, lent: .None, reads: 0 }),
+        seats,
+        is_lent: std.sync.Atomic.new(false),
+        seats_given: std.sync.Atomic.new(0),
+    }
+}
+
+/// A seat for one more reader. Those given out in a row are different ones, up to `SEATS`.
+priv fn read_mostly_seat<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+) -> u64 {
+    m.seats_given.fetch_add(1, .Relaxed) % SEATS
+}
+
+/// Runs `f` with the value to itself. `f` must not use the lock again.
+priv fn read_mostly_change<
+    T: ?Discard + std.Portable + std.Shareable + std.Storable,
+    R: std.Storable,
+>(m: ReadMostly<T>, f: |mut T| -> R) -> R {
+    let out: Option<R> = .None
+    m.owner.with { mut o =>
+        read_mostly_own(m, mut o)
+        out = .Some(f(mut o.own[0]))
+    }
+    let .Some(result) = move out else { assert false }
+    result
+}
+
+/// Has the value back with its owner, for a change.
+priv fn read_mostly_own<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+    mut o: Owner<T>,
+) {
+    o.reads = 0
+    if o.lent is .Some(_) { read_mostly_take_back(m, mut o) }
+}
+
+/// Runs `f` while nobody changes the value. Others can read it meanwhile. `f` must not use the lock
+/// again. `seat` is any number: reads that share one take turns.
+priv fn read_mostly_read<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+    seat: u64,
+    f: |T| -> (),
+) {
+    if m.is_lent.load(.Relaxed) {
+        let is_done = seat_read(m.seats[seat % SEATS].value, f)
+        if is_done { return }
+    }
+    m.owner.with { mut o =>
+        if o.lent is .None {
+            o.reads += 1
+            if o.reads >= READS_BEFORE_LENDING { read_mostly_lend(m, mut o) }
+        }
+        if o.lent is .Some(lent) { lent.with { list => f(list[0]) } } else { f(o.own[0]) }
+    }
+}
+
+/// Gives each seat a share of the value.
+priv fn read_mostly_lend<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+    mut o: Owner<T>,
+) {
+    let whole = std.sync.Shared.new(std.mem.replace(mut o.own, Vec.new_linear<T>()))
+    for i in 0..SEATS {
+        seat_put(m.seats[i].value, .Some(whole.share()))
+    }
+    read_mostly_drop(std.mem.replace(mut o.lent, .Some(whole)))
+    m.is_lent.store(true, .Relaxed)
+}
+
+/// Takes the value back from every seat, waiting for the reads that go on there.
+priv fn read_mostly_take_back<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+    mut o: Owner<T>,
+) {
+    m.is_lent.store(false, .Relaxed)
+    for i in 0..SEATS {
+        seat_put(m.seats[i].value, .None)
+    }
+    let last = std.mem.replace(mut o.lent, .None)
+    let .Some(whole) = move last else { assert false }
+    match std.sync.Shared.try_unwrap(move whole) {
+        .Ok(list) => read_mostly_drop_empty(std.mem.replace(mut o.own, move list))
+        // A read has a share only while it has the seat's mutex.
+        .Err(shared) => {
+            read_mostly_drop(.Some(shared))
+            assert false
+        }
+    }
+}
+
+/// Gives up a share that is not the last one.
+priv fn read_mostly_drop<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    move share: Option<std.sync.Shared<Vec<T>>>,
+) {
+    if move share is .Some(given) {
+        std.sync.Shared.release_with(move given) { move last => read_mostly_drop_empty(move last) }
+    }
+}
+
+/// Frees a list that must have nothing.
+priv fn read_mostly_drop_empty<T: ?Discard + std.Storable>(move list: Vec<T>) {
+    assert list.is_empty_linear()
+    Vec.drain_with(move list) { move _value => assert false }
+}
+
+/// Whether the calling thread is inside `read_mostly_change` or `read_mostly_read`.
+priv fn read_mostly_is_held<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    m: ReadMostly<T>,
+) -> bool {
+    if m.owner.is_held_by_current_task() { return true }
+    for i in 0..SEATS {
+        if m.seats[i].value.share.is_held_by_current_task() { return true }
+    }
+    false
+}
+
+/// Takes the value out, once nobody else has the lock.
+priv fn read_mostly_into<T: ?Discard + std.Portable + std.Shareable + std.Storable>(
+    move m: ReadMostly<T>,
+) -> T {
+    m.owner.with { mut o => if o.lent is .Some(_) { read_mostly_take_back(m, mut o) } }
+    let ReadMostly { owner, seats, .. } = move m
+    Vec.drain_with(move seats) { move padded =>
+        let Seat { share } = std.sync.CachePadded.into_inner(move padded)
+        read_mostly_drop(std.sync.Mutex.into_inner(move share))
+    }
+    let Owner { own, lent, .. } = std.sync.Mutex.into_inner(move owner)
+    read_mostly_drop(move lent)
+    let value = own.pop_linear() catch { std.NotFound => assert false }
+    read_mostly_drop_empty(move own)
+    value
+}

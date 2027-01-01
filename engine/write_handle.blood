@@ -9,7 +9,8 @@ namespace xf
 /// counts what its tables take. `store` is what `env_begin_open` returned.
 priv fn read_handle_admit(h: ReadHandle, store: StoreId, config: Config) fails { MemoryFull } {
     assert h.tenancy.with { t => t.store.load(.Acquire) } == 0
-    let metadata_bytes = h.with { mut s => s.metadata_bytes }
+    let metadata_bytes: u64 = 0
+    read_handle_read(h) { s => { metadata_bytes = s.metadata_bytes } }
     let is_admitted = h.tenancy.with { t =>
         let reserved = env_slabs_reserved(t.env, config)
         env_admit(t.env, store, reserved, metadata_bytes) catch { MemoryFull {} => return false }
@@ -49,12 +50,12 @@ priv fn read_state_pinned_only(s: ReadState) -> PinnedOnly {
         }
     }
     if out.slabs == 0 { return out }
-    s.pins.for_each { _, pin =>
+    s.pins.with { mut p => p.held.for_each { _, pin =>
         if pin_oldest_cycle(pin) <= oldest && oldest <= pin.point.cycle {
             out.relief = std.num.max(out.relief, pin.stamp)
         }
         if pin.stamp > out.relief_last && pin_keeps_slabs(s, pin) { out.relief_last = pin.stamp }
-    }
+    } }
     out
 }
 
@@ -76,18 +77,21 @@ priv fn pin_is_pressed(p: Pin, now: ReadPoint, watermark: u64) -> bool {
 /// Whether there is a pin that `read_state_relieve` would find.
 priv fn read_state_is_pressed(s: ReadState, watermark: u64) -> bool {
     let is_pressed = false
-    s.pins.for_each { _, pin =>
+    s.pins.with { mut p => p.held.for_each { _, pin =>
         is_pressed = is_pressed || pin_is_pressed(pin, s.now, watermark)
-    }
+    } }
     is_pressed
 }
 
 /// Expires the pins that `Env` wants gone. What only they needed goes with the next `drop_unused`.
 priv fn read_state_relieve(mut s: ReadState, watermark: u64) {
     if watermark == 0 { return }
-    for id in s.pins.keys_view().to_vec() {
-        if s.pins.get_view(id) is .Some(pin) && pin_is_pressed(pin, s.now, watermark) {
-            let _ = s.pins.remove(id)
+    let now = s.now
+    s.pins.with { mut p =>
+        for id in p.held.keys_view().to_vec() {
+            if p.held.get_view(id) is .Some(pin) && pin_is_pressed(pin, now, watermark) {
+                let _ = p.held.remove(id)
+            }
         }
     }
 }
@@ -171,7 +175,7 @@ priv fn read_handle_reserve(h: ReadHandle, r: RecordSize, can_flush: bool) -> bo
         if !env_is_sharing(t.env) { return }
         let need = RecordNeed { wanted: 0, short: 0, after_flush: 0 }
         let free: Vec<OwnedSlab> = []
-        std.sync.Shared.with_mutex(h.shared) { mut s =>
+        h.with { mut s =>
             need = read_state_record_need(s, r)
             s.slabs_wanted = if need.short == 0 { need.wanted } else { 0 }
             if need.short > 0 { free = std.mem.take(mut s.slabs.free) }
@@ -182,7 +186,7 @@ priv fn read_handle_reserve(h: ReadHandle, r: RecordSize, can_flush: bool) -> bo
             let rest = need.short.saturating_sub(need.after_flush)
             has_to_flush = env_take_slabs(t.env, tenancy_store(t), rest, mut free) == 0
         }
-        std.sync.Shared.with_mutex(h.shared) { mut s =>
+        h.with { mut s =>
             s.slabs.free = std.mem.take(mut free)
             if is_there || has_to_flush { s.slabs_wanted = need.wanted }
         }
@@ -204,7 +208,8 @@ priv enum Slabs {
 priv fn read_handle_slabs_for(h: ReadHandle, r: RecordSize) -> Slabs {
     h.tenancy.with { t =>
         if !env_is_sharing(t.env) { return Slabs.Enough }
-        let need = std.sync.Shared.with_mutex(h.shared) { mut s => read_state_record_need(s, r) }
+        let need = RecordNeed { wanted: 0, short: 0, after_flush: 0 }
+        read_handle_read(h) { s => { need = read_state_record_need(s, r) } }
         if need.short == 0 { return Slabs.Enough }
         let missing = env_slabs_missing(t.env, need.short)
         if missing == 0 { return Slabs.Enough }
@@ -268,7 +273,7 @@ priv fn read_handle_write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
         while next is .Some(first) {
             let short: u64 = 0
             let free: Vec<OwnedSlab> = []
-            std.sync.Shared.with_mutex(h.shared) { mut s =>
+            h.with { mut s =>
                 if !is_reserved { short = read_state_slabs_short(s, entries, first) }
                 if short > 0 {
                     free = std.mem.take(mut s.slabs.free)
@@ -283,7 +288,7 @@ priv fn read_handle_write(h: ReadHandle, lsn: Lsn, entries: EntryList) {
             if short == 0 { continue }
             let missing = env_take_slabs(t.env, tenancy_store(t), short, mut free)
             assert missing == 0
-            std.sync.Shared.with_mutex(h.shared) { mut s =>
+            h.with { mut s =>
                 s.slabs.free = std.mem.take(mut free)
             }
         }
@@ -306,7 +311,8 @@ priv fn read_handle_trim(h: ReadHandle) {
 
 /// Tells `Env` what the store's tables take, after some were added.
 priv fn read_handle_note_metadata(h: ReadHandle) {
-    let bytes = h.with { mut s => s.metadata_bytes }
+    let bytes: u64 = 0
+    read_handle_read(h) { s => { bytes = s.metadata_bytes } }
     h.tenancy.with { t => env_note_metadata(t.env, tenancy_store(t), bytes) }
 }
 
@@ -329,9 +335,10 @@ priv fn read_handle_is_pressed(h: ReadHandle) -> bool {
         } else {
             t.watermark_seen.store(watermark, .Relaxed)
             t.unpinned_seen.store(unpinned, .Relaxed)
-            has_let_go || std.sync.Shared.with_mutex(h.shared) { mut s =>
-                read_state_is_pressed(s, watermark)
-            }
+            if has_let_go { return true }
+            let is_pressed = false
+            read_handle_read(h) { s => { is_pressed = read_state_is_pressed(s, watermark) } }
+            is_pressed
         }
     }
 }
@@ -351,7 +358,8 @@ priv fn read_handle_drop_unused(h: ReadHandle, options: LocalOptions, root_sets:
     let (watermark, watermark_tables): (u64, u64) = (0, 0)
     // Each pass after the first expires at least one pin, or returns. There can be no more than
     // `pins_before` such passes, and the last pass then finds nothing left.
-    let pins_before = h.with { s => s.pins.len() }
+    let pins_before: u64 = 0
+    read_handle_read(h) { s => { pins_before = read_state_pins_len(s) } }
     let is_sharing = h.tenancy.with { t => env_is_sharing(t.env) }
     for _ in 0..pins_before + 2 {
         let excess: Vec<OwnedSlab> = []

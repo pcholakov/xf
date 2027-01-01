@@ -78,7 +78,8 @@ xf.read_handle_clear
 xf.read_handle_drop_unused$clos3
 xf.read_handle_expect$clos0
 xf.read_handle_table_set$clos0
-xf.read_handle_write$clos0
+xf.read_handle_read$clos0
+xf.read_handle_write$clos2
 xf.read_state_drop_unused
 xf.read_state_find
 xf.read_state_find$clos0

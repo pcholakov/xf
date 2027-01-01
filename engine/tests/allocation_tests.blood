@@ -281,9 +281,12 @@ test "a reader gets a key from the memtable with few allocations, and pins nothi
         apply(mut s, Lsn { raw: 1 }, Batch { writes, is_checkpoint: false })?
         let reader = s.reader()
         defer Reader.release(move reader)
-        let pin_next = s.state.with { mut state => state.pin_next }
+        let pin_next = s.state.with { mut state => state.pins.with { mut p => p.next } }
+        // The last of these lends the state to all readers, which takes one more allocation. None
+        // of those that follow does, as long as nobody writes.
+        for i in 0..READS_BEFORE_LENDING { assert reader.get(key_of(i))? == .Some([7]) }
         for i in 0..1000u64 { assert get_from_memtable(reader, key_of(i))? == .Some([7]) }
-        assert s.state.with { mut state => state.pin_next } == pin_next
+        assert s.state.with { mut state => state.pins.with { mut p => p.next } } == pin_next
     }
 }
 

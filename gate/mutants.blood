@@ -41,7 +41,7 @@ priv const NOT_CALLS: [str; 18] = [
 ]
 
 /// Every file of `engine/` and `disk/` that has a layer: see `check_mutants_coverage`.
-pub const MUTATED: [str; 48] = [
+pub const MUTATED: [str; 49] = [
     "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
     "disk/open_files.blood", "disk/read_views.blood", "disk/table_file.blood",
     "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
@@ -56,7 +56,7 @@ pub const MUTATED: [str; 48] = [
     "engine/env_config.blood", "engine/write_handle.blood", "engine/bytes.blood",
     "engine/env_slots.blood", "engine/held_tables.blood", "engine/root_hold.blood",
     "engine/table_runs.blood", "disk/read_ahead.blood", "disk/sync_once.blood",
-    "engine/store_roots.blood",
+    "engine/store_roots.blood", "engine/read_mostly.blood",
 ]
 
 /// Reports each file of `engine/` or `disk/` in `layers` that is not in `mutated`. So a new file

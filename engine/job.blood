@@ -416,7 +416,7 @@ priv fn flush_advance(mut f: Flush, c: Config, state: ReadHandle, work_wanted: u
         let slice = std.num.min(work_wanted.saturating_sub(f.work_done), LOCK_SLICE_BYTES)
         let entries = std.mem.replace(mut f.cutter.buffers.entries, EntryList.new())
         let (cycle, rest, bytes) = (f.cycle, f.rest, 0u64)
-        state.with { mut s =>
+        read_handle_read(state) { s =>
             bytes = read_state_flush_slice(s, cycle, mut rest, slice, mut entries)
         }
         f.work_done += bytes

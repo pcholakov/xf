@@ -9,7 +9,7 @@ diff --git a/engine/table_runs.blood b/engine/table_runs.blood
      read_state_show_set(mut s, set, move added)
      s.now.cycle_oldest = s.now.cycle
 -    let now = s.now
--    s.pins.for_each_mut { _, mut pin =>
+-    s.pins.with { mut p => p.held.for_each_mut { _, mut pin =>
 -        // An older pin stays as it is, since the tables have writes from after its LSN.
 -        if pin.point.cycle == now.cycle {
 -            // No compaction shows its tables during a flush. So the new set is the old one with
@@ -18,7 +18,7 @@ diff --git a/engine/table_runs.blood b/engine/table_runs.blood
 -            assert pin.point.cycle_oldest == before.cycle_oldest
 -            pin.point = ReadPoint { lsn: pin.point.lsn, ..now }
 -        }
--    }
+-    } }
  }
 
  /// The tables that a run set names. Copies them out of the state.

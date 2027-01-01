@@ -49,6 +49,7 @@ Pure data structures with no state-machine logic and no I/O services.
 | 0 | `engine/config.blood` | `Config`, `LocalOptions`, `Lsn`, `Progress` (`<= 65,536`), work-budget math |
 | 0 | `engine/filter.blood` | Split-block Bloom filter (`filter_hash`, `filter_add`, `filter_may_have`) |
 | 0 | `engine/metadata.blood` | `MetadataBudget`: how table indexes and the block cache share memory |
+| 0 | `engine/read_mostly.blood` | `ReadMostly`: a lock that many threads can read under at once. A change takes one mutex, or, if the value was lent to the readers' seats, also that of each of the eight seats, to take it back first |
 | 1 | `engine/compress.blood` | Deterministic LZ4 `Compressor` and strict `decompress` |
 | 1 | `engine/entry.blood` | `Entry`, `EntryKind`, `Operators` service, merge/filter laws (`operators_obey`) |
 | 1 | `engine/slabs.blood` | `SlabPool` and `SlabBytes`: reused 1 MiB slabs for memtables, and how many those of a store can need |
@@ -151,7 +152,7 @@ With a helper, `Store.try_apply_record` (`engine/loan.blood`) applies a record o
 ### Read path
 
 1. Any thread takes a `Snapshot` from a `Reader` (`engine/snapshot.blood`), pinning a `ReadPoint` in `ReadState`.
-2. `Snapshot.get` locks `ReadState` only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`block_place_read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
+2. `Snapshot.get` locks `ReadState`, together with other readers (`engine/read_mostly.blood`), only long enough to inspect memtables, Bloom filters, and block indexes, returning a `Lookup`. Block reads (`block_place_read` via `OpenFiles` and `BlockCache`) and user `Operators` run **outside** the `ReadState` lock. A key with more operands than one slice (256 KiB or 4,096 versions) takes the lock again for each further slice, and so does a scan that comes to one.
 3. `Reader.get` skips the pin. It takes the same `Lookup` of the newest state under one lock, then uses only blocks that are in the cache. It takes a snapshot, and starts again, only if a block is missing or the key's complete entry versions in a memtable exceed one slice (more than 4,096 versions or 256 KiB across multiple versions, counting base value and operands; a single larger entry still fits in one slice).
 4. For foreign callers, `embed/read.blood` writes the resolved value (or a packed batch of `(key, value)` pairs for `Scan`) into a buffer owned by the handle and calls `xf_host_lend(ptr, len)`. The Rust binding ties that slice's lifetime to `&mut self` on `Snapshot` or `Scan`, avoiding copies and allocations. `Reader::get` copies the value once, because its handle goes back to a pool.
 

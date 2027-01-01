@@ -21,14 +21,16 @@ pub fn Store.mark_published(mut s: Store, root: Root) {
 /// others may be deleted, but see `is_held`.
 pub fn Store.held(s: Store) -> Set<ContentId> {
     let out: Set<ContentId> = Set.new()
-    s.state.with { mut state => { out = read_state_kept_ids(state) } }
+    read_handle_read(s.state) { state => { out = read_state_kept_ids(state) } }
     out
 }
 
 /// Whether `held` has table `id` now. A loan on another thread can add it at any time, just before
 /// it writes the file: see `read_state_claim`.
 pub fn Store.is_held(s: Store, id: ContentId) -> bool {
-    s.state.with { mut state => read_state_is_kept(state, id) }
+    let is_kept = false
+    read_handle_read(s.state) { state => { is_kept = read_state_is_kept(state, id) } }
+    is_kept
 }
 
 /// The newest root whose content is fixed. Compare it between replicas at the same LSN.

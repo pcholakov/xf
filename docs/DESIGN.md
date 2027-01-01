@@ -868,6 +868,30 @@ One thread applies records. Any number of others read, each through its own `Sna
   which. Nobody reads a file while holding the lock. A reader takes it to look up one key or to copy
   one batch of the memtable, then reads blocks and runs the operators without it. That bounds how
   long a reader can hold up `apply` by the versions it copies, and never by the host's code.
+- **Readers on different seats do not wait for each other while nothing changes.** The lock
+  (`engine/read_mostly.blood`) has two forms.
+  - *One mutex*, while the store changes often. A write takes it and nothing else, so a store that
+    only writes pays nothing for its readers.
+  - *Eight seats*, after 64 reads in a row without a change. Each seat has a share of the state and
+    a mutex on cache lines of its own, and a read takes only the mutex of its reader's seat. Two
+    readers on the same seat still wait for each other. The next change takes the shares back
+    first, one seat at a time: nine mutexes instead of one, once. So it waits for the reads that
+    are going on, as it does with one mutex.
+  - Each new handle on the state gets the next seat in turn: the store itself, `Store.reader`,
+    `Reader.share`, `Snapshot.share`, a loan to a helper and a hold on a root. So eight readers
+    made in a row, with no other handle between them, are on eight seats. A ninth shares one, and
+    one of the eight shares that of the store.
+  - A new snapshot inherits the seat of the `Reader` or `Store` that it came from, and a scan that
+    of its snapshot. So threads that each take a snapshot from one reader wait for each other.
+    `Snapshot.share` pins the same state again, but its handle gets the next seat in turn.
+  - Pinning and unpinning a snapshot are reads too. The pins have a small mutex of their own inside
+    the state. Otherwise each read of a block from disk would take the shares back twice.
+  - The order is the owner's mutex, then one seat, then the pins. Whoever has the pins takes no
+    other, and a reader lets go of its seat before it waits for the owner. No lock of `Env` is ever
+    held together with one of these.
+  - Two things still take turns. Reads of the same cached block wait for the lock of its shard of
+    the block cache. Clones of one Rust `Reader` share a pool of handles, and its lock. So each
+    thread that reads a lot should get its own from `Store::reader`.
 - **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
   was pinned to. A whole record becomes visible while the lock is held once, and so does each new
   set of tables, which reads the same as the one before.
@@ -938,6 +962,14 @@ each level during a call. So neither takes the lock again for each block of a ta
 *Considered instead for how long a snapshot lives:* a number of cycles. It is simple, but says
 nothing about cost: the same number is a few seconds in a busy store and hours in a quiet one. With
 64 cycles, a query had to end before about 2 GiB of writes, however much room there was.
+
+*Considered instead for the lock:*
+
+- *One mutex for everything.* It was so at first. Eight threads that got keys from memory did fewer
+  gets per second together than one thread alone.
+- *Seats only.* Each write would take eight mutexes instead of one, also in a store without readers.
+- *A copy of the state for each change, which readers share.* A record would copy the lists of
+  tables and pins, and the memtable changes in place, so it would need a lock anyway.
 
 *Considered instead for the memtable:*
 

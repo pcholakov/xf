@@ -58,7 +58,9 @@ pub fn Loan.advance(mut l: Loan, bytes: u64)
 
 /// The same as `Store.is_held`, for a thread that has only the loan.
 pub fn Loan.is_held(l: Loan, id: ContentId) -> bool {
-    l.state.with { mut state => read_state_is_kept(state, id) }
+    let is_kept = false
+    read_handle_read(l.state) { state => { is_kept = read_state_is_kept(state, id) } }
+    is_kept
 }
 
 /// Lets the store see how far the work is.
@@ -202,7 +204,7 @@ priv fn Store.is_waiting_for(s: Store, entries: u64, bytes: u64, is_checkpoint: 
     }
     let due = s.lent_due(progress)
     let done = std.u64.MAX
-    s.state.with { mut state => { done = state.lent_done } }
+    read_handle_read(s.state) { state => { done = state.lent_done } }
     done < due
 }
 

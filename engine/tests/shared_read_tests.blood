@@ -1,0 +1,250 @@
+/// Eight threads that read one store while it applies records, flushes, compacts, takes and expires
+/// snapshots, and closes.
+namespace xf
+
+/// How many threads read.
+priv const HAMMERS: u64 = 8
+
+/// Records in one run. A cycle of `roomy()` ends about every 50 of them.
+priv const HAMMER_RECORDS: u64 = 1500
+
+/// Every record writes its number to both of these, so they are in the newest memtable.
+priv const KEY_LEFT: u64 = 10
+priv const KEY_RIGHT: u64 = 20
+
+/// Written once, by the first records. From then on they are in tables.
+priv const SETTLED: u64 = 200
+priv const SETTLED_FROM: u64 = 100
+
+/// How long the writer and the readers wait for all readers to be warm.
+priv const WARM_SECONDS_MAX: i64 = 60
+
+/// Never written, though some are between keys that are.
+priv const KEY_MISSING: u64 = 1000
+
+/// How far the writer is.
+priv struct Clocks {
+    /// The last record that `apply` has begun, and the last that it has returned from.
+    priv begun: std.sync.Atomic<u64>,
+    priv applied: std.sync.Atomic<u64>,
+    /// How many readers have read enough hot and settled keys. The writer stops after the settled
+    /// records until all have, so that all read beside it from then on.
+    priv warm: std.sync.Semaphore,
+    /// Set once all are. A reader that is warm parks here, so that the others get to start even if
+    /// the pool runs one task at a time.
+    priv are_all_warm: std.sync.WaitFlag,
+}
+
+/// What the settled key number `i` holds.
+priv fn settled_value(i: u64) -> Vec<u8> {
+    [(i % 251).to_u8(), 1, 2, 3, 4, 5, 6, 7] // Fits: % 251.
+}
+
+/// The record at `lsn`. It is a function of that alone.
+priv fn hammer_batch(lsn: u64) -> Batch {
+    let writes: Vec<Write> = []
+    for key in [KEY_LEFT, KEY_RIGHT] {
+        writes.push(.Put { key: key_of(key), value: count_bytes(lsn) })
+    }
+    if lsn <= SETTLED {
+        let i = lsn - 1
+        writes.push(.Put { key: key_of(SETTLED_FROM + i), value: settled_value(i) })
+    } else {
+        // Work for flushes and compaction.
+        for i in 0..3u64 {
+            let key = key_of(400 + (lsn * 7 + i * 131) % 500)
+            writes.push(.Put { key, value: [(lsn % 256).to_u8(); 12].to_vec() }) // Fits: % 256.
+        }
+    }
+    Batch { writes, is_checkpoint: lsn == SETTLED || lsn == SETTLED + 1 }
+}
+
+/// What one read came to.
+priv enum HammerRead { Found(Option<Vec<u8>>), Again, Closed, Wrong }
+
+/// Reads a key in one of the two ways. A block that is not in memory, a slot that is not free and a
+/// snapshot that the store expired are all allowed, and say nothing.
+priv fn hammer_get(r: Reader, key: u64, is_in_memory: bool) -> HammerRead
+    needs { TableFiles, Operators }
+{
+    try {
+        .Found(if is_in_memory { r.get_in_memory(key_of(key))? } else { r.get(key_of(key))? })
+    } catch {
+        StoreClosed {} => .Closed
+        TooBusy {} | SnapshotTooOld {} => .Again
+        std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Again } else { .Wrong }
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => .Wrong
+    }
+}
+
+/// The number of the record in a hot key, or 0.
+priv fn hot_number(value: Option<Vec<u8>>) -> u64 {
+    if value is .Some(bytes) { count_of(bytes) } else { 0 }
+}
+
+/// Reads both hot keys and a missing one in one snapshot. Returns whether the snapshot has all of
+/// one record and nothing of the next. `None` if there was no snapshot to be had.
+priv fn hammer_snapshot(r: Reader) -> Option<bool> needs { TableFiles, Operators } {
+    try {
+        let s = r.snapshot()?
+        defer Snapshot.release(move s)
+        let left = hot_number(s.get(key_of(KEY_LEFT))?)
+        let right = hot_number(s.get(key_of(KEY_RIGHT))?)
+        .Some(left == s.lsn.raw && right == left && s.get(key_of(KEY_MISSING))? is .None)
+    } catch {
+        StoreClosed {} | TooBusy {} | SnapshotTooOld {} => .None
+        std.sys.IoError { .. } => .Some(false)
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => .Some(false)
+    }
+}
+
+/// Reads until the store is closed. Returns whether each answer was one that a store could give
+/// which applies one record at a time.
+///
+/// A hot key has the number of a record that had begun when the read ended, and none older than the
+/// last one that was applied when it started or that this thread has seen in either key.
+priv fn hammer(
+    readers: std.sync.Channel<Reader>,
+    clocks: std.sync.Shared<Clocks>,
+    number: u64,
+) -> bool
+    needs { TableFiles, Operators }
+{
+    let reader = readers.recv() catch { std.sync.ChannelClosed {} => return false }
+    defer Reader.release(move reader)
+    let r = Random { state: number }
+    let last: u64 = 0
+    let (hot, settled): (u64, u64) = (0, 0)
+    let is_warm = false
+    // Ends because the writer closes the store.
+    while true {
+        let is_in_memory = r.below(2) == 0
+        let is_right = match r.below(8) {
+            0 | 1 | 2 | 3 => {
+                let key = if r.below(2) == 0 { KEY_LEFT } else { KEY_RIGHT }
+                let least = std.num.max(last, clocks.with { c => c.applied.load(.SeqCst) })
+                match hammer_get(reader, key, is_in_memory) {
+                    .Found(value) => {
+                        last = hot_number(value)
+                        hot += 1
+                        last >= least && last <= clocks.with { c => c.begun.load(.SeqCst) }
+                    }
+                    .Again => true
+                    .Closed => break
+                    .Wrong => false
+                }
+            }
+            4 | 5 => {
+                let i = r.below(SETTLED)
+                let is_there = clocks.with { c => c.applied.load(.SeqCst) } > i
+                match hammer_get(reader, SETTLED_FROM + i, is_in_memory) {
+                    .Found(.Some(value)) => {
+                        settled += 1
+                        std.bytes.eq(value, settled_value(i))
+                    }
+                    .Found(.None) => !is_there
+                    .Again => true
+                    .Closed => break
+                    .Wrong => false
+                }
+            }
+            6 => match hammer_get(reader, KEY_MISSING + r.below(400), is_in_memory) {
+                .Found(value) => value is .None
+                .Again => true
+                .Closed => break
+                .Wrong => false
+            }
+            _ => hammer_snapshot(reader) ?? true
+        }
+        if !is_right { return false }
+        if !is_warm && hot > 100 && settled > 100 {
+            is_warm = true
+            let are_all_warm = false
+            clocks.with { c =>
+                c.warm.release(1)
+                are_all_warm = c.are_all_warm.wait_cancel(.Some(
+                    WARM_SECONDS_MAX.to_u64() * 1_000_000_000, // Fits: a small constant.
+                ))
+            }
+            if !are_all_warm { return false }
+        }
+    }
+    // A closed store stays closed.
+    hammer_get(reader, KEY_LEFT, true) is .Closed
+        && hammer_get(reader, KEY_MISSING, false) is .Closed
+}
+
+/// Applies the log of the test alone. Returns the last root.
+priv fn hammer_alone() -> Root
+    needs { TableFiles, Operators } fails { ConfigError, ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = Store.create(roomy(), local())?
+    defer Store.close(move s)
+    for lsn in 1..=HAMMER_RECORDS { apply(mut s, Lsn { raw: lsn }, hammer_batch(lsn))? }
+    s.root_defined()
+}
+
+/// Applies the same log beside the readers, and then closes the store under them.
+priv fn hammer_write(move store: Store, clocks: std.sync.Shared<Clocks>) -> Root
+    needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
+{
+    let s = move store
+    defer Store.close(move s)
+    for lsn in 1..=HAMMER_RECORDS {
+        clocks.with { c => c.begun.store(lsn, .SeqCst) }
+        apply(mut s, Lsn { raw: lsn }, hammer_batch(lsn))?
+        clocks.with { c => c.applied.store(lsn, .SeqCst) }
+        if lsn != SETTLED { continue }
+        let are_warm = false
+        clocks.with { c =>
+            are_warm = c.warm.acquire_timeout(HAMMERS, std.time.seconds(WARM_SECONDS_MAX))
+            c.are_all_warm.notify_all()
+        }
+        assert are_warm
+    }
+    s.root_defined()
+}
+
+test "eight readers of memtables, cached blocks and missing keys always see whole records" (
+    seed: u64,
+) {
+    provide { MemoryTables, Tail, std.tasks.PoolTasks } {
+        let env = env_roomy(8)
+        defer Env.release(move env)
+        // Snapshots may keep little, so the store expires some of them.
+        let options = LocalOptions { snapshot_memory_bytes_max: 20_000, ..local() }
+        let s = Store.create_in(env, roomy(), options)?
+        let readers: std.sync.Channel<Reader> = std.sync.Channel.new(HAMMERS)
+        defer std.sync.Channel.close_drain(move readers) { move x => Reader.release(move x) }
+        for _ in 0..HAMMERS { assert offer(readers, s.reader()) }
+        let clocks = std.sync.Shared.new(Clocks {
+            begun: std.sync.Atomic.new(0),
+            applied: std.sync.Atomic.new(0),
+            warm: std.sync.Semaphore.new(0),
+            are_all_warm: std.sync.WaitFlag.new(),
+        })
+        defer std.sync.Shared.release(move clocks)
+        let wrong: u64 = 0
+        let root: Option<Root> = .None
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            errdefer Vec.drain_with(move tasks) { move task => std.tasks.Task.cancel(move task) }
+            for i in 0..HAMMERS {
+                tasks.push_linear(fork { hammer(readers, clocks, seed * HAMMERS + i) })
+            }
+            root = .Some(hammer_write(move s, clocks)?)
+            Vec.drain_with(move tasks) { move task =>
+                if !std.tasks.Task.join_ok(move task) { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+        assert root == .Some(hammer_alone()?)
+        // Nothing is left of the store, however its readers met its end.
+        let left = env.stats()
+        assert left.stores_open == 0
+        assert left.snapshots_open == 0
+        assert left.active_memtable_bytes == 0
+        assert left.snapshot_slab_bytes == 0
+        assert left.metadata_bytes == 0
+    }
+}

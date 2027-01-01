@@ -23,8 +23,10 @@ priv struct Tenancy {
 
 /// A counted reference to a `ReadState`. Each one must be released.
 pub linear struct ReadHandle {
-    priv shared: std.sync.Shared<std.sync.Mutex<ReadState>>,
+    priv shared: std.sync.Shared<ReadMostly<ReadState>>,
     priv tenancy: std.sync.Shared<Tenancy>,
+    /// Where its reads sit: see `read_mostly_seat`.
+    priv seat: u64,
 }
 
 /// The state after `manifest`'s last record. `tables` has every table that it names. It can be
@@ -36,8 +38,10 @@ priv fn read_handle_open(
     manifest: Manifest,
     move tables: Map<ContentId, Table>,
 ) -> ReadHandle {
+    let lock = read_mostly_new(read_state_of(manifest, move tables))
+    let seat = read_mostly_seat(lock)
     ReadHandle {
-        shared: std.sync.Shared.new_mutex<ReadState>(read_state_of(manifest, move tables)),
+        shared: std.sync.Shared.new(lock),
         tenancy: std.sync.Shared.new(Tenancy {
             env: env.share(),
             store: std.sync.Atomic.new(0),
@@ -48,30 +52,43 @@ priv fn read_handle_open(
             // The first record always reports.
             sample_seen: std.sync.Atomic.new(std.u64.MAX),
         }),
+        seat,
     }
 }
 
 /// Another handle on the same state, for another thread. Each one must be released.
 pub fn ReadHandle.share(h: ReadHandle) -> ReadHandle {
-    ReadHandle { shared: h.shared.share(), tenancy: h.tenancy.share() }
+    let seat = h.shared.with { lock => read_mostly_seat(lock) }
+    ReadHandle { shared: h.shared.share(), tenancy: h.tenancy.share(), seat }
+}
+
+/// The same for what the thread that has `h` uses beside it. The two take turns.
+priv fn read_handle_share_seat(h: ReadHandle) -> ReadHandle {
+    ReadHandle { shared: h.shared.share(), tenancy: h.tenancy.share(), seat: h.seat }
 }
 
 /// Gives the handle back. The last one frees the state.
 pub fn ReadHandle.release(move h: ReadHandle) {
-    let ReadHandle { shared, tenancy } = move h
-    std.sync.Shared.release_mutex_with(move shared) { move state => read_state_release(move state) }
+    let ReadHandle { shared, tenancy, .. } = move h
+    std.sync.Shared.release_with(move shared) { move last =>
+        read_state_release(read_mostly_into(move last))
+    }
     std.sync.Shared.release_with(move tenancy) { move last =>
         let Tenancy { env, .. } = move last
         Env.release(move env)
     }
 }
 
-/// Runs `f` with the lock held. `f` must not take the lock again, and cannot fail.
-///
-/// The compiler takes the result for a borrow of `f`. To move it on, assign it to a variable
-/// inside `f` instead.
-pub fn ReadHandle.with<R>(h: ReadHandle, f: |mut ReadState| -> R from { f }) -> R from { f } {
-    std.sync.Shared.with_mutex<ReadState, R>(h.shared, f)
+/// Runs `f` with the state to itself. `f` must not take the lock again, and cannot fail. If it
+/// changes nothing, use `read_handle_read`: after this, some reads take turns.
+pub fn ReadHandle.with<R: std.Storable>(h: ReadHandle, f: |mut ReadState| -> R) -> R {
+    h.shared.with { lock => read_mostly_change(lock, f) }
+}
+
+/// Runs `f` while the state stays as it is, beside the reads of other handles. `f` must not take
+/// the lock again, and cannot fail.
+priv fn read_handle_read(h: ReadHandle, f: |ReadState| -> ()) {
+    h.shared.with { lock => read_mostly_read(lock, h.seat, f) }
 }
 
 priv fn ReadHandle.with_cache(h: ReadHandle, f: |ShardedBlockCache| -> ()) {
@@ -92,7 +109,8 @@ priv fn read_handle_take_slot(h: ReadHandle, kind: SlotKind, is_writer: bool) ->
         .Taken(slot) => slot
         .Closed => fail StoreClosed {}
         .Full => {
-            let is_closed = h.with { mut s => read_state_is_cleared(s) }
+            let is_closed = false
+            read_handle_read(h) { s => { is_closed = read_state_is_cleared(s) } }
             if is_closed { fail StoreClosed {} }
             fail TooBusy {}
         }
@@ -112,7 +130,7 @@ priv fn read_handle_return_slot(h: ReadHandle, kind: SlotKind, slot: Slot) {
 /// reads one block at a time, which nobody counts.
 priv fn read_handle_take_oversize(h: ReadHandle, bytes: u64) -> OversizeTurn {
     if bytes == 0 { return oversize_no_turn() }
-    assert !h.shared.with { lock => lock.is_held_by_current_task() }
+    assert !h.shared.with { lock => read_mostly_is_held(lock) }
     let store = h.tenancy.with { t => tenancy_store(t).raw }
     if store == 0 { return oversize_no_turn() }
     let (seat, ticket): (u64, u64) = (0, 0)
@@ -209,26 +227,38 @@ priv fn read_handle_find_in_block(h: ReadHandle, place: BlockPlace, key: [u8]) -
 }
 
 /// Holds on to the state after the last applied record. Returns the pin's number.
-priv fn read_state_pin(mut s: ReadState, stamp: u64) -> u64 {
-    let id = s.pin_next
-    s.pin_next += 1
-    s.pins.insert(id, Pin { point: s.now, holders: 1, old_scans: 0, stamp })
+priv fn read_state_pin(s: ReadState, env: Env) -> u64 {
+    let id: u64 = 0
+    s.pins.with { mut p =>
+        id = p.next
+        p.next += 1
+        // Read under this lock, so that no pin has an older stamp than those before it.
+        let stamp = env_clock(env)
+        p.held.insert(id, Pin { point: s.now, holders: 1, old_scans: 0, stamp })
+    }
     id
 }
 
 /// Counts one more holder of a pin. Returns false if it has expired.
-priv fn read_state_pin_again(mut s: ReadState, id: u64) -> bool {
-    s.pins.modify(id) { mut pin => { pin.holders += 1 } }
+priv fn read_state_pin_again(s: ReadState, id: u64) -> bool {
+    let is_held = false
+    s.pins.with { mut p => { is_held = p.held.modify(id) { mut pin => { pin.holders += 1 } } } }
+    is_held
 }
 
 /// Counts a read that takes several locks as one more holder of a pin. Returns the point that it
 /// reads, or `None` if the pin has expired. The memtables of that point stay until
 /// `read_state_unpin_old`, unless the pin expires, even if a flush ends in between.
-priv fn read_state_pin_memtables(mut s: ReadState, id: u64) -> Option<ReadPoint> {
-    let .Some(pin) = s.pins.get_cloned(id) else { return .None }
-    let old_scans = if has_older(pin.point) { pin.old_scans + 1 } else { pin.old_scans }
-    s.pins.insert(id, Pin { holders: pin.holders + 1, old_scans, ..pin })
-    .Some(pin.point)
+priv fn read_state_pin_memtables(s: ReadState, id: u64) -> Option<ReadPoint> {
+    let point: Option<ReadPoint> = .None
+    s.pins.with { mut p =>
+        let _ = p.held.modify(id) { mut pin =>
+            pin.holders += 1
+            if has_older(pin.point) { pin.old_scans += 1 }
+            point = .Some(pin.point)
+        }
+    }
+    point
 }
 
 /// Counts a scan of `from..to` as one more holder of a pin. Returns the point that it reads, and
@@ -236,19 +266,20 @@ priv fn read_state_pin_memtables(mut s: ReadState, id: u64) -> Option<ReadPoint>
 ///
 /// All this takes one lock. A flush in between could drop a memtable that the scan is to read.
 priv fn read_state_pin_scan(
-    mut s: ReadState,
+    s: ReadState,
     id: u64,
     from: Vec<u8>,
     to: Vec<u8>,
 ) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
-    let .Some(point) = read_state_pin_memtables(mut s, id) else { return .None }
+    let .Some(point) = read_state_pin_memtables(s, id) else { return .None }
     .Some((point, read_state_runs_between(s, point, from, to)))
 }
 
 /// The point that a pin holds on to, or `None` if it has expired.
 priv fn read_state_pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
-    let .Some(pin) = s.pins.get_view(id) else { return .None }
-    .Some(pin.point)
+    let point: Option<ReadPoint> = .None
+    s.pins.with { mut p => { if p.held.get_view(id) is .Some(pin) { point = .Some(pin.point) } } }
+    point
 }
 
 /// Holds on to the state after the last applied record. Returns the pin's number, and the LSN of
@@ -256,10 +287,9 @@ priv fn read_state_pinned(s: ReadState, id: u64) -> Option<ReadPoint> {
 priv fn read_handle_pin(h: ReadHandle) -> Option<(u64, Lsn)> {
     let taken: Option<(u64, Lsn)> = .None
     h.tenancy.with { t =>
-        std.sync.Shared.with_mutex(h.shared) { mut s =>
+        read_handle_read(h) { s =>
             if !read_state_is_cleared(s) {
-                // Read under this lock, so that no pin has an older stamp than those before it.
-                taken = .Some((read_state_pin(mut s, env_clock(t.env)), read_state_now(s).lsn))
+                taken = .Some((read_state_pin(s, t.env), read_state_now(s).lsn))
             }
         }
     }
@@ -269,12 +299,35 @@ priv fn read_handle_pin(h: ReadHandle) -> Option<(u64, Lsn)> {
 /// Gives up one holder of `pin` that is no scan.
 priv fn read_handle_unpin(h: ReadHandle, pin: u64) { read_handle_unpin_scan(h, pin, false) }
 
+/// Gives up one holder's claim: that of a scan which reads the older memtable, if `holds_older`.
+/// What only it needed goes with the next `drop_unused`.
+///
+/// Returns whether the pin has let go of a memtable that the store does not need itself. It can do
+/// that while others still hold it, since they read the same writes from tables.
+priv fn read_state_unpin_old(s: ReadState, id: u64, holds_older: bool) -> bool {
+    let has_let_go = false
+    s.pins.with { mut p =>
+        if p.held.remove(id) is .Some(pin) {
+            assert !holds_older || pin.old_scans > 0
+            let old_scans = if holds_older { pin.old_scans - 1 } else { pin.old_scans }
+            let left = Pin { holders: pin.holders - 1, old_scans, ..pin }
+            assert left.holders >= left.old_scans
+            let is_held = left.holders > 0
+            if is_held { p.held.insert(id, left) }
+            let oldest = pin_oldest_cycle(pin)
+            let is_same = is_held && pin_oldest_cycle(left) == oldest
+            has_let_go = !is_same && oldest < s.now.cycle_oldest
+        }
+    }
+    has_let_go
+}
+
 /// Gives up one holder of `pin`: see `read_state_unpin_old`. Marks cleanup pending if that leaves
 /// an old memtable behind.
 priv fn read_handle_unpin_scan(h: ReadHandle, pin: u64, holds_older: bool) {
     h.tenancy.with { t =>
-        std.sync.Shared.with_mutex(h.shared) { mut s =>
-            if read_state_unpin_old(mut s, pin, holds_older) {
+        read_handle_read(h) { s =>
+            if read_state_unpin_old(s, pin, holds_older) {
                 let _ = t.unpinned_old.fetch_add(1, .Release)
             }
         }

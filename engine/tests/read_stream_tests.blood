@@ -281,16 +281,16 @@ priv fn long_read(snapshot: Snapshot, how: LongRead, n: u64) -> Option<Vec<u8>>
 }
 
 /// `Append`, but every snapshot expires at the first call.
-priv layer ExpiringAppend(state: std.sync.Shared<std.sync.Mutex<ReadState>>): Operators {
+priv layer ExpiringAppend(state: std.sync.Shared<ReadMostly<ReadState>>): Operators {
     fn id() -> u64 { 78 }
     fn apply(_key: [u8], value: Option<[u8]>, operand: [u8]) -> Vec<u8> {
         if value is .Some(v) { joined(v, operand) } else { bytes_copy(operand) }
     }
     fn combine(_key: [u8], older: [u8], newer: [u8]) -> Vec<u8> {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            s.pins = Map.new()
+        state.with { lock => read_mostly_change(lock) { mut s =>
+            let _ = read_state_take_pins(s)
             let _ = read_state_drop_unused(mut s, local_brief(), [], 0)
-        }
+        } }
         joined(older, newer)
     }
     fn keep(_key: [u8], _value: [u8]) -> bool { true }

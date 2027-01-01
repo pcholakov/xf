@@ -1,9 +1,9 @@
 /// What the store and its readers share: memtables, table indexes, and who still needs which.
 ///
-/// `ReadHandle` keeps it behind one lock. Nothing here reads a file, calls an operator or asks
-/// `Env` for memory, so nobody holds the lock while waiting for a disk, for the host's code or for
-/// another store. A reader takes it to copy out what it needs, then reads blocks and combines
-/// versions without it.
+/// `ReadHandle` keeps it behind one lock, which readers share. Nothing here reads a file, calls an
+/// operator or asks `Env` for memory, so nobody holds the lock while waiting for a disk, for the
+/// host's code or for another store. A reader takes it to copy out what it needs, then reads blocks
+/// and combines versions without it.
 namespace xf
 
 /// Which state of the store a read sees.
@@ -42,6 +42,13 @@ priv fn Pin.oldest_cycle(p: Pin) -> u64 {
 /// The same for files other than this one: a private method stays in its file.
 priv fn pin_oldest_cycle(p: Pin) -> u64 { p.oldest_cycle() }
 
+/// The pins of a store.
+priv struct Pins {
+    /// Snapshots that are neither released nor expired.
+    priv held: Map<u64, Pin>,
+    priv next: u64,
+}
+
 /// What reads need from the store: memtables, sets of tables and their indexes, and who uses which.
 /// `ReadHandle` puts it behind a lock.
 priv struct ReadState {
@@ -71,9 +78,9 @@ priv struct ReadState {
     priv sets: Map<u64, RunSet>,
     /// A reader can have a share of one for longer than it is here: see `TableShare`.
     priv tables: HeldTables,
-    /// Snapshots that are neither released nor expired.
-    priv pins: Map<u64, Pin>,
-    priv pin_next: u64,
+    /// Behind a lock of its own, so that readers can pin and unpin while others read the rest.
+    /// Whoever has that lock takes no other.
+    priv pins: std.sync.Mutex<Pins>,
     /// The tables of the root that a `RootHold` keeps, if there is one.
     priv root_held: Option<Vec<ContentId>>,
     /// The tables that work in progress has written, or found to be held. Their files must stay.
@@ -99,8 +106,7 @@ priv fn read_state_of(manifest: Manifest, move tables: Map<ContentId, Table>) ->
         metadata_bytes: 0,
         sets: Map.new(),
         tables: held_tables_new(),
-        pins: Map.new(),
-        pin_next: 0,
+        pins: std.sync.Mutex.new(Pins { held: Map.new(), next: 0 }),
         root_held: .None,
         claimed: Set.new(),
         lent_done: 0,
@@ -137,7 +143,8 @@ priv struct Cleared { priv memtables: Map<u64, Memtable>, priv slabs: SlabPool }
 
 /// Frees the state, once nobody has a handle on it.
 priv fn read_state_release(move s: ReadState) {
-    let ReadState { tables, .. } = move s
+    let ReadState { tables, pins, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move pins)
     held_tables_release(move tables)
 }
 
@@ -148,13 +155,27 @@ priv fn read_state_clear(mut s: ReadState) -> Cleared {
     s.metadata_bytes = 0
     s.sets = Map.new()
     held_tables_release(std.mem.replace(mut s.tables, held_tables_new()))
-    s.pins = Map.new()
+    let _ = read_state_take_pins(s)
     read_state_release_root(mut s)
     s.claimed = Set.new()
     Cleared {
         memtables: std.mem.replace(mut s.memtables, Map.new()),
         slabs: std.mem.replace(mut s.slabs, slab_pool_reserved(0)),
     }
+}
+
+/// Takes every pin out. Only for whoever has the state to itself, so that nobody misses one.
+priv fn read_state_take_pins(s: ReadState) -> Map<u64, Pin> {
+    let held: Map<u64, Pin> = Map.new()
+    s.pins.with { mut p => { held = std.mem.take(mut p.held) } }
+    held
+}
+
+/// How many pins there are.
+priv fn read_state_pins_len(s: ReadState) -> u64 {
+    let count: u64 = 0
+    s.pins.with { mut p => { count = p.held.len() } }
+    count
 }
 
 /// Where the writes from `first` on end that go in under one lock.
@@ -354,15 +375,16 @@ priv fn read_state_drop_unused(
         needed.add_run_tables(s, set)
     }
     // From the newest to the oldest. Pins are numbered in the order they were taken.
-    let pins = s.pins.keys_view().to_vec()
-    pins.sort()
-    pins.reverse()
+    let pins = read_state_take_pins(s)
+    let ids = pins.keys_view().to_vec()
+    ids.sort()
+    ids.reverse()
     let disk_left = options.snapshot_disk_bytes_max
     let memory_left = options.snapshot_memory_bytes_max
     let is_full = false
     let relief: u64 = 0
-    for id in pins {
-        let .Some(pin) = s.pins.get_cloned(id) else { continue }
+    for id in ids {
+        let .Some(pin) = pins.get_cloned(id) else { continue }
         if !is_full {
             let kept = s.kept_only(needed, pin)
             let is_pressed = pin.stamp < watermark && kept.metadata_bytes > 0
@@ -384,8 +406,9 @@ priv fn read_state_drop_unused(
                 is_full = true
             }
         }
-        let _ = s.pins.remove(id)
+        let _ = pins.remove(id)
     }
+    s.pins.with { mut p => { p.held = std.mem.take(mut pins) } }
     s.drop_all_but(needed)
     // So a caller that asks again with a later watermark gets somewhere.
     assert relief == 0 || relief >= watermark
@@ -412,24 +435,6 @@ priv fn ReadState.drop_all_but(mut s: ReadState, needed: Needed) {
         if needed.runs.contains(id) { continue }
         if s.runs.remove(id) is .Some(gone) { s.metadata_bytes -= level_run_memory_bytes(gone) }
     }
-}
-
-/// Gives up one holder's claim: that of a scan which reads the older memtable, if `holds_older`.
-/// What only it needed goes with the next `drop_unused`.
-///
-/// Returns whether the pin has let go of a memtable that the store does not need itself. It can do
-/// that while others still hold it, since they read the same writes from tables.
-priv fn read_state_unpin_old(mut s: ReadState, id: u64, holds_older: bool) -> bool {
-    let .Some(pin) = s.pins.remove(id) else { return false }
-    assert !holds_older || pin.old_scans > 0
-    let old_scans = if holds_older { pin.old_scans - 1 } else { pin.old_scans }
-    let left = Pin { holders: pin.holders - 1, old_scans, ..pin }
-    assert left.holders >= left.old_scans
-    if left.holders > 0 {
-        s.pins.insert(id, left)
-        if left.oldest_cycle() == pin.oldest_cycle() { return false }
-    }
-    pin.oldest_cycle() < s.now.cycle_oldest
 }
 
 /// Keeps `tables`, which are held now, until `read_state_release_root`. Returns whether it could:

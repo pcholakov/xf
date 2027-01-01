@@ -152,7 +152,7 @@ test "a key with more operands than one lock may copy is read in a snapshot" {
             assert ask_memory(reader, key)? == wanted
         }
         assert cut >= 2
-        assert l.store.state.with { mut state => state.pins.len() } == 0
+        assert l.store.state.with { mut state => read_state_pins_len(state) } == 0
     }
 }
 
@@ -202,13 +202,13 @@ test "a reader of a closed store says so, and so does a share of it" {
 }
 
 /// Like `ExpiringTables`, but the store is closed as well.
-priv layer ClosingTables(state: std.sync.Shared<std.sync.Mutex<ReadState>>): TableFiles {
+priv layer ClosingTables(state: std.sync.Shared<ReadMostly<ReadState>>): TableFiles {
     fn start() -> u64 fails { std.sys.IoError } { 0 }
     fn add(_file: u64, _at: u64, _bytes: [u8]) fails { std.sys.IoError } {}
     fn finish(_file: u64, _id: ContentId) fails { std.sys.IoError } {}
     fn read(_id: ContentId, _start: u64, _end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex(state) { mut s => {
-            s.pins = Map.new()
+        state.with { lock => read_mostly_change(lock) { mut s =>
+            let _ = read_state_take_pins(s)
             s.sets = Map.new()
         } }
         fail std.sys.io(std.sys.IoKind.NotFound, "")

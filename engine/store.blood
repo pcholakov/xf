@@ -466,7 +466,9 @@ pub fn Store.work(s: Store) -> Work { s.work }
 /// one. What only snapshots need does not count. The sum over all stores of an `Env` is
 /// `EnvStats.active_memtable_bytes`.
 pub fn Store.memtable_bytes(s: Store) -> u64 {
-    s.state.with { mut state => read_state_active_slabs(state) } * SLAB_BYTES
+    let slabs: u64 = 0
+    read_handle_read(s.state) { state => { slabs = read_state_active_slabs(state) } }
+    slabs * SLAB_BYTES
 }
 
 /// Gives all slabs that no memtable has back to the `Env`, for other stores. The next record that

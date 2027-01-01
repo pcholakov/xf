@@ -1,0 +1,253 @@
+/// That reads go on beside each other, and that nobody sees a change in the middle.
+namespace xf
+
+/// A lock on two numbers that a change moves together.
+priv fn pair_lock() -> std.sync.Shared<ReadMostly<Vec<u64>>> {
+    let pair: Vec<u64> = [0, 0]
+    std.sync.Shared.new(read_mostly_new(move pair))
+}
+
+priv fn pair_release(move lock: std.sync.Shared<ReadMostly<Vec<u64>>>) {
+    std.sync.Shared.release_with(move lock) { move last => { let _ = read_mostly_into(move last) } }
+}
+
+/// The first number, as a read at `seat` sees it.
+priv fn pair_first(m: ReadMostly<Vec<u64>>, seat: u64) -> u64 {
+    let first: u64 = 0
+    read_mostly_read(m, seat) { pair => { first = pair[0] } }
+    first
+}
+
+priv fn is_lent(m: ReadMostly<Vec<u64>>) -> bool {
+    let is_lent = false
+    m.owner.with { mut o => { is_lent = o.lent is .Some(_) } }
+    is_lent
+}
+
+/// Reads until the value is lent.
+priv fn read_until_lent(m: ReadMostly<Vec<u64>>) {
+    for seat in 0..READS_BEFORE_LENDING { let _ = pair_first(m, seat) }
+    assert is_lent(m)
+}
+
+test "a value is lent after enough reads, and a change takes it back" {
+    let pair: Vec<u64> = [7, 7]
+    let m = read_mostly_new(move pair)
+    for round in 0..3u64 {
+        for seat in 1..READS_BEFORE_LENDING { assert pair_first(m, seat) == 7 + round }
+        assert !is_lent(m)
+        assert pair_first(m, 0) == 7 + round
+        assert is_lent(m)
+        for seat in 0..3 * SEATS { assert pair_first(m, seat) == 7 + round }
+        assert read_mostly_change(m) { mut p => { p[0] += 1; p[0] } } == 8 + round
+        assert !is_lent(m)
+    }
+    // Out of a lent value too.
+    read_until_lent(m)
+    assert read_mostly_into(move m) == [10, 7]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn change_and_read(m: ReadMostly<Vec<u64>>, count: u64) {
+    for i in 0..count {
+        read_mostly_change(m) { mut p => { p[0] = i } }
+        for seat in 1..READS_BEFORE_LENDING { assert pair_first(m, seat) == i }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_lent(m: ReadMostly<Vec<u64>>, count: u64) {
+    for i in 0..count { assert pair_first(m, i) == 99 }
+}
+
+test "neither changes with few reads between them nor reads of a lent value allocate" {
+    let pair: Vec<u64> = [0, 0]
+    let m = read_mostly_new(move pair)
+    change_and_read(m, 100)
+    read_until_lent(m)
+    read_lent(m, 100)
+    let _ = read_mostly_into(move m)
+}
+
+test "readers that come in a row get different seats" {
+    let pair: Vec<u64> = [0, 0]
+    let m = read_mostly_new(move pair)
+    let taken: Set<u64> = Set.new()
+    for _ in 0..SEATS { assert taken.insert(read_mostly_seat(m)) }
+    let _ = read_mostly_into(move m)
+}
+
+test "a thread that has the lock is known to have it" {
+    let pair: Vec<u64> = [0, 0]
+    let m = read_mostly_new(move pair)
+    assert !read_mostly_is_held(m)
+    assert read_mostly_change(m) { mut _p => read_mostly_is_held(m) }
+    for seat in 0..READS_BEFORE_LENDING + SEATS {
+        let is_held = false
+        read_mostly_read(m, seat) { _p => { is_held = read_mostly_is_held(m) } }
+        assert is_held
+    }
+    assert !read_mostly_is_held(m)
+    let _ = read_mostly_into(move m)
+}
+
+/// Where threads wait for each other. None waits for longer than `PATIENCE_SECONDS`.
+priv struct Doors { priv inside: std.sync.Semaphore, priv may_leave: std.sync.Semaphore }
+
+priv const PATIENCE_SECONDS: i64 = 20
+
+priv fn doors_new() -> std.sync.Shared<Doors> {
+    std.sync.Shared.new(Doors {
+        inside: std.sync.Semaphore.new(0), may_leave: std.sync.Semaphore.new(0),
+    })
+}
+
+/// Reads at `seat`, and stays there until it may leave. Returns whether the value stayed the same,
+/// or false if nobody let it go.
+priv fn stay_inside(
+    lock: std.sync.Shared<ReadMostly<Vec<u64>>>,
+    doors: std.sync.Shared<Doors>,
+    seat: u64,
+) -> bool {
+    let is_right = false
+    lock.with { m => read_mostly_read(m, seat) { pair =>
+        let before = pair[0]
+        doors.with { d =>
+            d.inside.release(1)
+            is_right = d.may_leave.acquire_timeout(1, std.time.seconds(PATIENCE_SECONDS))
+        }
+        is_right = is_right && pair[0] == before && pair[1] == before
+    } }
+    is_right
+}
+
+priv fn wait_inside(doors: std.sync.Shared<Doors>, count: u64) -> bool {
+    let are_in = false
+    doors.with { d =>
+        are_in = d.inside.acquire_timeout(count, std.time.seconds(PATIENCE_SECONDS))
+    }
+    are_in
+}
+
+test "reads at different seats are inside at the same time" {
+    provide { std.tasks.PoolTasks } {
+        let lock = pair_lock()
+        defer pair_release(move lock)
+        let doors = doors_new()
+        defer std.sync.Shared.release(move doors)
+        lock.with { m => read_until_lent(m) }
+        scope {
+            let one = fork { stay_inside(lock, doors, 1) }
+            errdefer std.tasks.Task.cancel(move one)
+            let two = fork { stay_inside(lock, doors, 2) }
+            errdefer std.tasks.Task.cancel(move two)
+            // With one mutex, the second would not come in before the first has left.
+            let are_in = wait_inside(doors, 2)
+            doors.with { d => d.may_leave.release(2) }
+            assert are_in
+            assert std.tasks.Task.join_ok(move one)
+            assert std.tasks.Task.join_ok(move two)
+        }
+    }
+}
+
+/// Moves both numbers on, and says so before it asks for the lock and after it has let go.
+priv fn change_both(
+    lock: std.sync.Shared<ReadMostly<Vec<u64>>>,
+    has_changed: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool {
+    lock.with { m => read_mostly_change(m) { mut p =>
+        p[0] += 1
+        p[1] += 1
+    } }
+    has_changed.with { c => c.store(1, .SeqCst) }
+    true
+}
+
+priv fn is_seat_empty(m: ReadMostly<Vec<u64>>, seat: u64) -> bool {
+    m.seats[seat].value.share.with { mut share => share is .None }
+}
+
+/// Waits until `seat` has no share. Returns false if that takes longer than `PATIENCE_SECONDS`. It
+/// sleeps in between, so that the change gets to run even if the pool runs one task at a time.
+priv fn wait_seat_empty(lock: std.sync.Shared<ReadMostly<Vec<u64>>>, seat: u64) -> bool
+    needs { std.tasks.Tasks }
+{
+    for _ in 0..PATIENCE_SECONDS * 1000 {
+        if (lock.with { m => is_seat_empty(m, seat) }) { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => return false }
+    }
+    false
+}
+
+test "a change waits for a read that is inside" {
+    provide { std.tasks.PoolTasks } {
+        let lock = pair_lock()
+        defer pair_release(move lock)
+        let doors = doors_new()
+        defer std.sync.Shared.release(move doors)
+        let has_changed = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move has_changed)
+        lock.with { m => read_until_lent(m) }
+        scope {
+            let reader = fork { stay_inside(lock, doors, SEATS - 1) }
+            errdefer std.tasks.Task.cancel(move reader)
+            let is_in = wait_inside(doors, 1)
+            let writer = fork { change_both(lock, has_changed) }
+            errdefer std.tasks.Task.cancel(move writer)
+            // The change empties the seats in order, so the reader's is next, once this one is.
+            let is_next = wait_seat_empty(lock, SEATS - 2)
+            let was_early = has_changed.with { c => c.load(.SeqCst) } == 1
+            doors.with { d => d.may_leave.release(1) }
+            assert is_in
+            assert is_next
+            assert !was_early
+            assert std.tasks.Task.join_ok(move reader)
+            assert std.tasks.Task.join_ok(move writer)
+        }
+        assert lock.with { m => pair_first(m, 0) } == 1
+    }
+}
+
+/// How far the test below counts.
+priv const PAIR_ROUNDS: u64 = 5000
+
+/// Reads until both numbers are the last. Returns whether they always agreed and never went back.
+priv fn follow_pair(lock: std.sync.Shared<ReadMostly<Vec<u64>>>, seat: u64) -> bool {
+    let last: u64 = 0
+    let is_right = true
+    // Ends because the writer does.
+    while is_right && last < PAIR_ROUNDS {
+        lock.with { m => read_mostly_read(m, seat) { pair =>
+            is_right = pair[0] == pair[1] && pair[0] >= last
+            last = pair[0]
+        } }
+    }
+    is_right
+}
+
+test "eight readers never see half a change, or an older value than before" {
+    provide { std.tasks.PoolTasks } {
+        let lock = pair_lock()
+        defer pair_release(move lock)
+        scope {
+            let readers = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            // Two share a seat.
+            for seat in 0..8u64 { readers.push_linear(fork { follow_pair(lock, seat % 7) }) }
+            for i in 1..=PAIR_ROUNDS {
+                lock.with { m => read_mostly_change(m) { mut p =>
+                    p[0] = i
+                    p[1] = i
+                } }
+                // Now and then, long enough for the readers to have it lent.
+                if i % 64 != 0 { continue }
+                for seat in 0..64u64 { let _ = lock.with { m => pair_first(m, seat) } }
+            }
+            let wrong: u64 = 0
+            Vec.drain_with(move readers) { move task =>
+                if !std.tasks.Task.join_ok(move task) { wrong += 1 }
+            }
+            assert wrong == 0
+        }
+    }
+}

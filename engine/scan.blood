@@ -4,7 +4,8 @@ namespace xf
 /// Says why a read failed. The files of an expired snapshot may be gone or half written again, so
 /// only one that is still served can find damage.
 priv fn check_age(state: ReadHandle, pin: u64) fails { SnapshotTooOld } {
-    let point = state.with { mut s => read_state_pinned(s, pin) }
+    let point: Option<ReadPoint> = .None
+    read_handle_read(state) { s => { point = read_state_pinned(s, pin) } }
     if point is .None { fail SnapshotTooOld {} }
 }
 
@@ -59,7 +60,7 @@ priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
         let cycle = s.memtables[index].cycle
         let batch = std.mem.replace(mut s.memtables[index].batch, EntryList.new())
         let end: Option<ChunkEnd> = .None
-        s.state.with { mut state =>
+        read_handle_read(s.state) { state =>
             if read_state_pinned(state, pin) is .Some(point) {
                 let .Some(m) = state.memtables.get_view(cycle) else { assert false }
                 let (from, to) = (s.from.view_of(), s.to.view_of())
@@ -127,7 +128,7 @@ priv fn Scan.take_shares(mut s: Scan) {
     }
     if !is_missing { return }
     let shares = std.mem.replace(mut s.shares, Vec.new_linear<TableShare>())
-    s.state.with { mut state =>
+    read_handle_read(s.state) { state =>
         for i in 0..s.runs.len() {
             let .Some(id) = run_reader_wanted(s.runs[i]) else { continue }
             if table_share_is_of(shares[i], id) { continue }

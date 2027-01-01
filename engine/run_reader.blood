@@ -143,7 +143,7 @@ priv fn run_reader_share(state: ReadHandle, id: ContentId, mut share: TableShare
 {
     if table_share_is_of(share, id) { return }
     table_share_end(mut share)
-    state.with { mut s => table_share_take(mut share, s.tables, id) }
+    read_handle_read(state) { s => table_share_take(mut share, s.tables, id) }
     if !table_share_is_of(share, id) { fail Corrupt.Missing }
 }
 
