@@ -174,7 +174,7 @@
     <div class="tbl-wrap">
       <table>
         <thead>
-          <tr><th>24 Stores, <code>stagger=0</code> (2 runs per config)</th><th>Aligned (A1 / A2)</th><th><code>Config::staggered</code> (B1 / B2)</th><th>Paired Ratio</th></tr>
+          <tr><th>24 Stores, <code>stagger=0</code> (2 alternating runs per config)</th><th>Aligned (run 1 / 2)</th><th><code>Config::staggered</code> (run 1 / 2)</th><th>Paired Ratio</th></tr>
         </thead>
         <tbody>
           <tr><td>Arrival-to-commit p99 (ms)</td><td>4.72 / 2.36</td><td class="win">0.48 / 0.39</td><td class="win">9.9× / 6.0× lower</td></tr>
@@ -391,16 +391,14 @@
       plot(B1_WRITES, '#3fb950', 'rgba(63,185,80,0.22)');
 
       sLegend.innerHTML =
-        '<span><i style="background:#f85149"></i>Aligned (run A1): 6 lockstep bursts, peak 1,228 MB/s</span>' +
-        '<span><i style="background:#3fb950"></i><code>Config::staggered(i, 24)</code> (run B1): steady stream, peak 131 MB/s</span>';
-      sNote.textContent = 'Illustrative matched pair (A1 vs. B1; all four runs are in the table below). Each point is the maximum per-second NVMe write rate in a 2-second bucket across 24 partitions during the 200 s steady phase.';
+        '<span><i style="background:#f85149"></i>Aligned (run 1): 6 lockstep bursts, peak 1,228 MB/s</span>' +
+        '<span><i style="background:#3fb950"></i><code>Config::staggered(i, 24)</code> (run 1): steady stream, peak 131 MB/s</span>';
+      sNote.textContent = 'Run 1 of 2 alternating pairs (both runs are in the table below). Each point is the maximum per-second NVMe write rate in a 2-second bucket across 24 partitions during the 200 s steady phase.';
     } else {
       const pcts = ['p50', 'p90', 'p99', 'p99.9', 'p99.99', 'max'];
       const series = [
-        { name: 'Aligned A1', color: '#f85149', vals: [0.068, 0.188, 4.72, 27.79, 73.40, 132.93] },
-        { name: 'Aligned A2', color: '#ffa198', vals: [0.068, 0.180, 2.36, 23.07, 60.82, 111.49] },
-        { name: 'Config::staggered B1', color: '#58a6ff', vals: [0.074, 0.225, 0.475, 1.93, 6.29, 22.10] },
-        { name: 'Config::staggered B2', color: '#3fb950', vals: [0.070, 0.197, 0.393, 1.02, 3.15, 22.84] },
+        { name: 'Aligned (run 1)', color: '#f85149', vals: [0.068, 0.188, 4.72, 27.79, 73.40, 132.93] },
+        { name: 'Config::staggered (run 1)', color: '#3fb950', vals: [0.074, 0.225, 0.475, 1.93, 6.29, 22.10] },
       ];
       const minExp = -2, maxExp = 3;
       const yOf = v => pad.t + ph * (1 - (Math.log10(Math.max(v, 0.01)) - minExp) / (maxExp - minExp));
@@ -418,17 +416,17 @@
       pcts.forEach((p, i) => sCtx.fillText(p, xs[i], H - 8));
       series.forEach(s => {
         sCtx.strokeStyle = s.color;
-        sCtx.lineWidth = 2.2;
+        sCtx.lineWidth = 2.4;
         sCtx.beginPath();
         s.vals.forEach((v, i) => i === 0 ? sCtx.moveTo(xs[i], yOf(v)) : sCtx.lineTo(xs[i], yOf(v)));
         sCtx.stroke();
         s.vals.forEach((v, i) => {
           sCtx.fillStyle = s.color;
-          sCtx.beginPath(); sCtx.arc(xs[i], yOf(v), 3.4, 0, Math.PI * 2); sCtx.fill();
+          sCtx.beginPath(); sCtx.arc(xs[i], yOf(v), 3.6, 0, Math.PI * 2); sCtx.fill();
         });
       });
       sLegend.innerHTML = series.map(s => `<span><i style="background:${s.color}"></i>${s.name}: p99 ${s.vals[2]} ms · p99.9 ${s.vals[3]} ms · max ${s.vals[5]} ms</span>`).join('');
-      sNote.textContent = 'Two runs per configuration (A-B-B-A): paired p99 drops 9.9× / 6.0× and paired p99.9 drops 14.4× / 22.7× with Config::staggered(i, 24).';
+      sNote.textContent = 'Run 1 of 2 alternating pairs (both runs are in the table below): paired p99 drops 9.9× / 6.0× and paired p99.9 drops 14.4× / 22.7× with Config::staggered(i, 24).';
     }
   }
   document.querySelectorAll('#staggerBtns .chart-btn').forEach(b => {
