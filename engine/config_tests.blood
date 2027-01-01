@@ -208,6 +208,9 @@ test "partitions start their first cycle at even distances, and change nothing e
         assert c.staggered(partitions - 1, partitions)? == c
         assert !is_staggered(partitions, partitions)
     }
+    // Above 65,536 partitions, partition 0 saturates at 65,535 instead of wrapping to 0.
+    assert c.staggered(0, 65_537)?.first_cycle_from == 65_535
+    assert c.staggered(0, 1 << 32)?.first_cycle_from == 65_535
     assert !is_staggered(0, 0)
     assert !is_staggered(0, (1 << 32) + 1)
     assert !is_staggered(std.u64.MAX, std.u64.MAX)
