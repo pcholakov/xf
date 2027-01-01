@@ -321,7 +321,7 @@ To test `xf` outside partition replay, we ran `kv-bench --scale full` (`aed53f6`
 
 The accelerated release soak (`trial/soak/small.sh all`, ~22 minutes) passed on the tagged **`v0.0.7`** commit (`3a348c7`): its two replicas applied **433,229 records** and agreed on all **8,683 roots** both produced, with 0 orphan files and 0 open deleted files; its companion multi-store crash suite ran 452 cases across 1,266 process lifetimes (544 kills, 467,243 records, 126,235 matched roots).
 
-**Coverage gaps:** No release has completed a 24-hour soak with more data than RAM (historical pre-release 24-hour soaks and an earlier 6-hour LazyFS power-cut soak on the previous on-disk format are recorded in [FAULTS.md](FAULTS.md)). The `kv-bench` harness and raw ARM replay outputs are not yet published in the repository's `bench-results` branch; `compare/summary.tsv` records the summary rows for the ten ARM replay runs. Historical x86-64 engineering runs remain in [compare/FINDINGS.md](../compare/FINDINGS.md).
+**Coverage gaps:** No release has completed a 24-hour soak with more data than RAM (historical pre-release 24-hour soaks and an earlier 6-hour LazyFS power-cut soak on the previous on-disk format are recorded in [FAULTS.md](FAULTS.md)). Raw ARM replay outputs, per-second CSV timelines, `stagger.patch`, and the four-engine `kv-bench` results live on the [`bench-results`](https://github.com/pcholakov/xf/tree/bench-results) branch (`compare/results/dc4a3a9/nvme-m9gd` and `kv-bench/aed53f6`); `compare/summary.tsv` records the ten replay summary rows, and historical x86-64 engineering runs remain in [compare/FINDINGS.md](../compare/FINDINGS.md).
 
 ---
 
@@ -337,7 +337,7 @@ The accelerated release soak (`trial/soak/small.sh all`, ~22 minutes) passed on 
 | Recovery passes exercised Linux power-loss, `fsync` `EIO`, and OS-fault cases | `sudo trial/replay.sh` (`dm-log-writes`), `sudo trial/flakey.sh` (`dm-flakey`), `cd rust && cargo test --release --test os_faults` |
 | On-disk format bytes match golden files across x86-64 and ARM64 | `blood test disk/tests/golden_tests.blood` & `.github/workflows/gate.yml` |
 | Rust FFI boundary passes panic and fuzz cases under ASan/UBSan | `trial/boundary.sh` & `cd rust && cargo test --release` |
-| Partition-replay summary figures in Section 8.2–8.3 | `compare/summary.tsv` (ten ARM replay rows; `Config::staggered` runs used a local `XF_STAGGER_OF=24` harness patch) |
+| Partition-replay and `kv-bench` figures in Section 8.2–8.4 | [`compare/summary.tsv`](../compare/summary.tsv) + raw logs, per-second CSVs, `stagger.patch`, and `kv-bench` outputs on [`bench-results`](https://github.com/pcholakov/xf/tree/bench-results) |
 | Tagged `v0.0.7` accelerated release soak | `git tag -n99 v0.0.7` & `trial/soak/small.sh all` |
 
 ### Trusted Computing Base
