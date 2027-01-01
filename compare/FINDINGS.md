@@ -48,8 +48,8 @@ from. Everything here is measured unless it says *estimate* or *not measured*.
 
 ## 0.0.7 on AWS Graviton5 NVMe (`m9gd.2xlarge`)
 
-*Measured* on 2027-01-01, on `dc4a3a9` (same engine as `v0.0.7`, formats `XFM8`/`XFT5`, Blood
-`0.0.30`, Clang `18.1.3`), beside RocksDB `11.14.0`. The machine is `devbox-arm`, an AWS
+*Measured* on 2027-01-01, on pre-release commit `dc4a3a9` (same `XFM8`/`XFT5` formats as `v0.0.7`,
+before `4482791` simplified `engine/run_reader.blood`; Blood `0.0.30`, Clang `18.1.3`), beside RocksDB `11.14.0`. The machine is `devbox-arm`, an AWS
 `m9gd.2xlarge` (8-core ARM Neoverse-V3, 7 vCPUs usable under cgroup `CPUQuota=700%`, 32 GiB RAM /
 28 GiB usable, 474 GB local NVMe SSD with `ext4`). **Do not compare these figures with those of
 `i7i.4xlarge` or `EPYC 9R45` below.** Each figure is from a single run, except the paired

@@ -24,11 +24,24 @@
   body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-  .crumb { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
-  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 30px 20px 56px; }
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 26px; font-family: var(--mono); font-size: 13px; flex-wrap: wrap; gap: 12px;
+  }
+  .brand { font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
+  .brand span { color: var(--accent); }
+  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover, .nav-links a.active { color: var(--text); text-decoration: none; }
+  footer {
+    margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
+  header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; margin-bottom: 18px; }
   h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
-  .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 0; }
+  .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 0; max-width: 780px; }
   .badge { font-family: var(--mono); font-size: 12px; color: var(--accent); border: 1px solid #264266; background: #102033; padding: 3px 9px; border-radius: 999px; }
 
   .controls {
@@ -150,7 +163,18 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="crumb"><a href="index.html">← xf</a> · <a href="pacing.html">Pacing Demo</a> · <a href="crash.html">Crash Stepper</a> · <a href="bench.html">Benchmarks</a></div>
+  <nav>
+    <a class="brand" href="index.html">xf <span>· deterministic kv</span></a>
+    <div class="nav-links">
+      <a href="index.html#quickstart">Quick Start</a>
+      <a href="pacing.html">Pacing</a>
+      <a href="memory.html" class="active">Memory</a>
+      <a href="crash.html">Crash</a>
+      <a href="bench.html">Benchmarks</a>
+      <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
+      <a href="https://github.com/pcholakov/xf">GitHub</a>
+    </div>
+  </nav>
   <header>
     <div>
       <h1><code>xf</code> — Bounded &amp; Preallocated Memory Explorer</h1>
@@ -203,7 +227,7 @@
       <div class="bars" id="barsPanel"></div>
 
       <div class="ladder" id="ladderPanel">
-        <div class="rung ok" id="rung0"><strong>0. Normal</strong>Metadata within budget; full cache</div>
+        <div class="rung ok" id="rung0"><strong>0. Normal</strong>Within budget (new stores stop at 80%)</div>
         <div class="rung" id="rung1"><strong>1. Shrink Cache</strong>Borrow room from S3-FIFO block cache</div>
         <div class="rung" id="rung2"><strong>2. Expire Snaps</strong>Return <code>SnapshotTooOld</code> to free tables</div>
         <div class="rung" id="rung3"><strong>3. MemoryFull</strong>Retryable refusal; root hash intact</div>
@@ -218,9 +242,13 @@
     <strong>Why slabs never leak data or change roots:</strong> every slab handed from one store to another is zeroed (<code>slab_hand_over</code>).
     A budget pressure event never ends a cycle early—ending a cycle changes table boundaries and root hashes—so <code>apply</code> either
     shrinks the cache, expires old snapshots, waits on the FIFO oversize gate, or returns a retryable <code>MemoryFull</code> with zero partial writes.
-    With <code>Config::default()</code>, each store reserves 67 MiB by default (1.57 GiB for 24 stores); with <code>shared_memtables</code>, stores reserve 0 at open and share one pool.
+    With <code>Config::default()</code>, each store reserves 67 MiB by default (1.57 GiB for 24 stores); with <code>shared_memtables</code>, stores reserve 0 at open and share one pool. After all calls on a trapped store finish, <code>Env::reclaim</code> releases its budget back to healthy stores.
     See <a href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md">docs/STATIC_MEMORY.md</a> for what <code>Env</code> counts and what stays outside it (~5 MiB/store work buffers, read results, allocator overhead).
   </p>
+  <footer>
+    <span><code>xf</code> v0.0.7 · Bounded &amp; Preallocated Memory Explorer</span>
+    <span><a href="index.html">Home</a> · <a href="pacing.html">Pacing</a> · <a href="crash.html">Crash</a> · <a href="bench.html">Benchmarks</a></span>
+  </footer>
 </div>
 <script>
 (() => {
@@ -412,8 +440,8 @@
     state.oversizeOwner = null;
     state.oversizeWaiting = [];
     state.metaUsed = Math.max(24, state.metaUsed - 18);
-    addLog(`release_oversize(B) + Env::reclaim(B) -> freed ${freed} MiB slabs & unblocked FIFO gate; Store A/C unaffected.`, 'ok');
-    setVerdict('', `<strong>Reclaimed ${freed} MiB from Store B:</strong> healthy Store A (root <code>${state.stores.A.root}</code>) and Store C never lost a byte.`);
+    addLog(`release_oversize(B) + Env::reclaim(B) -> released ${freed} MiB budget & unblocked FIFO gate; Store A/C unaffected.`, 'ok');
+    setVerdict('', `<strong>Released ${freed} MiB budget from Store B:</strong> healthy Store A (root <code>${state.stores.A.root}</code>) and Store C never lost a byte.`);
     render();
   }
 

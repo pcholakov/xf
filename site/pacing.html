@@ -29,8 +29,21 @@
   }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-  .crumb { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 30px 20px 56px; }
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 26px; font-family: var(--mono); font-size: 13px; flex-wrap: wrap; gap: 12px;
+  }
+  .brand { font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
+  .brand span { color: var(--accent); }
+  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover, .nav-links a.active { color: var(--text); text-decoration: none; }
+  footer {
+    margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
   header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 20px; }
   h1 { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.02em; }
   .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 0; }
@@ -108,13 +121,24 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="crumb"><a href="index.html">← xf</a> · <a href="memory.html">Memory Demo</a> · <a href="crash.html">Crash Stepper</a> · <a href="bench.html">Benchmarks</a></div>
+  <nav>
+    <a class="brand" href="index.html">xf <span>· deterministic kv</span></a>
+    <div class="nav-links">
+      <a href="index.html#quickstart">Quick Start</a>
+      <a href="pacing.html" class="active">Pacing</a>
+      <a href="memory.html">Memory</a>
+      <a href="crash.html">Crash</a>
+      <a href="bench.html">Benchmarks</a>
+      <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
+      <a href="https://github.com/pcholakov/xf">GitHub</a>
+    </div>
+  </nav>
   <header>
     <div>
       <h1><code>xf</code> — Cycle &amp; Compaction Pacing Explorer</h1>
-      <p class="subtitle">Built for distributed databases: deterministic odd/even cycle compaction with a Lean-proved backlog bound and no write stalls.</p>
+      <p class="subtitle">Built for distributed databases: deterministic odd/even cycle compaction with a Lean-proved backlog bound.</p>
     </div>
-    <span class="badge">XFM8 / XFT5</span>
+    <span class="badge">Lean 4 · Odd/Even Cycles</span>
   </header>
 
   <div class="controls">
@@ -141,7 +165,7 @@
 
       <div class="levels" id="levels"></div>
       <p class="note">
-        White vertical ticks mark each level's limit in <code>Config.default()</code>: 64 MiB for level 1, and 8 times as much for each next level. The five levels are planned for 293 GiB. Until the deepest level outgrows its planned size, compaction reads at most 3,908 MiB in a cycle. Because odd and even levels alternate halves, no level is both source and target at once. In <code>proof/budget.lean</code>, grouping small neighbors to ≥ <code>table_bytes_max / 2</code> bounds shared-boundary overlap to <code>2 × level_bytes</code> so every level drains faster than cycles fill it.
+        White vertical ticks mark each level's limit in <code>Config.default()</code>: 64 MiB for level 1, and 8 times as much for each next level. The five levels are planned for 293 GiB. Until the deepest level outgrows its planned size, compaction reads at most 3,908 MiB in a cycle. Because odd and even levels alternate halves, no level is both source and target at once. In <code>proof/budget.lean</code>, grouping small neighbors to ≥ <code>table_bytes_max / 2</code> bounds shared-boundary overlap to <code>2 × level_bytes</code> so compaction backlog stays bounded across cycles (the proof bounds work in bytes; a slow disk can still delay writes).
       </p>
     </div>
 
@@ -158,33 +182,37 @@
   </div>
 
   <div class="card" style="margin-top: 16px;">
-    <h2>Measured Numbers vs. RocksDB 11.14 (compare/FINDINGS.md · Engine 09c47fe, Blood 0.0.22, i7i.4xlarge, ext4)</h2>
+    <h2>Measured Pacing on AWS Graviton5 NVMe (<code>m9gd.2xlarge</code>, Blood 0.0.30)</h2>
     <div class="bench-grid">
       <div class="metric">
-        <div class="k">1 Store settled (8M rec, NVMe / EBS)</div>
-        <div class="v" style="color: var(--green);">20.0k / 11.3k</div>
-        <div class="d">RocksDB: 18.2k / 9.1k rec/s</div>
+        <div class="k">1 Store Replay (2M rec)</div>
+        <div class="v" style="color: var(--green);">44,860 rec/s</div>
+        <div class="d">RocksDB 11.14: 30,093 (+49%) · 0 s vs 10.5 s settle</div>
       </div>
       <div class="metric">
-        <div class="k">Worst full-speed tx (4M tx, NVMe / EBS)</div>
-        <div class="v" style="color: var(--accent);">6.9 ms / 18 ms</div>
-        <div class="d">RocksDB: 3.1 ms / 19 ms<br /><code>xf</code> while filling on EBS: 33.8 ms, or 45 ms with incompressible values</div>
+        <div class="k">1 Store Paced 4k/s (p99 / p99.9)</div>
+        <div class="v" style="color: var(--accent);">0.28 / 0.46 ms</div>
+        <div class="d">RocksDB: 0.39 / 0.51 ms · max 3.26 vs 1.49 ms</div>
       </div>
       <div class="metric">
-        <div class="k">24 Stores NVMe / EBS (with comp.)</div>
-        <div class="v" style="color: var(--green);">206k / 91k</div>
-        <div class="d">RocksDB split: 164k / 136k (164k raw EBS)</div>
+        <div class="k">24 Stores <code>Config::staggered</code></div>
+        <div class="v" style="color: var(--green);">1.0–1.9 ms p99.9</div>
+        <div class="d">Unstaggered: 23–28 ms (14–23× paired) · peak write ~10× flatter</div>
       </div>
       <div class="metric">
-        <div class="k">1 Store CPU &amp; disk reads (8M NVMe)</div>
-        <div class="v" style="color: var(--purple);">492 s · 14 GiB</div>
-        <div class="d">RocksDB: 714 s CPU · 43 GiB reads</div>
+        <div class="k">1 Store CPU &amp; Disk Reads After Fill</div>
+        <div class="v" style="color: var(--purple);">64.5 s · 1.5 GiB</div>
+        <div class="d">RocksDB: 122.6 s (−47%) · 8.2 GiB reads (5.6× more)</div>
       </div>
     </div>
     <p class="note">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB led (136k–164k vs. 91k rec/s) because under the 24 GiB total memory limit (process memory plus Linux page cache), 24 <code>xf</code> stores held 6.0 vs. 3.2 GiB of process memory and 26 vs. 19.5 GiB of files, leaving less page-cache room for <code>xf</code>'s files. Each store had its own block cache in these runs. Stores can now <a href="index.html#memory">share memory budgets</a>, and level 1 is 64 MiB instead of 128: see the <a href="index.html#main-ebs">newer runs on EBS</a>. RocksDB also fills an empty store faster (66 s vs. 122 s NVMe; 71 s vs. 174 s EBS) by deferring compaction into background debt, and a checkpoint record finishes its remaining cycle compaction synchronously.
+      <strong>Notes:</strong> When 24 partitions share one disk, offsetting each partition's first cycle with <code>Config::default().staggered(partition, 24)</code> prevents lockstep flushes (cutting busiest-second NVMe writes from 1.2–1.4 GB/s to ~135 MB/s). Early checkpoint records still finish their remaining cycle compaction synchronously, and RocksDB fills an empty store faster by deferring compaction. See <a href="bench.html"><strong>Benchmarks →</strong></a> for full <code>m9gd.2xlarge</code> charts, four-engine <code>kv-bench</code> tables, and historical x86-64 NVMe &amp; EBS cohorts.
     </p>
   </div>
+  <footer>
+    <span><code>xf</code> v0.0.7 · Cycle &amp; Compaction Pacing Explorer</span>
+    <span><a href="index.html">Home</a> · <a href="memory.html">Memory</a> · <a href="crash.html">Crash</a> · <a href="bench.html">Benchmarks</a></span>
+  </footer>
 </div>
 
 <script>

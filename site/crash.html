@@ -22,8 +22,21 @@
   body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
-  .crumb { font-family: var(--mono); font-size: 12.5px; color: var(--muted); margin-bottom: 14px; }
+  .wrap { max-width: 1100px; margin: 0 auto; padding: 30px 20px 56px; }
+  nav {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 26px; font-family: var(--mono); font-size: 13px; flex-wrap: wrap; gap: 12px;
+  }
+  .brand { font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
+  .brand span { color: var(--accent); }
+  .nav-links { display: flex; gap: 18px; flex-wrap: wrap; }
+  .nav-links a { color: var(--muted); }
+  .nav-links a:hover, .nav-links a.active { color: var(--text); text-decoration: none; }
+  footer {
+    margin-top: 36px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    font-family: var(--mono); font-size: 12px; color: var(--muted);
+  }
   h1 { margin: 0; font-size: 22px; font-weight: 650; }
   .subtitle { color: var(--muted); font-size: 14px; margin: 4px 0 18px; }
 
@@ -85,7 +98,18 @@
 </head>
 <body>
 <div class="wrap">
-  <div class="crumb"><a href="index.html">← xf</a> · <a href="pacing.html">Pacing Demo</a> · <a href="memory.html">Memory Demo</a> · <a href="bench.html">Benchmarks</a></div>
+  <nav>
+    <a class="brand" href="index.html">xf <span>· deterministic kv</span></a>
+    <div class="nav-links">
+      <a href="index.html#quickstart">Quick Start</a>
+      <a href="pacing.html">Pacing</a>
+      <a href="memory.html">Memory</a>
+      <a href="crash.html" class="active">Crash</a>
+      <a href="bench.html">Benchmarks</a>
+      <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
+      <a href="https://github.com/pcholakov/xf">GitHub</a>
+    </div>
+  </nav>
   <h1><code>xf</code> — Crash &amp; <code>fsync</code>-Failure Stepper</h1>
   <p class="subtitle">See how Linux page-cache amnesia (Rebello et al., ATC '20) breaks naive storage engines—and how <code>FAULTS.md</code> Rules 1–4 keep every reported root intact.</p>
 
@@ -123,6 +147,10 @@
 
   <div id="verdict" class="verdict ok"></div>
   <div id="log" class="log"></div>
+  <footer>
+    <span><code>xf</code> v0.0.7 · Crash &amp; <code>fsync</code>-Failure Stepper</span>
+    <span><a href="index.html">Home</a> · <a href="pacing.html">Pacing</a> · <a href="memory.html">Memory</a> · <a href="bench.html">Benchmarks</a></span>
+  </footer>
 </div>
 
 <script>
