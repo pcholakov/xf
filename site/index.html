@@ -62,9 +62,9 @@
   .btn:hover { border-color: var(--accent); text-decoration: none; background: #192233; }
   .btn.primary { background: #1c3a5e; border-color: var(--accent); }
 
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 24px; }
   .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 24px; }
-  @media (max-width: 820px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 10px; }
+  @media (max-width: 820px) { .grid-4, .grid-3 { grid-template-columns: 1fr; } }
 
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
@@ -91,11 +91,31 @@
   .metric .v { font-family: var(--mono); font-size: 20px; font-weight: 650; margin-top: 3px; }
   .metric .d { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; }
 
+  .code-head {
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 10px; margin-bottom: 10px;
+  }
+  .code-head h2 { margin: 0; }
+  .code-tabs { display: flex; gap: 6px; }
+  .code-tab {
+    background: #0d121b; border: 1px solid var(--border); color: var(--muted);
+    font-family: var(--mono); font-size: 12px; padding: 4px 10px; border-radius: 6px; cursor: pointer;
+  }
+  .code-tab.active { border-color: var(--accent); color: var(--text); background: #142238; }
   pre {
     margin: 0; padding: 14px 16px; overflow-x: auto;
     background: #0d121b; border: 1px solid var(--border); border-radius: 8px;
-    font-family: var(--mono); font-size: 12.5px; line-height: 1.5; color: #c9d1d9;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55; color: #e6edf3;
   }
+  pre[hidden] { display: none; }
+  .kw { color: #ff7b72; }
+  .ty { color: #ffa657; }
+  .fn { color: #d2a8ff; }
+  .str { color: #a5d6ff; }
+  .num { color: #79c0ff; }
+  .cm { color: #8b949e; }
+  .mac { color: #79c0ff; }
+
   .arch-stack { display: flex; flex-direction: column; align-items: stretch; gap: 6px; max-width: 680px; margin: 4px auto 0; }
   .arch-box {
     background: #0d121b; border: 1px solid var(--border); border-radius: 8px;
@@ -108,11 +128,11 @@
     text-align: center; font-family: var(--mono); font-size: 11.5px; color: var(--accent);
     line-height: 1.2; padding: 1px 0;
   }
-  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 10px; }
-  @media (max-width: 820px) { .grid-3 { grid-template-columns: 1fr; } }
+
   .feat { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
   .feat strong { display: block; font-size: 13.5px; margin-bottom: 4px; color: var(--text); }
   .feat p { margin: 0; font-size: 12.5px; color: var(--muted); }
+
   .chart-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 10px; }
   .chart-btn {
     background: #0d121b; border: 1px solid var(--border); color: var(--muted);
@@ -122,7 +142,8 @@
   .chart-wrap { background: #0d121b; border: 1px solid var(--border); border-radius: 8px; padding: 14px; margin-top: 8px; }
   .chart-legend { display: flex; gap: 16px; flex-wrap: wrap; font-family: var(--mono); font-size: 11.5px; color: var(--muted); margin-top: 8px; }
   .chart-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
-  .chart-note { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .chart-note { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
   .links-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
   @media (max-width: 720px) { .links-list { grid-template-columns: 1fr; } }
   .doc-link {
@@ -145,354 +166,304 @@
   <nav>
     <div class="brand">xf <span>· deterministic kv</span></div>
     <div class="nav-links">
-      <a href="pacing.html">Pacing Demo</a>
-      <a href="memory.html">Memory Demo</a>
-      <a href="crash.html">Crash Stepper</a>
+      <a href="#quickstart">Quick Start</a>
+      <a href="pacing.html">Pacing</a>
+      <a href="memory.html">Memory</a>
+      <a href="crash.html">Crash</a>
+      <a href="#benchmarks">Benchmarks</a>
       <a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Paper</a>
-      <a href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood Tutorial</a>
-      <a href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">Rust Tutorial</a>
       <a href="https://github.com/pcholakov/xf">GitHub</a>
     </div>
   </nav>
 
   <section class="hero">
-    <span class="eyebrow">v0.0.6 · XFM8 / XFT5 · Experimental · Apache 2.0</span>
+    <span class="eyebrow">v0.0.6 · Experimental · Apache 2.0</span>
     <h1>A deterministic key-value store<br />for replicated systems.</h1>
     <p class="lead">
-      <strong><code>xf</code></strong> is an embedded, ordered key-value store written in Blood for
-      distributed databases and replicated systems that already have a log. It puts correctness and
-      predictable work first: replicas build the same files and the same root hash, compaction stays
-      on a fixed schedule, and recovery replays your log. Many stores on one node can share one set
-      of memory budgets. This is an experiment; formats and
-      interfaces still change.
+      <strong><code>xf</code></strong> is an embedded, ordered key-value store for replicated
+      databases. Your log supplies committed records. Replicas that apply the same records with the
+      same configuration and operators build identical tables and root hashes.
     </p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">Read the Paper</a>
-      <a class="btn" href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood Tutorial</a>
-      <a class="btn" href="pacing.html">Pacing Demo</a>
-      <a class="btn" href="memory.html">Memory Demo</a>
-      <a class="btn" href="crash.html">Crash Stepper</a>
-      <a class="btn" href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">Rust Tutorial</a>
+      <a class="btn" href="#quickstart">Quick Start</a>
+      <a class="btn" href="#demos">Interactive Demos</a>
+      <a class="btn" href="https://github.com/pcholakov/xf">GitHub</a>
     </div>
   </section>
 
   <section class="grid-4">
     <div class="card">
       <h3>Byte-identical replicas</h3>
-      <p>Replicas that apply the same log with the same configuration and operators build the same tables and BLAKE3 root hash, regardless of crashes, thread schedules, or cache size.</p>
+      <p>Equal logs, configs, and operators build the same SSTables and BLAKE3 root hash, regardless of crashes, thread schedules, or cache size.</p>
     </div>
     <div class="card">
       <h3>Bounded compaction work</h3>
-      <p>Compaction runs in small slices driven only by the log. A 1,083-line Lean 4 proof (zero <code>sorry</code>s, 12,000 checked cases) shows that each level drains faster than records fill it.</p>
+      <p>Compaction runs in fixed slices driven only by the log. Lean 4 proves that compaction backlog stays bounded for every valid configuration and key distribution.</p>
     </div>
     <div class="card">
-      <h3>Tested under real faults</h3>
-      <p>Checked with bounded models, 60,000+ simulated fault seeds, 1,931 mutants, 39 planted fault patches, and crash tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code>.</p>
+      <h3>One durable log</h3>
+      <p><code>xf</code> has no write-ahead log of its own. After a crash, reopen the store and replay every record after <code>progress.durable</code>.</p>
     </div>
     <div class="card">
-      <h3>Your log is the only one</h3>
-      <p><code>xf</code> has no write-ahead log of its own. After a crash, reopen at <code>lsn_durable</code> and replay your log to reach the same root.</p>
+      <h3>Shared memory budgets</h3>
+      <p>Many stores on one node share one <code>Env</code> for memtable slabs, block cache, snapshots, and table metadata without changing any root hash.</p>
     </div>
   </section>
 
-  <section class="grid-3" style="margin-bottom: 24px; margin-top: 0;">
+  <section class="card" style="margin-bottom: 24px;" id="quickstart">
+    <div class="code-head">
+      <h2>Quick start</h2>
+      <div class="code-tabs" role="tablist" aria-label="Language">
+        <button class="code-tab active" data-lang="rust" role="tab" aria-selected="true">Rust</button>
+        <button class="code-tab" data-lang="blood" role="tab" aria-selected="false">Blood</button>
+      </div>
+    </div>
+    <p style="margin-bottom: 10px;">
+      Make each record durable in your log before applying it. Mark checkpoints in the log so every replica ends the same cycle. Trim your log through <code>progress.durable</code>, and compare <code>progress.root</code> only at equal <code>progress.root_lsn</code>.
+    </p>
+    <pre id="code-rust"><code><span class="kw">use</span> xf::{<span class="ty">Config</span>, <span class="ty">LocalOptions</span>, <span class="ty">LogRange</span>, <span class="ty">NoOperators</span>, <span class="ty">Store</span>, <span class="ty">Write</span>};
+
+<span class="kw">fn</span> <span class="fn">main</span>() -&gt; <span class="ty">Result</span>&lt;(), <span class="ty">Box</span>&lt;<span class="kw">dyn</span> std::error::<span class="ty">Error</span>&gt;&gt; {
+    <span class="kw">let</span> dir = std::path::<span class="ty">Path</span>::<span class="fn">new</span>(<span class="str">"xf-demo"</span>);
+    <span class="kw">let</span> (partition, total_partitions) = (<span class="num">0</span>, <span class="num">1</span>);
+
+    <span class="kw">let</span> config = <span class="ty">Config</span>::<span class="fn">default</span>().<span class="fn">staggered</span>(partition, total_partitions)?;
+    <span class="kw">let mut</span> store = <span class="ty">Store</span>::<span class="fn">create</span>(dir, <span class="ty">LogRange</span>::<span class="fn">default</span>(), config, <span class="ty">LocalOptions</span>::<span class="fn">default</span>(), <span class="ty">NoOperators</span>)?;
+    store.<span class="fn">start_helper</span>()?; <span class="cm">// optional background compaction &amp; publishing</span>
+
+    store.<span class="fn">apply</span>(<span class="num">1</span>, &amp;[<span class="ty">Write</span>::<span class="ty">Put</span> { key: <span class="str">b"acct:1"</span>, value: <span class="str">b"100"</span> }], <span class="kw">false</span>)?;
+    store.<span class="fn">apply</span>(<span class="num">2</span>, &amp;[<span class="ty">Write</span>::<span class="ty">Put</span> { key: <span class="str">b"acct:2"</span>, value: <span class="str">b"200"</span> }], <span class="kw">true</span>)?; <span class="cm">// checkpoint</span>
+    store.<span class="fn">publish</span>()?; <span class="cm">// durable through LSN 2</span>
+
+    <span class="kw">let</span> progress = store.<span class="fn">progress</span>()?;
+    <span class="kw">let</span> reader = store.<span class="fn">reader</span>()?; <span class="cm">// clone across threads; zero-copy scans via snapshot()</span>
+    <span class="mac">assert_eq!</span>(reader.<span class="fn">get</span>(<span class="str">b"acct:1"</span>)?.<span class="fn">as_deref</span>(), <span class="ty">Some</span>(&amp;<span class="str">b"100"</span>[..]));
+    <span class="mac">println!</span>(<span class="str">"durable={} root_lsn={} root={:02x?}"</span>, progress.durable, progress.root_lsn, progress.root);
+    <span class="ty">Ok</span>(())
+}</code></pre>
+    <pre id="code-blood" hidden><code><span class="kw">pub fn</span> <span class="fn">demo</span>(dir: <span class="ty">str</span>)
+    <span class="kw">needs</span> { xf.disk.<span class="ty">DiskLock</span>, std.sys.<span class="ty">Fs</span>, xf.<span class="ty">Operators</span> }
+    <span class="kw">fails</span> { std.sys.<span class="ty">IoError</span>, xf.disk.<span class="ty">StoreRefused</span>, xf.<span class="ty">ConfigError</span>, xf.disk.<span class="ty">RecordRefused</span>, xf.disk.<span class="ty">Stopped</span>, xf.<span class="ty">Corrupt</span> }
+{
+    <span class="kw">let</span> zero = xf.<span class="ty">Lsn</span> { raw: <span class="num">0</span> }
+    <span class="kw">let</span> log = xf.disk.<span class="ty">LogRange</span> { trimmed: zero, highest: zero }
+    <span class="kw">let</span> s = xf.disk.<span class="ty">Store</span>.<span class="fn">create</span>(dir, log, xf.<span class="ty">Config</span>.<span class="fn">default</span>(), xf.<span class="ty">LocalOptions</span>.<span class="fn">default</span>())?
+    <span class="kw">defer</span> xf.disk.<span class="ty">Store</span>.<span class="fn">close</span>(<span class="kw">move</span> s) <span class="cm">// linear: forgetting to close fails to compile</span>
+
+    s.<span class="fn">apply</span>(xf.<span class="ty">Lsn</span> { raw: <span class="num">1</span> }, xf.<span class="ty">Batch</span> { writes: [.<span class="ty">Put</span> { key: std.bytes.<span class="fn">of_str</span>(<span class="str">"acct:1"</span>), value: std.bytes.<span class="fn">of_str</span>(<span class="str">"100"</span>) }], is_checkpoint: <span class="kw">false</span> })?
+    s.<span class="fn">apply</span>(xf.<span class="ty">Lsn</span> { raw: <span class="num">2</span> }, xf.<span class="ty">Batch</span> { writes: [.<span class="ty">Put</span> { key: std.bytes.<span class="fn">of_str</span>(<span class="str">"acct:2"</span>), value: std.bytes.<span class="fn">of_str</span>(<span class="str">"200"</span>) }], is_checkpoint: <span class="kw">true</span> })?
+    s.<span class="fn">publish</span>()?
+    <span class="kw">assert</span> s.<span class="fn">lsn_durable</span>() == xf.<span class="ty">Lsn</span> { raw: <span class="num">2</span> }
+    <span class="kw">assert</span> s.<span class="fn">get</span>(std.bytes.<span class="fn">of_str</span>(<span class="str">"acct:1"</span>))? == .<span class="ty">Some</span>(std.bytes.<span class="fn">of_str</span>(<span class="str">"100"</span>))
+}</code></pre>
+    <p style="font-size: 12.5px; margin-top: 9px;">
+      Other languages bind through the static C library in <a href="https://github.com/pcholakov/xf/blob/main/docs/C_API.md"><code>docs/C_API.md</code></a>.
+    </p>
+  </section>
+
+  <section class="grid-3" id="demos" style="margin-bottom: 24px; margin-top: 0;">
     <a class="card demo-card" href="pacing.html">
       <span class="demo-tag">Interactive Demo</span>
       <h3>Compaction Pacing →</h3>
-      <p>Scrub through cycles, toggle the helper thread, inject early checkpoints, and watch odd/even levels drain without L0 write stalls.</p>
+      <p>Step through a cycle, switch the helper on or off, and issue an early checkpoint.</p>
     </a>
     <a class="card demo-card" href="memory.html">
       <span class="demo-tag">Interactive Demo</span>
       <h3>Bounded Memory (<code>Env</code>) →</h3>
-      <p>Toggle prefaulted 1 MiB slabs and shared pools, trigger the 4-step metadata relief ladder, and watch trap isolation reclaim memory without altering roots.</p>
+      <p>Share a memory pool across three stores. Fill it, expire snapshots, and recover from a trapped store.</p>
     </a>
     <a class="card demo-card" href="crash.html">
       <span class="demo-tag">Interactive Demo</span>
       <h3>Crash &amp; <code>fsync</code> Stepper →</h3>
-      <p>Step through the Linux page cache and disk during a publish. Inject <code>EIO</code>, <code>SIGKILL</code>, or power loss, or plant a Rule 1–3 bug to see how recovery loses data.</p>
+      <p>Interrupt a publish with a failed sync, process kill, or power loss. Break a durability rule and inspect recovery.</p>
     </a>
   </section>
 
   <section class="card" style="margin-bottom: 24px;">
-    <h2>Quick start (Rust)</h2>
-    <p style="margin-bottom: 10px;">
-      Feed ordered records from your log, publish durable roots, read concurrently through lock-free cloned <code>Reader</code>s, and compare a single 32-byte BLAKE3 root hash across replicas (<a href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">full Rust tutorial</a> · <a href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood tutorial</a>):
+    <h2>Architecture &amp; Blood</h2>
+    <p style="margin-bottom: 12px;">
+      Blood keeps the storage engine separate from filesystem access. Rust calls the engine through a C interface.
     </p>
-    <pre><code>use xf::{Config, LocalOptions, LogRange, NoOperators, Store, Write};
-
-let config = Config::default().staggered(partition, total_partitions)?;
-let mut store = Store::create(dir, LogRange::default(), config, LocalOptions::default(), NoOperators)?;
-store.start_helper()?; // optional background compaction &amp; publishing
-
-store.apply(1, &amp;[Write::Put { key: b"acct:1", value: b"100" }], false)?;
-store.apply(2, &amp;[Write::Put { key: b"acct:2", value: b"200" }], true)?; // checkpoint
-store.publish()?; // durable up to LSN 2; safe to trim log up to progress.durable
-
-let progress = store.progress()?;
-let reader = store.reader()?; // clone across threads (lock-free 64-slot pool)
-assert_eq!(reader.get(b"acct:1")?.as_deref(), Some(&amp;b"100"[..]));
-println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pre>
+    <div class="arch-stack">
+      <div class="arch-box">
+        <strong>Your replicated log</strong>
+        <span>Ordered records (Raft, Paxos, or Viewstamped Replication)</span>
+      </div>
+      <div class="arch-arrow">↓ Blood callers use disk/ directly; C and Rust enter through embed/</div>
+      <div class="arch-box">
+        <strong>embed/ &amp; rust/</strong>
+        <span>C ABI handles · Trap containment · Zero-copy lent reads · Optional helper thread</span>
+      </div>
+      <div class="arch-arrow">↓ apply(lsn, writes, is_checkpoint)</div>
+      <div class="arch-box accent">
+        <strong>disk/</strong>
+        <span>Directory locking · Crash-safe publish order · Single-writer I/O · Live exports</span>
+      </div>
+      <div class="arch-arrow">↓ provides file reads and writes to</div>
+      <div class="arch-box accent">
+        <strong>engine/ (<code>caps: []</code>)</strong>
+        <span>Pure state machine · Memtable · Deterministic flush and compaction · XFT5 tables</span>
+      </div>
+    </div>
+    <div class="grid-3" style="margin-top: 14px;">
+      <div class="feat">
+        <strong>Compile-time isolation</strong>
+        <p>The compiler rejects direct calls from <code>engine/</code> to clocks, randomness, and filesystem services. Refinement types and trapping arithmetic catch bounds and overflow errors in release builds.</p>
+      </div>
+      <div class="feat">
+        <strong>Linear write permits</strong>
+        <p>Only one thread may change files at a time. A fatal I/O error stops further writes, and a ten-line effect layer calls Linux <code>fsync</code> without retrying <code>EINTR</code>.</p>
+      </div>
+      <div class="feat">
+        <strong>Checked hot paths</strong>
+        <p><code>@budget</code> tests trap if hot paths allocate, copy buffers, or exceed step counts. <code>pkg/verify</code> checks protocol models alongside production code in the same compiler.</p>
+      </div>
+    </div>
   </section>
 
   <section class="card" style="margin-bottom: 24px;" id="memory">
     <h2>Bounded memory for many stores</h2>
     <p style="margin-bottom: 10px;">
-      A node with a store per partition or actor may hold 24 to 100 of them or more, and limits set per store multiply.
-      Stores that share an <code>Env</code> share its budgets instead. When a budget fills, <code>xf</code> shrinks the cache,
-      expires old snapshots, makes a large step wait, or returns a typed error. It never changes a root hash.
-      With 24 stores at 24,000 records a second in total, the process
-      took at most 2.77 GiB, and split RocksDB 3.16 GiB. At full speed, <code>00b32c7</code> took 3.08 GiB, and RocksDB 3.16 GiB (<a href="#main-ebs">measured on EBS</a>).
+      Stores on one machine can share an <code>Env</code>. It limits memtables, snapshots, cached blocks, and table metadata across stores without changing any root hash (<a href="memory.html">try the Memory Demo →</a>).
     </p>
     <div class="grid-3">
       <div class="feat">
-        <strong>Memtables reserved at open</strong>
-        <p>Memtables use fixed 1 MiB slabs. A store reserves 67 MiB by default when it opens, or is refused, so <code>apply</code> never waits for a slab. Before format <code>XFM6</code> it was 139 MiB.</p>
+        <strong>Reserved or shared 1 MiB slabs</strong>
+        <p>The default configuration reserves 67 MiB per store, so <code>apply</code> never waits for memtable slabs. With <code>shared_memtables</code>, stores reserve nothing at open, share one pool, release idle slabs with <code>trim_free_slabs</code>, and return retryable <code>MemoryFull</code> when full.</p>
       </div>
       <div class="feat">
-        <strong>Or one pool of memtables</strong>
-        <p>With <code>shared_memtables</code>, new in <code>v0.0.3</code> and off by default, stores reserve nothing and take slabs from one pool. If the pool is too full for a whole record, <code>apply</code> returns a retryable <code>MemoryFull</code> and no LSN or root changes. <code>Store.memtable_bytes</code> shows what a store holds, and <code>Store.trim_free_slabs</code> gives back what it keeps for its next memtable.</p>
+        <strong>Shared cache, readers, and oversize turns</strong>
+        <p>All stores share one sharded S3-FIFO block cache, bounded scan and snapshot pools (with reserved writer slots), and a FIFO gate for flush or compaction steps over 1 MiB. Cloned Rust <code>Reader</code>s share a lock-free 64-slot handle pool.</p>
       </div>
       <div class="feat">
-        <strong>One block cache</strong>
-        <p>All stores share an S3-FIFO cache in up to 64 shards. Blocks are keyed by BLAKE3 hash and parsed outside the shard lock.</p>
-      </div>
-      <div class="feat">
-        <strong>Limits on readers</strong>
-        <p>Readers share pools of scan and snapshot slots, and a slab budget for old memtables. Each writer keeps its own reserved slots, so readers cannot starve <code>apply</code>. Cloned <code>Reader</code>s share a lock-free 64-slot handle pool and usually take no snapshot slot for in-memory keys; multi-slice keys still need a snapshot and can fail with <code>TooBusy</code> or <code>SnapshotTooOld</code>.</p>
-      </div>
-      <div class="feat">
-        <strong>Large steps take turns</strong>
-        <p>Flushes and compactions reuse their buffers. Those that need buffers over 1 MiB share one budget, first in, first out. A waiting step holds no store lock.</p>
-      </div>
-      <div class="feat">
-        <strong>Table metadata is counted</strong>
-        <p>Indexes and filters grow with the data. Past their budget they borrow from the cache, then expire snapshots, then <code>apply</code> returns a retryable <code>MemoryFull</code>. The store never stops for this.</p>
-      </div>
-      <div class="feat">
-        <strong>Failures stay in one store</strong>
-        <p><code>Env</code> tracks what each store holds. After a trap, the host calls <code>release_oversize</code> at once. When every call on that store has ended, <code>reclaim</code> returns the rest to healthy stores. After a trap during open, table metadata stays charged until the <code>Env</code> goes.</p>
+        <strong>Metadata relief and trap isolation</strong>
+        <p>At 80% of the metadata budget, <code>Env</code> stops admitting additional stores. Past the budget it shrinks the cache, expires the writing store's oldest table-pinning snapshots, and finally refuses writes with <code>MemoryFull</code>. If one store traps, <code>release_oversize</code> unblocks neighbors at once, and after all calls on it finish, <code>reclaim</code> releases its budget.</p>
       </div>
     </div>
     <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Limits:</strong> The budgets bound the engine memory that <code>Env</code> counts, not process RSS. <code>xf</code> still allocates after startup.
-      Work buffers (about 5 MiB per store), read results, and allocator overhead are not counted:
-      see <a href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md#8-uncounted-items-and-known-limits">what the budgets leave out</a>.
+      <strong>Limits:</strong> <code>Env</code> limits the memory it counts. Process memory also includes work buffers (~5 MiB/store), read results, and allocator overhead (<a href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md#8-uncounted-items-and-known-limits">details</a>).
     </p>
-  </section>
-
-  <section class="card" style="margin-bottom: 24px;">
-    <h2>Package layers</h2>
-    <div class="arch-stack">
-      <div class="arch-box">
-        <strong>Your replicated log</strong>
-        <span>LSN 1, 2, 3, ... (Raft / Paxos / Viewstamped Replication)</span>
-      </div>
-      <div class="arch-arrow">↓ Blood callers call disk/ directly; other languages call embed/ or rust/</div>
-      <div class="arch-box">
-        <strong>embed/ (C ABI) &amp; rust/ (thin binding)</strong>
-        <span>Boxed handles · Trap containment · Reads lent to Rust and C without a copy · Optional helper thread</span>
-      </div>
-      <div class="arch-arrow">↓ apply(lsn, writes, is_checkpoint)</div>
-      <div class="arch-box accent">
-        <strong>disk/ (xf.disk · FAULTS.md Rules 1–17)</strong>
-        <span>Linear DiskPermit · SyncOnce (EINTR) · ReadAhead · OpenFiles · Crash Recovery · Incremental Export</span>
-      </div>
-      <div class="arch-arrow">↓ provides TableFiles service to</div>
-      <div class="arch-box accent">
-        <strong>engine/ (xf · caps: [])</strong>
-        <span>No clock, no RNG, no OS I/O · Memtable → 1/16 Flush → Odd/Even Compaction → XFT5</span>
-      </div>
-    </div>
-  </section>
-
-  <section class="card" style="margin-bottom: 24px;">
-    <h2>Why Blood</h2>
-    <p style="margin-bottom: 8px;">Blood enforces capability limits, resource lifetimes, and hot-path budgets inside the language:</p>
-    <div class="grid-3">
-      <div class="feat">
-        <strong><code>caps: []</code> Determinism</strong>
-        <p><code>engine/</code> declares no OS capabilities. Calling a clock, RNG, or file does not compile.</p>
-      </div>
-      <div class="feat">
-        <strong>Swappable Effect Layers</strong>
-        <p><code>SyncOnce</code> replaces only <code>Fs.sync</code> in ten lines; <code>MemoryOnly</code> runs <code>get_in_memory</code> without filesystem access.</p>
-      </div>
-      <div class="feat">
-        <strong>Linear <code>DiskPermit</code></strong>
-        <p>Only <code>take_turn</code> and <code>try_turn</code> can lend a write permit. Their lock serializes file changes, and the first fatal I/O error blocks all later writes.</p>
-      </div>
-      <div class="feat">
-        <strong>Refinement Types &amp; Trapping Math</strong>
-        <p><code>type Progress = u64 where self &lt;= PROGRESS_FULL</code>, release-mode assertions, and overflow traps catch bad bounds and wraparound.</p>
-      </div>
-      <div class="feat">
-        <strong><code>@budget</code> Hot-Path Traps</strong>
-        <p>Hot-path tests fail if allocations, buffer copies, or instruction steps pass their pinned limits.</p>
-      </div>
-      <div class="feat">
-        <strong>In-Language <code>pkg/verify</code></strong>
-        <p>Bounded state-space exploration and code-to-model refinement run beside production code in one compiler.</p>
-      </div>
-    </div>
   </section>
 
   <section class="card" style="margin-bottom: 24px;" id="verification">
-    <h2>Six verification tiers</h2>
+    <h2>How we test <code>xf</code></h2>
     <p style="margin-bottom: 10px;">
-      Each tier targets a different failure class, from compile-time capability bans to real Linux kernel crash replay (<a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md#six-verification-methods">claims-to-evidence map</a>):
+      Six verification tiers target distinct failure classes, guarded on every commit and push by <a href="https://github.com/pcholakov/xf/blob/main/gate/run.sh"><code>gate/run.sh</code></a> (<a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md#10-claims-to-evidence-map-and-trusted-computing-base">claims-to-evidence map</a>).
     </p>
     <div class="grid-3">
       <div class="feat">
-        <strong>1. Compile-time &amp; static gate</strong>
-        <p><code>engine/</code> declares <code>caps: []</code> (zero OS capabilities), linear <code>DiskPermit</code> enforces Rule 2, and <code>gate/layers.tsv</code> enforces 21 acyclic layers with 0 exceptions.</p>
+        <strong>1. Source and commit checks</strong>
+        <p>Enforces 21 acyclic layers across 58 core files (~14.5k LOC), zero recursion, release-active assertion floors, zero allocation under shared <code>Env</code> locks, 45 pinned historical bugs, and 0 rule exceptions. Raising a cap or weakening a check requires a <code>Checks:</code> line.</p>
       </div>
       <div class="feat">
-        <strong>2. Lean 4 deductive proof</strong>
-        <p><code>proof/budget.lean</code> (1,083 lines, zero <code>sorry</code>s) proves compaction drains every level faster than writes fill it, cross-checked across 12,000 cases with 0 differences.</p>
+        <strong>2. Lean 4 compaction proof</strong>
+        <p><code>proof/budget.lean</code> (1,083 lines, zero <code>sorry</code>s) proves compaction backlog stays bounded for every valid configuration and key distribution, cross-checked against Blood on 12,000 cases with 0 differences. The proof bounds work in bytes; a slow disk can still delay writes.</p>
       </div>
       <div class="feat">
-        <strong>3. Bounded models &amp; replay</strong>
-        <p><code>pkg/verify</code> checks publish, export, log-contract, and lifecycle state machines (223–11,111 states) and replays traces directly against production code.</p>
+        <strong>3. Bounded models</strong>
+        <p><code>pkg/verify</code> checks publish, export, log-contract, and lifecycle state machines (223–11,111 states) and checks the implementation against the models within the explored bounds.</p>
       </div>
       <div class="feat">
-        <strong>4. Deterministic fault simulation</strong>
-        <p>18 injected disk/OS fault modes (lying <code>fsync</code>, misplaced sync, <code>ENOSPC</code>, bit flips, <code>EINTR</code>) across 60,000+ seeds plus exhaustive interleaving tests.</p>
+        <strong>4. Deterministic simulation</strong>
+        <p>18 injected disk and OS fault modes—lying <code>fsync</code>, misplaced sync, <code>ENOSPC</code>, bit flips, <code>EINTR</code>—across 60,000+ seeds plus exhaustive interleaving tests.</p>
       </div>
       <div class="feat">
-        <strong>5. Testing the tests</strong>
-        <p>1,931 automated mutants across all 51 core files, 39 planted fault patches verified on every commit, <code>@budget</code> hot-path traps, and 40,000 ASan/UBSan C-FFI seeds.</p>
+        <strong>5. Mutation, fuzzing, and FFI</strong>
+        <p>1,931 automated mutants across all 51 production files in <code>engine/</code> and <code>disk/</code> (43 documented survivors pinned to source lines), every commit checks that all 39 fault patches still apply, plus coverage fuzzing and 40,000 ASan/UBSan C-FFI seeds.</p>
       </div>
       <div class="feat">
-        <strong>6. Real Linux disks &amp; SurrealDB</strong>
-        <p>Crash &amp; <code>EIO</code> tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code> (ext4/XFS/Btrfs), mandatory 16-minute release soaks, and 136/136 passing on SurrealDB's KVS suite.</p>
+        <strong>6. Real Linux filesystems</strong>
+        <p>Crash and <code>EIO</code> tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code> across ext4, XFS, and Btrfs, plus a mandatory 19-minute accelerated release soak checking leaks, orphan files, and root equality.</p>
       </div>
     </div>
   </section>
 
-  <section class="card" style="margin-bottom: 24px;">
-    <h2>Automated gates</h2>
-    <p style="margin-bottom: 10px;">
-      Most ideas in <code>xf</code> come from existing systems: TigerBeetle, FoundationDB,
-      Aeron, Jepsen, and storage research (<a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a>).
-      Before commits and pushes, <a href="https://github.com/pcholakov/xf/blob/main/gate/run.sh"><code>gate/run.sh</code></a>
-      checks the repo's rules in code. The full gate runs 566 Blood tests across seven parallel shards, 122 Rust tests, strict <code>rustdoc</code>, Clippy, and 39 planted-patch checks in about a minute and a half on 16 cores.
-    </p>
-    <div class="grid-3">
-      <div class="feat">
-        <strong>Layer order and size caps</strong>
-        <p><code>gate/layers.tsv</code> enforces a 21-layer acyclic module graph across 58 core files (~14.5k LOC); <code>gate/surface.tsv</code> caps public items and file lengths per package.</p>
-      </div>
-      <div class="feat">
-        <strong>Assertion and allocation checks</strong>
-        <p><code>gate/density.tsv</code> keeps release-active assertion density above its floor; <code>gate/allocating.tsv</code>, <code>env-lock-calls</code>, and <code>@budget</code> block unexpected heap allocations.</p>
-      </div>
-      <div class="feat">
-        <strong>Commit checks and bug list</strong>
-        <p><code>gate/commit.blood</code> rejects silently weakened checks; <code>gate/bugs.tsv</code> and <code>gate/survivors.tsv</code> pin every logged bug (45) and surviving mutant (of 1,931) to code. <code>gate/exceptions.tsv</code> is empty.</p>
-      </div>
-    </div>
-  </section>
-
-  <section class="card" style="margin-bottom: 24px;">
-    <h2>Measured vs. RocksDB 11.14.0 (Engine <code>09c47fe</code>, Blood 0.0.22 · i7i.4xlarge · ext4)</h2>
+  <section class="card" style="margin-bottom: 24px;" id="benchmarks">
+    <h2>Measured vs. RocksDB 11.14.0</h2>
     <p style="font-size: 13px; margin-bottom: 12px;">
-      Single runs on a workload modeled on Restate's partition store (~900 B records, 200k retained requests, no endorsement implied; 1 GiB cgroup for 1 store, 24 GiB for 24 stores).
+      Single runs on a Restate-modeled partition workload (~900 B records, 200k retained requests, no endorsement implied; 1 GiB cgroup for 1 store, 24 GiB for 24 stores). Both engines return identical reads and final contents. "Split" RocksDB uses one database per partition; "shared" uses one database for all 24.
     </p>
-    <div class="grid-4" style="margin-bottom: 10px;">
-      <div class="metric">
-        <div class="k">1 Store Settled (NVMe / EBS)</div>
-        <div class="v" style="color: var(--green);">20.0k / 11.3k</div>
-        <div class="d">RocksDB: 18.2k / 9.1k rec/s</div>
-      </div>
-      <div class="metric">
-        <div class="k">24 Stores NVMe (16 CPUs)</div>
-        <div class="v" style="color: var(--green);">206k rec/s</div>
-        <div class="d">RocksDB split: 164k w/ comp (196k raw) · shared: 53k (59k raw)</div>
-      </div>
-      <div class="metric">
-        <div class="k">24 Stores EBS (16 CPUs)</div>
-        <div class="v" style="color: #d29922;">91k rec/s</div>
-        <div class="d">RocksDB split: 136k w/ comp (164k raw)</div>
-      </div>
-      <div class="metric">
-        <div class="k">1 Store Cost (8M rec, NVMe)</div>
-        <div class="v" style="color: var(--purple);">4.3× WA · 14 GiB read</div>
-        <div class="d">RocksDB: 5.8× WA · 43 GiB read · 45% more CPU</div>
-      </div>
-    </div>
 
-    <div class="chart-wrap">
+    <div class="chart-wrap" style="margin-top: 0;">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom: 10px;">
+        <strong style="font-size:13px;">Cohort 1: NVMe and EBS on <code>i7i.4xlarge</code> (ext4)</strong>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">single runs · engine 09c47fe · Blood 0.0.22 · predates Env, slab memtables, and Blood 0.0.28/0.0.30</span>
+      </div>
+      <div class="grid-4" style="margin-bottom: 12px;">
+        <div class="metric">
+          <div class="k">1 Store Settled (NVMe / EBS)</div>
+          <div class="v" style="color: var(--green);">20.0k / 11.3k</div>
+          <div class="d">RocksDB: 18.2k / 9.1k rec/s</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores NVMe (16 CPUs)</div>
+          <div class="v" style="color: var(--green);">206k rec/s</div>
+          <div class="d">RocksDB split: 164k including deferred compaction (196k raw) · shared: 53k</div>
+        </div>
+        <div class="metric">
+          <div class="k">24 Stores EBS (16 CPUs)</div>
+          <div class="v" style="color: #d29922;">91k rec/s</div>
+          <div class="d">RocksDB split: 136k including deferred compaction (164k raw)</div>
+        </div>
+        <div class="metric">
+          <div class="k">1 Store Write Amplification &amp; Reads (8M rec, NVMe)</div>
+          <div class="v" style="color: var(--purple);">4.3× · 14 GiB</div>
+          <div class="d">RocksDB: 5.8× · 43 GiB read · 45% more CPU after fill</div>
+        </div>
+      </div>
+
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px;">
-        <strong style="font-size:13px;">Arrival-to-Commit Latency Distribution (ms, log scale · <code>compare/waits.tsv</code>)</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">single runs · 09c47fe · Blood 0.0.22</span>
+        <strong style="font-size:12.5px;">Arrival-to-Commit Latency (ms, log scale · <code>compare/waits.tsv</code>)</strong>
       </div>
       <div class="chart-bar" id="chartBtns"></div>
       <canvas id="waitChart" width="920" height="210" style="width:100%; height:auto; display:block;"></canvas>
       <div class="chart-legend" id="chartLegend"></div>
       <div class="chart-note" id="chartNote"></div>
+      <div class="chart-note">
+        <strong>Caveats:</strong> On 24-store EBS, split RocksDB led (136k including deferred compaction vs. 91k rec/s) because 24 unshared <code>xf</code> caches used more RAM (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB), leaving less Linux page cache, while RocksDB also deferred compaction. RocksDB fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction (<a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md">full findings</a>).
+      </div>
     </div>
-
-    <p style="font-size: 13px; margin-top: 12px;">
-      <strong>Notes:</strong> On 24 stores over EBS, split RocksDB leads (136k with deferred compaction, 164k raw, vs. 91k rec/s) because 24 <code>xf</code> stores used more process memory (6.0 vs. 3.2 GiB) and disk space (26 vs. 19.5 GiB). That left less of the 24 GiB for the page cache. Each store had its own block cache in these runs, which predate <a href="#memory"><code>Env</code></a>. RocksDB also fills an empty store faster (66 s vs. 122 s on NVMe) by deferring compaction, while <code>xf</code> finishes every cycle on time. These runs used <code>09c47fe</code> and Blood <code>0.0.22</code> and have not been repeated on that machine. Releases <code>v0.0.1</code> and <code>v0.0.2</code> pin Blood <code>0.0.23</code> (1.9% more instructions per record; 3.5% slower in memory). Later releases pin <code>0.0.28</code> and <code>0.0.30</code>, which no run on this page uses. Since <code>v0.0.1</code>, <code>xf</code> has a slab-backed B+ tree memtable, single-buffer table indexes, and scan read-ahead (<code>Scan.expect</code>), measured separately in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#scans-from-disk">compare/FINDINGS.md</a> (full distributions in <a href="https://github.com/pcholakov/xf/blob/main/compare/waits.tsv">compare/waits.tsv</a>).
-    </p>
 
     <div class="chart-wrap" id="main-ebs" style="margin-top: 14px;">
       <div style="display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-        <strong style="font-size:13px;"><code>v0.0.3</code>, with a smaller level 1, on a faster EBS volume</strong>
-        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">a91f37b, 24 stores at full speed 00b32c7 · Blood 0.0.23 · EPYC 9R45, 16 cores · gp3, 667 MiB/s write in a test</span>
+        <strong style="font-size:13px;">Cohort 2: Shared <code>Env</code> on faster EBS (EPYC 9R45, 16 cores, gp3)</strong>
+        <span style="font-family:var(--mono); font-size:11px; color:var(--muted);">single runs · a91f37b (64 MiB L1) &amp; 00b32c7 (128 MiB L1) · Blood 0.0.23 · do not compare with Cohort 1</span>
       </div>
-      <div class="grid-4" style="margin-bottom: 0;">
+      <div class="grid-3" style="margin-top: 0;">
         <div class="metric">
           <div class="k">1 Store, 2M records (a91f37b)</div>
           <div class="v" style="color: var(--green);">33.6k rec/s</div>
-          <div class="d">4b6e164: 25.4k · RocksDB: 14.1k rec/s, 95% more CPU after fill</div>
+          <div class="d">4b6e164: 25.4k · RocksDB: 14.1k (95% more CPU after fill)</div>
         </div>
         <div class="metric">
-          <div class="k">1 Store, settled write amplification (a91f37b)</div>
+          <div class="k">1 Store Settled Write Amplification (a91f37b)</div>
           <div class="v" style="color: var(--green);">3.70×</div>
-          <div class="d">4b6e164: 4.56× · RocksDB: 6.33× · counts deferred compaction</div>
+          <div class="d">4b6e164: 4.56× · RocksDB: 6.33×</div>
         </div>
         <div class="metric">
-          <div class="k">1 Store at 4,000 rec/s, p99 / p99.9 (a91f37b)</div>
+          <div class="k">1 Store at 4k/s, p99 / p99.9</div>
           <div class="v" style="color: var(--green);">0.79 / 1.31 ms</div>
-          <div class="d">4b6e164: 1.15 / 2.36 ms · RocksDB: 2.23 / 51.38 ms</div>
+          <div class="d">RocksDB: 2.23 / 51.38 ms</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at 24k rec/s, Peak RSS (a91f37b)</div>
+          <div class="k">24 Stores at 24k/s, Peak RSS</div>
           <div class="v" style="color: var(--green);">2.77 GiB</div>
-          <div class="d">4b6e164: 2.81 GiB · RocksDB split: 3.16 GiB, 42% more CPU after fill</div>
+          <div class="d">RocksDB split: 3.16 GiB (42% more CPU after fill)</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at 24k rec/s, p99 / p99.9 (a91f37b)</div>
+          <div class="k">24 Stores at 24k/s, p99 / p99.9</div>
           <div class="v" style="color: var(--amber);">1.18 / 1.93 ms</div>
           <div class="d">4b6e164: 0.77 / 1.28 ms · RocksDB split: 0.28 / 0.37 ms</div>
         </div>
         <div class="metric">
-          <div class="k">24 Stores at full speed (00b32c7, 128 MiB level 1)</div>
+          <div class="k">24 Stores full speed (00b32c7, 128 MiB L1)</div>
           <div class="v" style="color: var(--amber);">129k rec/s</div>
-          <div class="d">RocksDB split: 204k w/ comp (309k raw) · Peak RSS: <code>xf</code> 3.08 GiB, RocksDB 3.16 GiB</div>
-        </div>
-        <div class="metric">
-          <div class="k">24 Stores at full speed (a91f37b)</div>
-          <div class="v" style="color: var(--muted);">pending</div>
-          <div class="d">needs a rerun on an idle machine</div>
-        </div>
-        <div class="metric">
-          <div class="k">1 and 24 Stores (NVMe)</div>
-          <div class="v" style="color: var(--muted);">pending</div>
-          <div class="d">full comparison pending for 4b6e164 and later</div>
+          <div class="d">RocksDB split: 204k including deferred compaction (309k raw) · RSS 3.08 vs. 3.16 GiB</div>
         </div>
       </div>
       <div class="chart-note">
-        <code>a91f37b</code> has the engine of <code>v0.0.3</code> without its last fix, to how much each level should hold. <code>4b6e164</code> and <code>00b32c7</code> came shortly before <code>v0.0.2</code>. <code>v0.0.4</code> to <code>v0.0.6</code> are not measured here. One run each, on another machine and disk than the runs above, so do not compare the two sets.
-        <code>v0.0.3</code> cuts the default limit of level 1 from 128 to 64 MiB. <code>xf</code> then writes 19% less, and 24 stores fill 17% faster (499 s vs. 605 s).
-        <strong>Open question:</strong> after filling, those 24 stores read 2.6 times as much from the disk and their p99 wait rose to 1.18 ms (vs. 0.77 ms at 4b6e164). The cause is not known yet: earlier compaction into level 3 and page-cache pressure are untested hypotheses, pending controlled reruns.
-        Other programs used 2.7 cores during the 2M-record run of <code>4b6e164</code>, so part of that gain may be noise.
-        RocksDB still fills one store faster (50 s vs. 66 s) and has shorter waits with 24 stores.
-        The 24 <code>xf</code> stores share a 768 MiB cache; RocksDB has 2,048 MiB for cache and memtables.
-        At full speed, both engines moved 571 to 600 MiB/s, about what the volume allows, so the disk was probably the limit. <code>xf</code> at <code>00b32c7</code> wrote 4.57 bytes for each byte received, and RocksDB 2.76 in this short run, with deferred compaction counted.
-        <code>shared_memtables</code> has not been measured.
-        Details are in <a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#003-with-a-smaller-level-1">compare/FINDINGS.md</a>.
+        Releases <code>v0.0.4–v0.0.6</code> and <code>shared_memtables</code> are not measured here. Between <code>4b6e164</code> and <code>a91f37b</code>, writes fell 19% and 24-store fill time fell 17% (499 vs. 605 s); read traffic rose 2.6× and p99 rose 53% (1.18 vs. 0.77 ms). Several changes separate those commits, and the p99 rise remains an open question pending controlled reruns (<a href="https://github.com/pcholakov/xf/blob/main/compare/FINDINGS.md#003-with-a-smaller-level-1">details</a>).
       </div>
     </div>
   </section>
@@ -502,11 +473,11 @@ println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pr
     <div class="links-list">
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md">
         <strong>Paper</strong>
-        <span>Design, determinism, Lean 4 proof, memory budgets, fault tests, automated gates, and RocksDB benchmarks.</span>
+        <span>Design, determinism, Lean 4 proof, memory budgets, fault tests, gates, and benchmarks.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">
         <strong>Blood Tutorial</strong>
-        <span>Primary path: pure engine, disk recovery, linear snapshots, operators, loans, and exports.</span>
+        <span>Pure engine, disk recovery, linear snapshots, operators, loans, and exports.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">
         <strong>Rust Tutorial</strong>
@@ -518,11 +489,11 @@ println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pr
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/FAULTS.md">
         <strong>Fault Model</strong>
-        <span>Ten rules for store durability, seven for exports and imports, and real Linux fsync failure tests.</span>
+        <span>Ten rules for store durability, seven for exports/imports, and Linux fsync tests.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/C_API.md">
         <strong>C ABI Reference</strong>
-        <span>Opaque handles, status codes, host callbacks, and how long lent bytes stay valid.</span>
+        <span>Opaque handles, status codes, host callbacks, and lent-byte lifetimes.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/ARCHITECTURE.md">
         <strong>Architecture</strong>
@@ -530,26 +501,40 @@ println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pr
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/STATIC_MEMORY.md">
         <strong>Bounded Memory</strong>
-        <span>What each <code>Env</code> budget covers, what happens when it fills, and what it leaves out.</span>
+        <span>What each <code>Env</code> budget covers, relief steps, and what stays outside.</span>
       </a>
       <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/docs/STYLE.md">
         <strong>Style</strong>
         <span>Language-neutral rules for design, safety, verification, and prose.</span>
       </a>
-      <a class="doc-link" href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">
-        <strong>Credits &amp; Prior Art</strong>
-        <span>The systems, papers, and books that xf draws from.</span>
-      </a>
     </div>
   </section>
 
   <footer>
-    <span><code>xf</code> v0.0.6 · writes XFM8 / XFT5, which releases up to v0.0.5 cannot open (experimental; formats and interfaces change before 1.0) · Written in Blood · Rust crate in <code>rust/</code></span>
-    <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a> · Apache 2.0</span>
+    <span><code>xf</code> v0.0.6 · Apache 2.0</span>
+    <span><a href="https://github.com/pcholakov/xf">github.com/pcholakov/xf</a> · <a href="https://github.com/pcholakov/xf/blob/main/CREDITS.md">Credits</a></span>
   </footer>
 </div>
 <script>
 (() => {
+  // Quick-start language tabs.
+  const tabs = document.querySelectorAll('.code-tab');
+  const blocks = {
+    rust: document.getElementById('code-rust'),
+    blood: document.getElementById('code-blood'),
+  };
+  tabs.forEach(tab => {
+    tab.addEventListener('click', () => {
+      const lang = tab.dataset.lang;
+      tabs.forEach(t => {
+        const active = t === tab;
+        t.classList.toggle('active', active);
+        t.setAttribute('aria-selected', String(active));
+      });
+      Object.entries(blocks).forEach(([k, el]) => { el.hidden = k !== lang; });
+    });
+  });
+
   const PCTS = ['p50', 'p90', 'p99', 'p99.9', 'p99.99', 'max'];
   const SCENARIOS = [
     {
@@ -565,7 +550,7 @@ println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pr
     {
       id: 'p24_nvme_24k',
       label: '24 Stores · NVMe · 24k/s',
-      note: '1,000 rec/s per partition. Split RocksDB has the tightest max (1.8 ms); xf is 0.5 ms p99 / 0.7 ms p99.9 / 3.8 ms max.',
+      note: '1,000 rec/s per partition. Split RocksDB has the lowest maximum latency (1.8 ms); xf is 0.5 ms p99 / 0.7 ms p99.9 / 3.8 ms max.',
       series: [
         { name: 'xf (helper)', color: '#58a6ff', vals: [0.074, 0.125, 0.451, 0.672, 1.02, 3.84] },
         { name: 'RocksDB split', color: '#3fb950', vals: [0.074, 0.160, 0.401, 0.516, 1.08, 1.79] },
@@ -585,7 +570,7 @@ println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pr
     {
       id: 'p1_nvme_1k',
       label: '1 Store · NVMe · 1k/s',
-      note: 'Single partition (1 GiB cgroup). Equal p99 (0.7 ms); RocksDB has lower p99.9 (1.1 vs. 1.4 ms) and max (1.9 vs. 3.8 ms).',
+      note: 'Single partition (1 GiB cgroup). Both round to 0.7 ms at p99; RocksDB has lower p99.9 (1.1 vs. 1.4 ms) and max (1.9 vs. 3.8 ms).',
       series: [
         { name: 'xf (helper)', color: '#58a6ff', vals: [0.096, 0.160, 0.721, 1.38, 2.10, 3.78] },
         { name: 'RocksDB', color: '#3fb950', vals: [0.102, 0.221, 0.705, 1.08, 1.44, 1.87] },
