@@ -198,19 +198,40 @@
   <section class="grid-3" style="margin-bottom: 24px; margin-top: 0;">
     <a class="card demo-card" href="pacing.html">
       <span class="demo-tag">Interactive Demo</span>
-      <h3>Cycle &amp; Compaction Pacing Explorer →</h3>
+      <h3>Compaction Pacing →</h3>
       <p>Scrub through cycles, toggle the helper thread, inject early checkpoints, and watch odd/even levels drain without L0 write stalls.</p>
     </a>
     <a class="card demo-card" href="memory.html">
       <span class="demo-tag">Interactive Demo</span>
-      <h3>Bounded &amp; Preallocated Memory Explorer →</h3>
+      <h3>Bounded Memory (<code>Env</code>) →</h3>
       <p>Toggle prefaulted 1 MiB slabs and shared pools, trigger the 4-step metadata relief ladder, and watch trap isolation reclaim memory without altering roots.</p>
     </a>
     <a class="card demo-card" href="crash.html">
       <span class="demo-tag">Interactive Demo</span>
-      <h3>Crash &amp; <code>fsync</code>-Failure Stepper →</h3>
+      <h3>Crash &amp; <code>fsync</code> Stepper →</h3>
       <p>Step through the Linux page cache and disk during a publish. Inject <code>EIO</code>, <code>SIGKILL</code>, or power loss, or plant a Rule 1–3 bug to see how recovery loses data.</p>
     </a>
+  </section>
+
+  <section class="card" style="margin-bottom: 24px;">
+    <h2>Quick start (Rust)</h2>
+    <p style="margin-bottom: 10px;">
+      Feed ordered records from your log, publish durable roots, read concurrently through lock-free cloned <code>Reader</code>s, and compare a single 32-byte BLAKE3 root hash across replicas (<a href="https://github.com/pcholakov/xf/blob/main/docs/TUTORIAL.md">full Rust tutorial</a> · <a href="https://github.com/pcholakov/xf/blob/main/docs/BLOOD_TUTORIAL.md">Blood tutorial</a>):
+    </p>
+    <pre><code>use xf::{Config, LocalOptions, LogRange, NoOperators, Store, Write};
+
+let config = Config::default().staggered(partition, total_partitions)?;
+let mut store = Store::create(dir, LogRange::default(), config, LocalOptions::default(), NoOperators)?;
+store.start_helper()?; // optional background compaction &amp; publishing
+
+store.apply(1, &amp;[Write::Put { key: b"acct:1", value: b"100" }], false)?;
+store.apply(2, &amp;[Write::Put { key: b"acct:2", value: b"200" }], true)?; // checkpoint
+store.publish()?; // durable up to LSN 2; safe to trim log up to progress.durable
+
+let progress = store.progress()?;
+let reader = store.reader()?; // clone across threads (lock-free 64-slot pool)
+assert_eq!(reader.get(b"acct:1")?.as_deref(), Some(&amp;b"100"[..]));
+println!("durable={} root={:02x?}", progress.durable, progress.root);</code></pre>
   </section>
 
   <section class="card" style="margin-bottom: 24px;" id="memory">
@@ -311,6 +332,39 @@
       <div class="feat">
         <strong>In-Language <code>pkg/verify</code></strong>
         <p>Bounded state-space exploration and code-to-model refinement run beside production code in one compiler.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom: 24px;" id="verification">
+    <h2>Six verification tiers</h2>
+    <p style="margin-bottom: 10px;">
+      Each tier targets a different failure class, from compile-time capability bans to real Linux kernel crash replay (<a href="https://github.com/pcholakov/xf/blob/main/docs/PAPER.md#six-verification-methods">claims-to-evidence map</a>):
+    </p>
+    <div class="grid-3">
+      <div class="feat">
+        <strong>1. Compile-time &amp; static gate</strong>
+        <p><code>engine/</code> declares <code>caps: []</code> (zero OS capabilities), linear <code>DiskPermit</code> enforces Rule 2, and <code>gate/layers.tsv</code> enforces 21 acyclic layers with 0 exceptions.</p>
+      </div>
+      <div class="feat">
+        <strong>2. Lean 4 deductive proof</strong>
+        <p><code>proof/budget.lean</code> (1,083 lines, zero <code>sorry</code>s) proves compaction drains every level faster than writes fill it, cross-checked across 12,000 cases with 0 differences.</p>
+      </div>
+      <div class="feat">
+        <strong>3. Bounded models &amp; replay</strong>
+        <p><code>pkg/verify</code> checks publish, export, log-contract, and lifecycle state machines (223–11,111 states) and replays traces directly against production code.</p>
+      </div>
+      <div class="feat">
+        <strong>4. Deterministic fault simulation</strong>
+        <p>18 injected disk/OS fault modes (lying <code>fsync</code>, misplaced sync, <code>ENOSPC</code>, bit flips, <code>EINTR</code>) across 60,000+ seeds plus exhaustive interleaving tests.</p>
+      </div>
+      <div class="feat">
+        <strong>5. Testing the tests</strong>
+        <p>1,931 automated mutants across all 51 core files, 39 planted fault patches verified on every commit, <code>@budget</code> hot-path traps, and 40,000 ASan/UBSan C-FFI seeds.</p>
+      </div>
+      <div class="feat">
+        <strong>6. Real Linux disks &amp; SurrealDB</strong>
+        <p>Crash &amp; <code>EIO</code> tests on LazyFS, <code>dm-log-writes</code>, and <code>dm-flakey</code> (ext4/XFS/Btrfs), mandatory 16-minute release soaks, and 136/136 passing on SurrealDB's KVS suite.</p>
       </div>
     </div>
   </section>
