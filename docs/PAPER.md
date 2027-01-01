@@ -278,12 +278,12 @@ The six methods check different failure modes:
 | 2. Deductive proof | Lean 4 (`proof/budget.lean`) + 12,000-case conformance | Model: compaction backlog stability and the per-record work bound (`config_record_work_max`) for all valid configurations. Implementation: agreement on the tested cases. |
 | 3. Bounded models + conformance | `pkg/verify` (`publish_order`, `export_order`, `log_contract`, `root_lifecycle`, `adoption`) + code replay | Protocol state machines (223–11,111 states) and agreement between code and model within the checked bounds |
 | 4. Deterministic simulation | Seeded single-thread turn scheduler with a different mix of work per seed (`Turns.Lock`, `Turns.Disk`, `Nemesis` with `fsync` amnesia, too many open files (`EMFILE`), a read-only filesystem (`EROFS`), interrupted calls (`EINTR`), short reads/writes, random `readdir` order, zeroed/swapped/truncated files, and hung syncs) + bounded exhaustive `every_order_tests` | 60,000+ multi-thread fault/crash/export seeds; linearizable reader histories; in-memory reads during hung `fsync` |
-| 5. Mutation, fuzzing + runtime budgets | `gate/mutate.sh` plants 1,782 mutants in 40 of the 47 production files of `engine/` and `disk/`, those that hold data or decide where it goes (`gate/mutants.blood`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 C-boundary seeds under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite gaps, untrusted input decoding, hot-path regressions, FFI safety |
+| 5. Mutation, fuzzing + runtime budgets | `gate/mutate.sh` plants 1,931 mutants across all 51 production files of `engine/` and `disk/` (`gate/mutants.blood`); 39 planted fault patches (`trial/planted/`, `trial/soak/planted/`); coverage fuzzers (`trial/fuzz.sh`); hot-path `@budget` allocation/copy/step traps (`92061b3`); 40,000 C-boundary seeds under AddressSanitizer (ASan) and UndefinedBehaviorSanitizer (UBSan) (`trial/boundary.sh`); safe Rust model test (`rust/tests/model.rs`) | Test-suite gaps, untrusted input decoding, hot-path regressions, FFI safety |
 | 6. Real Linux filesystems | LazyFS kills (180 process lifetimes, 842 exports); `dm-log-writes` replay at each flush and with torn sectors on stores and imports (`9e75691`) across ext4/XFS/Btrfs; `dm-flakey` failed syncs (270 failures across ext4/XFS/Btrfs); multi-day two-replica soak (`trial/soak/`) | Kernel page-cache, journal, and I/O-error (`EIO`) behavior |
 
 ### Real bugs caught along the way (`gate/bugs.tsv`)
 
-`gate/bugs.tsv` links every bug found after its commit to a permanent regression test. It has 38 entries. Selected examples:
+`gate/bugs.tsv` links every bug found after its commit to a permanent regression test. It has 45 entries. Selected examples:
 
 | Found by | Bug | Root cause |
 |---|---|---|
@@ -305,7 +305,7 @@ The six methods check different failure modes:
 
 ### Testing the tests
 
-We test the suites by planting bugs. `faulty_disk_tests` catches 24 of 24 storage-rule mutants. `dm-log-writes` catches 4 of 5 missing-sync mutants on all three filesystems. The Rule 2 simulator catches all 3 unlocked-step mutants within 215 seeds.
+We test the suites by planting bugs. Thirty-nine planted fault patches in `trial/planted/` and `trial/soak/planted/` are verified to apply cleanly on every commit. `faulty_disk_tests` catches 24 of 24 storage-rule mutants. `dm-log-writes` catches 4 of 5 missing-sync mutants on all three filesystems. The Rule 2 simulator catches all 3 unlocked-step mutants within 215 seeds.
 
 ---
 
@@ -317,7 +317,7 @@ Coding agents write most of the day-to-day code. We are testing whether independ
 
 ### Checking code and commit rules
 
-After hook installation, Git runs [`gate/run.sh`](../gate/README.md) before every commit and push. It runs quick checks before a commit, and everything before a push. The gate checks code structure, module dependencies, links, assertion density, public API size, recursion, and commit messages. `gate/gate_tests.blood` checks that the gate rejects violations. Maintainers run mutation testing (`gate/mutate.sh`) and the 19-minute small soak (`trial/soak/small.sh`) by hand. The soak checks its own results and must pass before each release.
+After hook installation, Git runs [`gate/run.sh`](../gate/README.md) before every commit and push. It runs quick checks before a commit, and everything before a push. The gate checks code structure, module dependencies, links, C API doc sync, assertion density, public API size, recursion, Rust formatting, Clippy, strict `rustdoc`, fast `trial/soak` unit tests, planted-patch applicability, and commit messages. `gate/gate_tests.blood` checks that the gate rejects violations. Maintainers run mutation testing (`gate/mutate.sh`) and the 16-minute small soak (`trial/soak/small.sh`) by hand. The soak checks its own results and must pass before each release.
 
 **The full gate takes about a minute and a half on a 16-core machine.** It took about 8.5 minutes before `f855d2d`. It splits the Blood test files into seven shards that run at the same time. Four hold the slowest files and run as release builds. The other three run as development builds, and hold every test with a `@budget`. The gate compares the number of tests that ran with the list from `blood test --list .`, so a shard cannot drop a test unnoticed. It finds the Rust test targets through `cargo metadata` and runs them in parallel too. For work in progress, `gate/run.sh fast` runs a subset in about a minute.
 
@@ -347,7 +347,7 @@ The gates check only specified rules. Lean proves properties of a mathematical m
 
 `embed/` exposes a C application binary interface (ABI) over boxed Blood handles (`std.hot`). Operators use in-place buffers; reads lend memory without copying through `xf_host_lend`. The boundary catches Blood traps (`XF_TRAPPED`) and host operator panics without unwinding across C. A trapped handle stays unusable and allocated until process exit. In a shared `Env`, the host can still reclaim what that store reserved (Section 5). The Rust binding (`rust/`) wraps the ABI in borrow-checked `Snapshot` and `Scan` handles that lend slices directly from Blood's memory. It also supports an optional helper thread.
 
-`Reader` in Rust serves point reads from any thread. A reader and its clones share a pool of up to 64 handles, so that many reads can run at once. A `get` whose answer is in memory usually takes no snapshot slot. The exception is a key whose versions in a memtable span more than one slice: more than 4,096 versions, or more than 256 KiB across several versions. That read needs a snapshot even in memory, so it can fail with `TooBusy` or `SnapshotTooOld`. In `trial cost` at `2ff750b`, a read without a snapshot takes 614 ns from a cached block and 355 ns from the memtable. With a snapshot for each call, these reads take 827 and 533 ns.
+`Reader` in Rust serves point reads from any thread. A reader and its clones share a lock-free pool of up to 64 handles with per-clone slot affinity, so that many reads run in parallel without mutex contention (falling back to the base mutex only for `snapshot()` or when all 64 slots are busy). A `get` whose answer is in memory usually takes no snapshot slot. The exception is a key whose versions in a memtable span more than one slice: more than 4,096 versions, or more than 256 KiB across several versions. That read needs a snapshot even in memory, so it can fail with `TooBusy` or `SnapshotTooOld`. In `trial cost` at `2ff750b`, a read without a snapshot takes 614 ns from a cached block and 355 ns from the memtable. With a snapshot for each call, these reads take 827 and 533 ns. `Scan::peek` lends the next pair without advancing, and `Store::read_config` reads and verifies a store's manifest configuration without locking or opening the directory (so hosts can size `EnvConfig::for_store` before `Store::open_in`).
 
 [C_API.md](C_API.md) documents handles, wire formats, lifetime rules, and measured FFI overhead (`+8` to `+25` ns on reads).
 
@@ -533,7 +533,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, `try_seal` in `0.0.5`, and formats `XFM8`/`XFT5`, concurrent read-mostly locks, lock-free `Reader` clones, and chunked compaction reads in `0.0.6`. **No release has had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, `try_seal` in `0.0.5`, formats `XFM8`/`XFT5`, concurrent read-mostly locks, lock-free `Reader` clones, and chunked compaction reads in `0.0.6`, and Blood `0.0.30` and `Store::read_config` after `0.0.6`. **No release has had a 24-hour soak yet.**
 
 ---
 
@@ -554,7 +554,7 @@ The first run had similar results: 48.7 million records and 13,747 equal roots (
 | The current format's bytes match its golden files on x86-64 and ARM64 | `blood test disk/tests/golden_tests.blood` & `.github/workflows/gate.yml` |
 | Rust FFI boundary passes the exercised panic and fuzz cases under sanitizers | `trial/boundary.sh` (ASan + UBSan) & `cd rust && cargo test --release` |
 | The benchmark figures of Section 9 | `compare/summary.tsv` has a line for each run in the tables of Section 9; `trial cost` repeats the timings of single calls |
-| Mutation analysis covers the 40 production files of `engine/` and `disk/`, of 47, that hold data or decide where it goes, and records surviving mutants | `gate/mutants.blood` (`MUTATED`), `gate/mutate.sh` + `gate/survivors.tsv` |
+| Mutation analysis covers all 51 production files of `engine/` and `disk/`, and records surviving mutants | `gate/mutants.blood` (`MUTATED`), `gate/mutate.sh` + `gate/survivors.tsv` |
 
 ### Trusted Computing Base
 

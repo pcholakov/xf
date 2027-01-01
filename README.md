@@ -22,9 +22,10 @@ This is an experiment. The interface and the files change without notice.
 
 ## Try it
 
-It takes Linux on x86-64, Git, Rust, `clang` 16 or newer, and the version of
-[Blood](https://github.com/anomalyco/blood) that [`workspace.blood`](workspace.blood) names. Newer
-versions of Blood may refuse this repository, so install that one:
+It takes Linux (x86-64 with `clang` 16 or newer, or ARM64 with `clang` 18 or newer), Git, Rust,
+and the version of [Blood](https://github.com/anomalyco/blood) that
+[`workspace.blood`](workspace.blood) names. Newer versions of Blood may refuse this repository, so
+install that one:
 
 ```sh
 git clone https://github.com/pcholakov/xf && cd xf
@@ -137,7 +138,7 @@ rest.
 The store also lasts. For 24 hours, two replicas of 78 GiB, with 16 GiB of memory for both, each took 50.8
 million records through 93 kills and 108 simulated power cuts. All 15,083 roots that both had were
 equal ([how](docs/FAULTS.md)). That was `a8d1c93`, before the new memtable, the faster scans and the
-new table indexes in memory. None of them changes the files, and 0.0.1 passed a 16-minute
+new table indexes in memory. Each release through 0.0.6 passed the 16-minute
 [soak](trial/soak/README.md) at 1/64 of the size. No release has had a 24-hour soak yet.
 
 ## Find your way
@@ -162,7 +163,7 @@ new table indexes in memory. None of them changes the files, and 0.0.1 passed a 
 | [Paper](docs/PAPER.md) | Start here: design, determinism, Lean proof, fault tests, automated gates, and benchmarks. |
 | [Blood Tutorial](docs/BLOOD_TUTORIAL.md) | Five-step Blood walkthrough: pure engine, disk recovery, linear snapshots, merge operators, loans, and exports. |
 | [Rust Tutorial](docs/TUTORIAL.md) | Five-step Rust walkthrough from LSN replay to scans, merge operators, and live exports. |
-| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 20 dependency layers, and how writes, reads, loans, and exports move through the code. |
+| [Architecture](docs/ARCHITECTURE.md) | Package boundaries, the 21 dependency layers, and how writes, reads, loans, and exports move through the code. |
 | [Integrating](docs/INTEGRATING.md) | One-page caller contract: the six duties, recovery recipe, and error matrix. |
 | [Goals](docs/GOALS.md) | Current scorecard, subsystem targets, measurement commands, and milestone order. |
 | [Design](docs/DESIGN.md) | Full design note: alternatives rejected, sizing math, assurance table, and milestones. |

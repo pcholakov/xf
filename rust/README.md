@@ -9,9 +9,9 @@ This is an experiment. The interface and the files change without notice.
 
 ## Build
 
-It takes Rust, `clang` 16 or newer, and the version of [Blood](https://github.com/anomalyco/blood)
-that `workspace.blood` names, with `blood` on the path. [Try it](../README.md#try-it) says how to
-install that version. The crate is only tested on Linux on x86-64. Then, in this directory:
+It takes Rust, `clang` (16 or newer on Linux x86-64, 18 or newer on Linux ARM64), and the version
+of [Blood](https://github.com/anomalyco/blood) that `workspace.blood` names, with `blood` on the
+path. [Try it](../README.md#try-it) says how to install that version. Then, in this directory:
 
 ```sh
 cargo run --release --example words
@@ -41,10 +41,13 @@ that another store is made from. `cargo doc --open` describes every call. In sho
 
 - **`Store`** applies records, on one thread at a time. `start_helper` moves most of its work to
   another. With a helper, `seal` applies a checkpoint without waiting for its tables, `try_apply`
-  and `try_seal` return `false` instead of waiting, and `progress` never waits. See
-  [If the thread must not wait](../docs/INTEGRATING.md#if-the-thread-must-not-wait).
+  and `try_seal` return `false` instead of waiting, and `progress` never waits. `Store::read_config`
+  reads a store's verified manifest `Config` without locking or opening it (for sizing
+  `EnvConfig::for_store` before `Store::open_in`), and `Store::config` returns the active `Config`.
+  See [If the thread must not wait](../docs/INTEGRATING.md#if-the-thread-must-not-wait).
 - **`Snapshot`** and **`Scan`** read, on any thread. They lend the bytes they find until the next
-  call, so nothing is copied or allocated for it. Copy what must live longer.
+  call (`Scan::peek` lends the next pair without advancing), so nothing is copied or allocated for
+  it. Copy what must live longer.
 - **`Reader`** gets single keys on any thread, without a snapshot when the answer is in memory and
   the key's versions fit in one lock slice; a multi-slice read takes a snapshot and can fail with
   `TooBusy` or `SnapshotTooOld`. It also takes snapshots for other threads. Give each thread a clone.
