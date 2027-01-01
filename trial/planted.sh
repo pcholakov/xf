@@ -38,7 +38,7 @@ check() {
             # The release build refuses the tests that a fuzzer can drive, which ran just now.
             blood test --release . > "$2/tests" 2>&1 || true
             cat "$2/tests"
-            grep -q '^listed=.* failed=0 ' "$2/tests"
+            grep -qE '^(ok )?listed=.* passed=[1-9][0-9]* failed=0 ' "$2/tests"
             ;;
         rust) (cd rust && cargo test --quiet --release) ;;
         simulator) trial/simulate.sh 1:1000000000 "$each" ;;
