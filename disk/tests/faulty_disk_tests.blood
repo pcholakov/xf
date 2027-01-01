@@ -66,7 +66,7 @@ pub enum Fault {
 pub const CORRUPTIONS: [Fault; 4] = [.SyncMisplaced, .ReadStale, .ReadMisplaced, .BitFlips]
 
 /// Where a fault can strike.
-@derive(Eq, Copy)
+@derive(Eq, Copy, Show)
 pub enum FaultPoint {
     Sync,
     Write,
@@ -100,6 +100,18 @@ pub fn Fault.point(f: Fault) -> FaultPoint {
 /// A fault that strikes once, after `remaining - 1` more calls it could have struck.
 @derive(Copy)
 pub struct Injection { pub fault: Fault, pub remaining: u64 }
+
+/// One call that a fault can strike. A phase of the code under test makes the same calls whenever
+/// it starts from the same disk, so what one run did says where to strike the next.
+@derive(Eq, Show)
+pub struct FaultSite {
+    pub phase: str,
+    pub point: FaultPoint,
+    pub path: str,
+    /// Which one it is of the phase's calls at this point and path. Counts from one.
+    pub occurrence: u64,
+    pub struck: Option<Fault>,
+}
 
 pub struct DiskFile {
     pub is_dir: bool,
@@ -139,6 +151,9 @@ pub struct FaultyDisk {
     pub handles: Vec<Option<Handle>>,
     pub injections: Vec<Injection>,
     pub fired: Vec<Fault>,
+    /// What the calls belong to that `lineage` gets. Empty if it gets none.
+    pub phase: str,
+    pub lineage: Vec<FaultSite>,
     pub is_halted: bool,
     pub is_read_only: bool,
     /// How many bytes all files may have together.
@@ -163,6 +178,12 @@ pub shareable service Nemesis {
     fn power_loss()
     /// The disk as it is now.
     fn state() -> FaultyDisk
+    /// Puts another disk in its place. No descriptor may be open.
+    fn restore(disk: FaultyDisk)
+    /// Forgets the calls noted before, and notes those of `phase` from now on.
+    fn trace(phase: str)
+    /// The calls noted since then, in order.
+    fn lineage() -> Vec<FaultSite>
 }
 
 /// An empty, honest disk. `seed` decides everything that is left to chance.
@@ -209,6 +230,18 @@ pub layer Nemesis.Fresh(seed: u64): Nemesis {
         std.sync.Shared.with_mutex<FaultyDisk, ()>(disk, |mut d: FaultyDisk| { d.power_loss() })
     }
     fn state() -> FaultyDisk { std.sync.Shared.with_mutex(disk) { mut d => d.clone() } }
+    fn restore(next: FaultyDisk) {
+        std.sync.Shared.with_mutex(disk) { mut d => { d = next.clone() } }
+    }
+    fn trace(phase: str) {
+        std.sync.Shared.with_mutex(disk) { mut d => {
+            d.phase = phase.clone()
+            d.lineage = []
+        } }
+    }
+    fn lineage() -> Vec<FaultSite> {
+        std.sync.Shared.with_mutex(disk) { mut d => d.lineage.clone() }
+    }
 }
 
 /// Puts the faulty disk where `std.sys.SimFs` expects Blood's own.
@@ -230,6 +263,8 @@ pub fn FaultyDisk.new(seed: u64) -> FaultyDisk {
         handles: [],
         injections: [],
         fired: [],
+        phase: "",
+        lineage: [],
         is_halted: false,
         is_read_only: false,
         capacity: .None,
@@ -242,7 +277,7 @@ priv fn FaultyDisk.shared(seed: u64) -> std.sync.Shared<std.sync.Mutex<FaultyDis
 }
 
 /// Counts one call at `point`, and returns the fault that strikes it.
-priv fn FaultyDisk.strike(mut d: FaultyDisk, point: FaultPoint) -> Option<Fault> {
+priv fn FaultyDisk.strike(mut d: FaultyDisk, point: FaultPoint, path: str) -> Option<Fault> {
     let struck: Option<Fault> = .None
     for i in 0..d.injections.len() {
         if d.injections[i].fault.point() != point { continue }
@@ -258,6 +293,14 @@ priv fn FaultyDisk.strike(mut d: FaultyDisk, point: FaultPoint) -> Option<Fault>
     }
     d.injections.retain { i => i.remaining > 0 }
     if struck is .Some(fault) { d.fired.push(fault) }
+    if !d.phase.is_empty() {
+        let occurrence: u64 = 1
+        for site in d.lineage {
+            if site.point == point && site.path == path { occurrence += 1 }
+        }
+        let phase = d.phase.clone()
+        d.lineage.push(FaultSite { phase, point, path: path.clone(), occurrence, struck })
+    }
     struck
 }
 
@@ -265,7 +308,7 @@ priv fn eio(path: str) -> std.sys.IoError { std.sys.io_of(std.os.EIO, path) }
 
 /// Counts one call that changes something.
 priv fn FaultyDisk.step(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
-    match d.strike(.Step) {
+    match d.strike(.Step, path) {
         .Some(.TurnsReadOnly) => { d.is_read_only = true }
         .Some(_) => {
             d.is_halted = true
@@ -278,7 +321,7 @@ priv fn FaultyDisk.step(mut d: FaultyDisk, path: str) fails { std.sys.IoError } 
 
 /// Counts one call that opens something.
 priv fn FaultyDisk.count_open(mut d: FaultyDisk, path: str) fails { std.sys.IoError } {
-    if d.strike(.Open) is .Some(_) { fail std.sys.io_of(std.os.EMFILE, path) }
+    if d.strike(.Open, path) is .Some(_) { fail std.sys.io_of(std.os.EMFILE, path) }
 }
 
 /// Whether a signal can end the call early.
@@ -313,7 +356,7 @@ priv fn FaultyDisk.create(mut d: FaultyDisk, path: str, is_dir: bool) -> u64
     if d.names.contains(path) { fail std.sys.io(std.sys.IoKind.Exists, path) }
     if !d.is_dir(parent_of(path)) { fail std.sys.io(std.sys.IoKind.NotFound, path) }
     d.step(path)?
-    if d.strike(.Name) is .Some(_) { fail eio(path) }
+    if d.strike(.Name, path) is .Some(_) { fail eio(path) }
     let file = d.files.len()
     d.files.push(DiskFile { is_dir, cached: [], on_disk: [], dirty: Set.new(), former: .None })
     d.names.insert(path.clone(), file)
@@ -403,7 +446,7 @@ priv fn FaultyDisk.write(mut d: FaultyDisk, fd: i32, bytes: Vec<u8>) fails { std
     let h = d.handle(fd)?
     if !h.can_write { fail std.sys.io_of(std.os.EBADF, h.path) }
     d.step(h.path)?
-    let struck = d.strike(.Write)
+    let struck = d.strike(.Write, h.path)
     let count: u64 = match struck {
         .Some(.WriteFails) => 0
         .Some(.WriteShort) => bytes.len() / 2 // Rounds down, so at least one byte is missing.
@@ -483,7 +526,7 @@ priv fn FaultyDisk.sync_dir(mut d: FaultyDisk, dir: str, struck: Option<Fault>) 
 priv fn FaultyDisk.sync(mut d: FaultyDisk, fd: i32) fails { std.sys.IoError } {
     let h = d.handle(fd)?
     d.step(h.path)?
-    let struck = d.strike(.Sync)
+    let struck = d.strike(.Sync, h.path)
     if struck is .Some(.NeighbourSyncFails) {
         if d.is_dir(h.path) && !d.is_locked(h.file) { d.sync_dir(h.path, struck) }
         struck = .None
@@ -499,7 +542,7 @@ priv fn FaultyDisk.contents(mut d: FaultyDisk, file: u64, path: str) -> Vec<u8>
     if d.files[file].is_dir { fail std.sys.io(std.sys.IoKind.IsDir, path) }
     let bytes = d.files[file].cached.clone()
     let zeros = Vec.zeroed_u8(bytes.len())
-    match d.strike(.Read) {
+    match d.strike(.Read, path) {
         .Some(.ReadFails) => fail eio(path)
         .Some(.ReadStale) => d.files[file].former.clone() ?? zeros
         .Some(.ReadMisplaced) => match d.other_file(file) {
@@ -546,7 +589,7 @@ priv fn FaultyDisk.rename(mut d: FaultyDisk, from: str, to: str) fails { std.sys
     }
     if d.is_dir(to) { fail std.sys.io(std.sys.IoKind.IsDir, to) }
     d.step(from)?
-    if d.strike(.Name) is .Some(_) { fail eio(from) }
+    if d.strike(.Name, from) is .Some(_) { fail eio(from) }
     if d.names.get_cloned(to) is .Some(replaced) {
         d.files[file].former = .Some(d.files[replaced].cached.clone())
     }
@@ -563,7 +606,7 @@ priv fn FaultyDisk.remove(mut d: FaultyDisk, path: str) fails { std.sys.IoError 
         }
     }
     d.step(path)?
-    let is_struck = d.strike(.Remove) is .Some(_)
+    let is_struck = d.strike(.Remove, path) is .Some(_)
     if !is_struck || d.random.below(2) == 0 {
         let change: NameChange = .Unbind { path: path.clone() }
         change.land(mut d.names)
@@ -601,7 +644,7 @@ priv fn FaultyDisk.lock(mut d: FaultyDisk, fd: i32, how: std.os.FlockMode)
     fails { std.sys.IoError }
 {
     let h = d.handle(fd)?
-    let struck: Option<Fault> = if d.is_dir(h.path) { .None } else { d.strike(.Lock) }
+    let struck: Option<Fault> = if d.is_dir(h.path) { .None } else { d.strike(.Lock, h.path) }
     match struck {
         .None => {}
         .Some(.DirectoryUsed) => {
@@ -669,7 +712,7 @@ pub fn FaultyDisk.run(mut d: FaultyDisk, op: std.sim.SimOp) -> std.sim.SimOut
         return .Done
     }
     if d.is_halted { fail eio("") }
-    if can_wait(op) && d.strike(.Wait) is .Some(_) { fail std.sys.io_of(std.os.EINTR, "") }
+    if can_wait(op) && d.strike(.Wait, "") is .Some(_) { fail std.sys.io_of(std.os.EINTR, "") }
     match op {
         .Read { path } => {
             d.count_open(path)?

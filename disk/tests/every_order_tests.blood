@@ -216,15 +216,8 @@ priv fn try_orders(spare: u64, fault: Fault, nth: u64) -> Orders
     }
 }
 
-/// More than there are steps, so that the fault never strikes.
-priv const NEVER: u64 = 1000
-
 test "a store and its helper are right in every order around one publish" {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
-        let honest = try_orders(2, .SyncFails, NEVER)?
-        assert honest.wrong == ""
-        assert honest.count > 2000
-        assert honest.back == honest.count
         let faults: Vec<(Fault, u64, u64)> = [
             (.SyncFails, 2, 5), (.NameFails, 1, 5), (.RemoveFails, 1, 3), (.Halts, 1, 15),
         ]
@@ -233,7 +226,14 @@ test "a store and its helper are right in every order around one publish" {
             loop {
                 let all = try_orders(spare, fault, points + 1)?
                 assert all.wrong == ""
-                if all.struck == 0 { break }
+                if all.struck == 0 {
+                    // The fault came after the last sync, so these are the orders without any.
+                    if fault == .SyncFails {
+                        assert all.count > 2000
+                        assert all.back == all.count
+                    }
+                    break
+                }
                 points += 1
             }
             assert points >= least

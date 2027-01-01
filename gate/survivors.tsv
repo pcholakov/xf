@@ -16,7 +16,6 @@ engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= 
 engine/compress.blood	copy_match	if distance >= 16 && count <= 32 && to + 32 <= out.len() {	if distance >= 16 && count <= 32 && to + 32 < out.len() {	The last 32 bytes of the output are copied right by either branch.
 engine/compress.blood	decompress	out.reserve_u8(bytes)		Only saves moving a large output each time that it gets longer.
 engine/compress.blood	decompress_some	if input.len() - at < 2 { fail Corrupt.BadFormat }	if input.len() - at <= 2 { fail Corrupt.BadFormat }	With two bytes left there is a distance and no token after it, which is refused either way.
-disk/directory.blood	DiskPermit.publish_in_turn	if turn.published() is .Some(newest) && newest.lsn >= root.lsn { return }	if turn.published() is .Some(newest) && newest.lsn > root.lsn { return }	Writes the manifest that is there already once more.
 engine/write_handle.blood	read_handle_write	t.sample_seen.store(sample, .Relaxed)		Only saves a lock: each record would report again.
 engine/write_handle.blood	read_handle_is_pressed	t.watermark_seen.store(watermark, .Relaxed)		Only saves a lock: each record would ask again.
 engine/store.blood	Store.work_for	let wanted = (flush.work * progress + PROGRESS_FLUSH - 1) / PROGRESS_FLUSH	let wanted = (flush.work * progress + PROGRESS_FLUSH) / PROGRESS_FLUSH	Does one more byte of a flush early.
@@ -27,8 +26,6 @@ engine/job.blood	flush_advance	while f.rest is .Some(_) && (f.work_done < work_w
 engine/job.blood	flush_advance	while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted >= f.work) {	while f.rest is .Some(_) && (f.work_done < work_wanted || work_wanted > f.work) {	Only decides how much one call does. The tables are the same.
 engine/entry_list.blood	EntryList.drop_front	if gone < l.bytes.len() - gone { return }	if gone <= l.bytes.len() - gone { return }	Only decides when memory is used again.
 engine/entry_list.blood	entry_list_has_versions	if std.bytes.eq(l.key(i - 1), l.key(i)) { return true }	if std.bytes.eq(l.key(i), l.key(i)) { return true }	Copies the entries although no key is there twice. They are the same.
-engine/cache.blood	blockcache_add	if size > c.data_bytes_max { return }	if size >= c.data_bytes_max { return }	Keeps no block that would fill the whole cache by itself.
-engine/cache.blood	BlockCache.shrink_to_fit	while c.gone.count > c.blocks.count {	while c.gone.count >= c.blocks.count {	Remembers one name less of the blocks that it let go.
 engine/memtable.blood	Memtable.is_up_to	if len <= MEM_KEY_TOGETHER_MAX {	if len < MEM_KEY_TOGETHER_MAX {	A key of exactly this length is read right either way.
 engine/memtable.blood	Memtable.is_up_to	if same < len && same < key.len() { return stored[same] < key[same] }	if same < len && same < key.len() { return stored[same] <= key[same] }	`same` is where the two differ, so they are never equal there.
 engine/memtable.blood	Memtable.is_up_to	if len != key.len() { return len < key.len() }	if len != key.len() { return len <= key.len() }	The two lengths differ here, so they are never equal.
@@ -37,7 +34,6 @@ engine/memtable.blood	Memtable.add_child	for i in INNER_PAIRS + 2 * half + 1..IN
 engine/memtable_read.blood	memtable_flush_slice	if bytes >= std.num.max(bytes_max, 1) { break }	if bytes > std.num.max(bytes_max, 1) { break }	Only decides whether a slice that is exactly full takes one more entry. The tables are the same.
 engine/memtable_read.blood	memtable_flush_slice	if bytes + held_bytes_len(next) > bytes_max { break }	if bytes + held_bytes_len(next) >= bytes_max { break }	Only decides whether the version that exactly fills a slice waits for the next. The tables are the same.
 engine/env.blood	Env.new	slab_zero_used(mut slab)		The system gives zeros. This only makes it back them with memory.
-engine/slabs.blood	SlabBytes.keep_together	if left < count { b.end += left }	if left <= count { b.end += left }	Skips room that is just enough. The next slab is as good.
 engine/read_state.blood	slice_end	if entries.bytes_between(first, end) <= LOCK_SLICE_BYTES { return end }	if entries.bytes_between(first, end) < LOCK_SLICE_BYTES { return end }	The loop below then ends at the same place, only later.
 engine/read_state.blood	slice_end	while next < end && entries.bytes_between(first, next) < LOCK_SLICE_BYTES { next += 1 }	while next <= end && entries.bytes_between(first, next) < LOCK_SLICE_BYTES { next += 1 }	All entries together are larger than a slice here, so the loop ends before.
 engine/read_state.blood	read_state_slabs_short	if wanted <= s.slabs.free.len() { return 0 }	if wanted < s.slabs.free.len() { return 0 }	The line below gives the same.

@@ -293,10 +293,6 @@ priv fn adopt_proof(rule: AdoptRule, faulty_max: u64) -> verify.Proof<AdoptActio
         .verdict
 }
 
-test "with one faulty replica, nobody adopts a wrong result and nobody waits" {
-    adopt_proof(.Sound, 1).assert_proved()
-}
-
 priv fn adopt_caught(name: str, rule: AdoptRule, why: str) -> verify.BreakVerdict {
     verify.breaks(name, adopt_proof(rule, 1), op: .None, kind: .Some(.Custom(why.clone())))
 }
@@ -318,12 +314,14 @@ test "two replicas with the same wrong result defeat the rule" {
     verify.assert_all_break([verdict])
 }
 
-test "the adoption model reaches the states that matter" {
-    let space = verify.spec<Adopting, AdoptState, AdoptAction>(
+test "with one faulty replica, nobody adopts a wrong result and nobody waits" {
+    let explored = verify.spec<Adopting, AdoptState, AdoptAction>(
         Adopting { rule: .Sound, faulty_max: 1 },
     )
         .try_explore(.{ name: "adoption" })
-        .space
+    explored.verdict.assert_proved()
+    let space = explored.space
+    // The states that matter are among those.
     let one_adopts = false
     let faulty_stops = false
     let wrong_is_held = false

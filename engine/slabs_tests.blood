@@ -154,6 +154,18 @@ priv fn fill_boundary_keys(mut pool: SlabPool, bytes: u64) -> Memtable {
     m
 }
 
+test "bytes that just fit in the rest of a slab stay there, and one more goes to the next" {
+    for (count, slabs) in [(100u64, 1u64), (101, 2)] {
+        let pool = slab_pool_of(2)
+        let b = SlabBytes.new()
+        b.push(mut pool, Vec.zeroed_u8(SLAB_BYTES - 100))
+        b.keep_together(count)
+        assert b.add_room(mut pool, count) == SLAB_BYTES - if slabs == 1 { 100 } else { 0 }
+        assert b.slabs.len() == slabs
+        pool.give_back(move b, SlabBytes.new())
+    }
+}
+
 test "reserved slabs cover tiny-key memtables that split leaves and inner nodes" {
     let pool = slab_pool_of(8)
     let c = tiny()

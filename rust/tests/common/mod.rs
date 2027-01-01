@@ -1,4 +1,5 @@
 //! What the tests share: a small store, merge operators, and random writes for a sorted map.
+#![allow(dead_code, reason = "each file of tests uses some of these")]
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -6,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{env, fs, process};
 
-use xf::{Config, Operators, Output, Transaction, Write};
+use xf::{Config, LocalOptions, LogRange, Operators, Output, Transaction, Write};
 
 pub const RECORD_BYTES_MAX: usize = 2048;
 
@@ -21,6 +22,22 @@ pub const CONFIG: Config = Config {
     level_growth: 4,
     levels: 4,
 };
+
+/// Never too little for a snapshot.
+pub const OPTIONS: LocalOptions = LocalOptions {
+    snapshot_disk_bytes_max: u64::MAX,
+    snapshot_memory_bytes_max: u64::MAX,
+    cache_bytes_max: 65_536,
+    open_files_max: 4,
+};
+
+/// The log of a store that may have records up to `lsn`, with nothing trimmed.
+pub fn log_to(lsn: u64) -> LogRange {
+    LogRange {
+        trimmed: 0,
+        highest: lsn,
+    }
+}
 
 /// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values, which
 /// merges with an empty operand make. Once armed, it panics.
@@ -53,7 +70,7 @@ pub struct Dir(pub PathBuf);
 
 impl Dir {
     pub fn new(name: &str) -> Dir {
-        let dir = env::temp_dir().join(format!("xf-transactions-{}-{name}", process::id()));
+        let dir = env::temp_dir().join(format!("xf-tests-{}-{name}", process::id()));
         fs::create_dir_all(&dir).unwrap();
         Dir(dir)
     }

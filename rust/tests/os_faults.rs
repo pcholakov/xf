@@ -5,7 +5,6 @@
     reason = "a test fails by panicking"
 )]
 
-#[allow(dead_code, reason = "the tests use different helpers of the module")]
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
@@ -13,29 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{CONFIG, Dir, Tail};
-use xf::{Env, EnvConfig, Error, LocalOptions, LogRange, Reader, Root, Stop, Store, Write};
-
-const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_disk_bytes_max: u64::MAX,
-    snapshot_memory_bytes_max: u64::MAX,
-    cache_bytes_max: 65_536,
-    open_files_max: 4,
-};
-
-fn options() -> LocalOptions {
-    OPTIONS
-}
-
-fn log_to(lsn: u64) -> LogRange {
-    LogRange {
-        trimmed: 0,
-        highest: lsn,
-    }
-}
+use common::{CONFIG, Dir, OPTIONS, Tail, log_to};
+use xf::{Env, EnvConfig, Error, Reader, Root, Stop, Store, Write};
 
 fn env_for(stores: u64) -> Env {
-    let one = EnvConfig::for_store(CONFIG, options()).unwrap();
+    let one = EnvConfig::for_store(CONFIG, OPTIONS).unwrap();
     Env::new(EnvConfig {
         memtable_bytes_max: one.memtable_bytes_max * stores,
         snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
@@ -119,15 +100,8 @@ fn a_read_only_directory_stops_the_store_and_releases_its_env() {
     let dir = Dir::new("os-faults-ro");
     let env = env_for(2);
     let path = dir.0.join("store");
-    let mut store = Store::create_in(
-        &env,
-        &path,
-        log_to(1000),
-        CONFIG,
-        options(),
-        Tail::default(),
-    )
-    .unwrap();
+    let mut store =
+        Store::create_in(&env, &path, log_to(1000), CONFIG, OPTIONS, Tail::default()).unwrap();
     for lsn in 1..=100 {
         put_record(&mut store, lsn, lsn % 10 == 0).unwrap();
     }
@@ -160,7 +134,7 @@ fn a_read_only_directory_stops_the_store_and_releases_its_env() {
         &dir.0.join("again"),
         log_to(10),
         CONFIG,
-        options(),
+        OPTIONS,
         Tail::default(),
     )
     .unwrap();
@@ -191,7 +165,7 @@ fn child_opens_a_table_until_emfile() {
         return;
     };
     let path = PathBuf::from(path);
-    let mut store = Store::open(&path, log_to(1000), options(), Tail::default()).unwrap();
+    let mut store = Store::open(&path, log_to(1000), OPTIONS, Tail::default()).unwrap();
     let mut old = RLimit { cur: 0, max: 0 };
     // SAFETY: `getrlimit` writes one `RLimit` to `old`, which is live.
     let got = unsafe { getrlimit(RLIMIT_NOFILE, &mut old) };
@@ -233,8 +207,8 @@ fn emfile_in_a_child_does_not_corrupt_the_store() {
     let expected_path = dir.0.join("expected");
     let log = log_to(1000);
     let mut expected =
-        Store::create(&expected_path, log, CONFIG, options(), Tail::default()).unwrap();
-    let mut store = Store::create(&path, log, CONFIG, options(), Tail::default()).unwrap();
+        Store::create(&expected_path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
+    let mut store = Store::create(&path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
     for lsn in 1..=100 {
         put_record(&mut expected, lsn, lsn % 10 == 0).unwrap();
         put_record(&mut store, lsn, lsn % 10 == 0).unwrap();
@@ -248,7 +222,7 @@ fn emfile_in_a_child_does_not_corrupt_the_store() {
         .status()
         .unwrap();
     assert!(status.success(), "the child failed: {status:?}");
-    let mut store = Store::open(&path, log, options(), Tail::default()).unwrap();
+    let mut store = Store::open(&path, log, OPTIONS, Tail::default()).unwrap();
     let applied = store.progress().unwrap().applied;
     for lsn in applied + 1..=1000 {
         put_record(&mut store, lsn, lsn % 10 == 0).unwrap();
@@ -281,14 +255,14 @@ fn child_changes_directory_under_its_stores() {
     let (log, tail) = (log_to(1000), Tail::default);
     std::env::set_current_dir(dir.join("here")).unwrap();
     let created = Path::new("created");
-    let created = Store::create(created, log, CONFIG, options(), tail()).unwrap();
-    let mut opened = Store::open(Path::new("opened"), log, options(), tail()).unwrap();
+    let created = Store::create(created, log, CONFIG, OPTIONS, tail()).unwrap();
+    let mut opened = Store::open(Path::new("opened"), log, OPTIONS, tail()).unwrap();
     let exports = Path::new("exports");
     let mut export = opened.export().unwrap();
     let root = export.root();
     export.copy_to(exports).unwrap();
     let imported = Path::new("imported");
-    let imported = Store::import(exports, root, imported, log, options(), tail()).unwrap();
+    let imported = Store::import(exports, root, imported, log, OPTIONS, tail()).unwrap();
     std::env::set_current_dir(dir.join("there")).unwrap();
     for mut store in [created, opened, imported] {
         for lsn in 101..=400 {
@@ -323,7 +297,7 @@ fn a_store_keeps_its_directory_when_the_process_changes_its_own() {
     ];
     for (n, path) in (0..).zip(&at) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut store = Store::create(path, log, CONFIG, options(), Tail::default()).unwrap();
+        let mut store = Store::create(path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
         for lsn in 1..=10 + n {
             put_record(&mut store, lsn, lsn == 10 + n).unwrap();
         }
@@ -338,7 +312,7 @@ fn a_store_keeps_its_directory_when_the_process_changes_its_own() {
     assert!(status.success(), "the child failed: {status:?}");
     assert!(files_in(&there) == before, "it changed another store");
     for name in ["created", "opened", "imported"] {
-        let mut store = Store::open(&here.join(name), log, options(), Tail::default()).unwrap();
+        let mut store = Store::open(&here.join(name), log, OPTIONS, Tail::default()).unwrap();
         assert_eq!(store.progress().unwrap().durable, 400, "{name}");
     }
 }
@@ -347,14 +321,14 @@ fn a_store_keeps_its_directory_when_the_process_changes_its_own() {
 fn dropping_store_and_env_with_live_handles_is_clean() {
     let dir = Dir::new("os-faults-drop");
     let env = env_for(2);
-    let one = EnvConfig::for_store(CONFIG, options()).unwrap();
+    let one = EnvConfig::for_store(CONFIG, OPTIONS).unwrap();
     let log = log_to(1000);
     let healthy_path = dir.0.join("healthy");
     let failing_path = dir.0.join("failing");
     let mut healthy =
-        Store::create_in(&env, &healthy_path, log, CONFIG, options(), Tail::default()).unwrap();
+        Store::create_in(&env, &healthy_path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
     let mut failing =
-        Store::create_in(&env, &failing_path, log, CONFIG, options(), Tail::default()).unwrap();
+        Store::create_in(&env, &failing_path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
     for lsn in 1..=100 {
         put_record(&mut healthy, lsn, lsn % 10 == 0).unwrap();
         put_record(&mut failing, lsn, lsn % 10 == 0).unwrap();
@@ -421,7 +395,7 @@ fn handles_outlive_store_and_env() {
     let env = env_for(1);
     let log = log_to(10);
     let path = dir.0.join("holds");
-    let mut store = Store::create_in(&env, &path, log, CONFIG, options(), Tail::default()).unwrap();
+    let mut store = Store::create_in(&env, &path, log, CONFIG, OPTIONS, Tail::default()).unwrap();
     put_record(&mut store, 1, true).unwrap();
     store.publish().unwrap();
     let mut snapshot = store.snapshot().unwrap();
@@ -541,24 +515,10 @@ fn pause_fsync_stalls_only_one_store() {
     std::fs::create_dir_all(&work).unwrap();
     let env = env_for(2);
     let log = log_to(100_000);
-    let mut a = Store::create_in(
-        &env,
-        &work.join("a"),
-        log,
-        CONFIG,
-        options(),
-        Tail::default(),
-    )
-    .unwrap();
-    let mut b = Store::create_in(
-        &env,
-        &work.join("b"),
-        log,
-        CONFIG,
-        options(),
-        Tail::default(),
-    )
-    .unwrap();
+    let mut a =
+        Store::create_in(&env, &work.join("a"), log, CONFIG, OPTIONS, Tail::default()).unwrap();
+    let mut b =
+        Store::create_in(&env, &work.join("b"), log, CONFIG, OPTIONS, Tail::default()).unwrap();
     let warm = Write::Put {
         key: b"warm",
         value: b"value",

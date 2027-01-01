@@ -10,9 +10,7 @@ priv const COPY_PATH: str = "/copy"
 /// More than any run here needs. A run that uses them all is stuck.
 priv const ATTEMPTS_MAX: u64 = 8
 
-priv fn whole_log(r: Reference) -> LogRange {
-    LogRange { trimmed: xf.Lsn { raw: 0 }, highest: r.log[r.log.len() - 1].0 }
-}
+priv fn whole_log(r: Reference) -> LogRange { range_of(r.log) }
 
 /// Applies the records up to index `end`, and publishes.
 priv fn apply_until(mut s: Store, r: Reference, end: u64)
@@ -268,9 +266,10 @@ priv fn export_through(faults: Vec<(Fault, u64)>, seed: u64, r: Reference) -> u6
         struck = Nemesis.fired().len()
         Nemesis.calm()
         Nemesis.power_loss()
-        for root in roots { assert_importable(root, r)? }
-        // All that can be found can be used.
-        for root in exports_in(EXPORT_PATH)? { assert_importable(root, r)? }
+        // All that was reported can be found, and all that can be found can be used.
+        let found = exports_in(EXPORT_PATH)?
+        for root in roots { assert found.contains(root) }
+        for root in found { assert_importable(root, r)? }
     }
     struck
 }
@@ -787,24 +786,19 @@ test "an export takes over the directory of an unfinished import, whatever comes
 /// The mark can be visible and yet lost. Whoever trusts it leaves tables that nobody dares delete.
 test "an import that fails and then dies can always start again" (seed: u64) {
     let r = Reference.new(1, 200)?
-    for sync in 1..6u64 {
-        for step in 1..40u64 {
-            let fresh = seed * 7919 + step * 8 + sync
-            provide { DiskLock.Real, Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-                let s = wake(Caller.new())?
-                defer Store.close(move s)
-                apply_until(mut s, r, 100)?
-                let root = export_to(s, EXPORT_PATH)?.0
-                Nemesis.inject(.SyncFails, sync)
-                let _: Option<Option<StoreRefused>> = try import_refusal(root, whole_log(r))
-                Nemesis.calm()
-                if !has_manifest(COPY_PATH)? { die_importing(root, whole_log(r), step) }
-                Nemesis.power_loss()
-                let copy = wake_copy(root, r)?
-                defer Store.close(move copy)
-                assert copy.root_defined() == root
-            }
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let root = {
+            let s = wake(Caller.new())?
+            defer Store.close(move s)
+            apply_until(mut s, r, 100)?
+            export_to(s, EXPORT_PATH)?.0
         }
+        std.sys.Fs.remove_tree(STORE_PATH)?
+        let start = wreck_of(Nemesis.state(), Caller.new(), 0, false, seed)
+        let t = die_repeatedly(.Copy { root }, move start, r)?
+        assert t.witnesses.contains(.ReserveRenewed)
+        assert t.witnesses.contains(.MarkLeft)
+        assert_cut_short(t, 200, 50)
     }
 }
 

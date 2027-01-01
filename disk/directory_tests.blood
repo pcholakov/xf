@@ -434,8 +434,13 @@ test "a root counts as published only once it survives a power loss" {
             Nemesis.calm()
             if is_published {
                 assert turn.published() == .Some(root_of(second))
-                // A thread that comes late with an older root changes nothing.
+                // A thread that comes late, with this root or an older one, asks for no sync.
+                let struck = Nemesis.fired().len()
+                Nemesis.inject(.SyncFails, 1)
+                publish_root(turn, root_of(second), second)?
                 publish_root(turn, root_of(first), first)?
+                assert Nemesis.fired().len() == struck
+                Nemesis.calm()
                 assert turn.published() == .Some(root_of(second))
                 Nemesis.power_loss()
                 assert seen_in(STORE_DIR, roots)? == .Second

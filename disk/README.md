@@ -13,7 +13,7 @@ says what it promises about files. This is where to find things, from the outsid
 | The files a directory holds, and the file under `new` while a table is built | `table_file.blood` |
 | Syncs that are never repeated | `sync_once.blood` |
 | Asking the disk to start on blocks before a scan reads them | `read_ahead.blood`, `read_ahead.c` |
-| Several stores sharing one environment | `tests/env_simulation_tests.blood` |
+| Several stores sharing one environment | `tests/env_simulation_tests.blood`, `tests/env_relief_tests.blood` |
 
 A file's own tests are beside it, in `*_tests.blood`. [`tests/`](tests) has the models, the faulty
 disk and the simulation. `golden/` has the stores that pin the format.

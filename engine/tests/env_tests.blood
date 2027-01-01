@@ -126,13 +126,24 @@ pub struct Tenant {
 
 priv const TENANT_RECORDS: u64 = 400
 
+/// The log that `seed` gives.
+priv fn tenant_log(seed: u64) -> Vec<(Lsn, Batch)> {
+    log_of(seed, KEYS_ALL[seed % KEYS_ALL.len()], TENANT_RECORDS)
+}
+
 /// An empty store in `env`, with the log that `seed` gives.
 pub fn Tenant.create(env: Env, seed: u64) -> Tenant
     needs { TableFiles, Operators }
     fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
 {
-    let keys = KEYS_ALL[seed % KEYS_ALL.len()]
-    let log = log_of(seed, keys, TENANT_RECORDS)
+    Tenant.with_log(env, tenant_log(seed))?
+}
+
+/// An empty store in `env` that is to have `log`.
+priv fn Tenant.with_log(env: Env, move log: Vec<(Lsn, Batch)>) -> Tenant
+    needs { TableFiles, Operators }
+    fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
+{
     let alone = roots_alone(log)?
     let store = Store.create_in(env, tiny(), local())?
     Tenant { store, log, alone, at: 0, at_most: 0 }
@@ -160,7 +171,7 @@ pub fn Tenant.open_again(env: Env, manifest: Manifest, seed: u64, at_most: u64) 
     needs { TableFiles, Operators }
     fails { ConfigError, WrongOperators, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
 {
-    let log = log_of(seed, KEYS_ALL[seed % KEYS_ALL.len()], TENANT_RECORDS)
+    let log = tenant_log(seed)
     let at: u64 = 0
     while at < log.len() && log[at].0 <= manifest.lsn { at += 1 }
     let alone = roots_alone(log)?
@@ -1275,17 +1286,27 @@ test "env_take_slabs reserves the output list once outside the lock" {
     env.reclaim(id)
 }
 
-/// Whether a scan of `snapshot` fails because every shared slot is in use.
-priv fn scan_is_busy(snapshot: Snapshot) -> bool {
+/// Why a scan does not begin.
+@derive(Copy, Eq)
+priv enum ScanRefusal { TooBusy, TooOld }
+
+priv fn scan_refusal(snapshot: Snapshot, is_forward: bool) -> Option<ScanRefusal> {
+    let (from, to) = (key_of(0), key_of(KEY_SPACE))
     try {
-        let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
-        Scan.close(move scan)
-        false
+        Scan.close(if is_forward {
+            snapshot.scan(from, to)?
+        } else {
+            snapshot.scan_back(from, to)?
+        })
+        .None
     } catch {
-        TooBusy {} => true
-        SnapshotTooOld {} => false
+        TooBusy {} => .Some(.TooBusy)
+        SnapshotTooOld {} => .Some(.TooOld)
     }
 }
+
+/// Whether a scan of `snapshot` fails because every shared slot is in use.
+priv fn scan_is_busy(snapshot: Snapshot) -> bool { scan_refusal(snapshot, true) == .Some(.TooBusy) }
 
 test "a writer scan uses its reserved slot when the shared pool is empty" {
     provide { MemoryTables, Tail } {
@@ -1297,15 +1318,7 @@ test "a writer scan uses its reserved slot when the shared pool is empty" {
         defer Reader.release(move reader)
         let snapshot = reader.snapshot()?
         defer Snapshot.release(move snapshot)
-        let refused = try {
-            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
-            Scan.close(move scan)
-            false
-        } catch {
-            TooBusy {} => true
-            SnapshotTooOld {} => false
-        }
-        assert refused
+        assert scan_is_busy(snapshot)
         let writer = s.snapshot()?
         defer Snapshot.release(move writer)
         let shared = Snapshot.share(writer)?
@@ -1316,15 +1329,7 @@ test "a writer scan uses its reserved slot when the shared pool is empty" {
             let scan = writer.scan(key_of(0), key_of(KEY_SPACE))?
             defer Scan.close(move scan)
             assert env.stats().scans_open == 0
-            let second = try {
-                let other = writer.scan(key_of(0), key_of(KEY_SPACE))?
-                Scan.close(move other)
-                false
-            } catch {
-                TooBusy {} => true
-                SnapshotTooOld {} => false
-            }
-            assert second
+            assert scan_is_busy(writer)
         }
         let again = writer.scan(key_of(0), key_of(KEY_SPACE))?
         Scan.close(move again)
@@ -1417,15 +1422,7 @@ test "closing a store frees its scan slots and its snapshots are just too old" {
         assert env.stats().scans_open == 1
         Store.close(move first)
         assert env.stats().scans_open == 0
-        let is_old = try {
-            let again = snap.scan(key_of(0), key_of(KEY_SPACE))?
-            Scan.close(move again)
-            false
-        } catch {
-            SnapshotTooOld {} => true
-            TooBusy {} => false
-        }
-        assert is_old
+        assert scan_refusal(snap, true) == .Some(.TooOld)
         assert env.stats().scans_open == 0
         let other_scan = other_snap.scan(key_of(0), key_of(KEY_SPACE)) catch {
             SnapshotTooOld {} => assert false
@@ -1445,123 +1442,54 @@ test "a closed snapshot scan is too old even with no shared scan slots" {
         let snapshot = s.snapshot()?
         defer Snapshot.release(move snapshot)
         Store.close(move s)
-        let is_old = try {
-            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
-            Scan.close(move scan)
-            false
-        } catch {
-            SnapshotTooOld {} => true
-            TooBusy {} => false
-        }
-        assert is_old
+        assert scan_refusal(snapshot, true) == .Some(.TooOld)
         assert env.stats().scans_open == 0
     }
 }
 
-test "an expired snapshot scan says too old and leaks no slot" {
-    provide { MemoryTables, Tail } {
-        let env = env_of_scans(1, 1)
-        defer Env.release(move env)
-        let s = Store.create_in(env, tiny(), local_brief())?
-        defer Store.close(move s)
-        apply(mut s, Lsn { raw: 1 }, Batch {
-            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
-        })?
-        let reader = s.reader()
-        defer Reader.release(move reader)
-        let snapshot = reader.snapshot()?
-        defer Snapshot.release(move snapshot)
-        for i in 2..5u64 {
-            apply(mut s, Lsn { raw: i }, Batch {
-                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
-            })?
-        }
-        assert is_too_old(snapshot)?
-        let is_old = try {
-            let scan = snapshot.scan(key_of(0), key_of(9))?
-            Scan.close(move scan)
-            false
-        } catch {
-            SnapshotTooOld {} => true
-            TooBusy {} => false
-        }
-        assert is_old
-        assert env.stats().scans_open == 0
-        let fresh = reader.snapshot()?
-        defer Snapshot.release(move fresh)
-        let live = fresh.scan(key_of(0), key_of(9))?
-        assert env.stats().scans_open == 1
-        Scan.close(move live)
-        assert env.stats().scans_open == 0
+/// Takes a snapshot, and applies records until `local_brief` lets it expire.
+priv fn expired_snapshot(mut s: Store, reader: Reader) -> Snapshot
+    needs { TableFiles, Operators }
+    fails { ApplyError, StoreClosed, TooBusy, std.sys.IoError, Corrupt }
+{
+    let batch = Batch { writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false }
+    apply(mut s, Lsn { raw: 1 }, batch)?
+    let snapshot = reader.snapshot()?
+    errdefer Snapshot.release(move snapshot)
+    for i in 2..5u64 {
+        apply(mut s, Lsn { raw: i }, Batch { writes: batch.writes.clone(), is_checkpoint: i == 3 })?
     }
+    assert is_too_old(snapshot)?
+    snapshot
 }
 
-test "an expired snapshot is too old even with no shared scan slots" {
+test "an expired snapshot is too old to scan, whether a shared slot is free, taken or missing" {
     provide { MemoryTables, Tail } {
-        let env = env_of_scans(1, 0)
-        defer Env.release(move env)
-        let s = Store.create_in(env, tiny(), local_brief())?
-        defer Store.close(move s)
-        apply(mut s, Lsn { raw: 1 }, Batch {
-            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
-        })?
-        let reader = s.reader()
-        defer Reader.release(move reader)
-        let snapshot = reader.snapshot()?
-        defer Snapshot.release(move snapshot)
-        for i in 2..5u64 {
-            apply(mut s, Lsn { raw: i }, Batch {
-                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
-            })?
+        for (slots, is_taken) in [(1u64, false), (0, false), (1, true)] {
+            let env = env_of_scans(1, slots)
+            defer Env.release(move env)
+            let s = Store.create_in(env, tiny(), local_brief())?
+            defer Store.close(move s)
+            let reader = s.reader()
+            defer Reader.release(move reader)
+            let old = expired_snapshot(mut s, reader)?
+            defer Snapshot.release(move old)
+            let fresh = reader.snapshot()?
+            defer Snapshot.release(move fresh)
+            let scans = Vec.new_linear<Scan>()
+            defer Vec.drain_with(move scans) { move scan => Scan.close(move scan) }
+            if is_taken { scans.push_linear(fresh.scan(key_of(0), key_of(9))?) }
+            for is_forward in [true, false] {
+                assert scan_refusal(old, is_forward) == .Some(.TooOld)
+                // It took no slot, or gave it back.
+                assert env.stats().scans_open == scans.len_linear()
+            }
+            if slots == 0 || is_taken { continue }
+            scans.push_linear(fresh.scan(key_of(0), key_of(9))?)
+            assert env.stats().scans_open == 1
+            Scan.close(move scans.pop_linear()?)
+            assert env.stats().scans_open == 0
         }
-        assert is_too_old(snapshot)?
-        let is_old = try {
-            let scan = snapshot.scan(key_of(0), key_of(9))?
-            Scan.close(move scan)
-            false
-        } catch {
-            SnapshotTooOld {} => true
-            TooBusy {} => false
-        }
-        assert is_old
-        assert env.stats().scans_open == 0
-    }
-}
-
-test "an expired snapshot is too old when a full pool faces scan_back" {
-    provide { MemoryTables, Tail } {
-        let env = env_of_scans(1, 1)
-        defer Env.release(move env)
-        let s = Store.create_in(env, tiny(), local_brief())?
-        defer Store.close(move s)
-        apply(mut s, Lsn { raw: 1 }, Batch {
-            writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: false,
-        })?
-        let reader = s.reader()
-        defer Reader.release(move reader)
-        let old = reader.snapshot()?
-        defer Snapshot.release(move old)
-        for i in 2..5u64 {
-            apply(mut s, Lsn { raw: i }, Batch {
-                writes: [.Put { key: key_of(1), value: [1] }], is_checkpoint: i == 3,
-            })?
-        }
-        assert is_too_old(old)?
-        let fresh = reader.snapshot()?
-        defer Snapshot.release(move fresh)
-        let busy = fresh.scan(key_of(0), key_of(9))?
-        defer Scan.close(move busy)
-        assert env.stats().scans_open == 1
-        let is_old = try {
-            let scan = old.scan_back(key_of(0), key_of(9))?
-            Scan.close(move scan)
-            false
-        } catch {
-            SnapshotTooOld {} => true
-            TooBusy {} => false
-        }
-        assert is_old
-        assert env.stats().scans_open == 1
     }
 }
 
@@ -2144,12 +2072,10 @@ priv fn tenant_until_checkpoint(env: Env, seed: u64) -> Tenant
     needs { TableFiles, Operators }
     fails { ConfigError, MemoryFull, ApplyError, std.sys.IoError, Corrupt }
 {
-    let t = Tenant.create(env, seed)?
-    errdefer Tenant.close(move t)
-    let last = t.log[t.log.len() - 1].0
-    t.log.push((Lsn { raw: last.raw + 1 }, Batch { writes: [], is_checkpoint: true }))
-    t.alone = roots_alone(t.log)?
-    t
+    let log = tenant_log(seed)
+    let last = log[log.len() - 1].0
+    log.push((Lsn { raw: last.raw + 1 }, Batch { writes: [], is_checkpoint: true }))
+    Tenant.with_log(env, move log)?
 }
 
 /// Lets `t` apply its next record. Returns false if it was refused.

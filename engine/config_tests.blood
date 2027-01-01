@@ -37,17 +37,20 @@ test "reads, roots and work bounds hold for random configurations" (seed: u64) {
             defer Store.close(move other)
             let last = s.root_defined()
             let growth_before = c.level_growth
-            for record in log {
-                apply(mut s, record.0, record.1)?
+            // The first record that `other` lacks.
+            let next: u64 = 0
+            for i in 0..log.len() {
+                apply(mut s, log[i].0, log[i].1)?
                 if r.below(3) == 0 { other.compact_ahead(r.below(5000))? }
                 if r.below(400) == 0 {
-                    let next = Store.open(other.manifest_published(), options)?
-                    Store.close(move std.mem.replace(mut other, move next))
+                    let again = Store.open(other.manifest_published(), options)?
+                    Store.close(move std.mem.replace(mut other, move again))
+                    next = 0
+                    while log[next].0 <= other.applied() { next += 1 }
                 }
-                for replayed in log {
-                    if other.applied() < replayed.0 && replayed.0 <= record.0 {
-                        apply(mut other, replayed.0, replayed.1)?
-                    }
+                while next <= i {
+                    apply(mut other, log[next].0, log[next].1)?
+                    next += 1
                 }
                 assert s.root_defined() == other.root_defined()
                 if s.root_defined() == last { continue }

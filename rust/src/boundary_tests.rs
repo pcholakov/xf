@@ -23,12 +23,6 @@ use super::*;
 use crate::{Operators, Output};
 
 #[test]
-fn too_many_status_maps_to_its_error() {
-    assert_eq!(error_of(TOO_MANY), Error::TooMany);
-    assert_eq!(status_result(TOO_MANY), Err(Error::TooMany));
-}
-
-#[test]
 fn too_busy_status_maps_to_its_error() {
     assert_eq!(error_of(TOO_BUSY), Error::TooBusy);
     assert_eq!(status_result(TOO_BUSY), Err(Error::TooBusy));

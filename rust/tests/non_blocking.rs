@@ -6,17 +6,15 @@
     reason = "a test fails by panicking"
 )]
 
-#[allow(dead_code, reason = "the tests use different helpers of the module")]
 mod common;
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{CONFIG, Dir, Tail};
+use common::{CONFIG, Dir, OPTIONS, Tail};
 use xf::{
-    Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Progress, Stop,
-    Store, Write,
+    Config, Env, EnvConfig, Error, LogRange, Operators, Output, Progress, Stop, Store, Write,
 };
 
 /// No call here may take longer. One that waited for the helper would take `PATIENCE`.
@@ -91,13 +89,6 @@ impl Operators for Gated {
         Tail::default().keep(key, value)
     }
 }
-
-const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_disk_bytes_max: u64::MAX,
-    snapshot_memory_bytes_max: u64::MAX,
-    cache_bytes_max: 65_536,
-    open_files_max: 4,
-};
 
 /// The records of a full cycle of `LONG`.
 const CYCLE: u64 = 1600;

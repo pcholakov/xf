@@ -45,10 +45,6 @@ test "pooled and high-count structs keep their exact layout" {
     assert std.mem.size_of<EntrySlot>() == 32
 }
 
-test "root layout is its name and its lsn, with no padding between them" {
-    assert std.mem.size_of<Root>() == std.mem.size_of<ContentId>() + std.mem.size_of<Lsn>()
-}
-
 test "slab size is a multiple of the node size" {
     assert SLAB_BYTES == 1_048_576
     // MEM_NODE_BYTES divides SLAB_BYTES.

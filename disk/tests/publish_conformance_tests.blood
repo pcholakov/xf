@@ -215,7 +215,7 @@ pub fn published_by(
 }
 
 /// See `dispute`.
-priv fn publish_dispute(rule: xf.PublishRule, disk: xf.Disk, faults_max: u8) -> str
+priv fn publish_dispute(rule: xf.PublishRule, disk: xf.Disk, faults_max: u8) -> Dispute
     needs { std.test.Asserts }
     fails { std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped }
 {
@@ -223,17 +223,17 @@ priv fn publish_dispute(rule: xf.PublishRule, disk: xf.Disk, faults_max: u8) -> 
 }
 
 test "the store publishes as its model does, on an honest disk" {
-    assert publish_dispute(.Sound, .Honest, 3)? == ""
+    assert publish_dispute(.Sound, .Honest, 3)? == .Agrees
 }
 
 test "the store publishes as its model does, on a disk that lies" {
-    assert publish_dispute(.Sound, .Lying, 2)? == ""
+    assert publish_dispute(.Sound, .Lying, 2)? == .Agrees
 }
 
 test "a store that published by any other rule would not pass for its model" {
     for rule in xf.PUBLISH_BUGS {
         // One of the rules is about a disk that lies.
         let disk: xf.Disk = if rule == .IgnoreLogStart { .Lying } else { .Honest }
-        assert publish_dispute(rule, disk, 2)? != ""
+        assert publish_dispute(rule, disk, 2)? is .Differs { .. }
     }
 }

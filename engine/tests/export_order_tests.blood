@@ -301,15 +301,11 @@ priv fn export_proof(rule: ExportRule, is_newest: bool) -> verify.Proof<ExportAc
         .verdict
 }
 
-test "a reported export survives, and so do the ones before it" {
-    export_proof(.Sound, true).assert_proved()
-    export_proof(.Sound, false).assert_proved()
-}
-
 /// Caught in one of the two cases at least.
 priv fn export_caught(name: str, rule: ExportRule) -> verify.BreakVerdict {
-    let is_newest = export_proof(rule, true) is .Violated { .. }
-    verify.breaks(name, export_proof(rule, is_newest), op: .None, kind: .None)
+    let proof = export_proof(rule, true)
+    if !(proof is .Violated { .. }) { proof = export_proof(rule, false) }
+    verify.breaks(name, proof, op: .None, kind: .None)
 }
 
 test "each planted exporting bug is caught" {
@@ -324,19 +320,21 @@ test "each planted exporting bug is caught" {
     ])
 }
 
-test "the exporting model reaches the states that matter" {
+test "a reported export survives, and so do the ones before it" {
+    // The states that matter are among those that were explored.
     let reported_after_all_faults = false
     let visible_but_lost = false
     // Starts again with its manifest in sight, though that is not the newest.
     let older_again = false
     for is_newest in [true, false] {
-        let space = verify.spec<Exporting, ExportState, ExportAction>(Exporting {
+        let explored = verify.spec<Exporting, ExportState, ExportAction>(Exporting {
             rule: .Sound,
             is_newest,
             faults_max: EXPORT_FAULTS_MAX,
         })
             .try_explore(.{ name: "export_order" })
-            .space
+        explored.verdict.assert_proved()
+        let space = explored.space
         for i in 0..space.states_len() {
             let .Some(s) = space.get_cloned(i) else { continue }
             if s.is_reported && s.faults == EXPORT_FAULTS_MAX { reported_after_all_faults = true }

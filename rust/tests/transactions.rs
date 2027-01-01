@@ -10,15 +10,8 @@ mod common;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-use common::{CONFIG, Change, Dir, Model, RECORD_BYTES_MAX, Random, Tail};
-use xf::{Error, LocalOptions, LogRange, Stop, Store, Transaction, Write};
-
-const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_disk_bytes_max: u64::MAX,
-    snapshot_memory_bytes_max: u64::MAX,
-    cache_bytes_max: 65_536,
-    open_files_max: 4,
-};
+use common::{CONFIG, Change, Dir, Model, OPTIONS, RECORD_BYTES_MAX, Random, Tail};
+use xf::{Error, LogRange, Stop, Store, Transaction, Write};
 
 fn create(dir: &Dir, operators: &Tail) -> Store {
     let (path, log) = (dir.0.join("store"), LogRange::default());

@@ -1251,11 +1251,6 @@ priv fn count_with(seed: u64, w: SimWeights) -> Option<SimCount>
     .None
 }
 
-/// What a run of `seed` counted, if it ran and nothing went wrong.
-priv fn count_of(seed: u64) -> Option<SimCount> needs { Alarm, std.tasks.Tasks } {
-    count_with(seed, swarm_of(seed))
-}
-
 /// The seeds to run, from `XF_SIMULATE=START:COUNT`, or a few that follow from the test's own.
 priv fn seeds_of(seed: u64) -> Vec<u64>
     needs { std.sys.Env } fails { std.Malformed, std.Overflow }
@@ -1287,21 +1282,16 @@ test "simulation: a seed always decides the same run" (seed: u64) {
 
 test "simulation: the runs reach what they are for" (seed: u64) {
     provide { std.sys.Host, std.tasks.PoolTasks, Alarm.Printed } {
-        let seeds = [seed * 1000 + i for i in 0..40u64]
-        let counts = std.tasks.par_map_dynamic(seeds.clone(), 1, { i => count_of(i) })
-        // Keep the uniform baseline of every run beside the swarm, so that no kind of coverage
-        // disappears as a seed changes.
-        let plain = std.tasks.par_map_dynamic(
-            seeds,
-            1,
-            { i => count_with(i, SimWeights.uniform()) },
-        )
+        // Beside its swarm, each has the uniform weights, so that no kind of coverage disappears as
+        // a seed changes. For every third seed both are the same run, which then counts once.
+        let runs: Vec<(u64, SimWeights)> = []
+        for i in seed * 1000..seed * 1000 + 40 {
+            runs.push((i, swarm_of(i)))
+            if i % 3 != 0 { runs.push((i, SimWeights.uniform())) }
+        }
+        let counts = std.tasks.par_map_dynamic(runs, 1, { run => count_with(run.0, run.1) })
         let all = SimCount.zero()
         for count in counts {
-            let .Some(c) = count else { assert false }
-            all.add(c)
-        }
-        for count in plain {
             let .Some(c) = count else { assert false }
             all.add(c)
         }

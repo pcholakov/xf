@@ -201,7 +201,7 @@ pub fn exported_by(
 }
 
 /// See `dispute`.
-priv fn export_dispute(rule: xf.ExportRule, is_newest: bool, faults_max: u8) -> str
+priv fn export_dispute(rule: xf.ExportRule, is_newest: bool, faults_max: u8) -> Dispute
     needs { std.test.Asserts }
     fails {
         std.sys.IoError,
@@ -218,13 +218,15 @@ priv fn export_dispute(rule: xf.ExportRule, is_newest: bool, faults_max: u8) -> 
 }
 
 test "an export goes as its model does, whether or not it is the newest" {
-    assert export_dispute(.Sound, true, 3)? == ""
-    assert export_dispute(.Sound, false, 3)? == ""
+    assert export_dispute(.Sound, true, 3)? == .Agrees
+    assert export_dispute(.Sound, false, 3)? == .Agrees
 }
 
 test "an export by any other rule would not pass for its model" {
     for rule in xf.EXPORT_BUGS {
         let told = [export_dispute(rule, is_newest, 1)? for is_newest in [true, false]]
-        assert told[0] != "" || told[1] != ""
+        // Both are settled, and at least one differs.
+        for one in told { assert !(one is .Unsettled { .. }) }
+        assert told != [Dispute.Agrees, .Agrees]
     }
 }

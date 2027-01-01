@@ -90,22 +90,29 @@ test "while a helper keeps up, applying a record deletes one file at most" (seed
 }
 
 /// `apply_counted` for a record that may be a seal. If `is_tried`, it goes in only if it needs
-/// nothing. Also returns whether it did.
+/// nothing. Also returns whether it did, or why the store refused it. A refusal is counted too.
 priv fn count_record(mut s: Store, lsn: xf.Lsn, mut record: xf.Record, is_tried: bool)
-    -> (bool, DiskCalls)
-    needs { DiskLock, std.sim.Disk, xf.Operators } fails { RecordRefused, Stopped }
+    -> (Result<bool, RecordRefused>, DiskCalls)
+    needs { DiskLock, std.sim.Disk, xf.Operators } fails { Stopped }
 {
     let calls = std.sync.Shared.new_mutex<DiskCalls>(DiskCalls.zero())
     defer std.sync.Shared.release_mutex(move calls)
-    let is_applied = true
+    let end: Result<bool, RecordRefused> = .Ok(true)
     provide { CountedDisk(calls), std.sys.SimFs } {
-        if is_tried {
-            is_applied = s.try_apply_record(lsn, mut record)?
-        } else {
-            s.apply_record(lsn, mut record)?
+        try {
+            if is_tried {
+                end = .Ok(s.try_apply_record(lsn, mut record)?)
+            } else {
+                s.apply_record(lsn, mut record)?
+            }
+        } catch {
+            RecordRefused.OutOfOrder => { end = .Err(.OutOfOrder) }
+            RecordRefused.TooLarge => { end = .Err(.TooLarge) }
+            RecordRefused.MemoryFull => { end = .Err(.MemoryFull) }
+            why => fail why
         }
     }
-    (is_applied, std.sync.Shared.with_mutex(calls) { mut c => c })
+    (end, std.sync.Shared.with_mutex(calls) { mut c => c })
 }
 
 /// No record deletes a file here, so the loans must.
@@ -122,17 +129,18 @@ test "a record that is only tried asks nothing of the disk, and files do not pil
             record.is_sealing = true
             // Sometimes the helper is late, and the record comes too early.
             if lsn.raw * 7919 % 4 > 0 { work_lent(mut s, mut lent, std.u64.MAX)? }
-            let (is_applied, asked) = count_record(mut s, lsn, mut record, true)?
+            let (end, asked) = count_record(mut s, lsn, mut record, true)?
             assert asked == DiskCalls.zero()
-            if is_applied { tried += 1 }
+            if end? { tried += 1 }
             let passes: u64 = 0
             while s.applied() < lsn {
                 // A cycle has three loans, and the last of the cycle before may still be out.
                 assert passes < 5
                 passes += 1
                 work_lent(mut s, mut lent, std.u64.MAX)?
-                let (_, again) = count_record(mut s, lsn, mut record, true)?
+                let (end, again) = count_record(mut s, lsn, mut record, true)?
                 assert again == DiskCalls.zero()
+                let _ = end?
             }
             most = std.num.max(most, s.leftovers.len())
         }
@@ -197,7 +205,8 @@ test "a seal asks nothing of the disk, and becomes durable while the log is quie
             next.is_checkpoint = is_seal
             let record = next.record()
             record.is_sealing = true
-            let (_, asked) = count_record(mut s, lsn, mut record, false)?
+            let (end, asked) = count_record(mut s, lsn, mut record, false)?
+            assert end?
             assert asked.removes <= 1
             assert asked == DiskCalls { removes: asked.removes, ..DiskCalls.zero() }
             if !is_seal { continue }

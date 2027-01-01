@@ -502,30 +502,244 @@ test "a stopped store takes no more records, and still answers" {
     }
 }
 
-/// The new root is visible but lost to a failed sync, and the next process dies while it opens. The
-/// old root is then the only one on the disk, and still needs its tables.
-test "dying again while opening after a failed sync loses nothing" (seed: u64) {
-    let r = Reference.new(seed, 60)?
-    let deaths: u64 = 0
-    for sync in 1..60u64 {
-        let is_over = false
-        for step in 1..12u64 {
-            let fresh = seed * 7919 + sync * 16 + step
-            provide { DiskLock.Real, Nemesis.Fresh(fresh), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-                let c = Caller.new()
-                Nemesis.inject(.SyncFails, sync)
-                is_over = live(mut c, r) == .Finished
-                if is_over { break }
-                Nemesis.restart()
-                Nemesis.inject(.Halts, step)
-                if live(mut c, r) == .Died { deaths += 1 }
-                Nemesis.power_loss()
-                assert live_on(mut c, r) == .Finished
+/// What is recovered: the store at its path, from the log, or a copy of an export's root.
+@derive(Copy)
+priv enum Recovered { Store, Copy { root: xf.Root } }
+
+/// A disk after `deaths` failures, and what the caller knew then.
+priv struct Wreck {
+    priv disk: FaultyDisk,
+    priv caller: Caller,
+    priv deaths: u64,
+    /// Whether the last life died before it had opened the store.
+    priv was_opening: bool,
+    /// Whether a power loss followed, and not just a restart.
+    priv is_power_loss: bool,
+    /// How the last life had changed files before it died, if that is new to the test.
+    priv new_kind: Option<str>,
+}
+
+/// What is left of `dead` after a restart or a power loss. `seed` decides what that one saves.
+priv fn wreck_of(
+    dead: FaultyDisk,
+    c: Caller,
+    deaths: u64,
+    is_power_loss: bool,
+    seed: u64,
+) -> Wreck {
+    let disk = dead.clone()
+    disk.injections.clear()
+    disk.random = xf.Random { state: seed }
+    if is_power_loss { disk.power_loss() } else { disk.restart() }
+    Wreck { disk, caller: c, deaths, was_opening: false, is_power_loss, new_kind: .None }
+}
+
+/// The same for all wrecks between which no later life can tell a difference.
+priv fn Wreck.key(w: Wreck) -> xf.ContentId {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${w.deaths} ${w.caller.log.trimmed.raw} ${w.caller.log.highest.raw}")
+    let d = w.disk
+    for names in [d.names.entries_cloned(), d.names_on_disk.entries_cloned()] {
+        out.push_str(" names ${names.len()}")
+        for pair in names {
+            let file = d.files[pair.1].clone()
+            out.push_str(" ${pair.0} ${file.cached.len()} ${file.on_disk.len()} ")
+            out.push_str("${file.dirty.len()} ")
+            out.push_bytes(file.cached)
+            out.push_bytes(file.on_disk)
+        }
+    }
+    out.push_str(" changes ${d.changes.len()}")
+    xf.ContentId.of(out.view_of())
+}
+
+/// One life without a fault, or with those that wait. It ends early if the store cannot be opened.
+priv fn recover(what: Recovered, mut c: Caller, r: Reference) -> LifeEnd
+    needs { DiskLock, std.sys.Fs, std.test.Asserts, xf.Operators }
+{
+    let .Copy { root } = what else { return live(mut c, r) }
+    c.lives += 1
+    let s = wake_copy(root, r) catch {
+        std.sys.IoError { .. } => return .Died
+        why => return .Refused { why }
+    }
+    defer Store.close(move s)
+    assert s.root_defined() == root
+    .Finished
+}
+
+/// The calls that opening makes, as those of `phase`.
+priv fn opening_of(what: Recovered, w: Wreck, phase: str, r: Reference) -> Vec<FaultSite>
+    needs { std.sys.Fs, Nemesis, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    Nemesis.restore(w.disk)
+    Nemesis.trace(phase)
+    Store.close(match what {
+        .Store => wake(w.caller)?
+        .Copy { root } => wake_copy(root, r)?
+    })
+    Nemesis.lineage()
+}
+
+/// Checks that `fault` struck the call `at`, and that all before it were those of `planned`.
+priv fn assert_struck(planned: Vec<FaultSite>, at: u64, fault: Fault)
+    needs { Nemesis, std.test.Asserts }
+{
+    let seen = Nemesis.lineage()
+    assert seen.len() > at
+    for i in 0..at { assert seen[i] == planned[i] }
+    assert seen[at] == FaultSite { struck: .Some(fault), ..planned[at].clone() }
+}
+
+/// What strikes a call of a recovery, if that is worth a try: a death at each change, and a failure
+/// of each sync.
+priv fn fault_at(site: FaultSite) -> Option<Fault> {
+    match site.point {
+        .Step => .Some(.Halts)
+        .Sync => .Some(.SyncFails)
+        _ => .None
+    }
+}
+
+/// How many calls at the same point there are up to and with the one `at`.
+priv fn nth_at(lineage: Vec<FaultSite>, at: u64) -> u64 {
+    let nth: u64 = 0
+    for i in 0..at + 1 { if lineage[i].point == lineage[at].point { nth += 1 } }
+    nth
+}
+
+/// What a recovery had already done when it died in its turn.
+@derive(Copy, Eq, Hash, Show)
+priv enum Mutation { ManifestRewritten, OrphanDeleted, ReserveRenewed, MarkLeft }
+
+/// The changes to the names in `dir` that a program sees.
+priv fn mutations_in(dir: str, before: FaultyDisk, after: FaultyDisk) -> Vec<Mutation> {
+    let found: Vec<Mutation> = []
+    for (name, mutation) in [
+        (MANIFEST_NAME, Mutation.ManifestRewritten), (RESERVE_NAME, .ReserveRenewed),
+    ] {
+        // Written again means another file, with the same contents or not.
+        let now = after.names.get_cloned("$dir/$name")
+        if now is .Some(_) && now != before.names.get_cloned("$dir/$name") { found.push(mutation) }
+    }
+    for name in before.names.keys_cloned() {
+        if !name.starts_with("$dir/") || !name.ends_with(TABLE_SUFFIX) { continue }
+        if !after.names.contains(name) { found.push(.OrphanDeleted); break }
+    }
+    if after.names.contains("$dir/$UNFINISHED_NAME") { found.push(.MarkLeft) }
+    found
+}
+
+/// What the wrecks of one test came to.
+priv struct Tally {
+    priv seen: Set<xf.ContentId>,
+    priv waiting: Vec<Wreck>,
+    /// Different wrecks that the next life recovered from, although the last one had died while it
+    /// opened the store. By how many had died, and whether a power loss came after the last.
+    priv recovered: Map<(u64, bool), u64>,
+    /// What the second life had done when it died while it opened the store.
+    priv witnesses: Set<Mutation>,
+    /// What the second life had done wherever it died, with what struck it and what came after. One
+    /// wreck of each kind sees a third death.
+    priv kinds: Set<str>,
+    /// Those whose third life died while it opened the store.
+    priv kinds_struck: Set<str>,
+}
+
+/// Checks that opening was cut short often enough, a second and a third time, and by both a restart
+/// and a power loss each time.
+priv fn assert_cut_short(t: Tally, second_min: u64, third_min: u64)
+    needs { std.test.Asserts }
+{
+    for is_power_loss in [false, true] {
+        assert (t.recovered.get_cloned((2, is_power_loss)) ?? 0) > second_min
+        assert (t.recovered.get_cloned((3, is_power_loss)) ?? 0) > third_min
+    }
+    assert t.kinds.len() > 10
+    for kind in t.kinds.items_view() { assert t.kinds_struck.contains(kind) }
+}
+
+/// How many changes to the disk a recovery can die at, at least.
+priv const STEPS_MIN: u64 = 12
+
+/// Runs a life from `start`, and again for each change and sync that it made, which then ends it.
+/// Does the same with what a restart and a power loss leave of each, but only as far as opening
+/// goes. So two lives die in a row, and a third does for each new way in which the second had
+/// changed files. The next one must always recover.
+priv fn die_repeatedly(what: Recovered, move start: Wreck, r: Reference) -> Tally
+    needs { DiskLock, std.sys.Fs, Nemesis, std.test.Asserts, xf.Operators }
+    fails { std.sys.IoError, StoreRefused, xf.ConfigError, std.NotFound }
+{
+    let (dir, first) = if what is .Store { (STORE_PATH, "publish") } else { (COPY_PATH, "import") }
+    let t = Tally {
+        seen: Set.new(), waiting: [], recovered: Map.new(), witnesses: Set.new(),
+        kinds: Set.new(), kinds_struck: Set.new(),
+    }
+    t.waiting.push(move start)
+    while !t.waiting.is_empty() {
+        let w = t.waiting.pop()?
+        // A wreck that was picked for a third death gets it, even if an equal one was not.
+        if !t.seen.insert(w.key()) && w.new_kind is .None { continue }
+        let phase = if w.deaths == 0 { first } else { "open" }
+        Nemesis.restore(w.disk)
+        Nemesis.trace(phase)
+        let c = w.caller
+        assert recover(what, mut c, r) == .Finished
+        if w.was_opening {
+            let at = (w.deaths, w.is_power_loss)
+            t.recovered.insert(at, (t.recovered.get_cloned(at) ?? 0) + 1)
+        }
+        if w.deaths == 3 || (w.deaths == 2 && w.new_kind is .None) { continue }
+        let planned = Nemesis.lineage()
+        let opening = opening_of(what, w, phase, r)?
+        for at in 0..planned.len() {
+            if at < opening.len() { assert planned[at] == opening[at] }
+            let .Some(fault) = fault_at(planned[at]) else { continue }
+            let nth = nth_at(planned, at)
+            // A quick opening leaves time for the first records.
+            if w.deaths > 0 && at >= opening.len() && nth > STEPS_MIN { break }
+            Nemesis.restore(w.disk)
+            Nemesis.trace(phase)
+            Nemesis.inject(fault, nth)
+            let c = w.caller
+            assert recover(what, mut c, r) == .Died
+            assert_struck(planned, at, fault)
+            let is_opening = at < opening.len()
+            if is_opening && w.new_kind is .Some(kind) {
+                let _ = t.kinds_struck.insert(kind.clone())
+            }
+            let dead = Nemesis.state()
+            let found = mutations_in(dir, w.disk, dead)
+            if w.deaths == 1 && is_opening { for m in found { let _ = t.witnesses.insert(m) } }
+            for is_power_loss in [false, true] {
+                let luck = w.disk.random.state + at
+                let next = wreck_of(dead, c, w.deaths + 1, is_power_loss, luck)
+                next.was_opening = is_opening
+                let how = "${std.text.show(fault)} $is_power_loss $is_opening"
+                let kind = "${std.text.show(found)} $how"
+                if w.deaths == 1 && !found.is_empty() && t.kinds.insert(kind.clone()) {
+                    next.new_kind = .Some(kind)
+                }
+                t.waiting.push(move next)
             }
         }
-        if is_over { break }
     }
-    assert deaths > 50
+    move t
+}
+
+/// The new root can be visible but lost to a failed sync, and the next process dies while it opens.
+/// The old root is then the only one on the disk, and still needs its tables.
+test "a store recovers from deaths while it recovers, wherever they strike" (seed: u64) {
+    let r = Reference.new(seed, 60)?
+    provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let start = wreck_of(Nemesis.state(), Caller.new(), 0, false, seed)
+        let t = die_repeatedly(.Store, move start, r)?
+        for m in [Mutation.ManifestRewritten, .OrphanDeleted, .ReserveRenewed] {
+            assert t.witnesses.contains(m)
+        }
+        assert_cut_short(t, 100, 10)
+    }
 }
 
 /// Writes a value, replaces it and writes it again, so that its table is dropped and comes back.
@@ -648,10 +862,9 @@ priv fn try_seal(mut s: Store, lsn: xf.Lsn, mut record: xf.Record) -> bool
 {
     let before = (s.applied(), s.root_defined(), s.lsn_durable())
     let bytes = record.bytes()
-    let (is_applied, asked) = provide { NeverWait } {
-        count_record(mut s, lsn, mut record, true)?
-    }
+    let (end, asked) = provide { NeverWait } { count_record(mut s, lsn, mut record, true)? }
     assert asked == DiskCalls.zero()
+    let is_applied = end?
     if !is_applied {
         assert (s.applied(), s.root_defined(), s.lsn_durable()) == before
         assert record.bytes() == bytes
@@ -1156,8 +1369,7 @@ priv fn open_dies_full(c: Caller, fault: Fault, nth: u64, is_power_loss: bool) -
         std.sys.IoError { .. } => true
         why => fail why
     }
-    let fired = Nemesis.fired()
-    let struck = fired.len() == fired_before + 1 && fired[fired.len() - 1] == fault
+    let struck = has_struck_since(fired_before, fault)
     Nemesis.calm()
     if is_power_loss { Nemesis.power_loss() } else { Nemesis.restart() }
     assert failed
@@ -1216,71 +1428,6 @@ test "nested crashes during recovery on a full disk preserve the reserve" (seed:
     }
 }
 
-/// Room for two stores with the smallest configuration.
-priv fn two_store_env() -> xf.Env {
-    let one = xf.EnvConfig.for_store(xf.tiny(), xf.local())
-    xf.Env.new(xf.EnvConfig {
-        memtable_bytes_max: 2 * one.memtable_bytes_max,
-        snapshot_slab_bytes_max: one.snapshot_slab_bytes_max,
-        cache_bytes_max: one.cache_bytes_max,
-        scans_max: one.scans_max,
-        snapshots_max: one.snapshots_max,
-        oversize_bytes_max: one.oversize_bytes_max,
-        metadata_bytes_max: one.metadata_bytes_max,
-        prefault: false,
-        shared_memtables: false,
-    }) catch { _ => assert false }
-}
-
-test "a record without room for its memtable makes no root durable" {
-    // A helper may have published the root, which the store has yet to notice.
-    for has_helper in [false, true] {
-        provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-            let config = xf.EnvConfig.for_store(xf.tiny(), xf.local())
-            let env = xf.Env.new(xf.EnvConfig {
-                memtable_bytes_max: 3 * 1_048_576, // Two slabs for one store, and too few for both.
-                shared_memtables: true,
-                ..config
-            })?
-            defer xf.Env.release(move env)
-            let zero = xf.Lsn { raw: 0 }
-            let range = LogRange { trimmed: zero, highest: zero }
-            let s = Store.create_in(.Some(env.share()), "/a", range, xf.tiny(), xf.local())?
-            defer Store.close(move s)
-            let other = Store.create_in(.Some(env.share()), "/b", range, xf.tiny(), xf.local())?
-            defer Store.close(move other)
-            let write: xf.Write = .Put { key: xf.key_of(1), value: [1] }
-            let (one, two) = (xf.Lsn { raw: 1 }, xf.Lsn { raw: 2 })
-            s.apply(one, xf.Batch { writes: [write.clone()], is_checkpoint: true })?
-            if has_helper {
-                let .Some(loan) = s.lend() else { assert false }
-                while !loan.advance(std.u64.MAX) {}
-                s.take_back(move loan)?
-            }
-            assert (s.turn.published() == .Some(s.root_defined())) == has_helper
-            s.trim_free_slabs()
-            other.apply(one, xf.Batch { writes: [write.clone()], is_checkpoint: false })?
-            assert s.root_defined().lsn == one
-            assert s.lsn_durable() == zero
-            let record = xf.Batch { writes: [write.clone()], is_checkpoint: false }.record()
-            for _ in 0..2 {
-                assert try { s.apply_record(two, mut record)?; false } catch {
-                    RecordRefused.MemoryFull => true
-                    RecordRefused.OutOfOrder | RecordRefused.TooLarge => false
-                    e => fail e
-                }
-                assert s.lsn_durable() == zero
-                assert s.applied() == one
-            }
-            other.apply(two, xf.Batch { writes: [], is_checkpoint: true })?
-            other.trim_free_slabs()
-            s.apply_record(two, mut record)?
-            assert s.applied() == two
-            assert s.lsn_durable() == if has_helper { one } else { zero }
-        }
-    }
-}
-
 /// Writes a final cycle that always fills its tables, whatever the seed's log ended with. Its cost
 /// stays below `memtable_bytes_max` and its record count below `cycle_records_max`.
 priv fn apply_compaction_tail(mut s: Store, seed: u64, from: u64)
@@ -1303,7 +1450,7 @@ test "a bit flip in a compaction read stops only the damaged store" (seed: u64) 
     let b_ref = Reference.new(seed + 1, 300)?
     let log_b = b_ref.log.clone()
     provide { DiskLock.Real, Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
-        let env = two_store_env()
+        let env = env_for(2)
         defer xf.Env.release(move env)
         env.resize_cache(0)
         let zero = xf.Lsn { raw: 0 }
@@ -1368,11 +1515,7 @@ test "a bit flip in a compaction read stops only the damaged store" (seed: u64) 
         assert in_cache > 0
         assert on_disk > 0
         // The healthy sibling in the same Env applies and publishes the rest of its log.
-        for record in log_b {
-            if record.0 <= b.applied() { continue }
-            b.apply(record.0, record.1)?
-        }
-        b.publish()?
+        finish_log(mut b, log_b)?
         assert b.stop_cause() is .None
         assert b.root_defined() == b_ref.last
     }

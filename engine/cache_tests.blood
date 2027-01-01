@@ -151,6 +151,22 @@ test "a block earns its place by use, and keeps it while it is used" {
     check_invariants(c)
 }
 
+test "a block that just fits is kept, and so are the names of as many that left" {
+    let size = 100 + CACHE_BLOCK_OVERHEAD
+    for (budget, is_kept) in [(size - 1, false), (size, true)] {
+        let c = blockcache_new(budget)
+        defer blockcache_release(move c)
+        assert !use_block(mut c, 1)
+        assert use_block(mut c, 1) == is_kept
+        check_invariants(c)
+    }
+    let c = blockcache_new(2 * size)
+    defer blockcache_release(move c)
+    for n in 0..5u8 { assert !use_block(mut c, n) }
+    assert c.blocks.count == 2
+    assert c.gone.count == 2
+}
+
 test "a cache can shrink to half, to zero, and grow back" {
     let budget = 20 * (100 + CACHE_BLOCK_OVERHEAD)
     let c = blockcache_new(budget)

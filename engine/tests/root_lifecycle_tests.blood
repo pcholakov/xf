@@ -350,20 +350,6 @@ priv fn safety_of(rule: RootRule) -> verify.Proof<RootAction> {
         .verdict
 }
 
-priv fn progress_of(rule: RootRule) -> verify.Proof<RootAction> {
-    let spec = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule })
-    let explored = spec.try_explore(.{ name: "root_lifecycle" })
-    spec.try_liveness(explored.space, .{ name: "root_lifecycle" })
-}
-
-test "a published root is always readable" {
-    safety_of(.Sound).assert_proved()
-}
-
-test "every record becomes durable, even when the log goes quiet" {
-    progress_of(.Sound).assert_proved()
-}
-
 priv fn caught(name: str, rule: RootRule) -> verify.BreakVerdict {
     verify.breaks(
         name,
@@ -381,10 +367,14 @@ test "each planted safety bug is caught" {
     ])
 }
 
-test "the model reaches the states that matter" {
-    let space = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule: .Sound })
-        .try_explore(.{ name: "root_lifecycle" })
-        .space
+test "a published root is always readable, and every record becomes durable" {
+    let spec = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule: .Sound })
+    let explored = spec.try_explore(.{ name: "root_lifecycle" })
+    explored.verdict.assert_proved()
+    let space = explored.space
+    // Even when the log goes quiet.
+    spec.try_liveness(space, .{ name: "root_lifecycle" }).assert_proved()
+    // The states that matter are among those.
     let finished_after_crashes = false
     let old_root_deleted = false
     for i in 0..space.states_len() {
@@ -398,6 +388,10 @@ test "the model reaches the states that matter" {
 }
 
 test "a quiet log without a checkpoint record never becomes durable" {
-    safety_of(.NoCheckpointRecord).assert_proved()
-    assert progress_of(.NoCheckpointRecord) is .Violated { .. }
+    let rule: RootRule = .NoCheckpointRecord
+    let spec = verify.spec<RootLifecycle, RootState, RootAction>(RootLifecycle { rule })
+    let explored = spec.try_explore(.{ name: "root_lifecycle" })
+    explored.verdict.assert_proved()
+    let progress = spec.try_liveness(explored.space, .{ name: "root_lifecycle" })
+    assert progress is .Violated { .. }
 }

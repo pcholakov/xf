@@ -165,13 +165,20 @@ priv fn writer_run(rule: WriterRule, faults: Vec<(Fault, u64)>, loses_power: boo
     } catch { WriterRefused {} => .Refused }
 }
 
-/// How often each outcome came up.
+/// How often a root was not kept, and how often the fault struck.
 @derive(Copy)
-pub struct WriterTally { pub kept: u64, pub refused: u64, pub lost: u64, pub struck: u64 }
+pub struct WriterTally { pub refused: u64, pub lost: u64, pub struck: u64 }
 
-/// Runs the writer with `fault` at every sync, a crash at every step, and both together.
-priv fn writer_sweep(rule: WriterRule, fault: Fault) -> WriterTally needs { std.test.Asserts } {
-    let tally = WriterTally { kept: 0, refused: 0, lost: 0, struck: 0 }
+/// Runs the writer with `fault` at every sync, a crash at every step, and both together, or until
+/// `is_enough`.
+priv fn writer_sweep(
+    rule: WriterRule,
+    fault: Fault,
+    is_enough: |WriterTally| -> bool,
+) -> WriterTally
+    needs { std.test.Asserts }
+{
+    let tally = WriterTally { refused: 0, lost: 0, struck: 0 }
     // A run has 8 syncs and 20 steps. Zero means that there is no such fault.
     for sync in 0..9u64 {
         for step in 0..21u64 {
@@ -182,12 +189,13 @@ priv fn writer_sweep(rule: WriterRule, fault: Fault) -> WriterTally needs { std.
                     if step > 0 { faults.push((.Halts, step)) }
                     provide { Nemesis.Fresh(seed), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
                         match writer_run(rule, faults, loses_power) {
-                            .Kept => tally.kept += 1
+                            .Kept => {}
                             .Refused => tally.refused += 1
                             .Lost => tally.lost += 1
                         }
                         if Nemesis.fired().contains(fault) { tally.struck += 1 }
                     }
+                    if is_enough(tally) { return tally }
                 }
             }
         }
@@ -196,27 +204,28 @@ priv fn writer_sweep(rule: WriterRule, fault: Fault) -> WriterTally needs { std.
 }
 
 test "a sound writer keeps every reported root through failed syncs and crashes" {
-    let tally = writer_sweep(.Sound, .SyncFails)
+    let tally = writer_sweep(.Sound, .SyncFails) { _ => false }
     assert tally.refused == 0
     assert tally.lost == 0
     assert tally.struck > 1000
 }
 
 test "a writer that syncs again after a failure is caught" {
-    let tally = writer_sweep(.RetrySync, .SyncFails)
+    let tally = writer_sweep(.RetrySync, .SyncFails) { t => t.refused + t.lost > 0 }
     assert tally.refused + tally.lost > 0
 }
 
 test "a writer that trusts a root it can see is caught" {
-    let tally = writer_sweep(.TrustVisibleRoot, .SyncFails)
+    let tally = writer_sweep(.TrustVisibleRoot, .SyncFails) { t => t.refused + t.lost > 0 }
     assert tally.refused + tally.lost > 0
 }
 
 test "a lying disk makes a sound writer refuse, but never lose a root silently" {
-    let tally = writer_sweep(.Sound, .SyncLies)
+    let tally = writer_sweep(.Sound, .SyncLies) { _ => false }
     assert tally.lost == 0
     assert tally.refused > 0
-    assert writer_sweep(.IgnoreTrim, .SyncLies).lost > 0
+    let careless = writer_sweep(.IgnoreTrim, .SyncLies) { t => t.lost > 0 }
+    assert careless.lost > 0
 }
 
 priv fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {

@@ -140,12 +140,25 @@ impl verify.Snapshot<Way> for Walk {
     }
 }
 
-/// Leads the code along every step of the model, from every state that it can reach. Returns the
-/// first script after which they differ, with both states, or nothing. A step that the model does
-/// not have must be impossible for the code too.
-pub fn dispute(protocol: Protocol, grounds: Grounds) -> str {
+/// What it came to when the code was led along every step of its model.
+@derive(Eq, Show)
+pub enum Dispute {
+    /// Every step was compared, and none differed.
+    Agrees,
+    /// They differ, and `how` has the first script after which they do, with both states.
+    Differs { how: str },
+    /// Not every step was compared, which says nothing about either. Fails a planted bug too.
+    Unsettled { why: str },
+}
+
+/// Leads the code along every step of the model, from every state that it can reach. A step that
+/// the model does not have must be impossible for the code too.
+pub fn dispute(protocol: Protocol, grounds: Grounds) -> Dispute {
     let spec = verify.spec<Protocol, Scene, Act>(protocol)
     let explored = spec.try_explore(.{ name: "conformance" })
+    if !(explored.verdict is .Proved { .. }) {
+        return .Unsettled { why: "the model was not explored to its end" }
+    }
     let sut = Walk { protocol, grounds: grounds.clone(), script: [], now: .Unknown }
     let proof = spec.try_refine(
         explored.space,
@@ -154,18 +167,21 @@ pub fn dispute(protocol: Protocol, grounds: Grounds) -> str {
         |now: Scene| -> Scene { now },
     )
     match proof {
-        .Proved { .. } => ""
-        .Unknown { detail, .. } => "not settled: $detail"
-        // These mean that some of the steps were not compared.
-        .Bounded { .. } | .Sampled { .. } => "not every step was compared"
+        .Proved { .. } => .Agrees
+        .Unknown { detail, .. } => .Unsettled { why: detail }
+        .Bounded { .. } | .Sampled { .. } => .Unsettled { why: "not every step was compared" }
         .Violated { witness, detail, .. } => {
-            let .Edge { steps: script, .. } = witness else { return "at the start: $detail" }
+            let .Edge { steps: script, .. } = witness else {
+                return .Unsettled { why: "no step to show for it: $detail" }
+            }
             let starts: Vec<Scene> = []
             verify.Model.init(protocol, mut starts)
             let expected = starts[0]
             for a in script { expected = verify.Model.step(protocol, expected, a) ?? .Unknown }
             let got = replayed(protocol, grounds, script)
-            "after $script\n  the model has $expected\n  the code has $got"
+            // Without this, a comparison that went wrong would pass for a planted bug.
+            if got == expected { return .Unsettled { why: "$detail, but not again" } }
+            .Differs { how: "after $script\n  the model has $expected\n  the code has $got" }
         }
     }
 }

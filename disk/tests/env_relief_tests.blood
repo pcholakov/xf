@@ -1,0 +1,516 @@
+/// What a store does for a record that finds too little memory in a shared `Env`.
+///
+/// There are several ways out: the cache lends some, the store lets go of its own snapshots, it
+/// publishes a root that waits, it flushes a memtable, or another store gives something back. Each
+/// test leaves one of them open and closes the rest, and says so in its assertions. All kinds of
+/// records go through each.
+namespace xf.disk
+
+/// How a record goes in. A checkpoint that is no seal makes its tables itself.
+@derive(Copy, Eq, Show)
+priv enum Entry { Apply, TryApply, TrySeal, Checkpoint }
+
+priv const ENTRIES: [Entry; 3] = [.Apply, .TryApply, .TrySeal]
+
+@derive(Copy, Eq, Show)
+priv enum Offered { Applied, Declined, Refused }
+
+/// Enough for all that these tests store.
+priv const PLENTY: u64 = 1_000_000
+
+/// A record that a store did not take yet, and the batch that it still has to stand for.
+priv struct Pending {
+    priv entry: Entry,
+    priv lsn: xf.Lsn,
+    priv batch: xf.Batch,
+    priv record: xf.Record,
+}
+
+/// A store of a shared `Env`, and all the records that it took.
+priv linear struct Tenant {
+    priv store: Store,
+    priv log: Vec<(xf.Lsn, xf.Batch)>,
+    /// The newest root after each of those records.
+    priv roots: Vec<xf.Root>,
+    /// What the last offer left, if the store did not take it. The next one offers it again.
+    priv pending: Option<Pending>,
+}
+
+priv fn Tenant.new(env: xf.Env, path: str) -> Tenant
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
+{
+    Tenant { store: enter(env, .Create, path, [])?, log: [], roots: [], pending: .None }
+}
+
+priv fn Tenant.close(move t: Tenant) needs { std.sys.Fs } {
+    let Tenant { store, .. } = move t
+    Store.close(move store)
+}
+
+/// The next record of the store, to go in as `entry` says.
+priv fn Tenant.next_record(t: Tenant, entry: Entry) -> Pending {
+    let lsn = xf.Lsn { raw: t.store.applied().raw + 1 }
+    let value = Vec.filled(16, (lsn.raw % 251).to_u8()) // Fits: below 251.
+    let write: xf.Write = .Put { key: xf.key_of(lsn.raw * 37 % xf.KEY_SPACE), value }
+    let is_checkpoint = entry == .TrySeal || entry == .Checkpoint
+    let batch = xf.Batch { writes: [write], is_checkpoint }
+    let record = batch.record()
+    record.is_sealing = entry == .TrySeal
+    Pending { entry, lsn, batch, record }
+}
+
+/// Checks that the record can be offered again: it is as it was when it was made.
+priv fn Pending.check(p: Pending) needs { std.test.Asserts } {
+    let fresh = p.batch.record()
+    assert p.record.is_sealing == (p.entry == .TrySeal)
+    assert p.record.bytes() == fresh.bytes()
+    let (kept, made) = (p.record.entries(), fresh.entries())
+    assert kept.len() == made.len()
+    for i in 0..made.len() {
+        assert std.bytes.eq(kept.key(i), made.key(i))
+        assert kept.kind(i) == made.kind(i)
+        assert std.bytes.eq(kept.body(i), made.body(i))
+    }
+}
+
+/// Offers the next record in this way, and checks that a store which does not take it stays as it
+/// was. The next offer in the same way is then of the very same record, as a caller would do it.
+/// Only publishing a root that waits may use the disk for a record that is then refused.
+priv fn Tenant.offer(mut t: Tenant, entry: Entry) -> Offered
+    needs { DiskLock, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped }
+{
+    let p = std.mem.replace(mut t.pending, .None) ?? t.next_record(entry)
+    if p.entry != entry { p = t.next_record(entry) }
+    let is_tried = entry == .TryApply || entry == .TrySeal
+    let (applied, defined) = (t.store.applied(), t.store.root_defined())
+    let durable = t.store.lsn_durable()
+    let (end, asked) = count_record(mut t.store, p.lsn, mut p.record, is_tried)?
+    assert asked == DiskCalls.zero() || !is_tried
+    let outcome: Offered = match end {
+        .Ok(is_applied) => if is_applied { .Applied } else { .Declined }
+        .Err(.MemoryFull) => .Refused
+        .Err(why) => fail why
+    }
+    if outcome == .Applied {
+        assert t.store.applied() == p.lsn
+        t.log.push((p.lsn, p.batch))
+        t.roots.push(t.store.root_defined())
+        return outcome
+    }
+    assert t.store.applied() == applied
+    assert t.store.root_defined() == defined
+    assert t.store.lsn_durable() == durable || !is_tried
+    assert t.store.lsn_durable() == durable || durable < defined.lsn
+    assert t.store.lsn_durable() > durable || asked == DiskCalls.zero()
+    p.check()
+    t.pending = .Some(p)
+    outcome
+}
+
+/// Does all of the work that comes next, as a helper would. Returns whether there was any.
+priv fn Tenant.help(mut t: Tenant) -> bool
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { Stopped }
+{
+    let .Some(loan) = t.store.lend() else { return false }
+    while !loan.advance(std.u64.MAX) {}
+    t.store.take_back(move loan)?
+    t.store.notice_published()
+    true
+}
+
+/// Leaves the store with nothing to do, and its newest root durable.
+priv fn Tenant.settle(mut t: Tenant)
+    needs { DiskLock, std.sys.Fs, xf.Operators } fails { Stopped }
+{
+    // A flush, the two halves of a compaction, and one more to publish a root.
+    for _ in 0..4 { if !t.help()? { break } }
+    t.store.publish()?
+}
+
+/// Offers a record until it goes in, and helps whenever it is declined. Returns how often that was.
+priv fn Tenant.offer_helped(mut t: Tenant, entry: Entry) -> u64
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped }
+{
+    let declined: u64 = 0
+    loop {
+        let outcome = t.offer(entry)?
+        if outcome == .Applied { return declined }
+        assert outcome == .Declined
+        declined += 1
+        assert declined <= 4
+        let _ = t.help()?
+    }
+}
+
+/// Applies `count` records, then a checkpoint, and settles. No memtable is left.
+priv fn Tenant.fill(mut t: Tenant, count: u64)
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped }
+{
+    for _ in 0..count { let _ = t.offer_helped(.Apply)? }
+    let _ = t.offer_helped(.TrySeal)?
+    t.settle()?
+    t.store.trim_free_slabs()
+    assert t.store.memtable_bytes() == 0
+}
+
+/// Checks the store against one that took the same records alone. The last went in as `entry` says:
+/// a seal has the root of a checkpoint at its LSN, and an ordinary record has none.
+priv fn Tenant.check(mut t: Tenant, entry: Entry)
+    needs { DiskLock, std.sys.Fs, xf.Operators, std.test.Asserts }
+    fails { Stopped, xf.ConfigError, xf.ApplyError, std.sys.IoError, xf.Corrupt }
+{
+    t.settle()?
+    let truth = Truth.new(xf.tiny(), t.log.clone())?
+    let root = t.store.root_defined()
+    assert truth.roots.get_cloned(root.lsn) == .Some(root)
+    assert root == truth.last
+    // A record that came back as a checkpoint, say, would have made a root of its own.
+    for seen in t.roots { assert truth.roots.get_cloned(seen.lsn) == .Some(seen) }
+    assert (root.lsn == t.store.applied()) == (entry == .TrySeal)
+    assert t.store.lsn_durable() == root.lsn
+    for key in truth.versions.keys_cloned() {
+        assert t.store.get(key)? == truth.get(key, t.store.applied())
+    }
+}
+
+/// An environment for two stores that share `slabs` slabs for memtables, or with `None`, reserve
+/// theirs. A memtable with a record takes two. The cache lends nothing.
+priv fn relief_env(slabs: Option<u64>) -> xf.Env fails { xf.ConfigError } {
+    let env = if slabs is .Some(count) {
+        xf.Env.new(xf.EnvConfig {
+            memtable_bytes_max: count * 1_048_576,
+            shared_memtables: true,
+            ..xf.EnvConfig.for_store(xf.tiny(), xf.local())
+        })?
+    } else {
+        env_for(2)
+    }
+    env.resize_metadata(PLENTY)
+    env.resize_cache(0)
+    env
+}
+
+priv fn is_expired(s: Snapshot) -> bool
+    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, xf.Corrupt }
+{
+    try { let _ = s.get(xf.key_of(37))?; false } catch {
+        xf.SnapshotTooOld {} => true
+        e => fail e
+    }
+}
+
+/// Fills the store before and after a snapshot, which then keeps tables that nothing else needs.
+priv fn Tenant.fill_around_snapshot(mut t: Tenant) -> Snapshot
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped, xf.TooBusy }
+{
+    t.fill(100)?
+    let snapshot = t.store.snapshot()?
+    errdefer Snapshot.release(move snapshot)
+    t.fill(100)?
+    snapshot
+}
+
+test "a store expires its own snapshots for a record, unless the cache lends the memory" {
+    for shared in [Option.Some(6u64), .None] {
+        for entry in ENTRIES {
+            for is_lending in [true, false] {
+                provide {
+                    DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail,
+                } {
+                    let env = relief_env(shared)?
+                    defer xf.Env.release(move env)
+                    let t = Tenant.new(env, "/a")?
+                    defer Tenant.close(move t)
+                    let other = Tenant.new(env, "/b")?
+                    defer Tenant.close(move other)
+                    let theirs = other.fill_around_snapshot()?
+                    defer Snapshot.release(move theirs)
+                    let own = t.fill_around_snapshot()?
+                    defer Snapshot.release(move own)
+                    let in_use = env.stats().metadata_bytes
+                    if is_lending { env.resize_cache(PLENTY) }
+                    env.resize_metadata(in_use - 100)
+                    let room = if is_lending { PLENTY - 100 } else { 0 }
+                    assert env.stats().cache_bytes_max == room
+                    // No root waits, and all slabs that the record needs are free.
+                    assert t.store.root_published() == t.store.root_defined()
+                    assert t.offer(entry)? == .Applied
+                    assert is_expired(own)? != is_lending
+                    assert (env.stats().metadata_bytes == in_use) == is_lending
+                    // It asks nothing of others, although their snapshot is older.
+                    assert !is_expired(theirs)?
+                    env.resize_metadata(PLENTY)
+                    t.check(entry)?
+                }
+            }
+        }
+    }
+}
+
+/// Offers a record while a root waits and the tables take one byte too much. Publishing is all that
+/// can help, and does not always. Returns whether the record went in.
+priv fn Tenant.offer_with_root_waiting(mut t: Tenant, env: xf.Env, entry: Entry) -> bool
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped }
+{
+    env.resize_metadata(env.stats().metadata_bytes - 1)
+    let outcome = t.offer(entry)?
+    if entry != .Apply {
+        // A record that is tried leaves the root to a loan.
+        for _ in 0..4 {
+            if outcome != .Declined { break }
+            let _ = t.help()?
+            outcome = t.offer(entry)?
+        }
+    }
+    assert outcome != .Declined
+    // The store cannot do more for itself than this, whether that was enough or not.
+    assert t.store.root_published().lsn == t.store.lsn_durable()
+    assert outcome == .Applied || t.store.root_published() == t.store.root_defined()
+    env.resize_metadata(PLENTY)
+    outcome == .Applied
+}
+
+test "a store publishes a waiting root before it refuses a record for want of memory" {
+    for shared in [Option.Some(6u64), .None] {
+        for entry in ENTRIES {
+            provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let env = relief_env(shared)?
+                defer xf.Env.release(move env)
+                let t = Tenant.new(env, "/a")?
+                defer Tenant.close(move t)
+                let (freed, refused): (u64, u64) = (0, 0)
+                while t.store.applied().raw < 400 {
+                    if t.store.root_defined() != t.store.root_published() {
+                        if t.offer_with_root_waiting(env, entry)? { freed += 1; continue }
+                        refused += 1
+                        // The same record, now that there is room.
+                        let _ = t.offer_helped(entry)?
+                        continue
+                    }
+                    // A seal each time would leave no root for the next record to wait for.
+                    let _ = t.offer_helped(.Apply)?
+                }
+                assert freed > 0
+                assert refused > 0
+                let _ = t.offer_helped(.TrySeal)?
+                t.check(.TrySeal)?
+            }
+        }
+    }
+}
+
+/// What gives memory for tables back when only another store, or the host, has some.
+@derive(Copy, Eq, Show)
+priv enum TableRelief { Cleanup, Close, MetadataBudget, CacheBudget }
+
+priv const TABLE_RELIEFS: [TableRelief; 4] = [.Cleanup, .Close, .MetadataBudget, .CacheBudget]
+
+/// `others` has one store, with a snapshot that keeps tables for it alone.
+priv fn relieve_tables(relief: TableRelief, env: xf.Env, mut others: Vec<Tenant>)
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped, std.NotFound }
+{
+    match relief {
+        // Its next record expires the snapshot.
+        .Cleanup => assert others[0].offer(.Apply)? == .Applied
+        .Close => Tenant.close(others.pop_linear()?)
+        .MetadataBudget => env.resize_metadata(env.stats().metadata_bytes)
+        .CacheBudget => env.resize_cache(1)
+    }
+}
+
+test "a record refused for the tables of another store goes in once those or a budget give way" {
+    for shared in [Option.Some(6u64), .None] {
+        for entry in ENTRIES {
+            for relief in TABLE_RELIEFS {
+                provide {
+                    DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail,
+                } {
+                    let env = relief_env(shared)?
+                    defer xf.Env.release(move env)
+                    let t = Tenant.new(env, "/a")?
+                    defer Tenant.close(move t)
+                    let others = Vec.new_linear<Tenant>()
+                    defer Vec.drain_with(move others) { move other => Tenant.close(move other) }
+                    others.push_linear(Tenant.new(env, "/b")?)
+                    t.fill(100)?
+                    let theirs = others[0].fill_around_snapshot()?
+                    defer Snapshot.release(move theirs)
+                    let in_use = env.stats().metadata_bytes
+                    env.resize_metadata(in_use - 1)
+                    for _ in 0..2 { assert t.offer(entry)? == .Refused }
+                    assert !is_expired(theirs)?
+                    assert env.stats().metadata_bytes == in_use
+                    relieve_tables(relief, env, mut others)?
+                    assert t.offer(entry)? == .Applied
+                    env.resize_metadata(PLENTY)
+                    t.check(entry)?
+                }
+            }
+        }
+    }
+}
+
+/// How another store gives its slabs back.
+@derive(Copy, Eq, Show)
+priv enum SlabRelief { Trim, Close }
+
+/// Leaves the store with a root that a helper may have published without telling it, and no slabs.
+priv fn Tenant.leave_root_waiting(mut t: Tenant, has_helper: bool)
+    needs { DiskLock, std.sys.Fs, std.sim.Disk, xf.Operators, std.test.Asserts }
+    fails { RecordRefused, Stopped }
+{
+    let durable = t.store.lsn_durable()
+    assert t.offer(.Checkpoint)? == .Applied
+    if has_helper {
+        let .Some(loan) = t.store.lend() else { assert false }
+        while !loan.advance(std.u64.MAX) {}
+        t.store.take_back(move loan)?
+    }
+    t.store.trim_free_slabs()
+    assert t.store.memtable_bytes() == 0
+    assert (t.store.turn.published() == .Some(t.store.root_defined())) == has_helper
+    assert t.store.root_defined().lsn == t.store.applied()
+    assert t.store.lsn_durable() == durable
+}
+
+/// No flush of this store has slabs, so only the other one can help, and no root would.
+priv fn check_slab_refusal(entry: Entry, relief: SlabRelief, has_helper: bool)
+    needs { std.test.Asserts }
+    fails {
+        std.sys.IoError, StoreRefused, xf.ConfigError, RecordRefused, Stopped, xf.ApplyError,
+        xf.Corrupt, std.NotFound,
+    }
+{
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        // Two slabs for one store, and too few for both.
+        let env = relief_env(.Some(3))?
+        defer xf.Env.release(move env)
+        let t = Tenant.new(env, "/a")?
+        defer Tenant.close(move t)
+        let others = Vec.new_linear<Tenant>()
+        defer Vec.drain_with(move others) { move other => Tenant.close(move other) }
+        others.push_linear(Tenant.new(env, "/b")?)
+        t.leave_root_waiting(has_helper)?
+        assert others[0].offer(.Apply)? == .Applied
+        assert env.stats().active_memtable_bytes == 2 * 1_048_576
+        for _ in 0..2 {
+            assert t.offer(entry)? == .Refused
+            assert t.store.lsn_durable().raw == 0
+        }
+        if relief == .Trim {
+            assert others[0].offer(.TrySeal)? == .Applied
+            others[0].settle()?
+            // It keeps the slabs for its next memtable until somebody asks.
+            assert t.offer(entry)? == .Refused
+            others[0].store.trim_free_slabs()
+        } else {
+            Tenant.close(others.pop_linear()?)
+        }
+        if entry == .Apply {
+            assert t.offer(entry)? == .Applied
+            assert t.store.lsn_durable().raw == if has_helper { 1 } else { 0 }
+        } else {
+            // The rest of the compaction is still to do, and the root to publish.
+            assert t.offer_helped(entry)? > 0
+        }
+        t.check(entry)?
+    }
+}
+
+test "a record without room for its memtable makes no root durable" {
+    for entry in ENTRIES {
+        for relief in [SlabRelief.Trim, .Close] {
+            // A helper may have published the root, which the store has yet to notice.
+            for has_helper in [false, true] { check_slab_refusal(entry, relief, has_helper)? }
+        }
+    }
+}
+
+test "a record that needs the slabs of a sealed memtable flushes that, or waits for a loan" {
+    for entry in ENTRIES {
+        provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+            let env = relief_env(.Some(2))?
+            defer xf.Env.release(move env)
+            let t = Tenant.new(env, "/a")?
+            defer Tenant.close(move t)
+            // Until then the new store has the work of its empty first cycle to do.
+            t.settle()?
+            assert t.offer(.TryApply)? == .Applied
+            assert t.offer(.TrySeal)? == .Applied
+            // The sealed memtable has all slabs that there are, and no root waits.
+            assert env.stats().active_memtable_bytes == 2 * 1_048_576
+            assert t.store.root_defined() == t.store.root_published()
+            if entry == .Apply {
+                assert t.offer(entry)? == .Applied
+                assert t.store.root_defined().lsn.raw == 2
+            } else {
+                assert t.offer(entry)? == .Declined
+                // The helper gets on a little at a time, and each time is still too early.
+                let lent = Vec.new_linear<Loan>()
+                defer Vec.drain_with(move lent) { move loan => t.store.give_up(move loan) }
+                let .Some(loan) = t.store.lend() else { assert false }
+                lent.push_linear(move loan)
+                let steps: u64 = 0
+                while !lent[0].advance(1) {
+                    steps += 1
+                    assert steps < 1000
+                    assert t.offer(entry)? == .Declined
+                }
+                assert steps > 0
+                t.store.take_back(lent.pop_linear()?)?
+                let _ = t.offer_helped(entry)?
+            }
+            assert env.stats().active_memtable_bytes == 2 * 1_048_576
+            t.check(entry)?
+        }
+    }
+}
+
+/// Two stores can wait for each other, one for slabs and one for tables. So a store lets go of
+/// tables even for a record that it then refuses for slabs, but it publishes no root for that.
+test "a store short of both slabs and tables gives up its snapshots, and then refuses" {
+    for entry in ENTRIES {
+        for is_root_waiting in [false, true] {
+            provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+                let env = relief_env(.Some(3))?
+                defer xf.Env.release(move env)
+                let t = Tenant.new(env, "/a")?
+                defer Tenant.close(move t)
+                let other = Tenant.new(env, "/b")?
+                defer Tenant.close(move other)
+                let own = t.fill_around_snapshot()?
+                defer Snapshot.release(move own)
+                if is_root_waiting { t.leave_root_waiting(false)? }
+                assert other.offer(.Apply)? == .Applied
+                assert env.stats().active_memtable_bytes == 2 * 1_048_576
+                let (in_use, durable) = (env.stats().metadata_bytes, t.store.lsn_durable())
+                // Letting go of the snapshot is enough for one byte, and nothing is for all.
+                env.resize_metadata(if is_root_waiting { 1 } else { in_use - 1 })
+                // The other store has the slabs, but can make no room for tables.
+                assert other.offer(entry)? == .Refused
+                assert !is_expired(own)?
+                assert t.offer(entry)? == .Refused
+                assert is_expired(own)?
+                assert env.stats().metadata_bytes < in_use
+                assert t.store.lsn_durable() == durable
+                if is_root_waiting { env.resize_metadata(PLENTY) }
+                // The tables were not all that it lacked.
+                assert t.offer(entry)? == .Refused
+                env.resize_metadata(PLENTY)
+                let _ = other.offer_helped(entry)?
+                other.settle()?
+                let _ = other.offer_helped(.TrySeal)?
+                other.check(.TrySeal)?
+                other.store.trim_free_slabs()
+                let _ = t.offer_helped(entry)?
+                t.check(entry)?
+            }
+        }
+    }
+}

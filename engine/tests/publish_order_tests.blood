@@ -341,10 +341,6 @@ priv fn publish_proof(rule: PublishRule, disk: Disk) -> verify.Proof<PublishActi
         .verdict
 }
 
-test "a reported root survives failed syncs, restarts and power loss" {
-    publish_proof(.Sound, .Honest).assert_proved()
-}
-
 test "a disk that lies about syncs never makes the store serve a gap" {
     publish_proof(.Sound, .Lying).assert_proved()
 }
@@ -371,14 +367,16 @@ test "each planted publishing bug is caught" {
     ])
 }
 
-test "the publishing model reaches the states that matter" {
-    let space = verify.spec<Publish, PublishState, PublishAction>(Publish {
+test "a reported root survives failed syncs, restarts and power loss" {
+    let explored = verify.spec<Publish, PublishState, PublishAction>(Publish {
         rule: .Sound,
         disk: .Honest,
         faults_max: FAULTS_MAX,
     })
         .try_explore(.{ name: "publish_order" })
-        .space
+    explored.verdict.assert_proved()
+    let space = explored.space
+    // The states that matter are among those.
     let reported_after_all_faults = false
     let visible_but_lost = false
     for i in 0..space.states_len() {

@@ -5,51 +5,17 @@
     reason = "a test fails by panicking"
 )]
 
-use std::path::PathBuf;
+mod common;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use common::{CONFIG, Dir, OPTIONS, log_to};
 use xf::{
     Config, Env, EnvConfig, Error, LocalOptions, LogRange, Operators, Output, Root, Stop, Store,
     Write,
-};
-
-/// Small, so that a few thousand records go through many compactions.
-const CONFIG: Config = Config {
-    memtable_bytes_max: 8192,
-    cycle_records_max: 128,
-    record_bytes_max: 2048,
-    table_bytes_target: 4096,
-    block_bytes_target: 512,
-    level_1_bytes_max: 32_768,
-    level_growth: 4,
-    levels: 4,
-};
-
-/// A directory that is deleted at the end.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(name: &str) -> Dir {
-        let dir = std::env::temp_dir().join(format!("xf-env-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-const OPTIONS: LocalOptions = LocalOptions {
-    snapshot_disk_bytes_max: u64::MAX,
-    snapshot_memory_bytes_max: u64::MAX,
-    cache_bytes_max: 65_536,
-    open_files_max: 4,
 };
 
 const TRIGGER_KEY: &[u8] = b"trigger-key";
@@ -82,13 +48,6 @@ impl Operators for TriggerOps {
     fn keep(&self, key: &[u8], _value: &[u8]) -> bool {
         assert!(key != TRIGGER_KEY, "the operator met its trigger");
         true
-    }
-}
-
-fn log_to(lsn: u64) -> LogRange {
-    LogRange {
-        trimmed: 0,
-        highest: lsn,
     }
 }
 

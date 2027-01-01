@@ -111,14 +111,14 @@ pub fn logged_by(m: xf.LogContract, script: Vec<xf.LogAction>) -> Option<xf.LogS
 }
 
 /// See `dispute`.
-priv fn log_dispute(rule: xf.LogRule) -> str {
+priv fn log_dispute(rule: xf.LogRule) -> Dispute {
     dispute(.Log(xf.LogContract { rule, records_max: 4 }), .Log)
 }
 
 test "the store keeps its side of the contract with the log" {
-    assert log_dispute(.Sound) == ""
+    assert log_dispute(.Sound) == .Agrees
 }
 
 test "a store with any other contract would not pass for its model" {
-    for rule in xf.LOG_BUGS { assert log_dispute(rule) != "" }
+    for rule in xf.LOG_BUGS { assert log_dispute(rule) is .Differs { .. } }
 }
