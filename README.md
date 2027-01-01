@@ -75,7 +75,7 @@ use 0.0.28, and [we have not repeated these runs with it](docs/TOOLCHAIN.md#bles
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the
 engine of 0.0.3 without its last fix, on another machine, with 16 cores and a faster EBS volume. Do
 not compare these figures with those above. The runs of `xf` before it are of `4b6e164`, shortly
-before 0.0.2. We have not measured 0.0.4 or 0.0.5 like this:
+before 0.0.2. We have not measured 0.0.4, 0.0.5, or 0.0.6 like this:
 
 | | `xf`, `a91f37b` | `xf`, `4b6e164` | RocksDB |
 |---|---|---|---|

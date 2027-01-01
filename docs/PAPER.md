@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*after `v0.0.5`, with formats `XFM8` and `XFT5` · Benchmarks, all with older formats, on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
+*`v0.0.6`, with formats `XFM8` and `XFT5` · Benchmarks, all with older formats, on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -167,7 +167,7 @@ flowchart LR
 - **Tables shared by count.** Each open table is held as a counted `Shared<Table>` (`engine/held_tables.blood`). A reader takes the store's lock to get a share of a table, then reuses that share for the table's other blocks within a call. A scan gives its shares back at the end of each call, and the next call takes them again.
 - **Bottom-only compaction filters.** Compaction drops values rejected by `Operators.keep` only at the bottom level, so an older value from a deeper level can never resurface. Reads apply `keep` too, so compaction timing does not change read results.
 - **Exports and imports.** Roots, exports, and new replicas use the same content-addressed representation (`disk/export.blood`). `Store.export` places a non-expiring hold on the published root (at most one active hold per store) and copies only the tables the destination lacks, followed by the manifest. `Store.import` verifies every byte against the trusted root hash; the caller then replays the rest of the log.
-- **Format regression tests.** `disk/golden/` holds reference stores and exports for the current format (`XFM8-XFT5`) and for older ones (`XFM3-XFT2` through `XFM6-XFT4`), which must be refused. Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
+- **Format regression tests.** `disk/golden/` holds reference stores and exports for the current format (`XFM8-XFT5`) and for older ones (`XFM3-XFT2` through `XFM7-XFT4`), which must be refused. Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
 
 ### Key design choices and alternatives considered
 
@@ -533,7 +533,7 @@ On NVMe, `xf` processes 6,920 rec/s versus RocksDB's 7,150. It uses 35% less CPU
 - **Latency:** From the sixth hour to the end, p99 stayed at about 6 ms per record. The slowest record took 9.8 s. It was a checkpoint, which synchronously finishes the cycle's remaining compaction.
 - **Memory:** At 570 records/s, process memory grew by about 150 MiB per hour, reaching at most 4.4 GiB. Restarting the process reset that growth. The cause was allocator fragmentation from many small table-index allocations, rather than a leak. Since `0.0.1`, each index uses one buffer. At the end of the 16-minute soak, the allocator held 26 MiB instead of 364 MiB. In `0.0.2`, the table's first and last keys share that buffer (Section 5).
 
-The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, and `try_seal` in `0.0.5`. **No release has had a 24-hour soak yet.**
+The first run had similar results: 48.7 million records and 13,747 equal roots ([FAULTS.md](FAULTS.md#days-with-more-data-than-memory)). All releases are newer than both runs. Since those runs, the memtable has become a B+ tree in slabs, table indexes use one buffer, scans read ahead across levels, and the handling of unfinished compaction loans has changed (`7f03ab9`, `c6945c3`). Tests, simulation, mutation runs, and the 16-minute soak cover those changes. Neither 24-hour run covers them. Nor do they cover what `0.0.2` adds: `Env`, formats `XFM6` and `XFT4`, `Reader.get`, the faster codec, and packed table keys. The same holds for what `0.0.3` adds: the smaller level 1, shared memtables, format `XFM7`, and file deletion by `publish` on an idle store. It also holds for `seal` and `try_apply` in `0.0.4`, `try_seal` in `0.0.5`, and formats `XFM8`/`XFT5`, concurrent read-mostly locks, lock-free `Reader` clones, and chunked compaction reads in `0.0.6`. **No release has had a 24-hour soak yet.**
 
 ---
 
