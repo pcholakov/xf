@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.6`, with formats `XFM8` and `XFT5` · Benchmarks on AWS Graviton5 local NVMe (`m9gd.2xlarge`) of `dc4a3a9` (`compare/`) and `aed53f6` (`kv-bench`), plus historical x86-64 cohorts (`09c47fe` on `i7i.4xlarge` NVMe/EBS; `4b6e164`, `00b32c7`, and `a91f37b` on faster EBS) · Two 24-hour soaks passed (`721945b`, `a8d1c93`) and a 6-hour LazyFS power-cut soak passed (`487f668`); no release has had a 24-hour soak yet.*
+*`v0.0.7`, with formats `XFM8` and `XFT5` · Benchmarks on AWS Graviton5 local NVMe (`m9gd.2xlarge`) of `dc4a3a9` (`compare/`) and `aed53f6` (`kv-bench`), plus historical x86-64 cohorts (`09c47fe` on `i7i.4xlarge` NVMe/EBS; `4b6e164`, `00b32c7`, and `a91f37b` on faster EBS) · Two 24-hour soaks passed (`721945b`, `a8d1c93`) and a 6-hour LazyFS power-cut soak passed (`487f668`); no release has had a 24-hour soak yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -391,7 +391,7 @@ There are three sets of runs, on different machines and disks. **Do not compare 
 
 The single-store and 24-store tables for `09c47fe` compare `xf` with a helper thread against RocksDB `11.14.0`. RocksDB uses LZ4 on upper levels and Zstd on the bottom level. Both engines run on the same AWS `i7i.4xlarge`, using ext4 on local NVMe and on gp3 EBS provisioned for 16,000 IOPS and 500 MiB/s (both disks active at the same time). The cgroup memory limit is 1 GiB total for one store and 24 GiB total for 24 stores; it includes process memory and Linux page cache. Every figure of this set comes from a single run ([compare/FINDINGS.md](../compare/FINDINGS.md), [compare/waits.tsv](../compare/waits.tsv)). In every pair of runs, both engines return identical reads and finish with identical contents.
 
-Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` and `0.0.2` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Releases `v0.0.3` to `v0.0.6` pin `0.0.28`, and later commits pin `0.0.30`; we have not repeated any run of this section with them. All releases also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
+Blood `0.0.22` compiled `xf` for the runs of `09c47fe`. Releases `0.0.1` and `0.0.2` pin Blood `0.0.23`, which takes 1.9% more instructions per record and ran 3.5% slower on an in-memory store ([TOOLCHAIN.md](TOOLCHAIN.md#blessed-tools)). Releases `v0.0.3` to `v0.0.6` pin `0.0.28`, and `v0.0.7` pins `0.0.30`; we have not repeated any run of this historical x86-64 section with them. All releases also store the memtable in 1 MiB slabs, unlike the measured engine, using less memory and time per write ([DESIGN.md](DESIGN.md#concurrent-readers)). Their scans request the next two blocks of every level at once ([compare/FINDINGS.md](../compare/FINDINGS.md#scans-from-disk)). The runs also predate `Env` (Section 5): every store had its own cache.
 
 ### Single store: settled throughput and resource cost (`09c47fe`, 8,000,000 records, 2 records/tx)
 

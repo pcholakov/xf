@@ -105,7 +105,7 @@ use 0.0.28 or 0.0.30, and [we have not repeated these runs with them](docs/TOOLC
 **0.0.3 writes 19% less than 0.0.2, and one store is faster.** We measured `a91f37b`, which has the
 engine of 0.0.3 without its last fix, on another machine, with 16 cores and a faster EBS volume. Do
 not compare these figures with those above. The runs of `xf` before it are of `4b6e164`, shortly
-before 0.0.2. We have not measured 0.0.4, 0.0.5, or 0.0.6 like this:
+before 0.0.2. We have not measured 0.0.4 through 0.0.7 on that EBS volume:
 
 | | `xf`, `a91f37b` | `xf`, `4b6e164` | RocksDB |
 |---|---|---|---|
@@ -170,7 +170,7 @@ The store also lasts. On 2027-01-01, a 6-hour LazyFS power-cut disk soak (`487f6
 errors. Earlier, two 24-hour soaks ran two 78 GiB replicas in 16 GiB of memory (before `Env`, slab
 memtables, and packed indexes): `a8d1c93` applied 50.8 million records through 93 kills and 108
 simulated power cuts with all 15,083 common roots equal, and `721945b` applied 48.7 million through
-94 kills with all 13,747 common roots equal ([how](docs/FAULTS.md)). Each release through 0.0.6
+94 kills with all 13,747 common roots equal ([how](docs/FAULTS.md)). Each release through 0.0.7
 passed the accelerated [release soak](trial/soak/README.md). No release has had a 24-hour soak yet.
 
 ## Find your way

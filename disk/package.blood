@@ -1,7 +1,7 @@
 /// Keeps an `xf` store in files: writing, publishing, locking and recovery.
 Package {
     name: "xf.disk"
-    version: "0.0.6"
+    version: "0.0.7"
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     ffi: Ffi {
