@@ -827,6 +827,48 @@ test "a table that is written again before its old file is deleted stays" {
     }
 }
 
+/// The helper does not write a table that only the last published root still has. That root goes
+/// before the helper's work is back, and the file must not go with it.
+test "a table that compaction found on disk keeps its file when the old root goes" {
+    provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let s = wake(Caller.new())?
+        defer Store.close(move s)
+        // The second flush is a table with key 1 alone, and so is level 1 once key 2 is deleted.
+        let roots: Vec<Vec<xf.ContentId>> = []
+        let writes: [xf.Write; 3] = [
+            .Put { key: xf.key_of(2), value: [1] },
+            .Put { key: xf.key_of(1), value: [1] },
+            .Delete { key: xf.key_of(2) },
+        ]
+        for write in writes {
+            s.publish()?
+            let next = xf.Lsn { raw: s.applied().raw + 1 }
+            s.apply(next, xf.Batch { writes: [write.clone()], is_checkpoint: true })?
+            let .Some(manifest) = s.engine.unpublished() else { assert false }
+            roots.push(manifest.tables.ids())
+        }
+        let found = roots[1][0]
+        assert !roots[2].contains(found)
+        let .Some(loan) = s.lend() else { assert false }
+        while !loan.advance(std.u64.MAX) {}
+        assert s.engine.root_published() != s.engine.root_defined()
+        s.notice_published()
+        // Deletes what the old root left.
+        s.publish() catch {
+            e => {
+                s.give_up(move loan)
+                fail e
+            }
+        }
+        s.take_back(move loan)?
+        // Takes the work into the store.
+        let next = s.lend()
+        if move next is .Some(more) { s.give_up(move more) }
+        assert s.engine.held().contains(found)
+        assert_no_waste(s)?
+    }
+}
+
 /// Without writes both halves of the compaction are empty, so the root is all that is left to do.
 test "an empty first seal becomes durable while the log is quiet" {
     provide { DiskLock.Real, Nemesis.Fresh(1), Nemesis.Disk, std.sys.SimFs, xf.Tail } {

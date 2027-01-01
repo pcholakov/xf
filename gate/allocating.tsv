@@ -1,5 +1,7 @@
 # Functions in engine/ that blood profile --alloc finds with an allocator relocation.
 # Adding a line requires `Checks: `. Remove entries as engine functions stop allocating.
+# The profile reads the linked program, whatever it runs. It does not see a function that the compiler
+# inlined into its callers. Such an entry stays: `env-lock-calls` looks for these names in the source.
 # Nothing called under the lock of `Env` allocates: its lists are fixed capacity and filled once in
 # `Env.new`, so `env_admit`, `Env.settle` and `env_book_take` need no entry here.
 # `env_take_slabs` only calls `env_take_slabs_after`. It stays, so that nobody calls it under that lock.
