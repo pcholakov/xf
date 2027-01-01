@@ -53,6 +53,17 @@ impl Scan {
         ffi::scan_expect(&self.shared, self.raw)
     }
 
+    /// Returns the next pair without moving past it, or `None` at the end. Calling `peek` again,
+    /// or calling [`Scan::next`] or [`Scan::next_batch`], returns the same pair. After an error,
+    /// call it again: nothing was skipped.
+    #[inline]
+    pub fn peek(&mut self) -> Result<Option<PairRef<'_>>, Error> {
+        if !self.fill()? {
+            return Ok(None);
+        }
+        Ok(Some(self.pair_at(self.next)))
+    }
+
     /// Moves to the next pair and returns it, or `None` at the end. After an error, call it again:
     /// nothing was skipped.
     ///
@@ -94,7 +105,7 @@ impl Scan {
 
     /// Reads more if there is no next pair in memory. Returns whether there is one now.
     #[inline]
-    pub(crate) fn fill(&mut self) -> Result<bool, Error> {
+    fn fill(&mut self) -> Result<bool, Error> {
         if self.next == self.lent.len() && !self.is_over {
             self.refill(self.bytes_max, Wait::ForDisk)?;
             self.bytes_max = (self.bytes_max * 2).min(BATCH_BYTES_MAX);
@@ -111,12 +122,7 @@ impl Scan {
         Ok(())
     }
 
-    /// The next pair. `fill` must have found one.
-    pub(crate) fn peek(&self) -> PairRef<'_> {
-        self.pair_at(self.next)
-    }
-
-    /// Passes over the next pair, which `fill` must have found. Returns its place for `pair_at`,
+    /// Passes over the next pair, which `peek` must have found. Returns its place for `pair_at`,
     /// which is good until the next `fill`.
     #[inline]
     pub(crate) fn advance(&mut self) -> usize {

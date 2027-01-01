@@ -905,3 +905,172 @@ fn a_new_process_recovers_the_store() {
     }
     check(&mut store.snapshot().unwrap(), &model, &mut Random(3));
 }
+
+#[test]
+fn scan_peek_matches_next_and_batches_both_directions() {
+    let dir = Dir::new("scan-peek");
+    let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, OPTIONS, xf::NoOperators).unwrap();
+    // Enough pairs to cross the 4 KiB first scan batch boundary.
+    let pairs: Vec<(Vec<u8>, Vec<u8>)> = (0..180u32)
+        .map(|i| (format!("k-{i:04}").into_bytes(), vec![(i % 251) as u8; 40]))
+        .collect();
+    for (i, chunk) in pairs.chunks(60).enumerate() {
+        let writes: Vec<Write<'_>> = chunk
+            .iter()
+            .map(|(k, v)| Write::Put { key: k, value: v })
+            .collect();
+        store.apply((i + 1) as u64, &writes, i == 2).unwrap();
+    }
+    store.publish().unwrap();
+
+    let mut snap = store.snapshot().unwrap();
+
+    // Empty range: peek stays None.
+    let mut empty = snap.scan(b"z", b"z").unwrap();
+    assert_eq!(empty.peek().unwrap(), None);
+    assert_eq!(empty.peek().unwrap(), None);
+    assert_eq!(empty.next().unwrap(), None);
+
+    // Forward: repeated peek, then next, across multiple refills.
+    let mut fwd = snap.scan(b"", b"~").unwrap();
+    for (k, v) in &pairs {
+        let expected = Some((k.as_slice(), v.as_slice()));
+        assert_eq!(fwd.peek().unwrap(), expected);
+        assert_eq!(fwd.peek().unwrap(), expected);
+        assert_eq!(fwd.next().unwrap(), expected);
+    }
+    assert_eq!(fwd.peek().unwrap(), None);
+    assert_eq!(fwd.next().unwrap(), None);
+
+    // Backward: repeated peek, then next, across multiple refills.
+    let mut back = snap.scan_back(b"", b"~").unwrap();
+    for (k, v) in pairs.iter().rev() {
+        let expected = Some((k.as_slice(), v.as_slice()));
+        assert_eq!(back.peek().unwrap(), expected);
+        assert_eq!(back.next().unwrap(), expected);
+    }
+    assert_eq!(back.peek().unwrap(), None);
+
+    // Peek followed by next_batch yields the peeked pair first without skipping.
+    let mut mixed = snap.scan(b"", b"~").unwrap();
+    let first = mixed.peek().unwrap().unwrap();
+    assert_eq!(first, (pairs[0].0.as_slice(), pairs[0].1.as_slice()));
+    let mut seen = Vec::new();
+    loop {
+        let batch = mixed.next_batch(512).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        seen.extend(batch.map(|(k, v)| (k.to_vec(), v.to_vec())));
+    }
+    assert_eq!(seen, pairs);
+    assert_eq!(mixed.peek().unwrap(), None);
+}
+
+#[test]
+fn scan_peek_reports_expired_snapshot() {
+    let dir = Dir::new("scan-peek-expired");
+    let tight = LocalOptions {
+        snapshot_disk_bytes_max: 0,
+        snapshot_memory_bytes_max: 0,
+        ..OPTIONS
+    };
+    let mut store = Store::create(&dir.store(), NO_LOG, CONFIG, tight, xf::NoOperators).unwrap();
+    store
+        .apply(
+            1,
+            &[Write::Put {
+                key: b"k-0000",
+                value: b"first",
+            }],
+            true,
+        )
+        .unwrap();
+    store.publish().unwrap();
+    let mut expiring = store.snapshot().unwrap();
+    let mut expiring_scan = expiring.scan(b"", b"~").unwrap();
+    drop(expiring);
+    store
+        .apply(
+            2,
+            &[Write::Put {
+                key: b"k-0000",
+                value: b"newer",
+            }],
+            true,
+        )
+        .unwrap();
+    store.publish().unwrap();
+    store.apply(3, &[], true).unwrap();
+    store.publish().unwrap();
+    assert_eq!(expiring_scan.peek().unwrap_err(), Error::SnapshotTooOld);
+}
+
+#[test]
+fn store_config_round_trips_across_create_open_import_and_env_sizing() {
+    let dir = Dir::new("store-config");
+    let custom = Config {
+        memtable_bytes_max: 32_768,
+        cycle_records_max: 64,
+        record_bytes_max: 8_192,
+        table_bytes_target: 8_192,
+        block_bytes_target: 2_048,
+        level_1_bytes_max: 32_768,
+        level_growth: 4,
+        levels: 4,
+        first_cycle_from: 0,
+    }
+    .staggered(7, 48)
+    .unwrap();
+    let log = LogRange {
+        trimmed: 0,
+        highest: u64::MAX,
+    };
+
+    let mut store = Store::create(&dir.store(), log, custom, OPTIONS, xf::NoOperators).unwrap();
+    assert_eq!(store.config(), custom);
+    store
+        .apply(
+            1,
+            &[Write::Put {
+                key: b"a",
+                value: b"1",
+            }],
+            true,
+        )
+        .unwrap();
+    store.publish().unwrap();
+
+    // Export so we can verify Store::import too.
+    let export_dir = dir.0.join("exports");
+    std::fs::create_dir_all(&export_dir).unwrap();
+    let mut export = store.export().unwrap();
+    let root = export.root();
+    export.copy_to(&export_dir).unwrap();
+    drop(export);
+    drop(store);
+
+    // Logless reopen + inspect config + size a custom Env from it.
+    let opened = Store::open(&dir.store(), log, OPTIONS, xf::NoOperators).unwrap();
+    assert_eq!(opened.config(), custom);
+    let env_cfg = xf::EnvConfig::for_store(opened.config(), OPTIONS).unwrap();
+    drop(opened);
+
+    let env = xf::Env::new(env_cfg).unwrap();
+    let reopened = Store::open_in(&env, &dir.store(), log, OPTIONS, xf::NoOperators).unwrap();
+    assert_eq!(reopened.config(), custom);
+    drop(reopened);
+    drop(env);
+
+    let imported_dir = dir.0.join("imported");
+    let imported = Store::import(
+        &export_dir,
+        root,
+        &imported_dir,
+        log,
+        OPTIONS,
+        xf::NoOperators,
+    )
+    .unwrap();
+    assert_eq!(imported.config(), custom);
+}

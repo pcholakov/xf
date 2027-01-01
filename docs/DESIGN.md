@@ -120,11 +120,12 @@ it.
 
 They meet in two places:
 
-- **Tables.** The engine writes a table in pieces while it is built, and reads it back one block at
-  a time, through the service `TableFiles`. It has calls to start a file, add to it, name it, and
-  read part of it. The engine names tables by their hash and checks every byte it reads, so the
-  service can fail but cannot change a result. The signatures show that the engine asks for nothing
-  else.
+- **Tables.** The engine writes a table in pieces while it is built, and reads it back through the
+  service `TableFiles` — one block at a time for point lookups and cached scans, and in whole-block
+  sequential chunks up to 256 KiB during compaction. It has calls to start a file, add to it, name
+  it, and read part of it. The engine names tables by their hash and checks every byte it reads, so
+  the service can fail but cannot change a result. The signatures show that the engine asks for
+  nothing else.
 - **The root.** After a cycle ends, `Store.unpublished` returns the manifest to store. Once it is
   durable, `Store.mark_published` says so. A record that would end the next cycle before that fails
   with `RootWaiting` and is not applied, so the engine never waits.

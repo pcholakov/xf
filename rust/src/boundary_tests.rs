@@ -155,6 +155,49 @@ fn apply_refuses_modes_that_mean_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn store_config_refuses_bad_lengths_and_invalid_handles() {
+    let dir = std::env::temp_dir().join(format!("xf-boundary-config-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let shared = Shared::new(Fickle {
+        calls: AtomicU64::new(0),
+        fails_every: 0,
+    });
+    let config = Config::default().staggered(3, 12).unwrap();
+    let (store, _lock, _) = create(
+        0,
+        &shared,
+        &dir.join("s"),
+        LogRange::default(),
+        config,
+        LocalOptions::default(),
+    )
+    .unwrap();
+    let mut fields = [77u64; 10];
+    for bad_len in [0usize, 8, 10] {
+        // SAFETY: `fields` has 10 elements, covering `bad_len`.
+        let res = call(&shared, || unsafe {
+            xf_store_config(store, fields.as_mut_ptr(), bad_len)
+        });
+        assert_eq!(res, Err(Error::Unexpected(INVALID)));
+        assert_eq!(fields, [77u64; 10]);
+    }
+    // SAFETY: `fields` covers 9 elements.
+    let res = call(&shared, || unsafe {
+        xf_store_config(u64::MAX, fields.as_mut_ptr(), 9)
+    });
+    assert_eq!(res, Err(Error::Unexpected(INVALID)));
+    assert_eq!(fields, [77u64; 10]);
+    assert_eq!(store_config(&shared, store).unwrap(), config);
+    assert!(close(&shared, store));
+    assert_eq!(
+        store_config(&shared, store),
+        Err(Error::Unexpected(INVALID))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Another store's loan would put that one's tables in the place of the writes here.
 #[test]
 fn a_store_does_not_take_the_loan_of_another() {

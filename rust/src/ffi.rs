@@ -114,7 +114,7 @@ unsafe extern "C" {
         root: *mut u8,
         root_len: usize,
     ) -> i32;
-    fn xf_record_bytes_max(store: u64, bytes: *mut u64) -> i32;
+    fn xf_store_config(store: u64, config: *mut u64, config_len: usize) -> i32;
     fn xf_store_memtable_bytes(store: u64, bytes: *mut u64) -> i32;
     fn xf_store_trim_free_slabs(store: u64) -> i32;
     fn xf_snapshot(store: u64, snapshot: *mut u64, lsn: *mut u64) -> i32;
@@ -905,11 +905,13 @@ pub fn stop_cause(shared: &Shared, store: u64) -> Result<Option<Stop>, Error> {
     }))
 }
 
-pub fn record_bytes_max(shared: &Shared, store: u64) -> Result<u64, Error> {
-    let mut bytes = 0;
-    // SAFETY: the pointer goes to `bytes`.
-    call(shared, || unsafe { xf_record_bytes_max(store, &mut bytes) })?;
-    Ok(bytes)
+pub fn store_config(shared: &Shared, store: u64) -> Result<Config, Error> {
+    let mut fields = [0u64; 9];
+    // SAFETY: the pointer covers `fields`.
+    call(shared, || unsafe {
+        xf_store_config(store, fields.as_mut_ptr(), fields.len())
+    })?;
+    Ok(config_of(fields))
 }
 
 pub fn store_memtable_bytes(shared: &Shared, store: u64) -> Result<u64, Error> {

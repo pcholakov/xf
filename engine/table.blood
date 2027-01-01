@@ -352,6 +352,33 @@ priv fn table_place(t: Table, block: u64) -> BlockPlace {
     }
 }
 
+/// Where block number `block` is in the file, without copying its lower bound.
+priv fn table_block_bytes(t: Table, block: u64) -> BlockBytes {
+    BlockBytes {
+        table: t.row.id,
+        block: content_id_at(t.tail, t.entries_at[block]),
+        start: if block == 0 { 0 } else { t.block_end(block - 1) },
+        end: t.block_end(block),
+    }
+}
+
+/// Where the last whole block in `first..high` ends that fits within `max_bytes` from the start of
+/// block `first`. At least `first` itself must fit.
+priv fn table_chunk_end(t: Table, first: u64, high: u64, max_bytes: u64) -> u64 {
+    assert first < high
+    assert high <= table_block_count(t)
+    let start = if first == 0 { 0 } else { t.block_end(first - 1) }
+    let end = t.block_end(first)
+    assert end - start <= max_bytes
+    // Bounded by `high - first`: every pass checks one following block.
+    for b in (first + 1)..high {
+        let next_end = t.block_end(b)
+        if next_end - start > max_bytes { break }
+        end = next_end
+    }
+    end
+}
+
 priv fn Table.block_end(t: Table, block: u64) -> u64 {
     std.bytes.load_u64_le(t.tail, t.entries_at[block] + INDEX_END_AT)
 }

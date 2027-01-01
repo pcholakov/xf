@@ -69,6 +69,15 @@ for record in log_records_after(start) {
 }
 ```
 
+### Without an external log
+
+A standalone host with no separate log can still open and use `xf`:
+
+- Pass `LogRange { trimmed: 0, highest: u64::MAX }` to `Store::open` and `Store::create`. `Store::open` checks `trimmed <= root.lsn <= highest`, so that range accepts any published root.
+- Start the next LSN at `store.progress()?.applied + 1` (which equals `durable + 1` right after open).
+- Call `store.apply(lsn, writes, true)` and `store.publish()` when a write must survive a crash. Because `xf` has no WAL, each durable commit flushes and `fsync`s a cycle rather than appending to a sequential log; group writes or use a separate WAL when single-commit latency matters.
+- After `Store::open`, call `store.config()` to inspect the store's `Config` (for example, to size a custom `Env` with `EnvConfig::for_store`).
+
 ---
 
 ## Many Stores on One Disk

@@ -5,6 +5,10 @@ namespace xf
 @derive(Copy, Eq, Show)
 priv enum Direction { Forward, Backward }
 
+/// Bytes read at once when compaction walks a table sequentially. Stays below
+/// `OVERSIZE_STEP_BYTES` so ordinary reads take no oversize turn.
+priv const READ_CHUNK_BYTES: u64 = 262_144
+
 /// Reads a sorted run of tables in key order, or in the opposite one. Holds one block.
 ///
 /// Every call takes the same `state`, which must hold each table of the run, and the same `share`.
@@ -35,6 +39,10 @@ pub struct RunReader {
     priv checked_key: Vec<u8>,
     /// Whether blocks come from the cache and go into it.
     priv is_cached: bool,
+    /// Sequential bytes buffered from the current table for uncached forward reads:
+    /// `chunk_start..chunk_start + chunk.len()`. Empty for cached readers.
+    priv chunk: Vec<u8>,
+    priv chunk_start: u64,
 }
 
 /// The memory that a reader for compaction works with, for the next one. A block that was stored
@@ -86,6 +94,8 @@ pub fn RunReader.new(move run: Vec<ContentId>) -> RunReader {
         to: .None,
         checked_key: [],
         is_cached: false,
+        chunk: [],
+        chunk_start: 0,
     }
 }
 
@@ -117,6 +127,7 @@ pub fn RunReader.load(mut r: RunReader, state: ReadHandle, mut share: TableShare
         } else if r.tables_low < r.tables_high {
             r.open_table(state, mut share)?
         } else {
+            r.clear_chunk()
             table_share_end(mut share)
             return
         }
@@ -155,6 +166,24 @@ priv fn table_share_place(share: TableShare, block: u64) -> BlockPlace {
     place
 }
 
+/// Where block number `block` is in the file, without copying its lower bound.
+priv fn table_share_block_bytes(share: TableShare, block: u64) -> BlockBytes {
+    let found: Option<BlockBytes> = .None
+    table_share_with(share) { table => { found = .Some(table_block_bytes(table, block)) } }
+    let .Some(bytes) = found else { assert false }
+    bytes
+}
+
+/// Where the last whole block in `first..high` ends that fits within `max_bytes`.
+priv fn table_share_chunk_end(share: TableShare, first: u64, high: u64, max_bytes: u64) -> u64 {
+    let found: Option<u64> = .None
+    table_share_with(share) { table => {
+        found = .Some(table_chunk_end(table, first, high, max_bytes))
+    } }
+    let .Some(end) = found else { assert false }
+    end
+}
+
 /// Adds the blocks that `load` will read next to `out`, unless the reader has an entry in memory:
 /// at most `count`, all of one table and in the range.
 pub fn RunReader.next_blocks(
@@ -190,6 +219,7 @@ pub fn RunReader.next_blocks(
 priv fn RunReader.open_table(mut r: RunReader, state: ReadHandle, mut share: TableShare)
     fails { Corrupt }
 {
+    r.clear_chunk()
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.tables_low } else { r.tables_high - 1 }
     run_reader_share(state, r.run[next], mut share)?
@@ -218,6 +248,15 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: Tab
 {
     let is_forward = r.direction is .Forward
     let next = if is_forward { r.blocks_low } else { r.blocks_high - 1 }
+    if !r.is_cached && is_forward && r.to is .None && r.place is .None {
+        run_reader_share(state, r.run[r.table], mut share)?
+        let block = table_share_block_bytes(share, next)
+        r.read_block_buffered(block, next, state, share)?
+        block_seek_into(mut r.position, r.block, r.from)
+        r.blocks_low = next + 1
+        if r.blocks_low == r.blocks_high { r.clear_chunk() }
+        return
+    }
     let found = std.mem.take(mut r.place)
     if found is .None {
         run_reader_share(state, r.run[r.table], mut share)?
@@ -233,7 +272,15 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: Tab
         let .Some(to) = r.to else { assert false } // `between` sets both.
         r.block = read_handle_block_between(state, place, r.from, to)?
     } else {
-        r.read_block(place, state)?
+        r.read_block_direct(
+            BlockBytes {
+                table: place.table,
+                block: place.block.id,
+                start: place.block.start,
+                end: place.block.end,
+            },
+            state,
+        )?
     }
     if is_forward {
         block_seek_into(mut r.position, r.block, r.from)
@@ -245,23 +292,70 @@ priv fn RunReader.load_block(mut r: RunReader, state: ReadHandle, mut share: Tab
     }
 }
 
-/// Reads a block into the memory of the one before, past the cache. One of more than 1 MiB waits
-/// for its turn, once to read it, and once to unpack it: how large it gets is only known then.
-priv fn RunReader.read_block(mut r: RunReader, place: BlockPlace, state: ReadHandle)
+/// Drops any buffered bytes from the current table.
+priv fn RunReader.clear_chunk(mut r: RunReader) {
+    r.chunk = []
+    r.chunk_start = 0
+}
+
+/// Reads a block sequentially in whole-block chunks of up to `READ_CHUNK_BYTES`, bypassing the
+/// cache. A block larger than one chunk falls back to a direct read under the oversize gate.
+priv fn RunReader.read_block_buffered(
+    mut r: RunReader,
+    block: BlockBytes,
+    index: u64,
+    state: ReadHandle,
+    share: TableShare,
+)
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
     assert r.position.is_end()
-    let packed_bytes = oversize_of(place.block.end - place.block.start)
+    assert block.end > block.start
+    errdefer r.clear_chunk()
+    if block.end - block.start > READ_CHUNK_BYTES {
+        r.clear_chunk()
+        r.read_block_direct(block, state)?
+        return
+    }
+    let chunk_end = r.chunk_start + r.chunk.len()
+    if r.chunk.len() == 0 || block.start < r.chunk_start || block.end > chunk_end {
+        let want_end = table_share_chunk_end(share, index, r.blocks_high, READ_CHUNK_BYTES)
+        assert want_end >= block.end
+        assert want_end - block.start <= READ_CHUNK_BYTES
+        let bytes = read_checked(block.table, block.start, want_end)?
+        if bytes.len() != want_end - block.start { fail Corrupt.BadFormat }
+        r.chunk = bytes
+        r.chunk_start = block.start
+    }
+    let from = block.start - r.chunk_start
+    let to = block.end - r.chunk_start
+    let packed = r.chunk[from..to]
+    if ContentId.of(packed) != block.block { fail Corrupt.BadHash }
+    let unpacked_bytes = oversize_of(block_unpacked_bytes(packed)?)
+    let turn = read_handle_take_oversize(state, unpacked_bytes)
+    defer read_handle_return_oversize(state, move turn)
+    block_unpack_into(mut r.block, packed, mut r.checked_key)?
+    if to == r.chunk.len() { r.clear_chunk() }
+}
+
+/// Reads a single block into the memory of the one before, past the cache. One of more than 1 MiB
+/// waits for its turn, once to read it, and once to unpack it: how large it gets is only known
+/// then.
+priv fn RunReader.read_block_direct(mut r: RunReader, block: BlockBytes, state: ReadHandle)
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    assert r.position.is_end()
+    let packed_bytes = oversize_of(block.end - block.start)
     let packed: Vec<u8> = []
     {
         let turn = read_handle_take_oversize(state, packed_bytes)
         defer read_handle_return_oversize(state, move turn)
-        packed = block_place_read_packed(place)?
+        packed = block_bytes_read_packed(block)?
     }
     let unpacked_bytes = oversize_of(block_unpacked_bytes(packed)?)
     let turn = read_handle_take_oversize(state, packed_bytes + unpacked_bytes)
     defer read_handle_return_oversize(state, move turn)
-    block_unpack_into(mut r.block, move packed, mut r.checked_key)?
+    block_unpack_into(mut r.block, packed, mut r.checked_key)?
 }
 
 /// Frees what a large block took, once its last entry is used.

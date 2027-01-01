@@ -132,3 +132,283 @@ test "a scan keeps no table between calls, and compaction one of each run at mos
         assert scans > 0
     }
 }
+
+/// Counts `TableFiles.read` calls and total bytes read.
+@derive(Copy)
+priv struct ReadCount { priv calls: u64, priv bytes: u64 }
+
+priv layer CountedReads(count: std.sync.Shared<std.sync.Mutex<ReadCount>>): TableFiles
+    needs { TableFiles }
+{
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(count) { mut c =>
+            c.calls += 1
+            c.bytes += end - start
+        }
+        TableFiles.read(id, start, end)?
+    }
+    ..
+}
+
+/// Deterministic incompressible bytes of length `len`, distinct per `seed`.
+priv fn noisy_bytes(seed: u64, len: u64) -> Vec<u8> {
+    let r = Random { state: seed }
+    let out = Vec.with_capacity<u8>(len)
+    for _ in 0..len { out.push_byte((r.next() % 256).to_u8()) } // Fits: remainder of 256.
+    out
+}
+
+test "uncached RunReader reads sequential blocks in chunks and checks hashes" {
+    provide { MemoryTables } {
+        // ~420 KiB of incompressible 4 KiB blocks so the table spans two 256 KiB chunks.
+        let entries: Vec<Entry> = []
+        for i in 0..105u64 {
+            entries.push(Entry { key: key_of(i), kind: .Value, body: noisy_bytes(i + 1, 4_000) })
+        }
+        let built = build_table(entries, 4_096)
+        let block_count = table_block_count(built.table)
+        assert block_count >= 100
+        let blocks_end = built.table.row.file_bytes - built.table.row.tail_bytes
+        assert blocks_end > READ_CHUNK_BYTES
+        assert blocks_end < 2 * READ_CHUNK_BYTES
+        let id = built.table.row.id
+        table_write(id, built.bytes)?
+        let tables: Map<ContentId, Table> = Map.new()
+        tables.insert(id, built.table)
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+
+        let count = std.sync.Shared.new_mutex(ReadCount { calls: 0, bytes: 0 })
+        defer std.sync.Shared.release_mutex(move count)
+        let reader = RunReader.new([id])
+        let share = table_share_none()
+        defer table_share_release(move share)
+        provide { CountedReads(count) } {
+            for i in 0..entries.len() {
+                reader.load(state, mut share)?
+                assert !reader.is_end()
+                assert std.bytes.eq(reader.key(), entries[i].key)
+                assert std.bytes.eq(reader.body(), entries[i].body)
+                reader.skip()
+            }
+            reader.load(state, mut share)?
+            assert reader.is_end()
+        }
+        assert reader.chunk.len() == 0
+        let seen = std.sync.Shared.with_mutex(count) { mut c => c }
+        assert seen.calls == 2
+        assert seen.bytes == blocks_end
+    }
+}
+
+/// Flips one byte inside the third block on read, to check per-block hash verification in a chunk.
+priv layer FlipAt(offset: u64): TableFiles needs { TableFiles } {
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let bytes = TableFiles.read(id, start, end)?
+        if offset >= start && offset < end { bytes[offset - start] = bytes[offset - start] ^ 0xff }
+        bytes
+    }
+    ..
+}
+
+/// Flips one byte inside a read once, then leaves later reads intact.
+priv layer FlipOnceAt(offset: u64, flipped: std.sync.Shared<std.sync.Mutex<bool>>): TableFiles
+    needs { TableFiles }
+{
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let bytes = TableFiles.read(id, start, end)?
+        if offset >= start && offset < end {
+            let should_flip = std.sync.Shared.with_mutex(flipped) { mut done =>
+                let was = done
+                done = true
+                !was
+            }
+            if should_flip { bytes[offset - start] = bytes[offset - start] ^ 0xff }
+        }
+        bytes
+    }
+    ..
+}
+
+/// Returns one byte less than asked, to check short-read refusal.
+priv layer ShortRead: TableFiles needs { TableFiles } {
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let bytes = TableFiles.read(id, start, end)?
+        if bytes.len() > 0 { bytes.truncate(bytes.len() - 1) }
+        bytes
+    }
+    ..
+}
+
+/// Fails the first read with an IoError, then succeeds.
+priv layer FailOnce(failed: std.sync.Shared<std.sync.Mutex<bool>>): TableFiles
+    needs { TableFiles }
+{
+    fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let should_fail = std.sync.Shared.with_mutex(failed) { mut f =>
+            let was = f
+            f = true
+            !was
+        }
+        if should_fail { fail std.sys.io(.TimedOut, "once") }
+        TableFiles.read(id, start, end)?
+    }
+    ..
+}
+
+test "chunked reads detect hash damage, short reads, and retry cleanly after IoError" {
+    provide { MemoryTables } {
+        let entries = many_entries(120)
+        let built = build_table(entries, 128)
+        assert table_block_count(built.table) >= 10
+        let third_start = table_place(built.table, 2).block.start
+        let id = built.table.row.id
+        table_write(id, built.bytes)?
+        let tables: Map<ContentId, Table> = Map.new()
+        tables.insert(id, built.table)
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+
+        // 1. Corrupt byte in block 2 fails with BadHash after blocks 0 and 1 succeed.
+        let r1 = RunReader.new([id])
+        let s1 = table_share_none()
+        defer table_share_release(move s1)
+        let got_bad_hash = false
+        let read_before_damage: u64 = 0
+        provide { FlipAt(third_start) } {
+            for i in 0..entries.len() {
+                let ok = try { r1.load(state, mut s1)?; true } catch {
+                    Corrupt.BadHash => { got_bad_hash = true; false }
+                    e => fail e
+                }
+                if !ok { break }
+                assert std.bytes.eq(r1.key(), entries[i].key)
+                r1.skip()
+                read_before_damage += 1
+            }
+        }
+        assert got_bad_hash
+        assert read_before_damage > 0
+        assert read_before_damage < entries.len()
+
+        // 2. Short read fails with BadFormat and leaves the reader positioned to retry.
+        let r2 = RunReader.new([id])
+        let s2 = table_share_none()
+        defer table_share_release(move s2)
+        let got_bad_format = try {
+            provide { ShortRead } { r2.load(state, mut s2)? }
+            false
+        } catch {
+            Corrupt.BadFormat => true
+            e => fail e
+        }
+        assert got_bad_format
+        // Clean retry from the same reader succeeds from entry 0.
+        r2.load(state, mut s2)?
+        assert std.bytes.eq(r2.key(), entries[0].key)
+
+        // 3. Transient IoError retries cleanly without skipping entries.
+        let failed = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move failed)
+        let r3 = RunReader.new([id])
+        let s3 = table_share_none()
+        defer table_share_release(move s3)
+        provide { FailOnce(failed) } {
+            let first_failed = try { r3.load(state, mut s3)?; false } catch {
+                std.sys.IoError { .. } => true
+                e => fail e
+            }
+            assert first_failed
+            for i in 0..entries.len() {
+                r3.load(state, mut s3)?
+                assert std.bytes.eq(r3.key(), entries[i].key)
+                r3.skip()
+            }
+            r3.load(state, mut s3)?
+            assert r3.is_end()
+        }
+    }
+}
+
+test "chunked reader bypasses chunk buffer for blocks larger than READ_CHUNK_BYTES" {
+    provide { MemoryTables } {
+        let entries: Vec<Entry> = []
+        for i in 0..20u64 {
+            entries.push(Entry { key: key_of(i), kind: .Value, body: noisy_bytes(i + 10, 512) })
+        }
+        // One incompressible ~300 KiB block in the middle (> READ_CHUNK_BYTES).
+        entries.push(Entry { key: key_of(20), kind: .Value, body: noisy_bytes(999, 300_000) })
+        for i in 21..41u64 {
+            entries.push(Entry { key: key_of(i), kind: .Value, body: noisy_bytes(i + 10, 512) })
+        }
+        let built = build_table(entries, 1_024)
+        let id = built.table.row.id
+        let blocks_end = built.table.row.file_bytes - built.table.row.tail_bytes
+        table_write(id, built.bytes)?
+        let tables: Map<ContentId, Table> = Map.new()
+        tables.insert(id, built.table)
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+
+        let count = std.sync.Shared.new_mutex(ReadCount { calls: 0, bytes: 0 })
+        defer std.sync.Shared.release_mutex(move count)
+        let reader = RunReader.new([id])
+        let share = table_share_none()
+        defer table_share_release(move share)
+        provide { CountedReads(count) } {
+            for i in 0..entries.len() {
+                reader.load(state, mut share)?
+                assert std.bytes.eq(reader.key(), entries[i].key)
+                assert std.bytes.eq(reader.body(), entries[i].body)
+                reader.skip()
+            }
+            reader.load(state, mut share)?
+            assert reader.is_end()
+        }
+        let seen = std.sync.Shared.with_mutex(count) { mut c => c }
+        // 1 chunk for leading small blocks + 1 direct read for 300 KiB block + 1 chunk for tail.
+        assert seen.calls == 3
+        assert seen.bytes == blocks_end
+    }
+}
+
+test "transient hash damage clears the buffered chunk so retrying load succeeds" {
+    provide { MemoryTables } {
+        let entries = many_entries(120)
+        let built = build_table(entries, 128)
+        assert table_block_count(built.table) >= 10
+        let third_start = table_place(built.table, 2).block.start
+        let id = built.table.row.id
+        table_write(id, built.bytes)?
+        let tables: Map<ContentId, Table> = Map.new()
+        tables.insert(id, built.table)
+        let state = ReadHandle.new(empty_manifest(), tables, 0)
+        defer ReadHandle.release(move state)
+
+        let flipped = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move flipped)
+        let reader = RunReader.new([id])
+        let share = table_share_none()
+        defer table_share_release(move share)
+        let saw_transient = false
+        provide { FlipOnceAt(third_start, flipped) } {
+            for i in 0..entries.len() {
+                let first_ok = try { reader.load(state, mut share)?; true } catch {
+                    Corrupt.BadHash => {
+                        assert !saw_transient
+                        saw_transient = true
+                        false
+                    }
+                    e => fail e
+                }
+                if !first_ok { reader.load(state, mut share)? }
+                assert std.bytes.eq(reader.key(), entries[i].key)
+                assert std.bytes.eq(reader.body(), entries[i].body)
+                reader.skip()
+            }
+            reader.load(state, mut share)?
+            assert reader.is_end()
+        }
+        assert saw_transient
+    }
+}

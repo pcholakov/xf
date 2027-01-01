@@ -347,11 +347,12 @@ pub fn c_progress(
     }
 }
 
-/// The most that a record may write: `Config.record_bytes_max`.
-@export("xf_record_bytes_max")
-pub fn c_record_bytes_max(store: u64, mut bytes: u64) -> i32 {
+/// The configuration that the store was created with, as its nine fields in order.
+@export("xf_store_config")
+pub fn c_store_config(store: u64, mut config: [u64]) -> i32 {
+    if config.len != 9 { return INVALID }
     with_store(store) { held =>
-        bytes = held.config().record_bytes_max
+        put_config(held.config(), mut config)
         OK
     }
 }

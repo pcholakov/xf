@@ -323,6 +323,12 @@ the two `RunBuffers` sets that compaction reads with.
 - **Flushes stop within a key.** A flush slice copies at most 256 KiB of entries and one entry. It
   combines the versions it copied, carries one pending entry to the next slice, and never copies
   all versions of a hot key into memory at once.
+- **Compaction reads in 256 KiB chunks.** Each uncached `RunReader` buffers whole blocks up to
+  `READ_CHUNK_BYTES` (256 KiB) at a time while walking a table sequentially — at most 512 KiB
+  across both readers while a compaction job is running or paused between records. Each chunk is
+  dropped as soon as its last block is unpacked, the table ends, or the job finishes, so a store
+  between compaction jobs keeps 0 bytes for it. Blocks larger than 256 KiB bypass the chunk buffer
+  and read directly under the oversize gate.
 
 Blocks and entries larger than 1 MiB use the shared **`EnvConfig.oversize_bytes_max`** budget across
 all stores. The default from `EnvConfig.for_store` is `7 * (record_bytes_max +

@@ -376,3 +376,62 @@ test "a reader lets go of a large block after its last entry, and uses small one
         }
     }
 }
+
+/// Loads one entry from `id` through a chunked `RunReader` and checks its length.
+priv fn load_chunked_len(ch: std.sync.Channel<ReadHandle>, id: ContentId, want_len: u64) -> bool
+    needs { TableFiles }
+{
+    let state = ch.recv() catch { std.sync.ChannelClosed { .. } => return false }
+    defer ReadHandle.release(move state)
+    let reader = RunReader.new([id])
+    let share = table_share_none()
+    defer table_share_release(move share)
+    try {
+        reader.load(state, mut share)?
+        !reader.is_end() && reader.body().len() == want_len
+    } catch {
+        std.sys.IoError { .. } => false
+        Corrupt.Missing | Corrupt.BadHash | Corrupt.BadFormat => false
+    }
+}
+
+test "chunked RunReader takes a turn when a compressed block unpacks over 1 MiB" {
+    provide { MemoryTables, LargeTail, std.tasks.PoolTasks } {
+        let env = large_env(2)
+        defer Env.release(move env)
+        let trapped = Store.create_in(env, large_config(), local())?
+        defer Store.close(move trapped)
+        let store = Store.create_in(env, large_config(), local())?
+        defer Store.close(move store)
+
+        // 1.5 MiB of zeros compresses well under READ_CHUNK_BYTES, so RunReader takes the chunked
+        // path, yet unpacking allocates > OVERSIZE_STEP_BYTES and must wait for a turn.
+        let body = Vec.zeroed_u8(1_500_000)
+        let writes: Vec<Write> = [.Put { key: key_of(1), value: body }]
+        apply(mut store, Lsn { raw: 1 }, Batch { writes, is_checkpoint: true })?
+        let all = tables_visible(store).all()
+        assert all.len() == 1
+        let id = all[0].id
+        assert all[0].file_bytes - all[0].tail_bytes <= READ_CHUNK_BYTES
+
+        let OversizeTurn { ticket, .. } = read_handle_take_oversize(trapped.state, std.u64.MAX)
+        assert ticket > 0
+        let ch: std.sync.Channel<ReadHandle> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move ch) { move h => ReadHandle.release(move h) }
+        match ch.try_send(move store.state.share()) {
+            .Ok(_) => {}
+            .Err(std.sync.SendError.Full { item } | std.sync.SendError.Closed { item }) => {
+                ReadHandle.release(move item)
+                assert false
+            }
+        }
+        scope {
+            let task = fork { load_chunked_len(ch, id, 1_500_000) }
+            errdefer std.tasks.Task.cancel(move task)
+            assert env.shared.with { parts => oversize_wait_for(parts.oversize, 1) }
+            env.release_oversize(trapped.id())
+            assert std.tasks.Task.join_ok(move task)
+        }
+        assert env.stats().oversize_bytes_in_use == 0
+    }
+}

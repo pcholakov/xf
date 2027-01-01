@@ -89,7 +89,19 @@ priv fn block_place_read(p: BlockPlace) -> Block
 priv fn block_place_read_packed(p: BlockPlace) -> Vec<u8>
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    let bytes = read_checked(p.table, p.block.start, p.block.end)?
-    if ContentId.of(bytes) != p.block.id { fail Corrupt.BadHash }
+    block_bytes_read_packed(BlockBytes {
+        table: p.table,
+        block: p.block.id,
+        start: p.block.start,
+        end: p.block.end,
+    })?
+}
+
+/// The bytes of `b` from its file, checked against its hash in the index.
+priv fn block_bytes_read_packed(b: BlockBytes) -> Vec<u8>
+    needs { TableFiles } fails { std.sys.IoError, Corrupt }
+{
+    let bytes = read_checked(b.table, b.start, b.end)?
+    if ContentId.of(bytes) != b.block { fail Corrupt.BadHash }
     bytes
 }

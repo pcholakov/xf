@@ -277,9 +277,16 @@ priv fn entry_layout(entries: [u8], start: u64) -> EntryLayout fails { Corrupt }
 
 /// The block that `end_block` packed. Checks everything that a reader relies on.
 pub fn Block.unpack(move packed: Vec<u8>) -> Block fails { Corrupt } {
-    let block = Block.empty()
     let key: Vec<u8> = []
-    block_unpack_into(mut block, move packed, mut key)?
+    let bytes_len = block_unpacked_bytes(packed)?
+    let end = packed.len() - 4
+    if bytes_len == end {
+        packed.truncate(end)
+        let entries_end = block_entries_end(packed, mut key)?
+        return Block { bytes: packed, entries_end }
+    }
+    let block = Block.empty()
+    block_unpack_into(mut block, packed, mut key)?
     block
 }
 
@@ -294,16 +301,12 @@ priv fn block_unpacked_bytes(packed: [u8]) -> u64 fails { Corrupt } {
 
 /// The same as `Block.unpack`, in the memory of `b`, whose entries nobody may need any more. `key`
 /// is memory for the check. After a failure `b` is of no use until another block is unpacked there.
-priv fn block_unpack_into(mut b: Block, move packed: Vec<u8>, mut key: Vec<u8>) fails { Corrupt } {
+priv fn block_unpack_into(mut b: Block, packed: [u8], mut key: Vec<u8>) fails { Corrupt } {
     let bytes_len = block_unpacked_bytes(packed)?
     let end = packed.len() - 4
-    if bytes_len == end {
-        packed.truncate(end)
-        b.bytes = packed
-    } else {
-        b.bytes.clear()
-        decompress(packed[0..end], bytes_len, mut b.bytes)?
-    }
+    b.bytes.clear()
+    if bytes_len == end { b.bytes.push_bytes(packed[0..end]) }
+    else { decompress(packed[0..end], bytes_len, mut b.bytes)? }
     assert b.bytes.len() == bytes_len
     b.entries_end = block_entries_end(b.bytes, mut key)?
 }

@@ -379,11 +379,7 @@ impl TransactionScan<'_> {
         // The place of the last pair means nothing once `fill` has run, even if this fails later.
         self.current = Current::None;
         loop {
-            let stored = if self.stored.fill()? {
-                Some(self.stored.peek())
-            } else {
-                None
-            };
+            let stored = self.stored.peek()?;
             let order = match (stored, self.written.peek()) {
                 (None, None) => return Ok(None),
                 (Some(_), None) => Ordering::Less,

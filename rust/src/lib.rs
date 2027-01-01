@@ -186,7 +186,7 @@ pub struct Store {
     /// What locks the directory. The store closes it, unless it has stopped for good.
     lock: RawFd,
     shared: Arc<Shared>,
-    record_bytes_max: u64,
+    config: Config,
     /// For the next transaction.
     spare: transaction::Buffer,
     /// For the next record that `apply` gets. Empty, and kept for its memory.
@@ -330,7 +330,17 @@ impl Store {
             raw,
             lock,
             shared,
-            record_bytes_max: 0,
+            config: Config {
+                memtable_bytes_max: 0,
+                cycle_records_max: 0,
+                record_bytes_max: 0,
+                table_bytes_target: 0,
+                block_bytes_target: 0,
+                level_1_bytes_max: 0,
+                level_growth: 0,
+                levels: 0,
+                first_cycle_from: 0,
+            },
             spare: transaction::Buffer::default(),
             encoded: Vec::new(),
             asking: Mutex::new(()),
@@ -338,8 +348,16 @@ impl Store {
             env,
             store_id,
         };
-        store.record_bytes_max = ffi::record_bytes_max(&store.shared, raw)?;
+        store.config = ffi::store_config(&store.shared, raw)?;
         Ok(store)
+    }
+
+    /// The configuration that the store was created with.
+    ///
+    /// Useful after [`Store::open`] or [`Store::import`] when inspecting limits or sizing an
+    /// [`Env`] with [`EnvConfig::for_store`].
+    pub fn config(&self) -> Config {
+        self.config
     }
 
     /// Applies the record at `lsn`, and does a share of compaction. The record is not durable yet.
@@ -454,7 +472,7 @@ impl Store {
         f: impl FnOnce(&mut Store, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let lengths = writes.iter().map(ffi::encoded_len);
-        if lengths.fold(0, u64::saturating_add) > self.record_bytes_max {
+        if lengths.fold(0, u64::saturating_add) > self.config.record_bytes_max {
             return Err(self.refuse_too_large(lsn));
         }
         let mut encoded = std::mem::take(&mut self.encoded);
@@ -527,7 +545,11 @@ impl Store {
     pub fn begin(&mut self) -> Result<Transaction, Error> {
         let snapshot = self.snapshot()?;
         let buffer = std::mem::take(&mut self.spare);
-        Ok(Transaction::new(snapshot, self.record_bytes_max, buffer))
+        Ok(Transaction::new(
+            snapshot,
+            self.config.record_bytes_max,
+            buffer,
+        ))
     }
 
     /// Makes the newest defined root durable, if it is not yet. With a helper that happens by
