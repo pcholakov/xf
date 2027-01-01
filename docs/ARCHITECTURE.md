@@ -109,23 +109,25 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 | 12 | `disk/table_names.blood` | Package-private table filename formatting and parsing (`<64 hex>.table`) |
 | 13 | `disk/open_files.blood` | Bounded pool (`OpenFiles`) of open read-only table file descriptors, and the `TablesToRead`, `OpenTables` and `TablesAhead` layers |
 | 13 | `disk/table_file.blood` | The file under `new` while a table is built, table and manifest names, and which files a directory holds |
-| 14 | `disk/directory.blood` | `Directory`, `DiskLock`, `DiskTurn`, linear `DiskPermit` (Rule 2), `publish_root`, `SharedTables` |
+| 14 | `disk/directory.blood` | `Directory`, linear `DiskPermit` (Rule 2), manifest and reserve writes, directory locking |
 | 14 | `disk/read_views.blood` | `Reader`, `Snapshot` and `Scan` with the files of their tables |
-| 15 | `disk/store.blood` | `xf.disk.Store`: `create`, `create_in`, `open`, `open_in`, `id`, `apply`, `publish`, `notice_published`, `stop` |
-| 16 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
-| 16 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
+| 15 | `disk/turn.blood` | `SharedDirectory`, `DiskLock`, `DiskTurn`, `take_turn`, `try_turn`, `publish_root`, `SharedTables` |
+| 16 | `disk/store.blood` | `xf.disk.Store`: `id`, `apply`, `publish`, `notice_published`, `stop`, `get`, `snapshot`, `reader` |
+| 17 | `disk/open.blood` | `Store.create`, `Store.create_in`, `Store.open`, `Store.open_in`, `Store.read_config` |
+| 17 | `disk/export.blood` | `Export`, `Store.export`, `Store.import`, `Store.import_in`, `exports_in`: incremental verified root copies |
+| 17 | `disk/loan.blood` | `xf.disk.Loan`: runs lent engine work and publishes roots under `DiskTurn` |
 
-### Band E — C ABI and Rust binding (`embed/` layers 17–19, `rust/`)
+### Band E — C ABI and Rust binding (`embed/` layers 18–20, `rust/`)
 
 | Layer | File | Offers |
 |---:|---|---|
-| 17 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
-| 17 | `embed/status.blood` | The `XF_*` status constants of the C ABI |
-| 18 | `embed/store.blood` | Store `c_*` C ABI functions, boxed handles |
-| 19 | `embed/loan.blood` | Loan `c_*` C ABI functions; each store takes back only its own loan |
-| 19 | `embed/export.blood` | Export `c_*` C ABI functions |
-| 19 | `embed/read.blood` | Reader, snapshot and scan `c_*` C ABI functions, `xf_host_lend` zero-copy buffers |
-| 19 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
+| 18 | `embed/operators.blood` | `HostOperators` bridging `xf.Operators` to `xf_host_id`/`apply`/`combine`/`keep` |
+| 18 | `embed/status.blood` | The `XF_*` status and stop-cause constants and formatting of the C ABI |
+| 19 | `embed/store.blood` | Store `c_*` C ABI functions, boxed handles |
+| 20 | `embed/loan.blood` | Loan `c_*` C ABI functions; each store takes back only its own loan |
+| 20 | `embed/export.blood` | Export `c_*` C ABI functions |
+| 20 | `embed/read.blood` | Reader, snapshot and scan `c_*` C ABI functions, `xf_host_lend` zero-copy buffers |
+| 20 | `embed/env.blood` | Environment and lifecycle C ABI functions: `xf_env_*`, `xf_create`, `xf_open`, `xf_import` |
 | Rust | `rust/src/*.rs` | `lib.rs` (`Store`, `Snapshot`), `reader.rs`, `env.rs`, `scan.rs`, `transaction.rs`, `helper.rs`, `export.rs`, `operators.rs`, `error.rs`, `ffi.rs` |
 
 ---
@@ -138,7 +140,7 @@ Translates engine roots into crash-safe files under the 17 rules in [FAULTS.md](
 2. `disk/store.blood` runs `engine/store.blood::Store.apply_record` under `SharedTables` (so table writes go through `DiskTurn`).
 3. Inside `engine/store.blood`, writes enter the active `Memtable` via `read_handle_write` in `engine/write_handle.blood`, which first takes the slabs that it lacks from `Env`. With `EnvConfig.shared_memtables`, `read_handle_reserve` takes those for the whole record before that, or refuses it. When bytes reach `memtable_bytes_max`, records reach `cycle_records_max`, or `is_checkpoint` is true, the cycle ends and freezes the memtable.
 4. During the next cycle, `Flush` builds the flush table in `[0, 1/16)` of progress, defining the new `Root`. Then `Job` runs odd-half compaction in `[1/16, 1/2)` and even-half compaction in `[1/2, 1]`.
-5. `disk/table_file.blood::unfinished_finish` syncs each table once before closing and renaming it. `disk/directory.blood::publish_root` syncs the directory names, writes and syncs `manifest.new`, renames it over `manifest`, then syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
+5. `disk/table_file.blood::unfinished_finish` syncs each table once before closing and renaming it. `disk/turn.blood::publish_root` syncs the directory names, writes and syncs `manifest.new`, renames it over `manifest`, then syncs the directory again (Rule 1). Only then does `Store.notice_published` advance `lsn_durable` and begin deleting leftover tables.
 
 ### Background helper path (`Loan`)
 
@@ -146,7 +148,7 @@ With a helper, `Store.try_apply_record` (`engine/loan.blood`) applies a record o
 
 1. A helper thread (in Blood, or via `rust/src/helper.rs`) takes a `Loan` from `Store.lend` (`disk/loan.blood` → `engine/loan.blood`).
 2. `Loan.advance` builds tables and compacts in slices while the apply thread continues writing to the active memtable. Once a root is defined, the helper publishes it under `DiskTurn`.
-3. Every file mutation by either thread requires a linear `DiskPermit` lent only inside `take_turn` or `try_turn` under `DiskTurn` (`disk/directory.blood`; `gate/rules.blood` forbids creating permits elsewhere). A fatal I/O error poisons `TurnState.failure` so neither thread mutates files again (Rule 2).
+3. Every file mutation by either thread requires a linear `DiskPermit` lent only inside `take_turn` or `try_turn` under `DiskTurn` (`disk/turn.blood`; `gate/rules.blood` forbids creating permits outside `disk/directory.blood` and `disk/turn.blood`). A fatal I/O error poisons `TurnState.failure` so neither thread mutates files again (Rule 2).
 4. `Store.take_back` installs finished outputs only at the deterministic cycle boundary (`PROGRESS_FLUSH`, `PROGRESS_HALF`, or cycle end), so root hashes match a single-threaded store byte-for-byte.
 
 ### Read path
@@ -172,7 +174,7 @@ With a helper, `Store.try_apply_record` (`engine/loan.blood`) applies a record o
 | Embed `xf` from Blood | [BLOOD_TUTORIAL.md](BLOOD_TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
 | Embed `xf` from Rust | [TUTORIAL.md](TUTORIAL.md) and [INTEGRATING.md](INTEGRATING.md) |
 | Call `xf` from C or another language | [C_API.md](C_API.md), [`embed/store.blood`](../embed/store.blood) and [`embed/read.blood`](../embed/read.blood) |
-| Audit crash safety and `fsync` rules | [FAULTS.md](FAULTS.md), [`disk/directory.blood`](../disk/directory.blood), [`disk/sync_once.blood`](../disk/sync_once.blood) |
+| Audit crash safety and `fsync` rules | [FAULTS.md](FAULTS.md), [`disk/directory.blood`](../disk/directory.blood), [`disk/turn.blood`](../disk/turn.blood), [`disk/sync_once.blood`](../disk/sync_once.blood) |
 | Check the compaction backlog proof | [`engine/plan.blood`](../engine/plan.blood) and [`proof/budget.lean`](../proof/budget.lean) |
 | Change a file or table format | [`engine/table.blood`](../engine/table.blood), [`engine/manifest.blood`](../engine/manifest.blood), and [TOOLCHAIN.md#golden-stores](TOOLCHAIN.md#golden-stores) |
 | Add a new file or check module layers | [`gate/layers.tsv`](../gate/layers.tsv) and [`gate/README.md`](../gate/README.md) |

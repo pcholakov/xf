@@ -1562,3 +1562,66 @@ test "a bit flip in a compaction read stops only the damaged store" (seed: u64) 
         assert b.root_defined() == b_ref.last
     }
 }
+
+priv fn read_config_refusal(path: str) -> Option<StoreRefused>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    try {
+        let _ = Store.read_config(path)?
+        .None
+    } catch {
+        StoreRefused.Locked => .Some(.Locked)
+        StoreRefused.NoManifest => .Some(.NoManifest)
+        StoreRefused.Exists => .Some(.Exists)
+        StoreRefused.LogTrimmed => .Some(.LogTrimmed)
+        StoreRefused.LogBehind => .Some(.LogBehind)
+        StoreRefused.Corrupt => .Some(.Corrupt)
+        StoreRefused.WrongOperators => .Some(.WrongOperators)
+        StoreRefused.MemoryFull => .Some(.MemoryFull)
+        e => fail e
+    }
+}
+
+test "Store.read_config verifies manifests without locking and reports errors" {
+    provide { DiskLock.Real, Nemesis.Fresh(7), Nemesis.Disk, std.sys.SimFs, xf.Tail } {
+        let zero = xf.Lsn { raw: 0 }
+        let log = LogRange { trimmed: zero, highest: zero }
+        assert read_config_refusal("/missing")? == .Some(.NoManifest)
+        plant("/plain", [1, 2, 3])?
+        assert read_config_refusal("/plain")? == .Some(.NoManifest)
+
+        let staggered = xf.tiny().staggered(2, 5)?
+        {
+            let s = Store.create("/staggered", log, staggered, xf.local())?
+            defer Store.close(move s)
+            // Succeeds even while the store holds its directory lock.
+            assert Store.read_config("/staggered")? == staggered
+        }
+        assert Store.read_config("/staggered")? == staggered
+
+        // A single flipped byte in the manifest is caught as Corrupt.
+        let bytes = std.sys.Fs.read("/staggered/manifest")?
+        bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 0x01
+        std.sys.Fs.remove("/staggered/manifest")?
+        plant("/staggered/manifest", bytes)?
+        assert read_config_refusal("/staggered")? == .Some(.Corrupt)
+
+        // Truncated or wrong-format manifests are also Corrupt.
+        std.sys.Fs.remove("/staggered/manifest")?
+        plant("/staggered/manifest", [0x58, 0x46, 0x4d, 0x37])?
+        assert read_config_refusal("/staggered")? == .Some(.Corrupt)
+
+        // A disk read error propagates as IoError rather than NoManifest or Corrupt.
+        Nemesis.inject(.ReadFails, 1)
+        let saw_io = try {
+            let _ = Store.read_config("/staggered")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+            StoreRefused.Locked | StoreRefused.NoManifest | StoreRefused.Exists
+                | StoreRefused.LogTrimmed | StoreRefused.LogBehind | StoreRefused.Corrupt
+                | StoreRefused.WrongOperators | StoreRefused.MemoryFull => false
+        }
+        assert saw_io
+    }
+}

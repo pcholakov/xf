@@ -111,84 +111,6 @@ priv fn release_env_option(move env: Option<xf.Env>) {
     if move env is .Some(shared) { xf.Env.release(move shared) }
 }
 
-/// Makes the empty directory of a new store.
-priv fn Store.new_directory(path: str) -> Directory
-    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
-{
-    Directory.create(path) catch {
-        DirectoryLocked {} => fail StoreRefused.Locked
-        DirectoryTaken {} => fail StoreRefused.Exists
-        e => fail e
-    }
-}
-
-/// Publishes the empty root of a new store, and removes a mark that an import left.
-priv fn write_first_root(engine: xf.Store, directory: Directory)
-    needs { std.sys.Fs } fails { std.sys.IoError }
-{
-    directory.permit.write_manifest(engine.manifest_defined())?
-    // An import may have left the directory.
-    directory.permit.unmark()?
-}
-
-/// The same as `Store.create`, in the memory of `env`, or in an `Env` of its own if that is
-/// `.None`.
-///
-/// Without room in `env` it makes nothing. But if the room goes while it makes the directory, that
-/// stays, as if this had not finished. The next `create` or `import` there clears it away.
-pub fn Store.create_in(
-    move env: Option<xf.Env>,
-    path: str,
-    log: LogRange,
-    config: xf.Config,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
-{
-    defer release_env_option(move env)
-    config.validate()?
-    // An empty store lacks every record that was trimmed.
-    if log.trimmed.raw > 0 { fail StoreRefused.LogTrimmed }
-    if env is .Some(shared) {
-        if !shared.has_room(config, xf.TableSet.new(config.levels)) { fail StoreRefused.MemoryFull }
-    }
-    let directory = Store.new_directory(path)?
-    errdefer Directory.close(move directory)
-    let engine = try {
-        provide { TablesToRead(directory.path) } {
-            if env is .Some(shared) {
-                xf.Store.create_in(shared, config, options)?
-            } else {
-                xf.Store.create(config, options)?
-            }
-        }
-    } catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        xf.MemoryFull {} => fail StoreRefused.MemoryFull
-        e => fail e
-    }
-    errdefer xf.Store.close(move engine)
-    assert engine.applied().raw == 0
-    assert engine.config().levels == config.levels
-    write_first_root(engine, directory)?
-    store_at_root(move engine, move directory, options)
-}
-
-/// Makes a store in `path`, and its empty root durable. The directory above must exist and be
-/// durable, and `path` itself must not exist, unless an earlier `create` left it.
-///
-/// After a crash or a failure, call `open`. If that finds no manifest, call this again.
-pub fn Store.create(
-    path: str,
-    log: LogRange,
-    config: xf.Config,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused, xf.ConfigError }
-{
-    Store.create_in(.None, path, log, config, options)?
-}
-
 /// A store whose defined root is durable, and which has no records after it.
 priv fn store_at_root(
     move engine: xf.Store,
@@ -201,94 +123,6 @@ priv fn store_at_root(
     let files = OpenFiles.new(directory.path, options.open_files_max)
     let (shared, turn) = Directory.share(move directory)
     Store { engine, directory: shared, files, turn, stopped: .None, leftovers: [] }
-}
-
-/// Locks the directory of a store and reads its newest root. Checks the log and operators before
-/// changing any file (rules 3, 4 and 5).
-priv fn Store.find_root(path: str, log: LogRange) -> (Directory, xf.Manifest)
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
-{
-    let full = std.sys.Fs.resolve(path)? // First, so that a `chdir` leads both calls to one place.
-    // Also when there is no directory.
-    if !has_manifest(full)? { fail StoreRefused.NoManifest }
-    let directory = Directory.open(full) catch {
-        DirectoryLocked {} => fail StoreRefused.Locked
-        e => fail e
-    }
-    errdefer Directory.close(move directory)
-    let manifest = directory.read_manifest() catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        e => fail e
-    }
-    if manifest.lsn < log.trimmed { fail StoreRefused.LogTrimmed }
-    if log.highest < manifest.lsn { fail StoreRefused.LogBehind }
-    // `xf.Store.open` checks this too, but the tables should not have to be there first.
-    if manifest.operators_id != xf.Operators.id() { fail StoreRefused.WrongOperators }
-    (directory, manifest)
-}
-
-/// Makes the visible root durable, then removes what no root needs (rules 3 and 4).
-priv fn Store.rewrite_root_on_open(
-    engine: xf.Store,
-    directory: Directory,
-    manifest: xf.Manifest,
-) needs { std.sys.Fs } fails { std.sys.IoError }
-{
-    // The root can be visible and yet not durable, so write its name again before relying on it.
-    directory.permit.write_manifest_again(manifest)?
-    directory.permit.unmark()?
-    // Leftovers may be what filled the disk, so they go before the reserve needs room.
-    delete_unfinished_files(directory.permit)?
-    for id in leftovers_in(directory.path, engine.held())? { directory.permit.delete_table(id)? }
-    directory.permit.reserve_again(manifest)?
-    assert engine.root_published().lsn == manifest.lsn
-}
-
-/// The same as `Store.open`, in the memory of `env`, or in an `Env` of its own if that is `.None`.
-pub fn Store.open_in(
-    move env: Option<xf.Env>,
-    path: str,
-    log: LogRange,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
-{
-    defer release_env_option(move env)
-    let (directory, manifest) = Store.find_root(path, log)?
-    errdefer Directory.close(move directory)
-    let engine = try {
-        // Reads the index of every table, so it notices one that is missing or cut short (rule 9).
-        provide { TablesToRead(directory.path) } {
-            if env is .Some(shared) {
-                xf.Store.open_in(shared, manifest.clone(), options)?
-            } else {
-                xf.Store.open(manifest.clone(), options)?
-            }
-        }
-    } catch {
-        xf.Corrupt.Missing | xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        xf.WrongOperators {} => fail StoreRefused.WrongOperators
-        xf.MemoryFull {} => fail StoreRefused.MemoryFull
-        e => fail e
-    }
-    errdefer xf.Store.close(move engine)
-    Store.rewrite_root_on_open(engine, directory, manifest)?
-    store_at_root(move engine, move directory, options)
-}
-
-/// Opens the store in `path` at the newest root it can see. The caller then replays the records
-/// after `lsn_durable`.
-///
-/// The order of the steps matters: nothing changes before every reason to refuse is ruled out, and
-/// nothing is deleted before the root is durable (rules 3, 4 and 5).
-pub fn Store.open(
-    path: str,
-    log: LogRange,
-    options: xf.LocalOptions,
-) -> Store
-    needs { std.sys.Fs, xf.Operators } fails { std.sys.IoError, StoreRefused }
-{
-    Store.open_in(.None, path, log, options)?
 }
 
 /// The descriptor that locks the directory. A call that traps loses the store without closing it.
@@ -529,17 +363,6 @@ pub fn Store.get(s: Store, key: Vec<u8>) -> Option<Vec<u8>>
 /// See `xf.Store.snapshot`.
 pub fn Store.snapshot(s: Store) -> Snapshot fails { xf.TooBusy } {
     Snapshot { inner: s.engine.snapshot()?, files: s.files.share() }
-}
-
-/// Reads the `Config` from `path`'s verified manifest without locking or opening the store.
-pub fn Store.read_config(path: str) -> xf.Config
-    needs { std.sys.Fs } fails { std.sys.IoError, StoreRefused }
-{
-    (read_manifest_file(std.path.join(std.sys.Fs.resolve(path)?, MANIFEST_NAME)) catch {
-        xf.Corrupt.Missing => fail StoreRefused.NoManifest
-        xf.Corrupt.BadHash | xf.Corrupt.BadFormat => fail StoreRefused.Corrupt
-        e => if e.kind is .NotDir { fail StoreRefused.NoManifest } else { fail e }
-    }).config
 }
 
 /// Reads on other threads. Release it when done.

@@ -132,7 +132,7 @@ The gate's own rules, each with a test that breaks it in `gate/gate_tests.blood`
 | A file uses only files of lower layers, by [`gate/layers.tsv`](../gate/layers.tsv) | the gate, for `engine`, `disk` and `embed`, from `blood show --callers`. It does not see calls through a service. | |
 | The README of a package names each of its files, except tests | the gate | |
 | One condition in each assertion | the gate | |
-| Whoever changes a store's files has a `DiskPermit`, which only `Directory.open`, `take_turn` and `try_turn` make | the compiler, for whoever calls a function of `disk/directory.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
+| Whoever changes a store's files has a `DiskPermit`, which only `Directory.open`, `take_turn` and `try_turn` make | the compiler, for whoever calls a function of `disk/directory.blood` or `disk/turn.blood`. The gate, for making a permit in another file of `xf.disk`. Neither sees a direct call of `std.sys.Fs`; the simulator does. | |
 | No `loop {` or `while true` in non-test `engine/`, `disk/` and `embed/` files | the gate | |
 | No dead non-test functions in `engine/` or `disk/`, except `@export` items and API in `gate/api.tsv` | the gate (`dead-code`), from `blood map --all --json` and `blood show --callers --json` | |
 | No internal-only `pub fn` in `engine/` | the gate (`internal-pub`), from the same reports; free functions must be used outside `engine/`, while a method is flagged only when all its callers are in its own file because Blood keeps `priv` methods to one file | |

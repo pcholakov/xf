@@ -197,16 +197,21 @@ priv fn check_compound(s: Source, at: u64, mut out: Vec<Finding>) {
     if has_and { out.push(s.finding("compound-assert", at, "two assertions in one")) }
 }
 
-/// The only file that may make a `DiskPermit`, or the state that `take_turn` lends one for.
-priv const MINT: str = "disk/directory.blood"
+/// The only files that may make a `DiskPermit`, or the state that `take_turn` lends one for.
+priv const MINT_PERMIT: [str; 2] = ["disk/directory.blood", "disk/turn.blood"]
+priv const MINT_TURN: str = "disk/turn.blood"
 
 /// Blood refuses this in other packages, but not in the other files of `xf.disk`. Tests may plant
 /// what the store must not do.
 priv fn check_minting(s: Source, at: u64, mut out: Vec<Finding>) {
-    if s.path == MINT || s.is_test() { return }
-    for literal in ["DiskPermit {", "TurnState {"] {
-        if !s.lines[at].code.contains(literal) { continue }
-        out.push(s.finding("minting", at, "`$literal` outside $MINT"))
+    if s.is_test() { return }
+    let code = s.lines[at].code
+    if code.contains("DiskPermit {") && s.path != MINT_PERMIT[0] && s.path != MINT_PERMIT[1] {
+        let what = "`DiskPermit {` outside ${MINT_PERMIT[0]} or $MINT_TURN"
+        out.push(s.finding("minting", at, what))
+    }
+    if code.contains("TurnState {") && s.path != MINT_TURN {
+        out.push(s.finding("minting", at, "`TurnState {` outside $MINT_TURN"))
     }
 }
 

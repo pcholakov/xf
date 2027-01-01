@@ -69,6 +69,7 @@ tests() {
 
 # Runs that share a store wait for each other, so each copy gets its own.
 export BLOOD_DB=$copies/store
+blood check > /dev/null
 blood build xf.gate.main -o "$copies/gate" > /dev/null
 # So that the first run of each copy finds its verdicts, and to be sure that the tests pass at all.
 baseline_start=$SECONDS

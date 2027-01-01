@@ -72,6 +72,9 @@ test "each rule for source files catches what breaks it" {
     assert broken_in("disk/store.blood", "f(DiskPermit { dir })") == ["minting:1"]
     assert broken_in("disk/store.blood", "f(TurnState { dir })") == ["minting:1"]
     assert broken_in("disk/directory.blood", "f(DiskPermit { dir })") == []
+    assert broken_in("disk/directory.blood", "f(TurnState { dir })") == ["minting:1"]
+    assert broken_in("disk/turn.blood", "f(DiskPermit { dir })") == []
+    assert broken_in("disk/turn.blood", "f(TurnState { dir })") == []
 }
 
 test "no core package has a loop without a visible bound" {

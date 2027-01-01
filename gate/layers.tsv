@@ -52,14 +52,16 @@ disk/open_files.blood	13
 disk/table_file.blood	13
 disk/directory.blood	14
 disk/read_views.blood	14
-disk/store.blood	15
-disk/export.blood	16
-disk/loan.blood	16
+disk/turn.blood	15
+disk/store.blood	16
+disk/open.blood	17
+disk/export.blood	17
+disk/loan.blood	17
 # The C interface.
-embed/operators.blood	17
-embed/status.blood	17
-embed/store.blood	18
-embed/loan.blood	19
-embed/read.blood	19
-embed/env.blood	19
-embed/export.blood	19
+embed/operators.blood	18
+embed/status.blood	18
+embed/store.blood	19
+embed/loan.blood	20
+embed/read.blood	20
+embed/env.blood	20
+embed/export.blood	20

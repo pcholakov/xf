@@ -1,8 +1,8 @@
 # Storage faults: what `xf` promises, and against what
 
-This is the contract for files on disk. `disk/store.blood`, `disk/directory.blood` and
-`disk/export.blood` carry it out. A change to publishing, recovery, exports or file handling must
-keep this file true.
+This is the contract for files on disk. `disk/store.blood`, `disk/open.blood`,
+`disk/directory.blood`, `disk/turn.blood` and `disk/export.blood` carry it out. A change to
+publishing, recovery, exports or file handling must keep this file true.
 
 ## The promise
 

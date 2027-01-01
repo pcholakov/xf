@@ -121,6 +121,8 @@ quick() {
     "$scratch/gate" verdicts /dev/null > "$scratch/survivors" ||
         { cat "$scratch/survivors"; fail survivors; }
     (cd rust && cargo fmt --check) || fail "rust fmt"
+    (cd trial/soak && cargo fmt --check) || fail "soak fmt"
+    (cd compare && cargo fmt --check) || fail "compare fmt"
     if git rev-parse --verify origin/main > /dev/null 2>&1 && has_changed '^(rust|embed)/'; then
         (cd rust && cargo clippy --quiet --all-targets -- -D warnings) || fail "rust clippy"
     fi

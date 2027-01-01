@@ -5,10 +5,10 @@ says what it promises about files. This is where to find things, from the outsid
 
 | part | files |
 |---|---|
-| A store in a directory | `store.blood` |
+| A store in a directory, and creating or opening one | `store.blood`, `open.blood` |
 | Reads with the files of their tables | `read_views.blood` |
 | Its work on another thread, and copies of a root | `loan.blood`, `export.blood` |
-| The steps that change files, and the lock on a directory | `directory.blood` |
+| The steps that change files, directory locks, and taking turns | `directory.blood`, `turn.blood` |
 | Table files that stay open, their names, and the layers that read them | `open_files.blood`, `table_names.blood` |
 | The files a directory holds, and the file under `new` while a table is built | `table_file.blood` |
 | Syncs that are never repeated | `sync_once.blood` |

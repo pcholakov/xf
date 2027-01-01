@@ -41,8 +41,9 @@ priv const NOT_CALLS: [str; 18] = [
 ]
 
 /// Every file of `engine/` and `disk/` that has a layer: see `check_mutants_coverage`.
-pub const MUTATED: [str; 49] = [
-    "disk/directory.blood", "disk/store.blood", "disk/export.blood", "disk/loan.blood",
+pub const MUTATED: [str; 51] = [
+    "disk/directory.blood", "disk/turn.blood", "disk/store.blood", "disk/open.blood",
+    "disk/export.blood", "disk/loan.blood",
     "disk/open_files.blood", "disk/read_views.blood", "disk/table_file.blood",
     "disk/table_names.blood", "engine/plan.blood", "engine/manifest.blood",
     "engine/scan.blood", "engine/snapshot.blood", "engine/loan.blood", "engine/table.blood",

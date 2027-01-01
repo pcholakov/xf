@@ -71,6 +71,8 @@ try() {
     cd "$copy"
     [ "$fault" = none ] || git apply "$here/planted/$fault.patch"
     export BLOOD_DB=$copies/$fault.store
+    # Stage the workspace once so per-package test invocations see shared test helpers.
+    blood check > /dev/null 2>&1 || true
     for name in "${checks[@]}"; do
         ! grep -q "^$fault"$'\t'"$name"$'\t' "$out/table.tsv" || continue
         mkdir "$copies/$fault.$name"

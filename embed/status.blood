@@ -87,3 +87,52 @@ priv const MEMORY_FULL: i32 = -23
 /// Readers have as many scans or snapshots open as the environment allows; retry later.
 @export("XF_TOO_BUSY")
 priv const TOO_BUSY: i32 = -24
+
+/// `xf_stop_cause`: the disk is full.
+@export("XF_STOP_DISK_FULL")
+priv const STOP_DISK_FULL: i32 = 0
+/// `xf_stop_cause`: the disk or the system failed.
+@export("XF_STOP_FAILED")
+priv const STOP_FAILED: i32 = 1
+/// `xf_stop_cause`: a table is damaged or missing.
+@export("XF_STOP_DAMAGED")
+priv const STOP_DAMAGED: i32 = 2
+
+priv fn describe(cause: xf.disk.StopCause, mut kind: i32) -> str {
+    match cause {
+        .DiskFull => {
+            kind = STOP_DISK_FULL
+            ""
+        }
+        .Failed { error } => {
+            kind = STOP_FAILED
+            "${io_reason(error.kind)}: ${error.path}"
+        }
+        .Damaged { how } => {
+            kind = STOP_DAMAGED
+            match how {
+                .Missing => "a table is missing"
+                .BadHash => "a block of a table does not match its hash"
+                .BadFormat => "a table has a wrong format"
+            }
+        }
+    }
+}
+
+priv fn io_reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
+        .Exists => "it exists already"
+        .NotDir => "not a directory"
+        .IsDir => "a directory"
+        .Invalid => "invalid argument"
+        .Other { code } => "OS error $code"
+        .NotEmpty => "a directory that is not empty"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "the file is too short"
+        .WouldBlock => "it would block"
+    }
+}
