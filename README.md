@@ -106,10 +106,13 @@ records, so part of that gain may be noise.
   `Store.trim_free_slabs` gives back what it keeps for its next memtable. See [Bounded memory](docs/STATIC_MEMORY.md#23-memtables-that-stores-share).
 - **An idle store can delete its old files.** A call of `publish` with nothing new to publish
   deletes the files that are queued, unless another thread is changing files.
-- **Stores of 0.0.2 cannot be opened.** Since 0.0.3, `xf` writes formats `XFM7` and `XFT4`, and
-  refuses stores and exports of any other. The tables have the same format as before, but compaction
-  now chooses others for the same log, so roots differ. All replicas of a store must run versions
-  with the same formats.
+- **Stores of 0.0.5 and before cannot be opened.** `xf` now writes formats `XFM8` and `XFT5`, and
+  refuses stores and exports of any other. Filters take 12.8 bits for each key instead of 10, so
+  fewer reads go to disk in vain, and a manifest says where its first cycle starts. Roots differ for
+  the same log. All replicas of a store must run versions with the same formats.
+- **Stores that share a disk can take turns to write.** Create each with
+  `Config::default().staggered(partition, partitions)`, or their cycles all end at the same time. See
+  [INTEGRATING.md](docs/INTEGRATING.md#many-stores-on-one-disk).
 - **A store that reaches a new level no longer does extra compaction.** The first table there made the
   levels above it shrink too far. The figures above are from before this fix.
 

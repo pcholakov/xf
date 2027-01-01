@@ -268,8 +268,8 @@ priv fn read_state_pin_memtables(s: ReadState, id: u64) -> Option<ReadPoint> {
 priv fn read_state_pin_scan(
     s: ReadState,
     id: u64,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Option<(ReadPoint, Vec<Vec<ContentId>>)> {
     let .Some(point) = read_state_pin_memtables(s, id) else { return .None }
     .Some((point, read_state_runs_between(s, point, from, to)))

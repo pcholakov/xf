@@ -336,6 +336,7 @@ priv fn drawn_config(mut t: std.Tape) -> Config {
         level_1_bytes_max: drawn_number(mut t, c.level_1_bytes_max),
         level_growth: drawn_number(mut t, c.level_growth),
         levels: t.pick(10).to_u8(), // Fits: below 10.
+        first_cycle_from: t.pick(65_536).to_u16(), // Fits: below 65,536.
     }
 }
 

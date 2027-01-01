@@ -93,13 +93,13 @@ pub fn RunReader.new(move run: Vec<ContentId>) -> RunReader {
 /// may be wholly outside that range.
 pub fn RunReader.between(
     move run: Vec<ContentId>,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
     direction: Direction,
 ) -> RunReader {
     let r = RunReader.new(move run)
-    r.from = from.clone()
-    r.to = .Some(to.clone())
+    r.from = bytes_copy(from)
+    r.to = .Some(bytes_copy(to))
     r.direction = direction
     r.is_cached = true
     r

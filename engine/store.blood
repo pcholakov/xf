@@ -96,7 +96,8 @@ pub fn Store.close(move s: Store) {
 /// How far the cycle is after one more record, in steps of `PROGRESS_FULL`. The record has this
 /// many `entries` with `bytes` together. Depends only on the cycle's records.
 priv fn store_progress_after(s: Store, entries: u64, bytes: u64) -> Progress {
-    progress_at(s.config, s.cycle_cost + cycle_cost(entries, bytes), s.cycle_records + 1)
+    let cost = s.cycle_cost + cycle_cost(entries, bytes)
+    progress_at(s.config, s.cycle, cost, s.cycle_records + 1)
 }
 
 /// Applies the record at `lsn`, then does its share of the work.
@@ -156,7 +157,7 @@ priv fn store_take_record(mut s: Store, lsn: Lsn, mut record: Record, has_slabs:
     needs { TableFiles, Operators } fails { ApplyError, std.sys.IoError, Corrupt }
 {
     let (entries, bytes) = (record.entries.len(), record.bytes())
-    let from = progress_at(s.config, s.cycle_cost, s.cycle_records)
+    let from = progress_at(s.config, s.cycle, s.cycle_cost, s.cycle_records)
     let progress = store_progress_after(s, entries, bytes)
     let is_ending = record.is_checkpoint || progress == PROGRESS_FULL
     assert !store_needs_loan(s, progress, is_ending) // The caller asked `is_waiting`.
@@ -416,7 +417,7 @@ priv fn store_settle_root(mut s: Store) {
 /// Defines the root of a flush that is done. Reads and writes no file.
 priv fn store_define_root(mut s: Store) {
     s.is_root_due = false
-    s.lead_from = progress_at(s.config, s.cycle_cost, s.cycle_records)
+    s.lead_from = progress_at(s.config, s.cycle, s.cycle_cost, s.cycle_records)
     let .Flush(flush) = std.mem.replace(mut s.phase, Phase.Taken) else { assert false }
     let (lsn, cycle) = (flush.lsn, flush.cycle)
     let (added, shares, buffers) = flush_finish(move flush)

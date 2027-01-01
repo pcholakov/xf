@@ -899,6 +899,7 @@ const LARGE: Config = Config {
     level_1_bytes_max: 8 << 20,
     level_growth: 4,
     levels: 3,
+    first_cycle_from: 0,
 };
 
 /// An environment for `stores` stores with `LARGE`, where only one large step runs at a time.

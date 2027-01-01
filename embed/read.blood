@@ -228,10 +228,9 @@ pub fn c_scan(
     mut scan: u64,
 ) -> i32 {
     with_box<HostSnapshot>(snapshot, SNAPSHOT) { held =>
-        let (lo, hi) = (xf.bytes_copy(from), xf.bytes_copy(to))
         let go_back = is_backward != 0
         let inner = try {
-            if go_back { held.snapshot.scan_back(lo, hi)? } else { held.snapshot.scan(lo, hi)? }
+            if go_back { held.snapshot.scan_back(from, to)? } else { held.snapshot.scan(from, to)? }
         } catch {
             xf.SnapshotTooOld {} => return SNAPSHOT_TOO_OLD
             xf.TooBusy {} => return TOO_BUSY

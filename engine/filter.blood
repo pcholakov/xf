@@ -2,7 +2,7 @@
 ///
 /// This is the split-block Bloom filter of Parquet. A key's hash picks one group of 256 bits, and
 /// one bit in each of its eight words. So a question reads one cache line. With the size below,
-/// about one key in a hundred that the table does not have passes.
+/// about one key in 250 that the table does not have passes.
 ///
 /// ```text
 /// group*     eight times a u32
@@ -10,8 +10,8 @@
 namespace xf
 
 priv const GROUP_BYTES: u64 = 32
-/// Ten bits for each key.
-priv const GROUP_KEYS: u64 = 25
+/// 12.8 bits for each key.
+priv const GROUP_KEYS: u64 = 20
 
 /// One odd number for each word of a group, from Parquet's specification.
 priv const SALTS: [u32; 8] = [

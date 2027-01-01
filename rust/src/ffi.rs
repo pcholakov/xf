@@ -158,6 +158,12 @@ unsafe extern "C" {
         options: *mut u64,
         options_len: usize,
     ) -> i32;
+    fn xf_config_staggered(
+        config: *mut u64,
+        config_len: usize,
+        partition: u64,
+        partitions: u64,
+    ) -> i32;
     fn xf_import(
         env: u64,
         from: *const u8,
@@ -339,29 +345,59 @@ fn path_bytes(path: &Path) -> Result<&[u8], Error> {
     path.to_str().map(str::as_bytes).ok_or(Error::BadPath)
 }
 
+/// The fields of a configuration, in the order of `config_of` in `embed/store.blood`.
+pub fn fields_of(c: Config) -> [u64; 9] {
+    [
+        c.memtable_bytes_max,
+        c.cycle_records_max,
+        c.record_bytes_max,
+        c.table_bytes_target,
+        c.block_bytes_target,
+        c.level_1_bytes_max,
+        c.level_growth,
+        c.levels,
+        c.first_cycle_from,
+    ]
+}
+
+/// The other way round.
+fn config_of(fields: [u64; 9]) -> Config {
+    Config {
+        memtable_bytes_max: fields[0],
+        cycle_records_max: fields[1],
+        record_bytes_max: fields[2],
+        table_bytes_target: fields[3],
+        block_bytes_target: fields[4],
+        level_1_bytes_max: fields[5],
+        level_growth: fields[6],
+        levels: fields[7],
+        first_cycle_from: fields[8],
+    }
+}
+
+/// `Config::staggered`.
+pub fn config_staggered(c: Config, partition: u64, partitions: u64) -> Result<Config, Error> {
+    let mut fields = fields_of(c);
+    // SAFETY: the pointer covers the array.
+    let status =
+        unsafe { xf_config_staggered(fields.as_mut_ptr(), fields.len(), partition, partitions) };
+    status_result(status)?;
+    Ok(config_of(fields))
+}
+
 /// `Config::default` and `LocalOptions::default`.
 pub fn defaults() -> (Config, LocalOptions) {
-    let (mut c, mut o) = ([0; 8], [0; 4]);
+    let (mut c, mut o) = ([0; 9], [0; 4]);
     // SAFETY: the pointers cover the two arrays.
     let status = unsafe { xf_defaults(c.as_mut_ptr(), c.len(), o.as_mut_ptr(), o.len()) };
     assert_eq!(status, OK, "it only copies constants");
-    let config = Config {
-        memtable_bytes_max: c[0],
-        cycle_records_max: c[1],
-        record_bytes_max: c[2],
-        table_bytes_target: c[3],
-        block_bytes_target: c[4],
-        level_1_bytes_max: c[5],
-        level_growth: c[6],
-        levels: c[7],
-    };
     let options = LocalOptions {
         snapshot_disk_bytes_max: o[0],
         snapshot_memory_bytes_max: o[1],
         cache_bytes_max: o[2],
         open_files_max: o[3],
     };
-    (config, options)
+    (config_of(c), options)
 }
 
 /// Maps a status that takes no output to a result.
@@ -452,16 +488,7 @@ pub fn env_release_oversize(env: u64, store_id: u64) -> Result<(), Error> {
 }
 
 pub fn env_for_store(config: Config, options: LocalOptions) -> Result<EnvConfig, Error> {
-    let fields = [
-        config.memtable_bytes_max,
-        config.cycle_records_max,
-        config.record_bytes_max,
-        config.table_bytes_target,
-        config.block_bytes_target,
-        config.level_1_bytes_max,
-        config.level_growth,
-        config.levels,
-    ];
+    let fields = fields_of(config);
     let mut out = [0u64; 7];
     // SAFETY: the pointers cover live arrays.
     let status = unsafe {
@@ -499,16 +526,7 @@ pub fn create(
     options: LocalOptions,
 ) -> Result<(u64, RawFd, u64), Error> {
     let path = path_bytes(path)?;
-    let config = [
-        c.memtable_bytes_max,
-        c.cycle_records_max,
-        c.record_bytes_max,
-        c.table_bytes_target,
-        c.block_bytes_target,
-        c.level_1_bytes_max,
-        c.level_growth,
-        c.levels,
-    ];
+    let config = fields_of(c);
     let (mut store, mut lock, mut store_id) = (0, -1, 0);
     // SAFETY: the pointers cover live slices, and `shared` outlives the call as `context` must.
     call(shared, || unsafe {

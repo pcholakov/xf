@@ -168,6 +168,40 @@ record. At most one root is ever waiting, which bounds memory, disk use and repl
 **Bytes received** counts every write, including one that replaces an earlier write in the same
 cycle. It therefore depends on the records alone, and it also bounds the memtable's memory.
 
+### Stores that take turns
+
+Partitions that get records at the same rate end their cycles at the same time. Then all stores on a
+disk flush at once, and wait for each other. So a store can start its first cycle part of the way
+through, and end it sooner. Every later cycle is whole. While the rates stay equal, the stores then
+end their cycles one after another.
+
+`Config.staggered(partition, partitions)` sets this up. Of 4 partitions, number 0 ends its first
+cycle after a quarter of either limit, bytes or records. Number 1 does after half, number 2 after
+three quarters, and number 3 after a whole cycle, as a store does that is not staggered.
+
+- **Replicas still agree.** `Config.first_cycle_from` is the head start, in steps of 1/65,536 of a
+  cycle. It is part of the configuration, and so of the manifest and the root. No clock, random
+  number or other store has a say. So every replica of a partition must be created with the same
+  `partition` and `partitions`. `partitions` counts them all, not those on one host.
+- **A replay ends the same cycles.** Only cycle number 1 starts ahead. A store that crashes before
+  its first root opens at the empty root, and so in cycle 1 again.
+- **No bound changes.** The memtable's limit is the same, and the first cycle only ends below it.
+  Each record moves the cycle as far as it does in a whole one. The first cycle has no compaction to
+  do, since the root before it is empty.
+- **The default is no head start.** A store that is alone on its disk gains nothing from one.
+- **What ends it:** rates that differ, which move the stores apart or together by chance, and a
+  checkpoint record that all partitions get at the same time. Every partition then starts a whole
+  cycle together. A host that logs checkpoints on a timer should spread them over the partitions,
+  too.
+- **What it refuses.** `staggered` fails with `ConfigError.TooLarge` if `partition` is not below
+  `partitions`, or if there are more than 2^32. That depends only on the numbers passed in, so all
+  replicas get the same answer, and no store is made. The caller clears it by passing the right
+  numbers. A head start of a whole cycle cannot be written: the field has 16 bits, so spacing is
+  best-effort when `partitions` approaches `cycle_records_max` or exceeds 65,536.
+
+*Considered instead:* ending the first flush at a time, or when the disk is idle. Replicas would then
+end cycles at different records, and have different roots.
+
 ### Choosing what to compact
 
 A cycle has two halves. The first merges the previous cycle's flush table into level 1, and moves
@@ -460,8 +494,9 @@ table is a run of blocks, an index, a filter and a footer.
   compressor would lose data. That is why the builder decompresses each block and compares, before
   it drops what it had.
 - **A filter tells which keys a table does not have,** and stays in memory with the index. It is the
-  split-block Bloom filter of Parquet, with ten bits for each key. About one absent key in a hundred
-  passes. Scans do not use it.
+  split-block Bloom filter of Parquet, with 12.8 bits for each key: a block of 256 bits for 20 keys.
+  About one absent key in 250 passes. Until `XFT4` it had ten bits, and one in a hundred passed.
+  Scans do not use it.
 - **A block is checked from end to end once,** when it is read from the file, and is kept in memory
   decompressed. A read then goes to the right restart and decodes only the entries it needs.
 - **There is one way to write a run of entries,** so equal contents have equal names.
@@ -890,8 +925,10 @@ One thread applies records. Any number of others read, each through its own `Sna
     other, and a reader lets go of its seat before it waits for the owner. No lock of `Env` is ever
     held together with one of these.
   - Two things still take turns. Reads of the same cached block wait for the lock of its shard of
-    the block cache. Clones of one Rust `Reader` share a pool of handles, and its lock. So each
-    thread that reads a lot should get its own from `Store::reader`.
+    the block cache. So do calls on one handle. `Reader::get` picks a handle from a lock-free
+    64-slot pool, and each clone goes back to the one that it used last. `snapshot()`, and the
+    fallback when all 64 slots are busy, serialize on the base handle's mutex. So a clone for
+    each thread is as good as a reader of its own from `Store::reader`.
 - **A reader never sees half a step.** It reads the memtable and the set of tables that its snapshot
   was pinned to. A whole record becomes visible while the lock is held once, and so does each new
   set of tables, which reads the same as the one before.
@@ -1254,6 +1291,7 @@ Preset `Config.default()`:
 | `block_bytes_target` | 16 KiB | One read per level. |
 | level 1 limit | 64 MiB | Two memtables. See below. |
 | growth factor | 8 | As in TigerBeetle. |
+| `first_cycle_from` | 0 | The first cycle is whole. For stores that share a disk, see [Stores that take turns](#stores-that-take-turns). |
 | levels | 5 | About 293 GiB in total: 64 and 512 MiB, 4, 32 and 256 GiB. |
 
 - **Disk writes.** The target is to match RocksDB with Restate's settings, which work well enough in
@@ -1307,7 +1345,7 @@ Preset `Config.default()`:
   `scans_max`/`snapshots_max` slots. Per-store `WorkBuffers` grow at first use and keep about
   5.0 MiB after an ordinary default flush. Table indexes, filters and snapshots add to this.
   *Calculated* from the code, for 100 GiB of entries in 16 KiB blocks: 0.8 GiB of indexes, and
-  filters of 1.3 bytes for each key. Opening reads all of that. Thousands of large stores in one
+  filters of 1.6 bytes for each key. Opening reads all of that. Thousands of large stores in one
   process would need indexes that are loaded when used; [STATIC_MEMORY.md](STATIC_MEMORY.md) has
   the budgets and the uncounted limits.
 - **Size.** The deepest level has no limit. A store past its planned size writes more for each byte
@@ -1592,7 +1630,8 @@ In this order, each measured on the recorded workload in [`compare/`](../compare
 shared cache, the accounted memory pools, and formats `XFM6` and `XFT4`. 0.0.3 adds
 [memtables that stores share](STATIC_MEMORY.md#23-memtables-that-stores-share), and format `XFM7` for
 a fix to [what a level should hold](#choosing-what-to-compact). 0.0.4 and 0.0.5 add [records that do
-not wait](#records-that-do-not-wait), and change no format. Step 7 is optional: see
+not wait](#records-that-do-not-wait), and change no format. After 0.0.5, `XFT5` has larger
+filters, and `XFM8` has [where the first cycle starts](#stores-that-take-turns). Step 7 is optional: see
 [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 
 4. **Less memory with many stores in one process.** 24 stores took 6.2 GiB at most, and RocksDB 3.0

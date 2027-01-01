@@ -55,6 +55,10 @@ impl Scan {
 
     /// Moves to the next pair and returns it, or `None` at the end. After an error, call it again:
     /// nothing was skipped.
+    ///
+    /// It reads ahead, more each time. If you know about how many bytes you need, `next_batch`
+    /// reads roughly that much (at least one pair, and at most one pair over), so a short scan
+    /// takes less time.
     #[allow(clippy::should_implement_trait)] // An iterator could not lend what it returns.
     #[inline]
     pub fn next(&mut self) -> Result<Option<PairRef<'_>>, Error> {
@@ -65,8 +69,9 @@ impl Scan {
         Ok(Some(self.pair_at(at)))
     }
 
-    /// The next pairs, about `bytes_max` bytes of them but at least one, or none at the end. If
-    /// [`Scan::next`] has some left, it returns those first.
+    /// The next pairs, approximately `bytes_max` bytes of them, or none at the end. Always returns
+    /// at least one pair when not at the end, and may exceed the target by the size of the final
+    /// pair. If [`Scan::next`] has some left, it returns those first.
     pub fn next_batch(&mut self, bytes_max: u64) -> Result<Batch<'_>, Error> {
         self.batch(bytes_max, Wait::ForDisk)
     }

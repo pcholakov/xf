@@ -1,5 +1,6 @@
 //! Reads on any thread while another one writes: see [`Reader`].
 
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::ffi::{self, Wait};
@@ -15,26 +16,42 @@ const POOLED_MAX: usize = 64;
 /// clones: up to 64 of them, and as many as the process has handles for. Any more take turns. So do
 /// calls of `snapshot`, which take a handle for the snapshot alone.
 ///
+/// Give each thread a clone of its own. It remembers which handle it used last, so threads soon
+/// stay out of each other's way. Threads that share one clone also read at the same time, but
+/// slow each other down.
+///
 /// If the store stops for good, the reader still gives its handles back. Only a call that trapped,
 /// as one does when an operator panics in it, loses the one handle that it used.
-#[derive(Clone)]
-pub struct Reader(Arc<HostReader>);
+pub struct Reader {
+    host: Arc<HostReader>,
+    /// The place in the pool of the handle that the last call used. The next call tries it first.
+    last: AtomicUsize,
+}
 
 struct HostReader {
     /// What the pooled handles are made from, what `snapshot` uses, and what a `get` uses if it can
     /// have none of them. Locked during a call, since only one thread at a time may use a handle.
     base: Mutex<u64>,
-    pool: Mutex<Pool>,
+    pool: [Slot; POOLED_MAX],
     shared: Arc<Shared>,
 }
 
+/// A place for one handle, in a cache line that no other has. A handle never changes its place.
 #[derive(Default)]
-struct Pool {
-    /// Those that no call is using.
-    idle: Vec<u64>,
-    /// How many there are, with those in use.
-    made: usize,
+#[repr(align(64))]
+struct Slot {
+    /// `FREE`, `IDLE` or `IN_USE`. Whoever makes it `IN_USE` has the slot to itself.
+    state: AtomicU8,
+    /// The handle, unless the slot is `FREE`.
+    raw: AtomicU64,
 }
+
+/// It has no handle.
+const FREE: u8 = 0;
+/// It has one that no call is using.
+const IDLE: u8 = 1;
+/// A call has its handle, or is making one for it.
+const IN_USE: u8 = 2;
 
 /// A handle that one call has to itself. Gives it back in the end, also if the thread panics.
 struct Lease<'a> {
@@ -43,25 +60,38 @@ struct Lease<'a> {
 }
 
 enum Handle<'a> {
-    Pooled(u64),
+    Pooled(&'a Slot),
     Base(MutexGuard<'a, u64>),
+}
+
+impl Clone for Reader {
+    fn clone(&self) -> Reader {
+        // Starts where this one is. If both read at once, one of them moves on.
+        Reader {
+            host: self.host.clone(),
+            last: AtomicUsize::new(self.last.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl Reader {
     pub(crate) fn new(raw: u64, shared: Arc<Shared>) -> Reader {
-        Reader(Arc::new(HostReader {
-            base: Mutex::new(raw),
-            pool: Mutex::default(),
-            shared,
-        }))
+        Reader {
+            host: Arc::new(HostReader {
+                base: Mutex::new(raw),
+                pool: std::array::from_fn(|_| Slot::default()),
+                shared,
+            }),
+            last: AtomicUsize::new(0),
+        }
     }
 
     /// The state after the last applied record. That may be a newer one by the time this returns.
     pub fn snapshot(&self) -> Result<Snapshot, Error> {
         // A pooled handle could be the last one that the process has, which the snapshot needs.
-        let base = self.0.base();
-        let taken = ffi::reader_snapshot(&self.0.shared, *base)?;
-        Ok(Snapshot::new(taken, &self.0.shared))
+        let base = self.host.base();
+        let taken = ffi::reader_snapshot(&self.host.shared, *base)?;
+        Ok(Snapshot::new(taken, &self.host.shared))
     }
 
     /// The value of `key` after the last applied record, if there is one. It may read files.
@@ -89,8 +119,8 @@ impl Reader {
     }
 
     fn get_with(&self, key: &[u8], wait: Wait) -> Result<Option<Vec<u8>>, Error> {
-        let lease = self.0.lease()?;
-        let Some(lent) = ffi::reader_get(&self.0.shared, lease.raw(), key, wait)? else {
+        let lease = self.lease()?;
+        let Some(lent) = ffi::reader_get(&self.host.shared, lease.raw(), key, wait)? else {
             return Ok(None);
         };
         // SAFETY: only the next call on this handle takes the bytes back, and `lease` has it.
@@ -100,26 +130,29 @@ impl Reader {
         }
         Ok(Some(value))
     }
-}
 
-impl HostReader {
-    /// A pooled handle, or a new one for the pool, or else the first one once nobody uses it.
+    /// The pooled handle of the last call, or another that is idle, or a new one for the pool, or
+    /// else the first one once nobody uses it.
     fn lease(&self) -> Result<Lease<'_>, Error> {
-        let may_make = {
-            let mut pool = self.pool();
-            if let Some(raw) = pool.idle.pop() {
-                return Ok(self.pooled(raw));
-            }
-            let may_make = pool.made < POOLED_MAX;
-            pool.made += usize::from(may_make);
-            may_make
-        };
-        let base = self.base();
-        if may_make {
-            match ffi::reader_share(&self.shared, *base) {
-                Ok(raw) => return Ok(self.pooled(raw)),
+        let pool = &self.host.pool;
+        let last = self.last.load(Ordering::Relaxed);
+        if pool[last].take(IDLE) {
+            return Ok(self.host.pooled(&pool[last]));
+        }
+        if let Some(at) = pool.iter().position(|slot| slot.take(IDLE)) {
+            self.last.store(at, Ordering::Relaxed);
+            return Ok(self.host.pooled(&pool[at]));
+        }
+        let base = self.host.base();
+        if let Some(at) = pool.iter().position(|slot| slot.take(FREE)) {
+            match ffi::reader_share(&self.host.shared, *base) {
+                Ok(raw) => {
+                    pool[at].raw.store(raw, Ordering::Relaxed);
+                    self.last.store(at, Ordering::Relaxed);
+                    return Ok(self.host.pooled(&pool[at]));
+                }
                 Err(error) => {
-                    self.pool().made -= 1;
+                    pool[at].give(FREE);
                     // Without room for another handle, this one still works.
                     if error != Error::TooMany {
                         return Err(error);
@@ -128,15 +161,39 @@ impl HostReader {
             }
         }
         Ok(Lease {
-            host: self,
+            host: &self.host,
             handle: Handle::Base(base),
         })
     }
+}
 
-    fn pooled(&self, raw: u64) -> Lease<'_> {
+impl Slot {
+    /// Makes it `IN_USE` if it is in `state`.
+    fn take(&self, state: u8) -> bool {
+        // Looks first, since a failed exchange would take the cache line from whoever uses it.
+        self.state.load(Ordering::Relaxed) == state
+            && self
+                .state
+                .compare_exchange(state, IN_USE, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Ends what `take` began.
+    fn give(&self, state: u8) {
+        self.state.store(state, Ordering::Release);
+    }
+
+    fn raw(&self) -> u64 {
+        self.raw.load(Ordering::Relaxed)
+    }
+}
+
+impl HostReader {
+    /// For a slot that the caller took.
+    fn pooled<'a>(&'a self, slot: &'a Slot) -> Lease<'a> {
         Lease {
             host: self,
-            handle: Handle::Pooled(raw),
+            handle: Handle::Pooled(slot),
         }
     }
 
@@ -144,15 +201,19 @@ impl HostReader {
         self.base.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn pool(&self) -> MutexGuard<'_, Pool> {
-        self.pool.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Releases every handle in the pool that no call is using.
+    fn release_idle(&self) {
+        for slot in self.pool.iter().filter(|slot| slot.take(IDLE)) {
+            ffi::reader_release(&self.shared, slot.raw());
+            slot.give(FREE);
+        }
     }
 }
 
 impl Lease<'_> {
     fn raw(&self) -> u64 {
         match &self.handle {
-            Handle::Pooled(raw) => *raw,
+            Handle::Pooled(slot) => slot.raw(),
             Handle::Base(base) => **base,
         }
     }
@@ -163,9 +224,9 @@ impl Lease<'_> {
     fn discard(mut self) {
         let host = self.host;
         match &mut self.handle {
-            Handle::Pooled(raw) => {
-                ffi::reader_release(&host.shared, *raw);
-                host.pool().made -= 1;
+            Handle::Pooled(slot) => {
+                ffi::reader_release(&host.shared, slot.raw());
+                slot.give(FREE);
                 std::mem::forget(self);
             }
             Handle::Base(base) => {
@@ -180,27 +241,22 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let Handle::Pooled(raw) = self.handle else {
+        let Handle::Pooled(slot) = self.handle else {
             return;
         };
-        let mut pool = self.host.pool();
-        pool.idle.push(raw);
+        slot.give(IDLE);
+        // Of two calls that end as the store stops, one sees what the other gave back.
+        fence(Ordering::SeqCst);
         if self.host.shared.stop.get().is_some() {
             // No call needs one now. If this one trapped, its handle is busy for good, and stays.
-            pool.made -= pool.idle.len();
-            for raw in pool.idle.drain(..) {
-                ffi::reader_release(&self.host.shared, raw);
-            }
+            self.host.release_idle();
         }
     }
 }
 
 impl Drop for HostReader {
     fn drop(&mut self) {
-        let pool = self.pool.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for raw in pool.idle.drain(..) {
-            ffi::reader_release(&self.shared, raw);
-        }
+        self.release_idle();
         let base = *self.base.get_mut().unwrap_or_else(PoisonError::into_inner);
         ffi::reader_release(&self.shared, base);
     }
@@ -264,8 +320,11 @@ mod tests {
 
     /// How many handles are in the pool, and how many there are.
     fn pooled(reader: &Reader) -> (usize, usize) {
-        let pool = reader.0.pool();
-        (pool.idle.len(), pool.made)
+        let count = |state| {
+            let has = |slot: &&Slot| slot.state.load(Ordering::SeqCst) == state;
+            reader.host.pool.iter().filter(has).count()
+        };
+        (count(IDLE), count(IDLE) + count(IN_USE))
     }
 
     #[test]
@@ -278,7 +337,7 @@ mod tests {
             drop(reader.snapshot().unwrap());
             assert_eq!(pooled(&reader), (1, 1));
         }
-        let mut leases: Vec<_> = (0..POOLED_MAX).map(|_| reader.0.lease().unwrap()).collect();
+        let mut leases: Vec<_> = (0..POOLED_MAX).map(|_| reader.lease().unwrap()).collect();
         assert_eq!(pooled(&reader), (0, POOLED_MAX));
         // The first handle serves whoever comes next.
         assert_eq!(reader.get(b"small").unwrap(), Some(b"1".to_vec()));
@@ -296,12 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn clones_that_read_at_once_keep_to_handles_of_their_own() {
+        let (dir, mut store) = store("apart");
+        let first = store.reader().unwrap();
+        let clones: Vec<_> = (0..8).map(|_| first.clone()).collect();
+        let leases: Vec<_> = clones.iter().map(|r| r.lease().unwrap()).collect();
+        let own: Vec<_> = leases.iter().map(Lease::raw).collect();
+        drop(leases);
+        // Each gets the same one again, whoever else is done with theirs by then.
+        for turn in 0..clones.len() {
+            let at = (turn * 3 + 1) % clones.len();
+            assert_eq!(clones[at].lease().unwrap().raw(), own[at]);
+        }
+        // One that finds its handle in use takes an idle one, and does not make another.
+        let busy = clones[0].lease().unwrap();
+        assert_ne!(first.lease().unwrap().raw(), busy.raw());
+        assert_eq!(pooled(&first), (7, 8));
+        drop(busy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_thread_that_panics_gives_its_handle_back() {
         let (dir, mut store) = store("unwind");
         let reader = store.reader().unwrap();
         let other = reader.clone();
         let panicked = std::thread::spawn(move || {
-            let _lease = other.0.lease().unwrap();
+            let _lease = other.lease().unwrap();
             panic!("as the test wants");
         });
         assert!(panicked.join().is_err());
@@ -324,14 +404,14 @@ mod tests {
     fn the_first_handle_makes_way_for_a_new_one_after_a_large_value() {
         let (dir, mut store) = store("large-first");
         let reader = store.reader().unwrap();
-        let leases: Vec<_> = (0..POOLED_MAX).map(|_| reader.0.lease().unwrap()).collect();
-        let first = *reader.0.base();
+        let leases: Vec<_> = (0..POOLED_MAX).map(|_| reader.lease().unwrap()).collect();
+        let first = *reader.host.base();
         assert_eq!(reader.get(b"small").unwrap(), Some(b"1".to_vec()));
-        assert_eq!(*reader.0.base(), first);
+        assert_eq!(*reader.host.base(), first);
         let value = reader.get(b"large").unwrap().unwrap();
         assert_eq!(value, vec![7; BUFFER_KEPT_BYTES + 1]);
-        assert_ne!(*reader.0.base(), first);
-        assert!(ffi::reader_share(&reader.0.shared, first).is_err());
+        assert_ne!(*reader.host.base(), first);
+        assert!(ffi::reader_share(&reader.host.shared, first).is_err());
         assert_eq!(reader.get(b"small").unwrap(), Some(b"1".to_vec()));
         drop(leases);
         let _ = std::fs::remove_dir_all(&dir);
@@ -341,7 +421,7 @@ mod tests {
     fn a_handle_whose_call_trapped_does_not_go_back() {
         let (dir, mut store) = store("trap");
         let reader = store.reader().unwrap();
-        let idle = reader.0.lease().unwrap();
+        let idle = reader.lease().unwrap();
         let stopped = reader.get(b"merged").unwrap_err();
         assert!(matches!(stopped, Error::Stopped(Stop::OperatorPanicked(_))));
         assert_eq!(pooled(&reader), (0, 1));

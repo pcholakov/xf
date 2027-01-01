@@ -116,6 +116,11 @@ pub fn ByteReader.u8(mut r: ByteReader) -> u8 fails { Corrupt } {
     r.integer(1)?.to_u8() // Fits: one byte was read.
 }
 
+/// The next two bytes, little-endian.
+priv fn byte_reader_u16(mut r: ByteReader) -> u16 fails { Corrupt } {
+    r.integer(2)?.to_u16() // Fits: two bytes were read.
+}
+
 /// The next four bytes, little-endian.
 pub fn ByteReader.u32(mut r: ByteReader) -> u32 fails { Corrupt } {
     r.integer(4)?.to_u32() // Fits: four bytes were read.

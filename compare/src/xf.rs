@@ -25,6 +25,7 @@ pub const CONFIG: Config = Config {
     level_1_bytes_max: 64 * MIB,
     level_growth: 8,
     levels: 5,
+    first_cycle_from: 0,
 };
 
 pub struct Gauges;

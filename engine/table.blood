@@ -17,7 +17,7 @@
 namespace xf
 
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
-pub const TABLE_MAGIC: u32 = 0x3454_4658
+pub const TABLE_MAGIC: u32 = 0x3554_4658
 priv const FOOTER_BYTES: u64 = 12
 /// Bytes of an index entry before the lower bound, and where two of its fields are.
 priv const INDEX_ENTRY_BYTES: u64 = 44

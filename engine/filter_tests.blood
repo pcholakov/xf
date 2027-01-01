@@ -9,6 +9,7 @@ priv fn number_key(n: u64) -> Vec<u8> {
 /// Every key that was added must pass, and few others may.
 test "a filter lets every key of its table pass, and few others" (seed: u64) {
     let r = Random { state: seed }
+    let total_passed: u64 = 0
     for _ in 0..20 {
         let keys = 1 + r.below(3000)
         let hashes: Vec<u64> = []
@@ -21,9 +22,29 @@ test "a filter lets every key of its table pass, and few others" (seed: u64) {
         for _ in 0..5000 {
             if filter_may_have(filter, filter_hash(number_key(r.next()))) { passed += 1 }
         }
-        // About 1% is expected of a full filter. 2.5% is far outside chance.
-        assert passed < 125
+        total_passed += passed
     }
+    // About 0.4% is expected at 12.8 bits per key: ~400 of 100,000 probes. Individual filters
+    // vary, so check the aggregate across all 20.
+    assert total_passed < 1000
+}
+
+/// Seed 110677 once hit 58 false positives on one 80-key filter while the aggregate was 0.41%.
+test "a filter lets every key pass with the formerly flaky seed" {
+    let r = Random { state: 110_677 }
+    let total_passed: u64 = 0
+    for _ in 0..20 {
+        let keys = 1 + r.below(3000)
+        let hashes: Vec<u64> = []
+        for _ in 0..keys { hashes.push(filter_hash(number_key(r.next()))) }
+        let filter: Vec<u8> = []
+        filter_add(hashes, mut filter)
+        for hash in hashes { assert filter_may_have(filter, hash) }
+        for _ in 0..5000 {
+            if filter_may_have(filter, filter_hash(number_key(r.next()))) { total_passed += 1 }
+        }
+    }
+    assert total_passed < 1000
 }
 
 /// The bits are part of the format. The hash is from the reference implementation of XXH64.
@@ -58,7 +79,7 @@ test "a lookup reads almost no block for a key that a store lacks" (seed: u64) {
                 blocks += read_state_find(state, point, key_of(2 * i + 1)).blocks.len()
             }
         }
-        // About 1% for each run is expected.
-        assert blocks < KEY_SPACE / 2 / 10
+        // About 0.4% for each run is expected.
+        assert blocks < KEY_SPACE / 2 / 25
     }
 }

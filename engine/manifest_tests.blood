@@ -87,6 +87,7 @@ test "a manifest with many tables in one level decodes in linear steps" {
         level_1_bytes_max: 1_048_576,
         level_growth: 2,
         levels: 2,
+        first_cycle_from: 0,
     }
     let manifest = provide { Tail } { manifest_empty(config) }
     let tables: u64 = 15_000
@@ -113,8 +114,7 @@ test "a manifest of an older format is refused" {
     let bytes = provide { Tail } { manifest_empty(tiny()) }.encode()
     assert std.bytes.load_u32_le(bytes, 0) == MANIFEST_MAGIC
     assert !is_format_refused(bytes)
-    // Compaction chose other tables there.
-    let old = std.bytes.of_str("XFM6")
+    let old = std.bytes.of_str("XFM7")
     old.push_bytes(bytes[old.len()..bytes.len()])
     assert is_format_refused(old)
 }

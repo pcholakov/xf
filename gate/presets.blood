@@ -11,9 +11,10 @@ pub const PACING_PATH: str = "site/pacing.html"
 priv const MIB: u64 = 1_048_576
 
 /// Every field of `Config`.
-priv const PRESET_FIELDS: [str; 8] = [
+priv const PRESET_FIELDS: [str; 9] = [
     "memtable_bytes_max", "cycle_records_max", "record_bytes_max", "table_bytes_target",
     "block_bytes_target", "level_1_bytes_max", "level_growth", "levels",
+    "first_cycle_from",
 ]
 
 /// The text after the first `start`, up to the next `end`.

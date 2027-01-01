@@ -71,6 +71,27 @@ for record in log_records_after(start) {
 
 ---
 
+## Many Stores on One Disk
+
+A host that runs a store for each partition should create them so that they take turns to write:
+
+```rust
+// `partitions` is how many there are in all, not how many this host has.
+let config = Config::default().staggered(partition, partitions)?;
+let store = Store::create_in(&env, &dir, log, config, options, MyOps)?;
+```
+
+Otherwise partitions that get records at the same rate end their cycles at the same time, and all flush at once. `staggered` spreads the first cycles of the partitions across a full cycle, and leaves every later cycle whole. The stores need no more memory for it. `partitions` must be at most 2<sup>32</sup>. Internally the head start is a 16-bit offset (0–65,535 of 65,536 steps), so the spacing is best-effort at fine granularity: when `partitions` approaches the cycle's number of records or exceeds `65,536`, rounding can still land two adjacent partitions on the same record.
+
+- **Every replica of a partition must pass the same two numbers.** The derived 16-bit offset is stored in the manifest and root, so replicas with different offsets produce different roots. Keep `partitions` with the rest of the configuration that all replicas share.
+- **It matters only for `create`.** `Store::open` and `Store::import` take the configuration from the manifest. To stagger stores that exist already, make new ones from the log.
+- **Spread your checkpoints too.** A checkpoint record ends a cycle, so one that goes to all partitions at the same moment puts them back in step.
+- **`Error::BadConfig`** means that `partition` is not below `partitions`, or `partitions` exceeds 2<sup>32</sup>. Pass the right numbers. No store was made.
+
+See [DESIGN.md](DESIGN.md#stores-that-take-turns) for how it works.
+
+---
+
 ## If the Thread Must Not Wait
 
 `Store::apply` can wait for the disk: a checkpoint for its own tables, and any record for a helper that is late. A thread that serves many stores can use these calls instead, all with a helper running:

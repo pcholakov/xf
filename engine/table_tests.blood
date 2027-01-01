@@ -302,9 +302,9 @@ test "an index that a search could trip over is refused" {
 }
 
 test "a filter that is not of the size for its table is refused" {
-    assert is_tail_accepted([line(10, [])], 10, 25)
+    assert is_tail_accepted([line(10, [])], 10, GROUP_KEYS)
     assert !is_tail_accepted([line(10, [])], 10, 0)
-    assert !is_tail_accepted([line(10, [])], 10, 26)
+    assert !is_tail_accepted([line(10, [])], 10, GROUP_KEYS + 1)
 }
 
 priv fn is_block_refused(move bytes: Vec<u8>) -> bool {
@@ -631,7 +631,7 @@ test "a table of an older format is refused" {
     let magic_at = tail.len() - 4
     assert std.bytes.load_u32_le(tail, magic_at) == TABLE_MAGIC
     tail.truncate(magic_at)
-    tail.push_bytes(std.bytes.of_str("XFT3"))
+    tail.push_bytes(std.bytes.of_str("XFT4"))
     // Its name matches, so only the format is wrong.
     info.id = ContentId.of(tail)
     assert (try table_of_tail(tail, info)) is .Err(.BadFormat)

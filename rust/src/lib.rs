@@ -81,6 +81,36 @@ pub struct Config {
     /// How many levels there are. The deepest has no limit, so the others must be sized for the
     /// data.
     pub levels: u64,
+    /// How far the first cycle is before its first record, in steps of 1/65,536 of a cycle. So it
+    /// ends early, and every later one is whole. Zero for a store that is alone on its disk. With
+    /// more, let [`Config::staggered`] choose it.
+    pub first_cycle_from: u64,
+}
+
+impl Config {
+    /// The same configuration for the store of `partition`, which is one of `partitions`, counted
+    /// from zero. Use it whenever stores share a disk:
+    ///
+    /// ```
+    /// # fn main() -> Result<(), xf::Error> {
+    /// let config = xf::Config::default().staggered(7, 48)?;
+    /// # assert_eq!(config.memtable_bytes_max, xf::Config::default().memtable_bytes_max);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Stores that get records at the same rate would all end their cycles at the same time, and
+    /// then all write at once. With `n` partitions, the first cycle of partition `p` now ends
+    /// after `p + 1` parts in `n` of a cycle. All later ones are whole. So while the rates stay
+    /// equal, the ends stay spread over one cycle. A store needs no more memory for it, and a
+    /// cycle no more work.
+    ///
+    /// Every replica of a partition must pass the same numbers. So `partitions` is how many there
+    /// are in all, and not how many this host has. Fails with [`Error::BadConfig`] if `partition`
+    /// is not below `partitions`, or if there are more than 2^32.
+    pub fn staggered(self, partition: u64, partitions: u64) -> Result<Config, Error> {
+        ffi::config_staggered(self, partition, partitions)
+    }
 }
 
 /// Settings of one machine. They never change which bytes are stored, so replicas may differ.
@@ -204,6 +234,9 @@ impl Store {
     /// room goes while it makes a new directory, that stays with only a lock file in it (reusing
     /// an unfinished import directory keeps its unfinished marker too). The next `create`,
     /// `create_in`, `import` or `import_in` there clears it away.
+    ///
+    /// Stores that share `env` mostly share a disk too. Pass a `config` from [`Config::staggered`],
+    /// so that they do not all write at once.
     pub fn create_in(
         env: impl Into<Env>,
         path: &Path,

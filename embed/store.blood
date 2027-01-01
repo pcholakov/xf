@@ -72,10 +72,14 @@ priv fn log_range(trimmed: u64, highest: u64) -> xf.disk.LogRange {
     xf.disk.LogRange { trimmed: xf.Lsn { raw: trimmed }, highest: xf.Lsn { raw: highest } }
 }
 
+/// Whether `config_of` can read these: the two that are small in an `xf.Config` fit in there. What
+/// does not is far too large for any store.
+priv fn is_config_readable(fields: [u64]) -> bool { fields[7] <= 255 && fields[8] <= 65_535 }
+
 /// Reads what the host sends as an `xf.Config`: its fields in order.
 priv fn config_of(fields: [u64]) -> xf.Config {
-    assert fields.len == 8
-    assert fields[7] < 256
+    assert fields.len == 9
+    assert is_config_readable(fields)
     xf.Config {
         memtable_bytes_max: fields[0],
         cycle_records_max: fields[1],
@@ -85,12 +89,13 @@ priv fn config_of(fields: [u64]) -> xf.Config {
         level_1_bytes_max: fields[5],
         level_growth: fields[6],
         levels: fields[7].to_u8(), // Fits: asserted above.
+        first_cycle_from: fields[8].to_u16(), // Fits: asserted above.
     }
 }
 
 /// Writes `config` as `config_of` reads it.
 priv fn put_config(config: xf.Config, mut fields: [u64]) {
-    assert fields.len == 8
+    assert fields.len == 9
     fields[0] = config.memtable_bytes_max
     fields[1] = config.cycle_records_max
     fields[2] = config.record_bytes_max
@@ -99,12 +104,13 @@ priv fn put_config(config: xf.Config, mut fields: [u64]) {
     fields[5] = config.level_1_bytes_max
     fields[6] = config.level_growth
     fields[7] = config.levels.to_u64()
+    fields[8] = config.first_cycle_from.to_u64()
 }
 
 /// The fields of `xf.Config.default` and of `xf.LocalOptions.default`, in order.
 @export("xf_defaults")
 pub fn c_defaults(mut config: [u64], mut options: [u64]) -> i32 {
-    if config.len != 8 { return INVALID }
+    if config.len != 9 { return INVALID }
     if options.len != 4 { return INVALID }
     put_config(xf.Config.default(), mut config)
     let local = xf.LocalOptions.default()
@@ -112,6 +118,21 @@ pub fn c_defaults(mut config: [u64], mut options: [u64]) -> i32 {
     options[1] = local.snapshot_memory_bytes_max
     options[2] = local.cache_bytes_max
     options[3] = local.open_files_max
+    OK
+}
+
+/// Changes `config`, the fields of an `xf.Config` in order, to what `xf.Config.staggered` makes of
+/// it for the store of `partition`. Returns `CONFIG` if that is not one of `partitions`.
+@export("xf_config_staggered")
+pub fn c_config_staggered(mut config: [u64], partition: u64, partitions: u64) -> i32 {
+    if config.len != 9 { return INVALID }
+    if !is_config_readable(config) { return CONFIG }
+    let staggered = config_of(config).staggered(partition, partitions) catch {
+        xf.ConfigError.TooSmall | xf.ConfigError.TooLarge | xf.ConfigError.TooFewLevels => {
+            return CONFIG
+        }
+    }
+    put_config(staggered, mut config)
     OK
 }
 

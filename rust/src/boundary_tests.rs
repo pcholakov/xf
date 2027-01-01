@@ -804,6 +804,7 @@ fn run(seed: u64) {
         level_1_bytes_max: 32_768,
         level_growth: 4,
         levels: 4,
+        first_cycle_from: 0,
     };
     let options = LocalOptions {
         snapshot_disk_bytes_max: r.below(200_000),
@@ -896,6 +897,7 @@ fn a_store_is_only_made_from_a_valid_path_and_config() {
             level_growth: fields(),
             // A valid one has fewer, so none of these makes a store.
             levels: 100 + fields() / 2,
+            first_cycle_from: fields(),
         };
         let path = PathBuf::from("/nowhere/store");
         let options = LocalOptions {
@@ -934,22 +936,32 @@ fn env_numbers_have_the_length_that_the_store_expects() {
     assert!(env_release_oversize(env, 1).is_err());
     // The numbers of `Config::default()`, in the order of its fields, are valid.
     let c = Config::default();
-    let config = [
-        c.memtable_bytes_max,
-        c.cycle_records_max,
-        c.record_bytes_max,
-        c.table_bytes_target,
-        c.block_bytes_target,
-        c.level_1_bytes_max,
-        c.level_growth,
-        c.levels,
-    ];
+    let config = fields_of(c);
     for len in [0, 6, 8] {
         let mut out = [7u64; 9];
         // SAFETY: the pointers cover the numbers that go with them.
         let status =
             unsafe { xf_env_for_store(config.as_ptr(), config.len(), 0, 0, out.as_mut_ptr(), len) };
         assert_eq!((status, out), (INVALID, [7; 9]));
+    }
+}
+
+#[test]
+fn a_config_is_staggered_whole_or_left_alone() {
+    let mut fields = fields_of(Config::default());
+    for len in [0, 8] {
+        // SAFETY: the pointer covers `len` numbers.
+        let status = unsafe { xf_config_staggered(fields.as_mut_ptr(), len, 0, 2) };
+        assert_eq!(status, INVALID);
+    }
+    // No such partition, and more levels than fit in the store's own field.
+    for (levels, partition) in [(5, 2), (256, 0)] {
+        fields[7] = levels;
+        let before = fields;
+        // SAFETY: the pointer covers the array.
+        let status =
+            unsafe { xf_config_staggered(fields.as_mut_ptr(), fields.len(), partition, 2) };
+        assert_eq!((status, fields), (CONFIG, before));
     }
 }
 
@@ -1048,16 +1060,7 @@ fn create_writes_the_store_id_only_for_a_shared_environment() {
         fails_every: 0,
     });
     let c = Config::default();
-    let config = [
-        c.memtable_bytes_max,
-        c.cycle_records_max,
-        c.record_bytes_max,
-        c.table_bytes_target,
-        c.block_bytes_target,
-        c.level_1_bytes_max,
-        c.level_growth,
-        c.levels,
-    ];
+    let config = fields_of(c);
     let options = LocalOptions {
         snapshot_disk_bytes_max: 0,
         snapshot_memory_bytes_max: 0,

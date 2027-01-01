@@ -22,6 +22,7 @@ priv fn small() -> xf.Config {
         level_1_bytes_max: 131_072,
         level_growth: 3,
         levels: 4,
+        first_cycle_from: 0,
     }
 }
 

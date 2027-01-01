@@ -407,7 +407,7 @@ priv fn preset_config(memtable: str, level_1: str) -> str {
     let first = "memtable_bytes_max: $memtable,\n        cycle_records_max: 65_536,\n"
     let sizes = "record_bytes_max: 4_194_304,\ntable_bytes_target: 8_388_608,\n"
     let last = "block_bytes_target: 16_384,\nlevel_1_bytes_max: $level_1,\nlevel_growth: 8,\n"
-    "$head$first$sizes${last}levels: 5,\n    }\n}\n"
+    "$head$first$sizes${last}levels: 5,\nfirst_cycle_from: 0,\n    }\n}\n"
 }
 
 /// The items of the findings for a program and a page with these copies of
@@ -431,6 +431,7 @@ pub const CONFIG: Config = Config {
     level_1_bytes_max: $level_1,
     level_growth: 8,
     levels: 5,
+    first_cycle_from: 0,
 };"
 }
 

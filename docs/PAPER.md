@@ -1,6 +1,6 @@
 # `xf`: A Deterministic Embedded Key-Value Store
 
-*`v0.0.5`, with formats `XFM7` and `XFT4` · Benchmarks on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
+*after `v0.0.5`, with formats `XFM8` and `XFT5` · Benchmarks, all with older formats, on NVMe and EBS of engine `09c47fe`, run by `4f5ecfe`, and on a faster EBS volume of engines `4b6e164`, `00b32c7`, and `a91f37b` · Two 24-hour soaks passed, engines `721945b` and `a8d1c93`; no release has had one yet.*
 
 ## 1. Design Objectives and Thesis
 
@@ -147,27 +147,27 @@ Because Lean verifies a mathematical model rather than Blood bytecode, `proof/ru
 
 ## 4. Storage Format, Reads, Filters, and Exports
 
-Since `v0.0.3`, `xf` writes manifests in format `XFM7` and tables in format `XFT4`. `v0.0.2` writes `XFM6` and `XFT4`, and `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `StoreRefused.Corrupt` (internally `BadFormat`). Section 5 explains what `XFM6` changed. `XFM7` has the same layout, but compaction chooses other tables for the same log, so the roots differ. In `XFT4`, a block ends before it grows too large, and not after.
+`xf` writes manifests in format `XFM8` and tables in format `XFT5`. `v0.0.3` to `v0.0.5` write `XFM7` and `XFT4`, `v0.0.2` writes `XFM6` and `XFT4`, and `v0.0.1` writes `XFM5` and `XFT3`. No version opens a store of another format: it fails with `StoreRefused.Corrupt` (internally `BadFormat`). Section 5 explains what `XFM6` changed. `XFM7` has the same layout, but compaction chooses other tables for the same log, so the roots differ. In `XFT4`, a block ends before it grows too large, and not after. `XFT5` has larger filters, and `XFM8` adds one number to the configuration: where the first cycle starts ([DESIGN.md](DESIGN.md#stores-that-take-turns)).
 
-A table (`XFT4`, `engine/table.blood`) is one immutable file:
+A table (`XFT5`, `engine/table.blood`) is one immutable file:
 
 ```mermaid
 flowchart LR
     B["Compressed blocks (block 0 .. block n)"] --- IDX
     subgraph TAIL["Table tail (BLAKE3 hash = 64-hex.table filename)"]
         direction LR
-        IDX["Block index: (block hash, end, low key)*"] --- BF["Split-block Bloom filter (10 bits/key, 32 B blocks)"] --- FT["Footer (12 B)"]
+        IDX["Block index: (block hash, end, low key)*"] --- BF["Split-block Bloom filter (12.8 bits/key, 32 B blocks)"] --- FT["Footer (12 B)"]
     end
 ```
 
 - **Tail-hashed naming.** The filename is the BLAKE3 hash of the tail (index + filter + footer). Because the index stores the 32-byte BLAKE3 hash of each compressed block, the filename cryptographically commits to every byte of the file. A point read can fetch and verify one block without reading the rest. Unlike a short per-block cyclic redundancy check (CRC), this catches a valid block read from the wrong offset or a stale table.
 - **Prefix-compressed blocks with LZ4.** A block ends before the entry that would take it over 16 KiB in memory. Only a single entry larger than that makes a larger block. Keys share prefixes within a block. Prefix encoding restarts every 16 entries (`RESTART_INTERVAL = 16`) to support binary search. The in-engine LZ4 encoder (`engine/compress.blood`) compresses a block when compression saves at least 1/8th. Before dropping the uncompressed bytes, `BlockBuilder` decompresses every block and asserts byte equality (`check_packed`) so a compressor bug traps immediately rather than corrupting durable state. Since `a1855bb`, the encoder writes the same bytes in less time: on 16 KiB blocks like Restate's, it compresses 2.4 times as fast and decompresses 1.45 times as fast on an EPYC CPU.
-- **Reads and the S3-FIFO block cache.** Table indexes and Parquet-style split-block Bloom filters (10 bits/key, ~1% false positive rate) stay in memory. A point lookup reads at most one block from the flush table and one per level. It usually reads none from a table that lacks the key. Scans ask the operating system to read ahead two blocks per level at once (`Scan.expect` lets a caller start several scans together). The fixed-budget S3-FIFO block cache (`engine/cache.blood`) accepts blocks only after hash verification and identifies them by block hash, so it never caches unchecked bytes and cannot return a stale block after a table is rebuilt. Its admission and eviction policy reduces cache pollution from scans.
+- **Reads and the S3-FIFO block cache.** Table indexes and Parquet-style split-block Bloom filters (12.8 bits/key, ~0.4% false positive rate) stay in memory. A point lookup reads at most one block from the flush table and one per level. It usually reads none from a table that lacks the key. Scans ask the operating system to read ahead two blocks per level at once (`Scan.expect` lets a caller start several scans together). The fixed-budget S3-FIFO block cache (`engine/cache.blood`) accepts blocks only after hash verification and identifies them by block hash, so it never caches unchecked bytes and cannot return a stale block after a table is rebuilt. Its admission and eviction policy reduces cache pollution from scans.
 - **Reads without a snapshot.** `Reader.get` looks up one key from any thread. It copies what the memtables hold under one lock, then uses only cached blocks. A cached block is named by its hash, so it stays correct even if its table is deleted meanwhile. If a block is missing from the cache, or the key has too many versions for one slice, `get` takes a snapshot and starts again. `Reader.get_in_memory` returns `WouldBlock` when a block is missing.
 - **Tables shared by count.** Each open table is held as a counted `Shared<Table>` (`engine/held_tables.blood`). A reader takes the store's lock to get a share of a table, then reuses that share for the table's other blocks within a call. A scan gives its shares back at the end of each call, and the next call takes them again.
 - **Bottom-only compaction filters.** Compaction drops values rejected by `Operators.keep` only at the bottom level, so an older value from a deeper level can never resurface. Reads apply `keep` too, so compaction timing does not change read results.
 - **Exports and imports.** Roots, exports, and new replicas use the same content-addressed representation (`disk/export.blood`). `Store.export` places a non-expiring hold on the published root (at most one active hold per store) and copies only the tables the destination lacks, followed by the manifest. `Store.import` verifies every byte against the trusted root hash; the caller then replays the rest of the log.
-- **Format regression tests.** `disk/golden/` holds reference stores and exports for each format version (`XFM3-XFT2` through `XFM7-XFT4`). Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
+- **Format regression tests.** `disk/golden/` holds reference stores and exports for the current format (`XFM8-XFT5`) and for older ones (`XFM3-XFT2` through `XFM6-XFT4`), which must be refused. Any accidental byte change fails `golden_tests.blood` on x86-64 and in weekly ARM64 CI.
 
 ### Key design choices and alternatives considered
 

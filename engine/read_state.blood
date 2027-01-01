@@ -457,11 +457,11 @@ priv fn read_state_is_root_held(s: ReadState) -> bool { s.root_held is .Some(_) 
 priv fn read_state_runs_between(
     s: ReadState,
     point: ReadPoint,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Vec<Vec<ContentId>> {
     let out: Vec<Vec<ContentId>> = []
-    if to <= from { return out }
+    if !is_key_before(from, to) { return out }
     let .Some(set) = s.sets.get_view(point.set) else { assert false }
     let set = set.clone()
     for depth in 0..set.count.to_u64() + 1 {

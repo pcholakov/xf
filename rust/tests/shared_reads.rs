@@ -248,3 +248,40 @@ fn eight_readers_see_whole_records_and_change_no_root() {
     assert_eq!(run("own", Some(false)), alone);
     assert_eq!(run("clones", Some(true)), alone);
 }
+
+/// More threads than a reader has handles, each with a clone that it replaces now and then.
+#[test]
+fn many_clones_read_at_once_and_come_and_go() {
+    const CLONES: u64 = 80;
+    let dir = Dir::new("many");
+    let log = LogRange {
+        trimmed: 0,
+        highest: 0,
+    };
+    let path = dir.0.join("s");
+    let mut store = Store::create(&path, log, CONFIG, OPTIONS, NoOperators).unwrap();
+    for lsn in 1..=SETTLED {
+        write(&mut store, lsn);
+    }
+    let first = store.reader().unwrap();
+    let start = Barrier::new(CLONES as usize);
+    thread::scope(|scope| {
+        for seed in 0..CLONES {
+            let (start, mut reader) = (&start, first.clone());
+            scope.spawn(move || {
+                let mut random = Random(seed);
+                start.wait();
+                for turn in 0..2000 {
+                    let i = random.below(SETTLED);
+                    // Every handle has a buffer of its own, so no answer is that of another thread.
+                    assert_eq!(reader.get(&settled_key(i)), Ok(Some(settled_value(i))));
+                    if turn % 100 == seed {
+                        reader = reader.clone();
+                    }
+                }
+            });
+        }
+    });
+    drop(store);
+    assert_eq!(first.get(HOT[0]), Err(Error::StoreClosed));
+}

@@ -186,8 +186,8 @@ pub fn Snapshot.get(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
 /// slot is not this scan's to take.
 pub fn Snapshot.scan(
     s: Snapshot,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Scan
     fails { SnapshotTooOld, TooBusy }
 {
@@ -199,8 +199,8 @@ pub fn Snapshot.scan(
 /// So its first pair is the last one in the range. Going on costs a little more than forwards.
 pub fn Snapshot.scan_back(
     s: Snapshot,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Scan
     fails { SnapshotTooOld, TooBusy }
 {
@@ -211,8 +211,8 @@ pub fn Snapshot.scan_back(
 priv fn Snapshot.scan_towards(
     s: Snapshot,
     direction: Direction,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Scan
     fails { SnapshotTooOld, TooBusy }
 {
@@ -242,8 +242,8 @@ priv fn Snapshot.scan_towards(
         memtables,
         runs: readers,
         shares,
-        from: from.clone(),
-        to: to.clone(),
+        from: bytes_copy(from),
+        to: bytes_copy(to),
         is_expected: false,
     }
 }

@@ -15,6 +15,7 @@ pub fn random_config(mut r: Random) -> Config {
         level_1_bytes_max: memtable + r.below(6000),
         level_growth: 2 + r.below(6),
         levels: (2 + r.below(5)).to_u8(), // Fits: at most 6.
+        first_cycle_from: (r.below(2) * r.below(PROGRESS_FULL)).to_u16(), // Fits: below 65,536.
     }
 }
 
@@ -77,15 +78,15 @@ test "DESIGN.md says how much one record reads at most in the preset" {
     let step = c.memtable_bytes_max / PROGRESS_FULL
     assert step == 512
     for from in 0..2 * step {
-        assert progress_at(c, from + 3584, 1) - progress_at(c, from, 0) <= 7
+        assert progress_at(c, 2, from + 3584, 1) - progress_at(c, 2, from, 0) <= 7
     }
     assert config_record_work_max(c, 7) == 9_437_184
     assert config_record_work_max(c, 8) == 9_531_984
     // Fewer than 3 KB, all of it empty entries.
     let cost = cycle_cost(333, 333 * ENTRY_HEADER_BYTES)
     assert cost == 8658
-    assert progress_at(c, cost, 1) == 16
-    assert progress_at(c, step - 1 + cost, 1) == 17
+    assert progress_at(c, 2, cost, 1) == 16
+    assert progress_at(c, 2, step - 1 + cost, 1) == 17
     assert config_record_work_max(c, 17) == 10_818_282
 }
 
@@ -108,6 +109,7 @@ priv fn extreme_config(mut r: Random) -> Config {
         level_1_bytes_max: 1 << r.below(42),
         level_growth: 2 + r.below(16),
         levels: (2 + r.below(8)).to_u8(), // Fits: at most 9.
+        first_cycle_from: r.below(PROGRESS_FULL).to_u16(), // Fits: below 65,536.
     }
 }
 
@@ -147,6 +149,7 @@ test "each limit of a configuration is accepted, and nothing beyond it" {
         level_1_bytes_max: 32,
         level_growth: 2,
         levels: 2,
+        first_cycle_from: 0,
     }
     let largest = Config {
         memtable_bytes_max: 1 << 29,
@@ -158,6 +161,7 @@ test "each limit of a configuration is accepted, and nothing beyond it" {
         level_growth: 16,
         // The deepest one with a limit has 2^40 times 16^4 bytes.
         levels: 6,
+        first_cycle_from: 65_535,
     }
     let deepest = Config { levels: 8, ..smallest }
     for c in [smallest, largest, deepest] { assert is_accepted(c) }
@@ -182,6 +186,73 @@ test "each limit of a configuration is accepted, and nothing beyond it" {
     ] {
         assert !is_accepted(c)
     }
+}
+
+priv fn is_staggered(partition: u64, partitions: u64) -> bool {
+    try { Config.default().staggered(partition, partitions)?; true } catch {
+        ConfigError.TooLarge => false
+        ConfigError.TooSmall => false
+        ConfigError.TooFewLevels => false
+    }
+}
+
+test "partitions start their first cycle at even distances, and change nothing else" {
+    let c = tiny()
+    let starts = [ c.staggered(p, 4)?.first_cycle_from for p in 0..4 ]
+    assert starts == [49_152, 32_768, 16_384, 0]
+    assert Config { first_cycle_from: 0, ..c.staggered(0, 4)? } == c
+    // One that is alone has nobody to avoid.
+    assert c.staggered(0, 1)? == c
+    for partitions in [3u64, 48, 65_536, 1 << 32] {
+        c.staggered(0, partitions)?.validate()?
+        assert c.staggered(partitions - 1, partitions)? == c
+        assert !is_staggered(partitions, partitions)
+    }
+    assert !is_staggered(0, 0)
+    assert !is_staggered(0, (1 << 32) + 1)
+    assert !is_staggered(std.u64.MAX, std.u64.MAX)
+}
+
+test "non-power-of-two partition counts produce distinct first roots" {
+    for spec in [(3u64, 3u64), (24, 24), (48, 48)] {
+        let n = spec.0
+        let records = spec.1
+        // Byte budget large enough that progress is driven by record count alone.
+        let c = Config {
+            cycle_records_max: records,
+            memtable_bytes_max: 1 << 20,
+            level_1_bytes_max: 1 << 20,
+            ..tiny()
+        }
+        let firsts: Vec<u64> = []
+        for p in 0..n {
+            let sc = c.staggered(p, n)?
+            sc.validate()?
+            for r in 1..records + 1 {
+                if progress_at(sc, 1, 0, r) == PROGRESS_FULL {
+                    firsts.push(r)
+                    break
+                }
+            }
+        }
+        let seen: std.BTreeMap<u64, u64> = std.BTreeMap.new()
+        for lsn in firsts {
+            assert !seen.contains(lsn)
+            seen.insert(lsn, 0)
+        }
+        assert seen.len() == n
+        assert c.staggered(n - 1, n)?.first_cycle_from == 0
+    }
+}
+
+test "only the first cycle starts ahead" {
+    let c = Config { cycle_records_max: 64, ..tiny().staggered(0, 4)? }
+    assert progress_at(c, 1, 0, 0) == 49_152
+    assert progress_at(c, 1, 0, 15) < PROGRESS_FULL
+    assert progress_at(c, 1, 0, 16) == PROGRESS_FULL
+    assert progress_at(c, 1, c.memtable_bytes_max / 4, 1) == PROGRESS_FULL
+    assert progress_at(c, 2, 0, 0) == 0
+    assert progress_at(c, 2, 0, 63) < PROGRESS_FULL
 }
 
 test "the limits that follow from a configuration are these" {

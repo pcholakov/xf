@@ -33,6 +33,7 @@ const LARGE: Config = Config {
     level_1_bytes_max: 8 << 20,
     level_growth: 4,
     levels: 3,
+    first_cycle_from: 0,
 };
 
 /// A directory of its own for one test, which has all handles of the process to itself.

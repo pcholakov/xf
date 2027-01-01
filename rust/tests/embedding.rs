@@ -42,6 +42,7 @@ const CONFIG: Config = Config {
     level_1_bytes_max: 32_768,
     level_growth: 4,
     levels: 4,
+    first_cycle_from: 0,
 };
 
 /// Keeps the last bytes ever merged, so that a wrong order shows. Rejects empty values.

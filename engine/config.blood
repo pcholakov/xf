@@ -55,6 +55,10 @@ pub struct Config {
     pub level_growth: u64,
     /// The deepest level has no limit, so the others must be sized for the data.
     pub levels: u8,
+    /// How far the first cycle is before its first record, in steps of 1/65,536 of a cycle. So it
+    /// ends early, and every later one is whole. Zero for a store that is alone on its disk. With
+    /// more, let `Config.staggered` choose it.
+    pub first_cycle_from: u16,
 }
 
 /// Settings of one machine. They never change which bytes are stored, so replicas may differ, and
@@ -108,8 +112,36 @@ pub fn Config.default() -> Config {
         level_1_bytes_max: 67_108_864,
         level_growth: 8,
         levels: 5,
+        first_cycle_from: 0,
     }
 }
+
+/// The same configuration for the store of `partition`, which is one of `partitions`, counted from
+/// zero. Use it for stores that share a disk.
+///
+/// Stores that get records at the same rate would all end their cycles at the same time, and then
+/// all write at once. With `n` partitions, the first cycle of partition `p` now ends after `p + 1`
+/// parts in `n` of a cycle. All later ones are whole. So while the rates stay equal, the ends stay
+/// spread over one cycle. A store needs no more memory for it, and a cycle no more work.
+///
+/// Every replica of a partition must pass the same numbers. So `partitions` is how many there are
+/// in all, and not how many this host has.
+pub fn Config.staggered(c: Config, partition: u64, partitions: u64) -> Config
+    fails { ConfigError }
+{
+    if partition >= partitions || partitions > PARTITIONS_MAX { fail ConfigError.TooLarge }
+    let later = partitions - 1 - partition
+    // Rounds up so that the floor in `progress_at` spreads adjacent partitions evenly. Because the
+    // offset is quantized to 16 bits, two adjacent partitions can still land on the same record
+    // when `partitions` approaches `cycle_records_max` or exceeds 65,536. Saturates below
+    // `PROGRESS_FULL` so cycle 1 always takes at least one step.
+    let raw = (later * PROGRESS_FULL + partitions - 1) / partitions
+    let from = std.num.min(raw, PROGRESS_FULL - 1).to_u16() // Fits: at most 65,535.
+    Config { first_cycle_from: from, ..c }
+}
+
+/// The most partitions that `Config.staggered` takes.
+priv const PARTITIONS_MAX: u64 = 4_294_967_296
 
 /// The largest limit a level may have. It leaves room for small multiples below 2^64.
 priv const LEVEL_BYTES_LIMIT: u64 = 72_057_594_037_927_936
@@ -233,10 +265,11 @@ priv fn config_record_work_max(c: Config, steps: u64) -> u64 requires steps <= P
     std.num.max(due, config_record_ahead_max(c)).saturating_add(2 * c.record_bytes_max)
 }
 
-/// How far a cycle is whose `records` cost this much.
-priv fn progress_at(c: Config, cost: u64, records: u64) -> Progress {
+/// How far cycle number `cycle` is once its `records` cost this much. The first one is number 1.
+priv fn progress_at(c: Config, cycle: u64, cost: u64, records: u64) -> Progress {
     // Both divisions round down.
     let by_cost = cost * PROGRESS_FULL / c.memtable_bytes_max
     let by_records = records * PROGRESS_FULL / c.cycle_records_max
-    Progress(std.num.min(std.num.max(by_cost, by_records), PROGRESS_FULL))
+    let from = if cycle == 1 { c.first_cycle_from.to_u64() } else { 0 }
+    Progress(std.num.min(from + std.num.max(by_cost, by_records), PROGRESS_FULL))
 }

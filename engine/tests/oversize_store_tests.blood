@@ -12,6 +12,7 @@ priv fn large_config() -> Config {
         level_1_bytes_max: 8_388_608,
         level_growth: 4,
         levels: 3,
+        first_cycle_from: 0,
     }
 }
 

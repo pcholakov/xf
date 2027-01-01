@@ -21,6 +21,7 @@ pub const CONFIG: Config = Config {
     level_1_bytes_max: 32_768,
     level_growth: 4,
     levels: 4,
+    first_cycle_from: 0,
 };
 
 /// Never too little for a snapshot.

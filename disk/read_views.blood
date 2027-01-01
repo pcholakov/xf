@@ -88,8 +88,8 @@ pub fn Snapshot.get_in_memory(s: Snapshot, key: [u8]) -> Option<Vec<u8>>
 /// See `xf.Snapshot.scan`.
 pub fn Snapshot.scan(
     s: Snapshot,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Scan
     fails { xf.SnapshotTooOld, xf.TooBusy }
 {
@@ -99,8 +99,8 @@ pub fn Snapshot.scan(
 /// See `xf.Snapshot.scan_back`.
 pub fn Snapshot.scan_back(
     s: Snapshot,
-    from: Vec<u8>,
-    to: Vec<u8>,
+    from: [u8],
+    to: [u8],
 ) -> Scan
     fails { xf.SnapshotTooOld, xf.TooBusy }
 {

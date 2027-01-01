@@ -110,7 +110,7 @@ pub struct Case {
 
 impl Case {
     pub fn new(seed: u64) -> Case {
-        let mut dice = Dice::new(seed, 0);
+        let (mut dice, mut first) = (Dice::new(seed, 0), Dice::new(seed, 4));
         // Most are quick. The others reach what only happens above 1 MiB, or in a table with
         // thousands of entries.
         let is_large = dice.below(12) == 0;
@@ -135,6 +135,8 @@ impl Case {
             level_1_bytes_max: dice.spread(memtable, memtable * 8),
             level_growth: 2 + dice.below(7),
             levels: 2 + dice.below(5),
+            // Of its own, so that the seeds still stand for the same logs. Half have none.
+            first_cycle_from: first.below(2) * first.below(65_536),
         };
         let habits = Habits {
             keys: dice.spread(1, 5000),

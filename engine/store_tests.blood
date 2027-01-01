@@ -1105,3 +1105,56 @@ test "a root that waits to be published can be opened already" (seed: u64) {
         assert publications > 20
     }
 }
+
+/// The LSNs of the roots that a store of `partition`, one of four, defines over records that are
+/// all alike. At every fourth record it crashes if `crashes`, and opens what it has published.
+priv fn staggered_ends(c: Config, partition: u64, crashes: bool) -> Vec<Root>
+    needs { TableFiles, std.test.Asserts, Operators }
+    fails { ConfigError, ApplyError, std.sys.IoError, Corrupt, WrongOperators }
+{
+    let config = c.staggered(partition, 4)?
+    let s = Store.create(config, local())?
+    defer Store.close(move s)
+    let roots: Vec<Root> = []
+    let at: u64 = 0
+    let crashed_at: u64 = 0
+    while at < 400 {
+        at += 1
+        let write: Write = .Put { key: key_of(at * 619 % KEY_SPACE), value: [1] }
+        apply(mut s, Lsn { raw: at }, Batch { writes: [write], is_checkpoint: false })?
+        assert s.work().cycle_last <= config_cycle_work_max(config)
+        let root = s.root_defined()
+        // A replay may define the last ones again.
+        if root.lsn.raw > 0 && !(roots.any { r => r == root }) { roots.push(root) }
+        if crashes && at % 4 == 0 && at > crashed_at {
+            crashed_at = at
+            let next = Store.open(s.manifest_published(), local())?
+            Store.close(move std.mem.replace(mut s, move next))
+            assert s.manifest_published().config == config
+            at = s.applied().raw
+        }
+    }
+    roots
+}
+
+test "staggered stores end their cycles at different records, and replicas at the same" {
+    provide { MemoryTables, Tail } {
+        // Cycles of 64 records, which end by their number and then by their bytes.
+        let c = Config { cycle_records_max: 64, ..tiny() }
+        let by_records = Config { memtable_bytes_max: 1 << 20, level_1_bytes_max: 1 << 20, ..c }
+        let one = Batch { writes: [.Put { key: key_of(0), value: [1] }], is_checkpoint: false }
+        let bytes = 64 * cycle_cost(1, one.bytes())
+        let by_bytes = Config { memtable_bytes_max: bytes, cycle_records_max: 1 << 20, ..c }
+        for c in [by_records, by_bytes] {
+            for partition in 0..4 {
+                let roots = staggered_ends(c, partition, false)?
+                let ends = [ root.lsn.raw for root in roots ]
+                // The first cycle is cut short, and every later one is whole.
+                let first = 16 * (partition + 1)
+                assert ends == [ first + 64 * cycle for cycle in 0..ends.len() ]
+                assert ends.len() >= 6
+                assert staggered_ends(c, partition, true)? == roots
+            }
+        }
+    }
+}

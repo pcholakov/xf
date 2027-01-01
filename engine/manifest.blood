@@ -2,7 +2,7 @@ namespace xf
 
 /// `XFM` and the version of the format. It changes whenever the bytes of a manifest do, and so also
 /// when the same log makes other tables.
-pub const MANIFEST_MAGIC: u32 = 0x374d_4658
+pub const MANIFEST_MAGIC: u32 = 0x384d_4658
 
 /// A sorted run of tables. The keys of every table are in one buffer, so a clone takes O(1)
 /// allocations and rebuilding a run takes two.
@@ -378,6 +378,7 @@ priv fn manifest_bytes(
     out.push_u64_le(c.level_1_bytes_max)
     out.push_u64_le(c.level_growth)
     out.push_byte(c.levels)
+    out.push_u16_le(c.first_cycle_from)
     out.push_u64_le(operators_id)
     out.push_u64_le(lsn.raw)
     out.push_u64_le(cycle)
@@ -442,6 +443,7 @@ pub fn Manifest.decode(bytes: [u8], id: ContentId) -> Manifest fails { Corrupt }
         level_1_bytes_max: r.u64()?,
         level_growth: r.u64()?,
         levels: r.u8()?,
+        first_cycle_from: byte_reader_u16(mut r)?,
     }
     config.validate() catch { _ => fail Corrupt.BadFormat }
     let operators_id = r.u64()?

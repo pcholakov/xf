@@ -119,6 +119,9 @@ pub struct EnvStats {
 ///
 /// Every store in the environment uses its cache budget instead of
 /// [`LocalOptions::cache_bytes_max`].
+///
+/// Stores that share a disk should take turns to write: see
+/// [`Config::staggered`](crate::Config::staggered).
 #[derive(Clone)]
 pub struct Env(Arc<HostEnv>);
 
