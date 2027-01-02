@@ -735,23 +735,45 @@ test "compaction reads each input once, even a block that many parts need" {
     }
 }
 
-/// What a store asked of its tables: where each block starts that was expected, and that was read.
+/// What a store asked of its tables: byte ranges `[start, end)` that were expected and read.
 priv struct Asked {
-    priv expected: Vec<(ContentId, u64)>,
-    priv read: Vec<(ContentId, u64)>,
+    priv expected: Vec<(ContentId, u64, u64)>,
+    priv read: Vec<(ContentId, u64, u64)>,
 }
 
 priv layer WatchedTables(asked: std.sync.Shared<std.sync.Mutex<Asked>>): TableFiles
     needs { TableFiles }
 {
     fn read(id: ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
-        std.sync.Shared.with_mutex(asked) { mut a => a.read.push((id, start)) }
+        std.sync.Shared.with_mutex(asked) { mut a => a.read.push((id, start, end)) }
         TableFiles.read(id, start, end)?
     }
-    fn expect(id: ContentId, start: u64, _end: u64) {
-        std.sync.Shared.with_mutex(asked) { mut a => a.expected.push((id, start)) }
+    fn expect(id: ContentId, start: u64, end: u64) {
+        std.sync.Shared.with_mutex(asked) { mut a => a.expected.push((id, start, end)) }
     }
     ..
+}
+
+/// Whether `read` lies within one of the byte ranges in `expected`.
+priv fn is_read_expected(
+    expected: Vec<(ContentId, u64, u64)>,
+    read: (ContentId, u64, u64),
+) -> bool {
+    expected.any { e => e.0 == read.0 && e.1 <= read.1 && read.2 <= e.2 }
+}
+
+/// Whether both ends of an expected byte range were actually read.
+priv fn is_expected_read(
+    reads: Vec<(ContentId, u64, u64)>,
+    expected: (ContentId, u64, u64),
+) -> bool {
+    reads.any { r => r.0 == expected.0 && r.1 == expected.1 }
+        && reads.any { r => r.0 == expected.0 && r.2 == expected.2 }
+}
+
+/// Whether two expected byte ranges overlap in the same table.
+priv fn ranges_overlap(a: (ContentId, u64, u64), b: (ContentId, u64, u64)) -> bool {
+    a.0 == b.0 && a.1 < b.2 && b.1 < a.2
 }
 
 test "a scan asks for blocks of several runs at once, and for none that it does not read"
@@ -769,7 +791,7 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
         let nothing = Asked { expected: [], read: [] }
         let shared = std.sync.Shared.new_mutex(nothing.clone())
         defer std.sync.Shared.release_mutex(move shared)
-        let most: u64 = 0
+        let most_tables: u64 = 0
         let is_early_going_on = false
         for i in 0..40u64 {
             let is_early = i % 2 == 0
@@ -791,9 +813,13 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
                 let first = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
                 if is_early {
                     assert first.expected[0..before.expected.len()].to_vec() == before.expected
-                    if !first.read.is_empty() { assert before.expected.contains(first.read[0]) }
+                    if !first.read.is_empty() {
+                        assert is_read_expected(before.expected, first.read[0])
+                    }
                 } else {
-                    most = std.num.max(most, first.expected.len())
+                    let seen = Set.new()
+                    for e in first.expected { seen.insert(e.0) }
+                    most_tables = std.num.max(most_tables, seen.len())
                 }
                 while scan.next(1000)?.len() > 0 {}
             }
@@ -801,14 +827,14 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
                 std.mem.replace(mut a, nothing.clone())
             }
             if is_early && all.expected.len() > asked_early { is_early_going_on = true }
-            for at in all.expected { assert all.read.contains(at) }
+            for at in all.expected { assert is_expected_read(all.read, at) }
         }
-        assert most >= 3 // More than the two that one run gives.
+        assert most_tables >= 2 // Blocks from more than one run in one read-ahead pass.
         assert is_early_going_on // `expect` counts for the first blocks only.
     }
 }
 
-test "a scan never advises the same block twice and coalesces forward windows" {
+test "a scan never advises the same block twice and coalesces windows both ways" {
     provide { MemoryTables, Tail } {
         let options = local()
         options.cache_bytes_max = 0
@@ -840,12 +866,12 @@ test "a scan never advises the same block twice and coalesces forward windows" {
         // Coalescing adjacent forward blocks keeps expect calls strictly below blocks read.
         assert fwd.expected.len() * 2 <= fwd.read.len()
         for i in 0..fwd.expected.len() {
-            assert fwd.read.contains(fwd.expected[i])
+            assert is_expected_read(fwd.read, fwd.expected[i])
             for j in i + 1..fwd.expected.len() {
-                assert fwd.expected[i] != fwd.expected[j]
+                assert !ranges_overlap(fwd.expected[i], fwd.expected[j])
             }
         }
-        // Backward scans also never advise any block twice.
+        // Backward scans also coalesce adjacent descending blocks and never overlap windows.
         provide { WatchedTables(shared) } {
             let scan = snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?
             defer Scan.close(move scan)
@@ -854,17 +880,20 @@ test "a scan never advises the same block twice and coalesces forward windows" {
         let back = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
         assert back.read.len() >= 10
         assert back.expected.len() > 0
+        assert back.expected.len() * 2 <= back.read.len()
         for i in 0..back.expected.len() {
-            assert back.read.contains(back.expected[i])
+            assert is_expected_read(back.read, back.expected[i])
             for j in i + 1..back.expected.len() {
-                assert back.expected[i] != back.expected[j]
+                assert !ranges_overlap(back.expected[i], back.expected[j])
             }
         }
-        // Adjacent byte offsets in different tables must never be coalesced into one expect call.
+        // Adjacent byte offsets in different tables must never be coalesced into one expect call,
+        // while descending adjacent blocks in the same table must coalesce into one [start, end).
         let t1 = ContentId.of([1u8])
         let t2 = ContentId.of([2u8])
         let b1 = ContentId.of([3u8])
         let b2 = ContentId.of([4u8])
+        let b3 = ContentId.of([5u8])
         let _ = std.sync.Shared.with_mutex(shared) { mut a =>
             std.mem.replace(mut a, nothing.clone())
         }
@@ -872,14 +901,15 @@ test "a scan never advises the same block twice and coalesces forward windows" {
             read_handle_expect(
                 s.state,
                 [
+                    BlockBytes { table: t1, block: b2, start: 100, end: 200 },
                     BlockBytes { table: t1, block: b1, start: 0, end: 100 },
-                    BlockBytes { table: t2, block: b2, start: 100, end: 200 },
+                    BlockBytes { table: t2, block: b3, start: 200, end: 300 },
                 ],
                 1,
             )
         }
         let split = std.sync.Shared.with_mutex(shared) { mut a => a.expected.clone() }
-        assert split == [(t1, 0), (t2, 100)]
+        assert split == [(t1, 0, 200), (t2, 200, 300)]
     }
 }
 

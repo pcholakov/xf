@@ -187,7 +187,7 @@ priv fn ReadHandle.keep(h: ReadHandle, id: ContentId, move block: Block) {
 }
 
 /// Asks the disk for those of these blocks that are not in memory, if there are at least
-/// `missing_min`, coalescing adjacent forward ranges in the same table.
+/// `missing_min`, coalescing adjacent ranges (ascending or descending) in the same table.
 priv fn read_handle_expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64)
     needs { TableFiles }
 {
@@ -202,12 +202,16 @@ priv fn read_handle_expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64
         let table = missing[i].table
         let start = missing[i].start
         let end = missing[i].end
-        while i + 1 < missing.len()
-            && missing[i + 1].table == table
-            && missing[i + 1].start == end
-        {
-            i += 1
-            end = missing[i].end
+        while i + 1 < missing.len() && missing[i + 1].table == table {
+            if missing[i + 1].start == end {
+                i += 1
+                end = missing[i].end
+            } else if missing[i + 1].end == start {
+                i += 1
+                start = missing[i].start
+            } else {
+                break
+            }
         }
         TableFiles.expect(table, start, end)
         i += 1
