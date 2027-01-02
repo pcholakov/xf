@@ -25,6 +25,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `export.sh` | Exports a store while it runs, and compares what a new process makes from an export. |
 | `cost.sh` | Compares what calls cost from Blood and from Rust. |
 | `profile.sh` | Profiles a command with hardware PMCs, user/kernel flame graphs, and syscall counts. |
+| `nemesis.sh` | Runs adversarial performance probes and a seeded evolutionary cliff hunter in memory. |
 | `soak/compare.sh` | Compares two commits: the roots that they define, and what the same records cost them. |
 
 | the program | |
@@ -34,6 +35,7 @@ for it. Each script says at its top how to run it and what it needs.
 | `crash.blood`, `block_log.blood` | One life of a store that may be killed, and the disk as it was at some moment. |
 | `race.blood` | One of the processes that `race.sh` lets fight. |
 | `export.blood`, `helper.blood`, `cost.blood` | Exports, work on another thread, and what single calls cost. |
+| `nemesis.blood` | In-memory adversarial performance probes and evolutionary cliff search. |
 
 To measure a store:
 

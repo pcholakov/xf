@@ -4,8 +4,6 @@
 xf.Block.check	Public check for block bytes that a caller already has.
 xf.Memtable.bytes	Public size accessor on the engine memtable API.
 xf.Record.entries	Public borrowed view of a record's entries.
-xf.Store.apply	Public engine entry point for applying a log record.
-xf.Store.manifest_published	Public view of the manifest that a store last published.
 xf.Store.work	Public view of compaction work for an engine caller.
 xf.TableBuilder.finish	Public way to finish a table that a caller builds.
 xf.operators_obey	Public operator-law checker documented in docs/BLOOD_TUTORIAL.md.

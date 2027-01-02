@@ -20,6 +20,7 @@
 /// - `cost DIR CALL COUNT` makes one kind of call many times: see `cost.sh`.
 /// - `phases SAMPLES` says where the time of applying went. `compare/phases.sh` takes the samples.
 /// - `tableset TABLES COUNT` clones a table set of that size, and prints what one clone costs.
+/// - `nemesis SEED GENERATIONS` runs the in-memory adversarial performance probes and cliff hunter.
 namespace xf.trial
 
 /// Stands in for whatever went wrong. The program only prints it.
@@ -93,6 +94,8 @@ priv fn run(args: Vec<str>)
         print_phases(args[1])?
     } else if args.len() == 3 && args[0] == "tableset" {
         tableset(number(args, 1)?, number(args, 2)?)?
+    } else if args.len() == 3 && args[0] == "nemesis" {
+        nemesis(number(args, 1)?, number(args, 2)?)?
     } else {
         let crash = "crash DIR TRACE RECORDS HELPER"
         let crashes = "$crash | crash-import DIR TRACE RECORDS HELPER FROM TRACE_FROM"
@@ -102,7 +105,7 @@ priv fn run(args: Vec<str>)
         let losses = "$loss | race DIR TRACE RECORDS NAME SEED"
         let streams = "workload MIB | measure DIR | export DIR TO MIB | import TO DIR ROOT"
         let others = "import-each FROM TRACE_FROM DIR | cost DIR CALL COUNT | phases SAMPLES"
-        let memory = "tableset TABLES COUNT"
+        let memory = "tableset TABLES COUNT | nemesis SEED GENERATIONS"
         fail Failure { what: "usage: $crashes | $logs | $losses | $streams | $others | $memory" }
     }
 }

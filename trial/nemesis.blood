@@ -1,0 +1,717 @@
+/// In-memory deterministic performance nemesis: fixed adversarial probes plus an evolutionary
+/// lineage-guided cliff hunter against `xf.Store`.
+namespace xf.trial
+
+priv struct NemesisState {
+    priv files: Map<xf.ContentId, Vec<u8>>,
+    priv open: Map<u64, Vec<u8>>,
+    priv next_file: u64,
+    priv reads: u64,
+    priv read_bytes: u64,
+    priv expects: u64,
+    priv expect_bytes: u64,
+    priv written_bytes: u64,
+    priv files_written: u64,
+}
+
+priv fn nemesis_state_new() -> NemesisState {
+    NemesisState {
+        files: Map.new(),
+        open: Map.new(),
+        next_file: 1,
+        reads: 0,
+        read_bytes: 0,
+        expects: 0,
+        expect_bytes: 0,
+        written_bytes: 0,
+        files_written: 0,
+    }
+}
+
+priv fn nemesis_reset_io(shared: std.sync.Shared<std.sync.Mutex<NemesisState>>) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.reads = 0
+        st.read_bytes = 0
+        st.expects = 0
+        st.expect_bytes = 0
+    }
+}
+
+priv layer NemesisDisk(shared: std.sync.Shared<std.sync.Mutex<NemesisState>>): xf.TableFiles {
+    fn start() -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            let id = st.next_file
+            st.next_file += 1
+            st.open.insert(id, [])
+            id
+        }
+    }
+    fn add(file: u64, at: u64, bytes: [u8]) fails { std.sys.IoError } {
+        let is_ok = std.sync.Shared.with_mutex(shared) { mut st =>
+            let ok = false
+            let _ = st.open.modify(file) { mut buf =>
+                if buf.len() == at {
+                    buf.push_bytes(bytes)
+                    ok = true
+                }
+            }
+            if ok { st.written_bytes += bytes.len() }
+            ok
+        }
+        if !is_ok { fail std.sys.io(.Other { code: 0 }, "bad add offset") }
+    }
+    fn finish(file: u64, id: xf.ContentId) fails { std.sys.IoError } {
+        let is_ok = std.sync.Shared.with_mutex(shared) { mut st =>
+            if st.open.remove(file) is .Some(buf) {
+                st.files.insert(id, buf)
+                st.files_written += 1
+                true
+            } else {
+                false
+            }
+        }
+        if !is_ok { fail std.sys.io(.NotFound, "no open file") }
+    }
+    fn read(id: xf.ContentId, start: u64, end: u64) -> Vec<u8> fails { std.sys.IoError } {
+        let out: Option<Vec<u8>> = .None
+        let is_eof = false
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            if st.files.get_view(id) is .Some(buf) {
+                if end <= buf.len() && start <= end {
+                    st.reads += 1
+                    st.read_bytes += end - start
+                    out = .Some(buf[start..end].to_vec())
+                } else {
+                    is_eof = true
+                }
+            }
+        }
+        if out is .Some(bytes) { return bytes }
+        if is_eof { fail std.sys.io(.UnexpectedEof, "short read") }
+        fail std.sys.io(.NotFound, "missing table")
+    }
+    fn expect(_id: xf.ContentId, start: u64, end: u64) {
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            st.expects += 1
+            if end > start { st.expect_bytes += end - start }
+        }
+    }
+}
+
+/// Scaled 4-level config so multi-level compaction and tombstones trigger in milliseconds.
+priv fn nemesis_sim_config() -> xf.Config {
+    xf.Config {
+        memtable_bytes_max: 65_536,
+        cycle_records_max: 4_096,
+        record_bytes_max: 32_768,
+        table_bytes_target: 16_384,
+        block_bytes_target: 1_024,
+        level_1_bytes_max: 65_536,
+        level_growth: 4,
+        levels: 4,
+        first_cycle_from: 0,
+    }
+}
+
+priv fn nemesis_local(cache_bytes: u64) -> xf.LocalOptions {
+    xf.LocalOptions {
+        snapshot_disk_bytes_max: 1 << 30,
+        snapshot_memory_bytes_max: 64 << 20,
+        cache_bytes_max: cache_bytes,
+        open_files_max: 256,
+    }
+}
+
+/// Builds a key of `klen` bytes with a shared prefix of `prefix_len` bytes, bucket `tenant`,
+/// and a big-endian sequence number `n` at the end.
+priv fn nemesis_key(klen: u64, prefix_len: u64, tenant: u64, n: u64) -> Vec<u8> {
+    let k: Vec<u8> = Vec.with_capacity<u8>(klen)
+    let p = std.num.min(prefix_len, klen.saturating_sub(8))
+    if p > 0 {
+        k.push((0x41 + (tenant % 26)).to_u8()) // Fits: 0x41..0x5a.
+        for _ in 1..p { k.push(0x50u8) }
+    }
+    let tail = klen.saturating_sub(p)
+    let pad = tail.saturating_sub(8)
+    for _ in 0..pad { k.push(0x30u8) }
+    let skip = 8u64.saturating_sub(tail)
+    for i in skip..8 {
+        let shift = (7 - i) * 8
+        k.push(((n >> shift) & 0xff).to_u8()) // Fits: masked to 8 bits.
+    }
+    assert k.len() == klen
+    k
+}
+
+/// Pseudo-random value of `vlen` bytes so LZ4 does not hide real write amplification.
+priv fn nemesis_val(seed: u64, vlen: u64) -> Vec<u8> {
+    let r = Random.of(seed + 1)
+    r.bytes(vlen)
+}
+
+priv fn nemesis_publish(mut s: xf.Store) {
+    if s.unpublished() is .Some(_) { s.mark_published(s.root_defined()) }
+}
+
+priv fn nemesis_apply(mut s: xf.Store, lsn: u64, batch: xf.Batch) -> bool
+    needs { xf.TableFiles, xf.Operators } fails { Failure }
+{
+    for _ in 0..3u64 {
+        nemesis_publish(mut s)
+        let status: u8 = try {
+            s.apply(xf.Lsn { raw: lsn }, batch)?
+            1
+        } catch {
+            xf.ApplyError.MemoryFull => 0
+            xf.ApplyError.RootWaiting => 2
+            xf.ApplyError.RecordTooLarge => fail Failure { what: "nemesis apply: RecordTooLarge" }
+            xf.ApplyError.OutOfOrder => fail Failure { what: "nemesis apply: OutOfOrder" }
+            _ => fail Failure { what: "nemesis apply: io/corrupt" }
+        }
+        nemesis_publish(mut s)
+        if status == 1 { return true }
+        if status == 0 { return false }
+    }
+    fail Failure { what: "nemesis apply: RootWaiting" }
+}
+
+@derive(Copy)
+priv struct StoreSummary {
+    priv tables: u64,
+    priv entries: u64,
+    priv deletes: u64,
+    priv disk_bytes: u64,
+    priv tail_bytes: u64,
+}
+
+priv fn summarize_store(s: xf.Store) -> StoreSummary {
+    let m = s.manifest_published()
+    let all = m.tables.all()
+    let entries: u64 = 0
+    let deletes: u64 = 0
+    let disk_bytes: u64 = 0
+    let tail_bytes: u64 = 0
+    for t in all {
+        entries += t.entries
+        deletes += t.deletes
+        disk_bytes += t.file_bytes
+        tail_bytes += t.tail_bytes
+    }
+    StoreSummary { tables: all.len(), entries, deletes, disk_bytes, tail_bytes }
+}
+
+priv fn fmt_x100(num: u64, den: u64) -> str {
+    if den == 0 { return "0.00" }
+    let v = num * 100 / den
+    let whole = v / 100
+    let frac = v % 100
+    if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+}
+
+priv fn fmt_pct10(num: u64, den: u64) -> str {
+    if den == 0 { return "0.0%" }
+    let v = num * 1000 / den
+    "${v / 10}.${v % 10}%"
+}
+
+/// Probe 1: baseline sequential writes + forward scan.
+priv fn probe_baseline() needs { std.sys.Stdio, xf.Operators } fails { Failure } {
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let s = xf.Store.create(nemesis_sim_config(), nemesis_local(0)) catch {
+            _ => fail Failure { what: "baseline create failed" }
+        }
+        defer xf.Store.close(move s)
+        let lsn: u64 = 1
+        let logical: u64 = 0
+        let i: u64 = 0
+        while i < 6_000 {
+            let writes: Vec<xf.Write> = []
+            for _ in 0..20 {
+                let k = nemesis_key(16, 8, 0, i)
+                let v = nemesis_val(i, 64)
+                logical += k.len() + v.len()
+                writes.push(.Put { key: k, value: v })
+                i += 1
+            }
+            let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: i == 6_000 })?
+            lsn += 1
+        }
+        let sum = summarize_store(s)
+        let written = std.sync.Shared.with_mutex(shared) { mut st => st.written_bytes }
+        nemesis_reset_io(shared)
+        let snap = s.snapshot() catch { _ => fail Failure { what: "snapshot failed" } }
+        defer xf.Snapshot.release(move snap)
+        let scan = snap.scan([], [0xff]) catch { _ => fail Failure { what: "scan failed" } }
+        defer xf.Scan.close(move scan)
+        let got: u64 = 0
+        loop {
+            let batch = scan.next(4_096) catch { _ => fail Failure { what: "next failed" } }
+            if batch.len() == 0 { break }
+            got += batch.len()
+        }
+        assert got == 6_000
+        let (reads, expects) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (st.reads, st.expects)
+        }
+        let waf = fmt_x100(written, logical)
+        let mp = fmt_pct10(sum.tail_bytes, sum.disk_bytes)
+        let tail = "scan_reads=$reads  expects=$expects  got=$got"
+        say("  baseline-seq         WAF=${waf}x  tail/disk=$mp  $tail")
+    }
+}
+
+/// Probe 2: FIFO delete-behind queue (12k put, 11,988 deleted, LIMIT-1 pop).
+priv fn probe_tombstone_queue() needs { std.sys.Stdio, xf.Operators } fails { Failure } {
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let s = xf.Store.create(nemesis_sim_config(), nemesis_local(0)) catch {
+            _ => fail Failure { what: "queue create failed" }
+        }
+        defer xf.Store.close(move s)
+        let lsn: u64 = 1
+        let i: u64 = 0
+        while i < 12_000 {
+            let writes: Vec<xf.Write> = []
+            for _ in 0..40 {
+                writes.push(.Put { key: nemesis_key(16, 8, 0, i), value: nemesis_val(i, 64) })
+                i += 1
+            }
+            let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: i == 12_000 })?
+            lsn += 1
+        }
+        let d: u64 = 0
+        while d < 11_988 {
+            let writes: Vec<xf.Write> = []
+            let end = std.num.min(d + 40, 11_988)
+            while d < end {
+                writes.push(.Delete { key: nemesis_key(16, 8, 0, d) })
+                d += 1
+            }
+            let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: d == 11_988 })?
+            lsn += 1
+        }
+        let sum = summarize_store(s)
+        nemesis_reset_io(shared)
+        let snap = s.snapshot() catch { _ => fail Failure { what: "snapshot failed" } }
+        defer xf.Snapshot.release(move snap)
+        let scan = snap.scan([], [0xff]) catch { _ => fail Failure { what: "scan failed" } }
+        defer xf.Scan.close(move scan)
+        let first = scan.next(64) catch { _ => fail Failure { what: "next failed" } }
+        assert first.len() >= 1
+        let (reads, rbytes, expects) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (st.reads, st.read_bytes, st.expects)
+        }
+        let io = "pop_reads=$reads (${rbytes / 1024} KiB)  expects=$expects"
+        let st = "tables=${sum.tables}  deletes=${sum.deletes}  got=${first.len()}"
+        say("  tombstone-queue      $io  $st")
+    }
+}
+
+/// Probe 3 & 4: long shared-prefix keys under `Config.default()` (single-prefix vs 16 tenants).
+priv fn probe_prefix_meta(name: str, tenants: u64)
+    needs { std.sys.Stdio, xf.Operators } fails { Failure }
+{
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let cfg = xf.Config.default()
+        let opts = xf.LocalOptions.default()
+        let ecfg = xf.EnvConfig.for_store(cfg, opts)
+        ecfg.metadata_bytes_max = 64 << 20
+        let env = xf.Env.new(ecfg) catch { _ => fail Failure { what: "env new failed" } }
+        defer xf.Env.release(move env)
+        let s = xf.Store.create_in(env, cfg, opts) catch {
+            _ => fail Failure { what: "prefix store create failed" }
+        }
+        defer xf.Store.close(move s)
+        let lsn: u64 = 1
+        let i: u64 = 0
+        while i < 32_000 {
+            let writes: Vec<xf.Write> = []
+            for _ in 0..100 {
+                let t = i % tenants
+                writes.push(.Put {
+                    key: nemesis_key(1_024, 984, t, i),
+                    value: nemesis_val(i, 64),
+                })
+                i += 1
+            }
+            let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: i == 32_000 })?
+            lsn += 1
+        }
+        let sum = summarize_store(s)
+        let stats = env.stats()
+        assert stats.metadata_bytes > 0
+        let mp = fmt_pct10(stats.metadata_bytes, sum.disk_bytes)
+        let tp = fmt_pct10(sum.tail_bytes, sum.disk_bytes)
+        let sz = "disk=${sum.disk_bytes / 1024} KiB  tail=${sum.tail_bytes / 1024} KiB ($tp)"
+        say("  $name  $sz  env_meta=${stats.metadata_bytes / 1024} KiB ($mp)")
+    }
+}
+
+/// Probe 5: forward vs backward scan `expect` coalescing (full and short).
+priv fn probe_scan_direction() needs { std.sys.Stdio, xf.Operators } fails { Failure } {
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let s = xf.Store.create(nemesis_sim_config(), nemesis_local(0)) catch {
+            _ => fail Failure { what: "scan create failed" }
+        }
+        defer xf.Store.close(move s)
+        let lsn: u64 = 1
+        let i: u64 = 0
+        while i < 4_000 {
+            let writes: Vec<xf.Write> = []
+            for _ in 0..20 {
+                writes.push(.Put { key: nemesis_key(16, 8, 0, i), value: nemesis_val(i, 64) })
+                i += 1
+            }
+            let ckpt = i == 4_000 || i % 1_000 == 0
+            let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: ckpt })?
+            lsn += 1
+        }
+        let snap = s.snapshot() catch { _ => fail Failure { what: "snapshot failed" } }
+        defer xf.Snapshot.release(move snap)
+        nemesis_reset_io(shared)
+        let fscan = snap.scan([], [0xff]) catch { _ => fail Failure { what: "fwd scan failed" } }
+        defer xf.Scan.close(move fscan)
+        loop {
+            let b = fscan.next(4_096) catch { _ => fail Failure { what: "fwd next failed" } }
+            if b.len() == 0 { break }
+        }
+        let (fr, fe) = std.sync.Shared.with_mutex(shared) { mut st => (st.reads, st.expects) }
+
+        nemesis_reset_io(shared)
+        let bscan = snap.scan_back([], [0xff]) catch {
+            _ => fail Failure { what: "back scan failed" }
+        }
+        defer xf.Scan.close(move bscan)
+        loop {
+            let b = bscan.next(4_096) catch { _ => fail Failure { what: "back next failed" } }
+            if b.len() == 0 { break }
+        }
+        let (br, be) = std.sync.Shared.with_mutex(shared) { mut st => (st.reads, st.expects) }
+        assert fr == br
+
+        nemesis_reset_io(shared)
+        for q in 0..50u64 {
+            let lo = nemesis_key(16, 8, 0, q * 70)
+            let hi = nemesis_key(16, 8, 0, q * 70 + 50)
+            let ss = snap.scan_back(lo, hi) catch {
+                _ => fail Failure { what: "short back failed" }
+            }
+            defer xf.Scan.close(move ss)
+            let _ = ss.next(64) catch { _ => fail Failure { what: "short next failed" } }
+        }
+        let (sr, se) = std.sync.Shared.with_mutex(shared) { mut st => (st.reads, st.expects) }
+        let fwd_s = "fwd=${fr}r/${fe}e (${fmt_x100(fe, fr)})"
+        let back_s = "back=${br}r/${be}e (${fmt_x100(be, br)})  short50=${sr}r/${se}e"
+        say("  scan-direction       $fwd_s  $back_s")
+    }
+}
+
+/// Probe 6: shared-`Env` noisy-neighbor metadata pressure.
+priv fn probe_noisy_neighbor() needs { std.sys.Stdio, xf.Operators } fails { Failure } {
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let cfg = nemesis_sim_config()
+        let opts = nemesis_local(512 * 1024)
+        let ecfg = xf.EnvConfig.for_store(cfg, opts)
+        ecfg.memtable_bytes_max = 16 << 20
+        ecfg.cache_bytes_max = 512 * 1024
+        ecfg.metadata_bytes_max = 256 * 1024
+        let env = xf.Env.new(ecfg) catch { _ => fail Failure { what: "env new failed" } }
+        defer xf.Env.release(move env)
+        let a = xf.Store.create_in(env, cfg, opts) catch {
+            _ => fail Failure { what: "store a failed" }
+        }
+        defer xf.Store.close(move a)
+        let b = xf.Store.create_in(env, cfg, opts) catch {
+            _ => fail Failure { what: "store b failed" }
+        }
+        defer xf.Store.close(move b)
+        let b_refused: u64 = 0
+        for i in 1..801u64 {
+            let wa: Vec<xf.Write> = [
+                .Put { key: nemesis_key(1_024, 984, 0, i), value: nemesis_val(i, 32) }
+            ]
+            let _ = nemesis_apply(mut a, i, xf.Batch { writes: wa, is_checkpoint: i % 20 == 0 })?
+            let wb: Vec<xf.Write> = [
+                .Put { key: nemesis_key(16, 8, 0, i), value: nemesis_val(i + 9_000, 32) }
+            ]
+            if !nemesis_apply(mut b, i, xf.Batch { writes: wb, is_checkpoint: false })? {
+                b_refused += 1
+            }
+        }
+        let st = env.stats()
+        let ms = "env_meta=${st.metadata_bytes / 1024}/${st.metadata_bytes_max / 1024} KiB"
+        let cs = "cache_left=${st.cache_bytes_max / 1024} KiB  b_refused=$b_refused/800"
+        say("  noisy-neighbor       $ms  $cs")
+    }
+}
+
+/// Probe 7: hot merge chain latency in one active memtable.
+priv fn probe_merge_chain() needs { std.sys.Stdio, std.sys.Clock, xf.Operators } fails { Failure } {
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { NemesisDisk(shared) } {
+        let s = xf.Store.create(xf.Config.default(), xf.LocalOptions.default()) catch {
+            _ => fail Failure { what: "merge store failed" }
+        }
+        defer xf.Store.close(move s)
+        let hot = nemesis_key(16, 8, 0, 1)
+        let miss = nemesis_key(16, 8, 0, 2)
+        for i in 1..6_001u64 {
+            let batch = xf.Batch {
+                writes: [.Merge { key: hot.clone(), operand: [1, 2, 3, 4] }],
+                is_checkpoint: false,
+            }
+            let _ = nemesis_apply(mut s, i, batch)?
+        }
+        let t0 = std.time.Timer.start()
+        let _ = s.get(hot) catch { _ => fail Failure { what: "get hot failed" } }
+        let hot_us = t0.elapsed_ns() / 1_000
+        let t1 = std.time.Timer.start()
+        let _ = s.get(miss) catch { _ => fail Failure { what: "get miss failed" } }
+        let miss_us = t1.elapsed_ns() / 1_000
+        say("  hot-merge-chain      6000 operands: get_hot=${hot_us} us  get_miss=${miss_us} us")
+    }
+}
+
+@derive(Copy)
+priv struct Genome {
+    priv pattern: u64,
+    priv klen: u64,
+    priv vlen: u64,
+    priv ckpt_every: u64,
+    priv del_pct: u64,
+    priv prefix_pct: u64,
+    priv scan_back: bool,
+}
+
+@derive(Copy)
+priv struct EvalResult {
+    priv waf_x100: u64,
+    priv exp_x100: u64,
+    priv meta_x1000: u64,
+    priv pop_reads: u64,
+    priv tables: u64,
+    priv deletes: u64,
+}
+
+priv fn genome_seed(axis: u64) -> Genome {
+    if axis == 0 {
+        Genome {
+            pattern: 1, klen: 64, vlen: 16, ckpt_every: 20, del_pct: 10, prefix_pct: 0,
+            scan_back: false,
+        }
+    } else if axis == 1 {
+        Genome {
+            pattern: 0, klen: 24, vlen: 64, ckpt_every: 40, del_pct: 0, prefix_pct: 0,
+            scan_back: true,
+        }
+    } else if axis == 2 {
+        Genome {
+            pattern: 3, klen: 512, vlen: 32, ckpt_every: 100, del_pct: 0, prefix_pct: 95,
+            scan_back: false,
+        }
+    } else {
+        Genome {
+            pattern: 2, klen: 24, vlen: 64, ckpt_every: 100, del_pct: 90, prefix_pct: 0,
+            scan_back: false,
+        }
+    }
+}
+
+priv fn genome_mutate(g: Genome, mut r: Random) -> Genome {
+    let n = g
+    let field = r.below(7)
+    if field == 0 {
+        n.pattern = r.below(5)
+    } else if field == 1 {
+        let lens = [16u64, 32, 64, 128, 256, 512, 1_024]
+        n.klen = lens[r.below(lens.len())]
+    } else if field == 2 {
+        let lens = [8u64, 16, 32, 64, 128, 256, 512]
+        n.vlen = lens[r.below(lens.len())]
+    } else if field == 3 {
+        let ks = [10u64, 20, 40, 80, 160, 400]
+        n.ckpt_every = ks[r.below(ks.len())]
+    } else if field == 4 {
+        let ds = [0u64, 10, 30, 60, 85, 95]
+        n.del_pct = ds[r.below(ds.len())]
+    } else if field == 5 {
+        let ps = [0u64, 50, 80, 95, 99]
+        n.prefix_pct = ps[r.below(ps.len())]
+    } else {
+        n.scan_back = !n.scan_back
+    }
+    n
+}
+
+/// Applies 400 batches for `g` and returns the logical bytes written.
+priv fn eval_populate(mut s: xf.Store, g: Genome, mut r: Random) -> u64
+    needs { xf.TableFiles, xf.Operators } fails { Failure }
+{
+    let prefix_len = g.klen * g.prefix_pct / 100
+    let logical: u64 = 0
+    let lsn: u64 = 1
+    let puts: u64 = 0
+    let deleted: u64 = 0
+    for step in 1..401u64 {
+        let writes: Vec<xf.Write> = []
+        for _ in 0..8 {
+            let is_del = puts > deleted + 4 && r.below(100) < g.del_pct
+            if is_del {
+                let dk = if g.pattern == 2 { deleted } else { r.below(puts) }
+                let k = nemesis_key(g.klen, prefix_len, 0, dk)
+                logical += k.len()
+                writes.push(.Delete { key: k })
+                deleted += 1
+            } else {
+                let id = if g.pattern == 1 {
+                    r.below(10_000)
+                } else if g.pattern == 4 {
+                    r.below(64)
+                } else {
+                    puts
+                }
+                let k = nemesis_key(g.klen, prefix_len, 0, id)
+                let v = nemesis_val(step * 31 + id, g.vlen)
+                logical += k.len() + v.len()
+                writes.push(.Put { key: k, value: v })
+                puts += 1
+            }
+        }
+        let ckpt = step == 400 || step % g.ckpt_every == 0
+        let _ = nemesis_apply(mut s, lsn, xf.Batch { writes, is_checkpoint: ckpt })?
+        lsn += 1
+    }
+    assert logical > 0
+    logical
+}
+
+priv fn evaluate_genome(g: Genome, seed: u64) -> EvalResult
+    needs { xf.Operators } fails { Failure }
+{
+    let shared = std.sync.Shared.new_mutex(nemesis_state_new())
+    defer std.sync.Shared.release_mutex(move shared)
+    let r = Random.of(seed)
+    provide { NemesisDisk(shared) } {
+        let s = xf.Store.create(nemesis_sim_config(), nemesis_local(0)) catch {
+            _ => fail Failure { what: "eval create failed" }
+        }
+        defer xf.Store.close(move s)
+        let logical = eval_populate(mut s, g, mut r)?
+        let sum = summarize_store(s)
+        let written = std.sync.Shared.with_mutex(shared) { mut st => st.written_bytes }
+        let snap = s.snapshot() catch { _ => fail Failure { what: "eval snap failed" } }
+        defer xf.Snapshot.release(move snap)
+
+        nemesis_reset_io(shared)
+        let pop = if g.scan_back {
+            snap.scan_back([], [0xff]) catch { _ => fail Failure { what: "eval pop failed" } }
+        } else {
+            snap.scan([], [0xff]) catch { _ => fail Failure { what: "eval pop failed" } }
+        }
+        defer xf.Scan.close(move pop)
+        let _ = pop.next(64) catch { _ => fail Failure { what: "eval pop next failed" } }
+        let pop_reads = std.sync.Shared.with_mutex(shared) { mut st => st.reads }
+
+        nemesis_reset_io(shared)
+        let full = if g.scan_back {
+            snap.scan_back([], [0xff]) catch { _ => fail Failure { what: "eval full failed" } }
+        } else {
+            snap.scan([], [0xff]) catch { _ => fail Failure { what: "eval full failed" } }
+        }
+        defer xf.Scan.close(move full)
+        loop {
+            let b = full.next(4_096) catch { _ => fail Failure { what: "eval full next failed" } }
+            if b.len() == 0 { break }
+        }
+        let (reads, expects) = std.sync.Shared.with_mutex(shared) { mut st =>
+            (st.reads, st.expects)
+        }
+        let waf_x100 = written * 100 / logical
+        let exp_x100 = if reads > 0 { expects * 100 / reads } else { 0 }
+        let meta_x1000 = if sum.disk_bytes > 0 { sum.tail_bytes * 1000 / sum.disk_bytes } else { 0 }
+        EvalResult {
+            waf_x100, exp_x100, meta_x1000, pop_reads, tables: sum.tables, deletes: sum.deletes,
+        }
+    }
+}
+
+priv fn score_axis(res: EvalResult, axis: u64) -> u64 {
+    if axis == 0 {
+        res.waf_x100
+    } else if axis == 1 {
+        res.exp_x100
+    } else if axis == 2 {
+        res.meta_x1000
+    } else {
+        res.pop_reads
+    }
+}
+
+priv fn fmt_genome(g: Genome) -> str {
+    let dir = if g.scan_back { "back" } else { "fwd" }
+    let a = "pat=${g.pattern} k=${g.klen} v=${g.vlen} ckpt=${g.ckpt_every}"
+    "$a del=${g.del_pct}% pre=${g.prefix_pct}% dir=$dir"
+}
+
+/// Runs the fixed adversarial probes and a seeded evolutionary cliff search.
+pub fn nemesis(seed: u64, generations: u64)
+    needs { std.sys.Stdio, std.sys.Clock, xf.Operators } fails { Failure }
+{
+    let t0 = std.time.Timer.start()
+    say("xf Perf Nemesis (seed=$seed, generations=$generations)")
+    say("Fixed adversarial probes:")
+    probe_baseline()?
+    probe_tombstone_queue()?
+    probe_prefix_meta("prefix-meta-1tenant ", 1)?
+    probe_prefix_meta("prefix-meta-16tenant", 16)?
+    probe_scan_direction()?
+    probe_noisy_neighbor()?
+    probe_merge_chain()?
+
+    say("Evolutionary lineage-guided cliff search:")
+    let r = Random.of(seed + 17)
+    let elites: Vec<Genome> = []
+    let best: Vec<EvalResult> = []
+    for axis in 0..4u64 {
+        let g = genome_seed(axis)
+        elites.push(g)
+        best.push(evaluate_genome(g, r.next())?)
+    }
+    for _ in 0..generations {
+        for axis in 0..4u64 {
+            let child = genome_mutate(elites[axis], mut r)
+            let res = evaluate_genome(child, r.next())?
+            if score_axis(res, axis) > score_axis(best[axis], axis) {
+                elites[axis] = child
+                best[axis] = res
+            }
+        }
+    }
+    assert elites.len() == 4
+    let names = ["max-waf      ", "max-exp/read ", "max-tail/disk", "max-pop-reads"]
+    for axis in 0..4u64 {
+        let res = best[axis]
+        let metric = if axis == 0 {
+            "${res.waf_x100 / 100}.${res.waf_x100 % 100}x"
+        } else if axis == 1 {
+            "${res.exp_x100 / 100}.${res.exp_x100 % 100}x"
+        } else if axis == 2 {
+            "${res.meta_x1000 / 10}.${res.meta_x1000 % 10}%"
+        } else {
+            "${res.pop_reads} reads"
+        }
+        let tag = "[${fmt_genome(elites[axis])}] (tables=${res.tables} del=${res.deletes})"
+        say("  ${names[axis]} = $metric  $tag")
+    }
+    say("Done in ${t0.elapsed_ns() / 1_000_000} ms")
+}
