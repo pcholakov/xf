@@ -192,9 +192,12 @@ priv fn table_share_next_block(
 ) -> NextBlock {
     let found: Option<NextBlock> = .None
     table_share_with(share) { table =>
-        let lower = table_lower(table, block)
-        let is_past = if to is .Some(end) { !is_key_before(lower, end) } else { false }
-        let has_before = is_key_before(from, lower)
+        let is_past = if to is .Some(end) {
+            !table_is_lower_before_key(table, block, end)
+        } else {
+            false
+        }
+        let has_before = table_is_key_before_lower(table, from, block)
         found = .Some(NextBlock {
             bytes: table_block_bytes(table, block),
             is_past,

@@ -132,6 +132,26 @@ test "a level sheds tables only above its limits, and never more than its budget
     assert chosen_of(c, 4, enough / 2, 0, config_level_work_max(c) - enough) == [0, 1]
 }
 
+test "a level below its limits still compacts tombstone-heavy groups within budget" {
+    let c = tiny()
+    let enough = config_table_bytes_max(c) / 2
+    let clean = TableInfo { entry_bytes: enough, entries: 10, deletes: 4, ..spanning(0, 0) }
+    let tomb = TableInfo { entry_bytes: enough, entries: 10, deletes: 5, ..spanning(1, 1) }
+    let sources = level_run_of([clean, tomb])
+    let target = TableInfo { entry_bytes: enough, ..spanning(1, 1) }
+    let targets = level_run_of([target])
+    let overlaps: Vec<Overlap> = [Overlap { low: 0, high: 0 }, Overlap { low: 0, high: 1 }]
+    // Below byte and table limits: only the >= 50% tombstone group moves.
+    let chosen = choose(c, 2, 10 * enough, sources, targets, overlaps)
+    assert chosen == [false, true]
+    // Even a tombstone-heavy group is skipped when it does not fit the remaining work budget.
+    let huge = TableInfo {
+        entry_bytes: config_level_work_max(c) - enough + 1, ..spanning(1, 1)
+    }
+    let tight = choose(c, 2, 10 * enough, sources, level_run_of([huge]), overlaps)
+    assert tight == [false, false]
+}
+
 test "a table moves unread, unless that would leave deletes or operands at the bottom" {
     for is_deep in [false, true] {
         for deletes in 0..2u64 {

@@ -5,7 +5,8 @@
 /// index      for each block, in order:
 ///            32 bytes  BLAKE3 of the packed block
 ///            u64       where the block ends; it starts where the one before ends
-///            u32       length of the lower bound, which follows
+///            u32       bytes of the lower bound shared with the latest anchor (`shared == 0`)
+///            u32       bytes of the lower bound that follow, then those bytes
 /// filter     of the keys: see filter.blood
 /// footer     u64       bytes of the index
 ///            u32       magic and format version
@@ -17,12 +18,13 @@
 namespace xf
 
 /// `XFT` and the version of the format, which changes whenever the bytes of a table do.
-pub const TABLE_MAGIC: u32 = 0x3554_4658
+pub const TABLE_MAGIC: u32 = 0x3654_4658
 priv const FOOTER_BYTES: u64 = 12
-/// Bytes of an index entry before the lower bound, and where two of its fields are.
-priv const INDEX_ENTRY_BYTES: u64 = 44
+/// Bytes of an index entry before its lower-bound suffix, and where its fields are.
+priv const INDEX_ENTRY_BYTES: u64 = 48
 priv const INDEX_END_AT: u64 = 32
-priv const INDEX_LOWER_LEN_AT: u64 = 40
+priv const INDEX_SHARED_AT: u64 = 40
+priv const INDEX_SUFFIX_LEN_AT: u64 = 44
 
 /// What a manifest records about a table.
 @derive(Eq)
@@ -108,7 +110,7 @@ priv struct Table {
     priv row: TableRow,
     /// The tail as it is in the file, then the first key and the last.
     priv tail: Vec<u8>,
-    /// Where the index entry of each block starts in `tail`.
+    /// For each block: `(entry_offset << 32) | anchor_offset` inside `tail`.
     priv entries_at: Vec<u64>,
 }
 
@@ -133,8 +135,11 @@ pub struct TableBuilder {
     priv entries_at: Vec<u64>,
     /// Where the last of those blocks ends.
     priv blocks_end: u64,
-    /// The lower bound of the block in progress.
+    /// The lower bound of the block in progress, and the latest anchor bound (`shared == 0`) with
+    /// its offset in `index`.
     priv lower: Vec<u8>,
+    priv anchor: Vec<u8>,
+    priv anchor_at: u64,
     priv entry_bytes: u64,
     priv entries: u64,
     priv deletes: u64,
@@ -154,6 +159,8 @@ pub fn TableBuilder.new(block_bytes_target: u64) -> TableBuilder {
         entries_at: [],
         blocks_end: 0,
         lower: [],
+        anchor: [],
+        anchor_at: 0,
         entry_bytes: 0,
         entries: 0,
         deletes: 0,
@@ -205,11 +212,27 @@ priv fn table_builder_end_oversize(t: TableBuilder) -> u64 {
 priv fn TableBuilder.end_block(mut t: TableBuilder) {
     let block = t.builder.end_block()
     t.blocks_end += block.len()
-    t.entries_at.push(t.index.len())
+    let entry_at = t.index.len()
+    let shared: u64 = 0
+    if t.entries_at.len() > 0 {
+        // Re-anchor whenever keeping the old anchor saves less than half of `lower`, so switching
+        // key prefixes (e.g. across tenants) starts a fresh anchor at near-zero extra cost.
+        shared = std.bytes.common_prefix_len(t.anchor, t.lower)
+        if shared * 2 < t.lower.len() { shared = 0 }
+        if shared == 0 {
+            t.anchor_at = entry_at
+            t.anchor.clear()
+            t.anchor.push_bytes(t.lower)
+        }
+    }
+    assert entry_at <= 0xffff_ffff
+    assert t.anchor_at <= 0xffff_ffff
+    t.entries_at.push((entry_at << 32) | t.anchor_at)
     t.index.push_bytes(ContentId.of(block).raw)
     t.index.push_u64_le(t.blocks_end)
-    t.index.push_u32_le(t.lower.len().to_u32()) // Fits: `Config.validate` limits keys.
-    t.index.push_bytes(t.lower)
+    t.index.push_u32_le(shared.to_u32()) // Fits: `Config.validate` limits keys.
+    t.index.push_u32_le((t.lower.len() - shared).to_u32()) // Fits: `Config.validate` limits keys.
+    t.index.push_bytes(t.lower[shared..t.lower.len()])
     work_buf_reset(mut t.lower, WORK_BUF_KEPT_BYTES)
 }
 
@@ -282,12 +305,67 @@ priv fn table_builder_reset(mut t: TableBuilder) {
     work_buf_reset(mut t.entries_at, WORK_BUF_KEPT_BYTES)
     t.blocks_end = 0
     work_buf_reset(mut t.lower, WORK_BUF_KEPT_BYTES)
+    work_buf_reset(mut t.anchor, WORK_BUF_KEPT_BYTES)
+    t.anchor_at = 0
     t.entry_bytes = 0
     t.entries = 0
     t.deletes = 0
     t.operands = 0
     work_buf_reset(mut t.hashes, WORK_BUF_KEPT_BYTES)
     work_buf_reset(mut t.key_first, WORK_BUF_KEPT_BYTES)
+}
+
+/// Compares `key` with `prefix ++ suffix` without allocating.
+priv fn key_cmp_split(key: [u8], prefix: [u8], suffix: [u8]) -> std.Ordering {
+    let head = std.num.min(key.len(), prefix.len())
+    let first = key_cmp(key[0..head], prefix[0..head])
+    if !(first is .Equal) { return first }
+    if key.len() < prefix.len() { return .Less }
+    key_cmp(key[prefix.len()..key.len()], suffix)
+}
+
+/// Checks and indexes the block entries in `tail[0..index_bytes]`.
+priv fn table_parse_index(tail: [u8], index_bytes: u64, blocks_end: u64) -> Vec<u64>
+    fails { Corrupt }
+{
+    if index_bytes > 0xffff_ffff { fail Corrupt.BadFormat }
+    let r = ByteReader.new(tail[0..index_bytes])
+    let entries_at: Vec<u64> = []
+    let entry_at: u64 = 0
+    let anchor_at: u64 = 0
+    let anchor: Vec<u8> = []
+    let start: u64 = 0
+    let before: Vec<u8> = []
+    // Bounded: every pass reads at least `INDEX_ENTRY_BYTES`.
+    while !r.is_done() {
+        let _ = r.content_id()?
+        let end = r.u64()?
+        if end <= start { fail Corrupt.BadFormat }
+        let shared = r.u32()?.to_u64()
+        let suffix_len = r.u32()?.to_u64()
+        let suffix = r.bytes(suffix_len)?
+        if entries_at.len() == 0 {
+            if shared != 0 || suffix_len != 0 { fail Corrupt.BadFormat }
+        } else if shared == 0 {
+            if !(key_cmp(before, suffix) is .Less) { fail Corrupt.BadFormat }
+            anchor_at = entry_at
+            anchor = suffix.clone()
+            before = suffix
+        } else {
+            if shared > anchor.len() { fail Corrupt.BadFormat }
+            if !(key_cmp_split(before, anchor[0..shared], suffix) is .Less) {
+                fail Corrupt.BadFormat
+            }
+            before.clear()
+            before.push_bytes(anchor[0..shared])
+            before.push_bytes(suffix)
+        }
+        entries_at.push((entry_at << 32) | anchor_at)
+        entry_at += INDEX_ENTRY_BYTES + suffix_len
+        start = end
+    }
+    if entries_at.len() == 0 || start != blocks_end { fail Corrupt.BadFormat }
+    entries_at
 }
 
 /// Parses a table's tail and checks it against what the manifest says. What it returns can be
@@ -304,26 +382,7 @@ priv fn table_of_tail(tail: [u8], info: TableInfo) -> Table fails { Corrupt } {
     if footer.u32()? != TABLE_MAGIC { fail Corrupt.BadFormat }
     let filter_len = length_without(filter_end, index_bytes)?
     if filter_len != filter_bytes(info.entries) { fail Corrupt.BadFormat }
-    let r = ByteReader.new(tail[0..index_bytes])
-    let entries_at: Vec<u64> = []
-    let entry_at: u64 = 0
-    let start: u64 = 0
-    let before: Vec<u8> = []
-    // Bounded: every pass reads at least `INDEX_ENTRY_BYTES`.
-    while !r.is_done() {
-        let _ = r.content_id()?
-        let end = r.u64()?
-        if end <= start { fail Corrupt.BadFormat }
-        let lower_bytes = r.u32()?
-        let lower = r.bytes(lower_bytes.to_u64())?
-        let is_in_order = if entries_at.len() == 0 { lower.len() == 0 } else { before < lower }
-        if !is_in_order { fail Corrupt.BadFormat }
-        entries_at.push(entry_at)
-        entry_at += INDEX_ENTRY_BYTES + lower.len()
-        start = end
-        before = lower
-    }
-    if entries_at.len() == 0 || start != blocks_end { fail Corrupt.BadFormat }
+    let entries_at = table_parse_index(tail, index_bytes, blocks_end)?
     table_new(table_row_of(info), tail, info.key_first, info.key_last, entries_at)
 }
 
@@ -339,15 +398,18 @@ priv fn table_memory_bytes(t: Table) -> u64 { t.tail.len() + table_offset_bytes(
 /// The part of `table_memory_bytes` that only the table itself says, and no manifest.
 priv fn table_offset_bytes(t: Table) -> u64 { 8 * t.entries_at.len() }
 
+/// Byte offset of `block`'s index entry inside `t.tail`.
+priv fn Table.entry_at(t: Table, block: u64) -> u64 { t.entries_at[block] >> 32 }
+
 /// Where block number `block` is.
 priv fn table_place(t: Table, block: u64) -> BlockPlace {
     BlockPlace {
         table: t.row.id,
         block: BlockInfo {
-            id: content_id_at(t.tail, t.entries_at[block]),
+            id: content_id_at(t.tail, t.entry_at(block)),
             start: if block == 0 { 0 } else { t.block_end(block - 1) },
             end: t.block_end(block),
-            lower: bytes_copy(t.lower(block)),
+            lower: t.lower_copy(block),
         },
     }
 }
@@ -356,7 +418,7 @@ priv fn table_place(t: Table, block: u64) -> BlockPlace {
 priv fn table_block_bytes(t: Table, block: u64) -> BlockBytes {
     BlockBytes {
         table: t.row.id,
-        block: content_id_at(t.tail, t.entries_at[block]),
+        block: content_id_at(t.tail, t.entry_at(block)),
         start: if block == 0 { 0 } else { t.block_end(block - 1) },
         end: t.block_end(block),
     }
@@ -380,18 +442,43 @@ priv fn table_chunk_end(t: Table, first: u64, high: u64, max_bytes: u64) -> u64 
 }
 
 priv fn Table.block_end(t: Table, block: u64) -> u64 {
-    std.bytes.load_u64_le(t.tail, t.entries_at[block] + INDEX_END_AT)
+    std.bytes.load_u64_le(t.tail, t.entry_at(block) + INDEX_END_AT)
 }
 
-/// `BlockInfo.lower`, without a copy.
-priv fn Table.lower(t: Table, block: u64) -> [u8] {
-    let at = t.entries_at[block]
-    let len = std.bytes.load_u32_le(t.tail, at + INDEX_LOWER_LEN_AT).to_u64()
-    t.tail[at + INDEX_ENTRY_BYTES..at + INDEX_ENTRY_BYTES + len]
+/// Compares `key` with `block`'s lower bound without allocating.
+priv fn Table.cmp_with_lower(t: Table, key: [u8], block: u64) -> std.Ordering {
+    let packed = t.entries_at[block]
+    let at = packed >> 32
+    let anchor = packed & 0xffff_ffff
+    let shared = std.bytes.load_u32_le(t.tail, at + INDEX_SHARED_AT).to_u64()
+    let suffix_len = std.bytes.load_u32_le(t.tail, at + INDEX_SUFFIX_LEN_AT).to_u64()
+    let prefix = t.tail[anchor + INDEX_ENTRY_BYTES..anchor + INDEX_ENTRY_BYTES + shared]
+    let suffix = t.tail[at + INDEX_ENTRY_BYTES..at + INDEX_ENTRY_BYTES + suffix_len]
+    key_cmp_split(key, prefix, suffix)
 }
 
-/// Package-visible `Table.lower`, without copying the key.
-priv fn table_lower(t: Table, block: u64) -> [u8] { t.lower(block) }
+/// Reconstructs `block`'s full lower bound into a newly allocated vector.
+priv fn Table.lower_copy(t: Table, block: u64) -> Vec<u8> {
+    let packed = t.entries_at[block]
+    let at = packed >> 32
+    let anchor = packed & 0xffff_ffff
+    let shared = std.bytes.load_u32_le(t.tail, at + INDEX_SHARED_AT).to_u64()
+    let suffix_len = std.bytes.load_u32_le(t.tail, at + INDEX_SUFFIX_LEN_AT).to_u64()
+    let out = Vec.with_capacity<u8>(shared + suffix_len)
+    out.push_bytes(t.tail[anchor + INDEX_ENTRY_BYTES..anchor + INDEX_ENTRY_BYTES + shared])
+    out.push_bytes(t.tail[at + INDEX_ENTRY_BYTES..at + INDEX_ENTRY_BYTES + suffix_len])
+    out
+}
+
+/// Whether `key` sorts strictly before `block`'s lower bound, without copying.
+priv fn table_is_key_before_lower(t: Table, key: [u8], block: u64) -> bool {
+    t.cmp_with_lower(key, block) is .Less
+}
+
+/// Whether `block`'s lower bound sorts strictly before `key`, without copying.
+priv fn table_is_lower_before_key(t: Table, block: u64, key: [u8]) -> bool {
+    t.cmp_with_lower(key, block) is .Greater
+}
 
 /// Tells which keys the table does not have: see filter.blood.
 priv fn table_filter(t: Table) -> [u8] {
@@ -405,7 +492,7 @@ priv fn table_block_for(t: Table, key: [u8]) -> u64 {
     loop (low: u64 = 0, high: u64 = table_block_count(t)) {
         if high - low == 1 { break low }
         let middle = low + (high - low) / 2 // Rounds down, and is above `low`.
-        if !is_key_before(key, t.lower(middle)) { continue(middle, high) }
+        if !(t.cmp_with_lower(key, middle) is .Less) { continue(middle, high) }
         continue(low, middle)
     }
 }

@@ -257,7 +257,7 @@ test "a restart needs nothing before it" {
     }
 }
 
-priv struct IndexLine { priv end: u64, priv lower: Vec<u8> }
+priv struct IndexLine { priv end: u64, priv shared: u64, priv suffix: Vec<u8> }
 
 /// Whether `table_of_tail` accepts an index with these lines, under a name that matches it.
 priv fn is_index_accepted(lines: Vec<IndexLine>, file_bytes: u64) -> bool {
@@ -270,8 +270,9 @@ priv fn is_tail_accepted(lines: Vec<IndexLine>, file_bytes: u64, keys: u64) -> b
     for line in lines {
         tail.push_bytes(ContentId.of([]).raw)
         tail.push_u64_le(line.end)
-        tail.push_u32_le(line.lower.len().to_u32()) // Fits: a short key.
-        tail.push_bytes(line.lower)
+        tail.push_u32_le(line.shared.to_u32()) // Fits: a short prefix.
+        tail.push_u32_le(line.suffix.len().to_u32()) // Fits: a short key.
+        tail.push_bytes(line.suffix)
     }
     let index_bytes = tail.len()
     if keys > 0 { filter_add(Vec.filled(keys, filter_hash([1])), mut tail) }
@@ -288,17 +289,57 @@ priv fn is_tail_accepted(lines: Vec<IndexLine>, file_bytes: u64, keys: u64) -> b
     }
 }
 
-priv fn line(end: u64, lower: Vec<u8>) -> IndexLine { IndexLine { end, lower: lower.clone() } }
+priv fn line(end: u64, lower: Vec<u8>) -> IndexLine {
+    IndexLine { end, shared: 0, suffix: lower.clone() }
+}
+
+priv fn delta_line(end: u64, shared: u64, suffix: Vec<u8>) -> IndexLine {
+    IndexLine { end, shared, suffix: suffix.clone() }
+}
 
 test "an index that a search could trip over is refused" {
     assert is_index_accepted([line(10, []), line(20, [1]), line(30, [1, 0])], 30)
+    assert is_index_accepted([line(10, []), line(20, [1, 2]), delta_line(30, 1, [3])], 30)
     assert !is_index_accepted([], 0)
     assert !is_index_accepted([line(10, [0])], 10)
+    assert !is_index_accepted([delta_line(10, 1, [])], 10)
+    assert !is_index_accepted([line(10, []), delta_line(20, 1, [1])], 20)
+    assert !is_index_accepted([line(10, []), line(20, [1, 2]), delta_line(30, 3, [1])], 30)
+    assert !is_index_accepted([line(10, []), line(20, [1, 2]), delta_line(30, 1, [1])], 30)
     assert !is_index_accepted([line(10, []), line(20, [])], 20)
     assert !is_index_accepted([line(10, []), line(20, [2]), line(30, [1])], 30)
     assert !is_index_accepted([line(10, []), line(10, [1])], 10)
     assert !is_index_accepted([line(10, [])], 11)
     assert !is_index_accepted([line(10, [])], 9)
+}
+
+test "prefix-compressed index keeps shared-prefix tails small across multiple tenants" {
+    let entries: Vec<Entry> = []
+    for tenant in 0..4u8 {
+        for i in 0..80u64 {
+            let key: Vec<u8> = [tenant]
+            for _ in 0..500 { key.push_byte(0x50) }
+            key.push_byte((i / 256).to_u8()) // Fits: i < 80.
+            key.push_byte((i % 256).to_u8()) // Fits: % 256.
+            entries.push(Entry { key, kind: .Value, body: Vec.zeroed_u8(64) })
+        }
+    }
+    let built = build_table(entries, 1_024)
+    let blocks = table_block_count(built.table)
+    assert blocks >= 40
+    // Uncompressed 500-byte bounds across >= 40 blocks would exceed 20 KiB; anchored compression
+    // stores only one anchor per tenant plus short suffixes.
+    assert built.table.row.tail_bytes < 8_000
+    let reopened = table_of_tail(
+        built.bytes[built.bytes.len() - built.table.row.tail_bytes..built.bytes.len()],
+        table_info(built.table),
+    )?
+    for e in entries {
+        let idx = table_block_for(reopened, e.key)
+        assert idx < blocks
+        assert !table_is_key_before_lower(reopened, e.key, idx)
+        if idx + 1 < blocks { assert table_is_key_before_lower(reopened, e.key, idx + 1) }
+    }
 }
 
 test "a filter that is not of the size for its table is refused" {
@@ -442,7 +483,7 @@ priv fn push_counted(mut b: TableBuilder, key: [u8], body: [u8]) -> Vec<u64>
     b.push(key, .Value, body)
     let out: Vec<u64> = []
     for i in first..b.entries_at.len() {
-        let end = std.bytes.load_u64_le(b.index, b.entries_at[i] + INDEX_END_AT)
+        let end = std.bytes.load_u64_le(b.index, (b.entries_at[i] >> 32) + INDEX_END_AT)
         let packed = b.finished()[start..end]
         let bytes = block_unpacked_bytes(packed)?
         let needed = oversize_of(bytes + 4) + oversize_of(packed.len()) + oversize_of(bytes)
@@ -631,7 +672,7 @@ test "a table of an older format is refused" {
     let magic_at = tail.len() - 4
     assert std.bytes.load_u32_le(tail, magic_at) == TABLE_MAGIC
     tail.truncate(magic_at)
-    tail.push_bytes(std.bytes.of_str("XFT4"))
+    tail.push_bytes(std.bytes.of_str("XFT5"))
     // Its name matches, so only the format is wrong.
     info.id = ContentId.of(tail)
     assert (try table_of_tail(tail, info)) is .Err(.BadFormat)

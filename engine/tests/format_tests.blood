@@ -34,7 +34,7 @@ test "the root of a fixed log is pinned" {
         let s = Store.create(tiny(), local())?
         defer Store.close(move s)
         apply_log(mut s, log_of(1, .Uniform, 3000))
-        let pinned = "93187259a8a54012ce98eaf933674c075e549f9fdb2e781754832dab55e6ae0b"
+        let pinned = "093f864f57050370ed41f70bff5146629ff4049680e5af8206542044df4c5226"
         assert hex(s.root_defined().id) == pinned
     }
 }
@@ -94,18 +94,16 @@ priv fn damage_table(mut r: Random, mut bytes: Vec<u8>, mut info: TableInfo) {
     bytes[at] = (r.next() % 256).to_u8() // Fits: % 256.
     let tail_start = bytes.len() - info.tail_bytes
     // Each index entry starts with its block's hash. None is read if the damage is in the tail.
-    let blocks: Vec<BlockInfo> = []
     let parsed: Option<Table> = try table_of_tail(bytes[tail_start..bytes.len()], info)
-    if parsed is .Some(table) { blocks = blocks_of(table) }
-    if at < tail_start && blocks.len() > 0 {
-        let entry_at = tail_start
-        for block in blocks {
-            if at < block.end {
-                let id = ContentId.of(bytes[block.start..block.end])
+    if at < tail_start && parsed is .Some(table) {
+        let blocks = blocks_of(table)
+        for bi in 0..blocks.len() {
+            if at < blocks[bi].end {
+                let entry_at = tail_start + (table.entries_at[bi] >> 32)
+                let id = ContentId.of(bytes[blocks[bi].start..blocks[bi].end])
                 for i in 0..32u64 { bytes[entry_at + i] = id.raw[i] }
                 break
             }
-            entry_at += 44 + block.lower.len()
         }
     }
     info.id = ContentId.of(bytes[tail_start..bytes.len()])

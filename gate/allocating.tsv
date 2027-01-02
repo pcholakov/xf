@@ -13,6 +13,7 @@ xf.BlockBuilder.push
 xf.BlockBuilder.take_finished
 xf.BlockTable.new
 xf.ByteReader.content_id
+xf.Cutter.file_started
 xf.Cutter.finish
 xf.EntryList.drop_front
 xf.EntryList.extend_body
@@ -27,7 +28,9 @@ xf.Memtable.push_pieces
 xf.ReadState.drop_all_but
 xf.ReadState.kept_only
 xf.Ring.new
+xf.RunReader.next_blocks
 xf.Scan.expect_blocks
+xf.Scan.next
 xf.Scan.next$clos0
 xf.Scan.source_entry
 xf.SlabBytes.add_slab
@@ -38,6 +41,7 @@ xf.Store.advance
 xf.Store.close
 xf.Store.held$clos0
 xf.Store.start
+xf.Table.lower_copy
 xf.TableBuilder.end_block
 xf.TableBuilder.push
 xf.TableSet.all
@@ -78,9 +82,11 @@ xf.push_level_part
 xf.push_row
 xf.push_run
 xf.push_varint
+xf.read_checked
 xf.read_handle_clear
 xf.read_handle_drop_unused$clos3
 xf.read_handle_expect$clos0
+xf.read_handle_open
 xf.read_handle_table_set$clos0
 xf.read_handle_read$clos0
 xf.read_handle_write$clos2
@@ -97,6 +103,8 @@ xf.slab_new
 xf.slab_pool_reserved
 xf.slab_pool_trim
 xf.store_define_root
+xf.table_builder_end
 xf.table_new
 xf.table_of_tail
+xf.table_parse_index
 xf.table_row_info

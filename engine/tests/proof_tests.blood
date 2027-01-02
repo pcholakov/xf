@@ -28,18 +28,28 @@ priv fn limits_line(mut r: Random, c: Config) -> str {
     out
 }
 
-priv fn some_table(bytes: u64, first: u64, last: u64) -> TableInfo {
+priv fn some_table_with(
+    bytes: u64,
+    entries: u64,
+    deletes: u64,
+    first: u64,
+    last: u64,
+) -> TableInfo {
     TableInfo {
         id: ContentId.of([]),
         entry_bytes: bytes,
-        entries: 2,
-        deletes: 0,
+        entries,
+        deletes,
         operands: 0,
         file_bytes: bytes,
         tail_bytes: 0,
         key_first: key_of(first),
         key_last: key_of(last),
     }
+}
+
+priv fn some_table(bytes: u64, first: u64, last: u64) -> TableInfo {
+    some_table_with(bytes, 2, 0, first, last)
 }
 
 priv fn goal_line(mut r: Random, c: Config) -> str {
@@ -63,7 +73,9 @@ priv fn some_level(mut r: Random, c: Config, count: u64, width: u64) -> Vec<Tabl
         let last = at + r.below(width)
         let largest = config_table_bytes_max(c)
         if is_small { largest = 1 + largest / 20 }
-        out.push(some_table(1 + r.below(largest), at, last))
+        let entries = 1 + r.below(20)
+        let deletes = if r.below(3) == 0 { r.below(entries + 1) } else { 0 }
+        out.push(some_table_with(1 + r.below(largest), entries, deletes, at, last))
         at = last + 1 + r.below(width)
     }
     out
@@ -81,7 +93,9 @@ priv fn choose_line(mut r: Random, c: Config) -> str {
     let chosen = choose(c, level, goal, source_run, target_run, overlaps)
     let out = "${config_text(2, c)} | $level $goal |"
     for i in 0..sources.len() {
-        out.push(" ${sources[i].entry_bytes} ${overlaps[i].low} ${overlaps[i].high}")
+        let s = sources[i]
+        let o = overlaps[i]
+        out.push(" ${s.entry_bytes} ${s.entries} ${s.deletes} ${o.low} ${o.high}")
     }
     let below: Vec<u64> = [t.entry_bytes for t in targets]
     let marks: Vec<u64> = [if is_chosen { 1 } else { 0 } for is_chosen in chosen]

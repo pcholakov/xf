@@ -1,0 +1,116 @@
+/// Deterministic regression guards for performance cliffs discovered by `trial/nemesis.sh`.
+namespace xf
+
+priv fn nemesis_test_config() -> Config {
+    Config {
+        memtable_bytes_max: 65_536,
+        cycle_records_max: 4_096,
+        record_bytes_max: 32_768,
+        table_bytes_target: 16_384,
+        block_bytes_target: 1_024,
+        level_1_bytes_max: 65_536,
+        level_growth: 4,
+        levels: 4,
+        first_cycle_from: 0,
+    }
+}
+
+priv fn nemesis_test_key(prefix_len: u64, tenant: u64, n: u64) -> Vec<u8> {
+    let k = Vec.with_capacity<u8>(prefix_len + 8)
+    if prefix_len > 0 {
+        k.push_byte((0x41 + (tenant % 26)).to_u8()) // Fits: 0x41..0x5a.
+        for _ in 1..prefix_len { k.push_byte(0x50) }
+    }
+    for i in 0..8u64 {
+        let shift = (7 - i) * 8
+        k.push_byte(((n >> shift) & 0xff).to_u8()) // Fits: masked to 8 bits.
+    }
+    k
+}
+
+test "nemesis: FIFO delete-behind queue keeps tombstone scan reads bounded" {
+    provide { MemoryTables, Tail } {
+        let opts = local()
+        opts.cache_bytes_max = 0
+        let s = Store.create(nemesis_test_config(), opts)?
+        defer Store.close(move s)
+        let lsn: u64 = 1
+        let val = Vec.zeroed_u8(64)
+        let i: u64 = 0
+        while i < 12_000 {
+            let writes: Vec<Write> = []
+            for _ in 0..40 {
+                writes.push(.Put { key: nemesis_test_key(8, 0, i), value: val.clone() })
+                i += 1
+            }
+            apply(mut s, Lsn { raw: lsn }, Batch { writes, is_checkpoint: i == 12_000 })?
+            lsn += 1
+        }
+        let d: u64 = 0
+        while d < 11_988 {
+            let writes: Vec<Write> = []
+            let end = std.num.min(d + 40, 11_988)
+            while d < end {
+                writes.push(.Delete { key: nemesis_test_key(8, 0, d) })
+                d += 1
+            }
+            apply(mut s, Lsn { raw: lsn }, Batch { writes, is_checkpoint: d == 11_988 })?
+            lsn += 1
+        }
+        publish(mut s)
+        let deletes: u64 = 0
+        for t in s.manifest_published().tables.all() { deletes += t.deletes }
+        // Without tombstone-priority compaction, all 11,988 deletes linger across ~84 tables.
+        assert deletes < 3_500
+        let snap = s.snapshot()?
+        defer Snapshot.release(move snap)
+        let asked = std.sync.Shared.new_mutex(Asked { expected: [], read: [] })
+        defer std.sync.Shared.release_mutex(move asked)
+        provide { WatchedTables(asked) } {
+            let scan = snap.scan([], [0xff])?
+            defer Scan.close(move scan)
+            let first = scan.next(64)?
+            assert first.len() >= 1
+            assert first[0].0 == nemesis_test_key(8, 0, 11_988)
+        }
+        let reads = std.sync.Shared.with_mutex(asked) { mut a => a.read.len() }
+        // Without tombstone-priority compaction, LIMIT-1 pop reads ~980 blocks.
+        assert reads < 300
+    }
+}
+
+test "nemesis: long shared-prefix keys keep tail metadata small and isolate siblings" {
+    provide { MemoryTables, Tail } {
+        let cfg = nemesis_test_config()
+        let opts = local()
+        opts.cache_bytes_max = 512 * 1024
+        let ecfg = EnvConfig.for_store(cfg, opts)
+        ecfg.memtable_bytes_max = 16 << 20
+        ecfg.cache_bytes_max = 512 * 1024
+        ecfg.metadata_bytes_max = 256 * 1024
+        let env = Env.new(ecfg)?
+        defer Env.release(move env)
+        let a = Store.create_in(env, cfg, opts)?
+        defer Store.close(move a)
+        let b = Store.create_in(env, cfg, opts)?
+        defer Store.close(move b)
+        let val = Vec.zeroed_u8(32)
+        for i in 1..801u64 {
+            let wa: Vec<Write> = [
+                .Put { key: nemesis_test_key(984, i % 4, i), value: val.clone() }
+            ]
+            apply(mut a, Lsn { raw: i }, Batch { writes: wa, is_checkpoint: i % 20 == 0 })?
+            let wb: Vec<Write> = [
+                .Put { key: nemesis_test_key(8, 0, i), value: val.clone() }
+            ]
+            apply(mut b, Lsn { raw: i }, Batch { writes: wb, is_checkpoint: false })?
+        }
+        publish(mut a)
+        publish(mut b)
+        // Before XFT6 anchored index compression, Store A drove env metadata to ~777 KiB,
+        // shrinking the shared cache to 0 KiB and causing ~181 MemoryFull refusals on Store B.
+        let st = env.stats()
+        assert st.cache_bytes_max >= 384 * 1024
+        assert b.applied().raw == 800
+    }
+}

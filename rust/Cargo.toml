@@ -1,6 +1,6 @@
 [package]
 name = "xf"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2024"
 # The oldest that we ran the tests with.
 rust-version = "1.90"

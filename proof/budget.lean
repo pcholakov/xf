@@ -20,6 +20,8 @@ namespace Budget
 /-- A table of the level that sheds. It overlaps the tables `low..high` of the next level. -/
 structure Table where
   bytes : Nat
+  entries : Nat
+  deletes : Nat
   low : Nat
   high : Nat
 
@@ -29,6 +31,8 @@ structure Group where
   high : Nat
   bytes : Nat
   overlap : Nat
+  entries : Nat
+  deletes : Nat
 deriving DecidableEq, Inhabited
 
 def Group.cost (g : Group) : Nat := g.bytes + g.overlap
@@ -42,13 +46,14 @@ def groupsFrom (largest : Nat) (below : List Nat) : List Table → Nat → Group
   | [], _, _, _ => []
   | s :: rest, i, g, h =>
     let next : Group :=
-      ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high⟩
+      ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high,
+        g.entries + s.entries, g.deletes + s.deletes⟩
     if largest ≤ 2 * next.bytes ∨ rest = [] then
-      next :: groupsFrom largest below rest (i + 1) ⟨i + 1, i + 1, 0, 0⟩ 0
+      next :: groupsFrom largest below rest (i + 1) ⟨i + 1, i + 1, 0, 0, 0, 0⟩ 0
     else groupsFrom largest below rest (i + 1) next s.high
 
 def groupsOf (largest : Nat) (below : List Nat) (tables : List Table) : List Group :=
-  groupsFrom largest below tables 0 ⟨0, 0, 0, 0⟩ 0
+  groupsFrom largest below tables 0 ⟨0, 0, 0, 0, 0, 0⟩ 0
 
 def isBetter (isOverBytes : Bool) (g b : Group) : Bool :=
   if isOverBytes then g.overlap * b.bytes < b.overlap * g.bytes else g.overlap < b.overlap
@@ -70,14 +75,29 @@ def pick (work goal tablesMax : Nat) : Nat → List Group → Nat → Nat → Na
 
 def tablesBytes (tables : List Table) : Nat := (tables.map (·.bytes)).sum
 
-def choose (work goal tablesMax largest : Nat) (tables : List Table) (below : List Nat) :
-    List Group :=
-  let groups := groupsOf largest below tables
-  pick work goal tablesMax groups.length groups (tablesBytes tables) tables.length 0
-
 def bytesOf (gs : List Group) : Nat := (gs.map (·.bytes)).sum
 def overlapOf (gs : List Group) : Nat := (gs.map (·.overlap)).sum
 def costOf (gs : List Group) : Nat := (gs.map (·.cost)).sum
+
+def isTombstoneHeavy (g : Group) : Bool := g.entries ≤ 2 * g.deletes
+
+/-- Second pass of `choose`: spend remaining budget on groups with at least half deletes. -/
+def pickTombstones (work : Nat) : Nat → List Group → Nat → List Group
+  | 0, _, _ => []
+  | passes + 1, gs, spent =>
+    match gs.filter isTombstoneHeavy with
+    | [] => []
+    | g :: rest =>
+      let b := best true g rest
+      if work < spent + b.cost then [] else
+      b :: pickTombstones work passes (gs.erase b) (spent + b.cost)
+
+def choose (work goal tablesMax largest : Nat) (tables : List Table) (below : List Nat) :
+    List Group :=
+  let groups := groupsOf largest below tables
+  let taken := pick work goal tablesMax groups.length groups (tablesBytes tables) tables.length 0
+  let rest := groups.filter (fun g => !taken.contains g)
+  taken ++ pickTombstones work groups.length rest (costOf taken)
 
 /-- What `overlaps_of` returns for tables in key order: each range starts at the end of the one
 before, or shares its last table. `h` is the end of the one before the first. -/
@@ -133,7 +153,7 @@ theorem groupsFrom_overlap (largest : Nat) (below : List Nat) (hb : ∀ t ∈ be
     simp only [groupsFrom]
     split
     · rename_i hc
-      have := ih (i + 1) ⟨i + 1, i + 1, 0, 0⟩ 0 s.high h4 (Or.inr rfl)
+      have := ih (i + 1) ⟨i + 1, i + 1, 0, 0, 0, 0⟩ 0 s.high h4 (Or.inr rfl)
       simp only [overlapOf, List.map_cons, List.sum_cons] at this ⊢
       rcases hc with hc | hc
       · split at this <;> grind
@@ -141,7 +161,8 @@ theorem groupsFrom_overlap (largest : Nat) (below : List Nat) (hb : ∀ t ∈ be
         simp only [groupsFrom, List.map_nil, List.sum_nil]
         omega
     · have := ih (i + 1)
-        ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high⟩
+        ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high,
+          g.entries + s.entries, g.deletes + s.deletes⟩
         s.high s.high h4 (Or.inl rfl)
       simp only [ite_true] at this
       omega
@@ -157,12 +178,13 @@ theorem groupsFrom_bytes (largest : Nat) (below : List Nat) :
     have hb' : tablesBytes (s :: rest) = s.bytes + tablesBytes rest := by simp [tablesBytes]
     simp only [groupsFrom]
     split
-    · have := ih (i + 1) ⟨i + 1, i + 1, 0, 0⟩ 0 (fun _ => rfl)
+    · have := ih (i + 1) ⟨i + 1, i + 1, 0, 0, 0, 0⟩ 0 (fun _ => rfl)
       simp only [bytesOf, List.map_cons, List.sum_cons] at this ⊢
       omega
     · rename_i hc
       have := ih (i + 1)
-        ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high⟩ s.high
+        ⟨g.low, i + 1, g.bytes + s.bytes, g.overlap + span below (max h s.low) s.high,
+          g.entries + s.entries, g.deletes + s.deletes⟩ s.high
         (fun e => absurd (Or.inr e) hc)
       grind
 
@@ -356,6 +378,36 @@ theorem pick_cost (work goal tablesMax : Nat) :
           simp only [costOf, List.map_cons, List.sum_cons] at this ⊢
           omega
 
+/-- What `pickTombstones` adds never pushes total cost past the budget. -/
+theorem pickTombstones_cost (work : Nat) :
+    ∀ (passes : Nat) (gs : List Group) (spent : Nat), spent ≤ work →
+      spent + costOf (pickTombstones work passes gs spent) ≤ work := by
+  intro passes
+  induction passes with
+  | zero => intros; simpa [pickTombstones, costOf]
+  | succ passes ih =>
+    intro gs spent h
+    simp only [pickTombstones]
+    cases hf : gs.filter isTombstoneHeavy with
+    | nil => simp [costOf, h]
+    | cons g rest =>
+      simp only
+      split
+      · simpa [costOf]
+      · have := ih (gs.erase (best true g rest)) (spent + (best true g rest).cost) (by omega)
+        simp only [costOf, List.map_cons, List.sum_cons] at this ⊢
+        omega
+
+/-- Everything `choose` takes (primary pass plus tombstone cleanup) fits within the budget. -/
+theorem choose_cost (work goal tablesMax largest : Nat) (tables : List Table) (below : List Nat) :
+    costOf (choose work goal tablesMax largest tables below) ≤ work := by
+  simp only [choose, costOf, List.map_append, List.sum_append]
+  have h1 : costOf (pick work goal tablesMax (groupsOf largest below tables).length
+      (groupsOf largest below tables) (tablesBytes tables) tables.length 0) ≤ work := by
+    simpa using pick_cost work goal tablesMax _ (groupsOf largest below tables)
+      (tablesBytes tables) tables.length 0 (Nat.zero_le _)
+  exact pickTombstones_cost work _ _ _ h1
+
 /-- What `overlaps_of` and `merge` guarantee of a level and the next. -/
 structure Fits (largest : Nat) (tables : List Table) (below : List Nat) : Prop where
   inOrder : InOrder 0 tables
@@ -371,11 +423,11 @@ theorem choose_sheds {received growth goal tablesMax largest : Nat} {tables : Li
     tablesBytes tables ≤ goal + moved ∨
       (below.sum ≤ (growth + 3) * tablesBytes tables → received ≤ moved) := by
   have hb : bytesOf (groupsOf largest below tables) = tablesBytes tables := by
-    simpa [groupsOf] using groupsFrom_bytes largest below tables 0 ⟨0, 0, 0, 0⟩ 0 (fun _ => rfl)
+    simpa [groupsOf] using groupsFrom_bytes largest below tables 0 ⟨0, 0, 0, 0, 0, 0⟩ 0 (fun _ => rfl)
   have ho : overlapOf (groupsOf largest below tables) ≤ below.sum + 2 * tablesBytes tables := by
-    simpa [groupsOf] using groupsFrom_overlap largest below h.sizesBelow tables 0 ⟨0, 0, 0, 0⟩
+    simpa [groupsOf] using groupsFrom_overlap largest below h.sizesBelow tables 0 ⟨0, 0, 0, 0, 0, 0⟩
       0 0 h.inOrder (Or.inl rfl)
-  have he := groupsFrom_each largest below tables 0 ⟨0, 0, 0, 0⟩ 0 h.sizes (Or.inl rfl)
+  have he := groupsFrom_each largest below tables 0 ⟨0, 0, 0, 0, 0, 0⟩ 0 h.sizes (Or.inl rfl)
   have hc : costOf (groupsOf largest below tables) =
       bytesOf (groupsOf largest below tables) + overlapOf (groupsOf largest below tables) := by
     generalize groupsOf largest below tables = gs
@@ -386,10 +438,10 @@ theorem choose_sheds {received growth goal tablesMax largest : Nat} {tables : Li
     (groupsOf largest below tables) tables.length 0 0 (Nat.le_refl _) (fun g hg => (he g hg).1)
     (by simp)
   simp only [hb, Nat.zero_add] at this
-  simp only [choose]
+  simp only [choose, bytesOf, List.map_append, List.sum_append]
   generalize pick _ goal tablesMax _ _ _ _ _ = taken at this ⊢
   rcases this with h | ⟨g, hg, h1, h2⟩
-  · exact Or.inl h
+  · left; simp only [bytesOf] at h; omega
   · right
     intro hy
     have hu := (he g hg).2
@@ -407,7 +459,8 @@ theorem choose_sheds {received growth goal tablesMax largest : Nat} {tables : Li
         _ < _ := h3
         _ ≤ _ := h4
         _ = _ := by ac_rfl
-    have := Nat.lt_of_mul_lt_mul_right h5
+    have h6 := Nat.lt_of_mul_lt_mul_right h5
+    simp only [bytesOf] at h6
     omega
 
 /-! ## All levels over time -/
@@ -1039,7 +1092,8 @@ def numbers (text : String) : List Nat :=
   (text.splitOn " ").filterMap String.toNat?
 
 def tablesOf : List Nat → List Table
-  | bytes :: low :: high :: rest => ⟨bytes, low, high⟩ :: tablesOf rest
+  | bytes :: entries :: deletes :: low :: high :: rest =>
+    ⟨bytes, entries, deletes, low, high⟩ :: tablesOf rest
   | _ => []
 
 def chosenOf (count : Nat) (taken : List Group) : List Nat :=
@@ -1079,5 +1133,6 @@ def main (args : List String) : IO UInt32 := do
 #print axioms Budget.bounded_while_growing
 #print axioms Budget.bounded_always
 #print axioms Budget.sheds_of_choose
+#print axioms Budget.choose_cost
 #print axioms Budget.record_within
 #print axioms Budget.goalOf_mono_deeper

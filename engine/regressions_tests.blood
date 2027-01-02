@@ -58,7 +58,7 @@ test "regression: the parts of a flush do not each copy the keys of all its tabl
         assert parts[0].sources.len() == WIDE_KEYS
         // The fix left the root of this log alone. Only a new format may change it.
         apply(mut s, Lsn { raw: 1000 }, Batch { writes: [], is_checkpoint: true })?
-        let pinned = "d9d6ceee297fbcb6db780fbaccba55f90b7340ccba50cd108632db0c0e35e3f1"
+        let pinned = "2c935d2b1f285c6afa82aa7b06d2debf4e2ab27498db6a8381290f2221e56c7e"
         assert hex(s.root_defined().id) == pinned
     }
 }

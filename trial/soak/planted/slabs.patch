@@ -5,7 +5,7 @@ diff --git a/engine/table.blood b/engine/table.blood
 +++ b/engine/table.blood
 @@ -110,6 +110,7 @@ priv struct Table {
      priv tail: Vec<u8>,
-     /// Where the index entry of each block starts in `tail`.
+     /// For each block: `(entry_offset << 32) | anchor_offset` inside `tail`.
      priv entries_at: Vec<u64>,
 +    priv keys: Vec<Vec<u8>>,
  }

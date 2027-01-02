@@ -2,7 +2,7 @@ namespace xf
 
 /// `XFM` and the version of the format. It changes whenever the bytes of a manifest do, and so also
 /// when the same log makes other tables.
-pub const MANIFEST_MAGIC: u32 = 0x384d_4658
+pub const MANIFEST_MAGIC: u32 = 0x394d_4658
 
 /// A sorted run of tables. The keys of every table are in one buffer, so a clone takes O(1)
 /// allocations and rebuilding a run takes two.

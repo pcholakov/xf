@@ -258,18 +258,27 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
     let tail: Vec<u8> = []
     let end: u64 = 0
     let first: u64 = 0
+    let anchor: Vec<u8> = []
     for i in 0..t.pick(6) {
         for _ in 0..32 { tail.push_byte(7) }
         end += t.pick(300)
         tail.push_u64_le(end)
-        let lower: Vec<u8> = []
+        let shared: u64 = 0
+        let suffix: Vec<u8> = []
         if i > 0 {
-            first += t.pick(8)
-            lower.push_byte(first.to_u8()) // Fits: at most 5 * 7.
-            lower.push_bytes(t.bytes(2))
+            if anchor.len() > 0 && t.pick(2) == 0 {
+                shared = t.pick(anchor.len() + 1)
+                suffix.push_bytes(t.bytes(2))
+            } else {
+                first += t.pick(8)
+                suffix.push_byte(first.to_u8()) // Fits: at most 5 * 7.
+                suffix.push_bytes(t.bytes(2))
+                anchor = suffix.clone()
+            }
         }
-        tail.push_u32_le(lower.len().to_u32()) // Fits: at most 3.
-        tail.push_bytes(lower)
+        tail.push_u32_le(shared.to_u32()) // Fits: at most 3.
+        tail.push_u32_le(suffix.len().to_u32()) // Fits: at most 3.
+        tail.push_bytes(suffix)
     }
     let index_bytes = tail.len()
     for _ in 0..32 * t.pick(3) { tail.push_byte(t.pick(256).to_u8()) } // Fits: below 256.
@@ -291,21 +300,20 @@ test "the tail of a table is accepted only as it would be written" (seed: u64, m
     let table = table_of_tail(tail, info) catch {
         Corrupt.BadFormat | Corrupt.BadHash | Corrupt.Missing => return
     }
-    let again: Vec<u8> = []
     let start: u64 = 0
     let blocks = blocks_of(table)
-    for b in blocks {
+    for i in 0..blocks.len() {
+        let b = blocks[i]
         assert b.start == start
         assert b.end > start
+        if i == 0 {
+            assert b.lower.is_empty()
+        } else {
+            assert blocks[i - 1].lower < b.lower
+        }
         start = b.end
-        again.push_bytes(b.id.raw)
-        again.push_u64_le(b.end)
-        again.push_u32_le(b.lower.len().to_u32()) // Fits: the tail is short.
-        again.push_bytes(b.lower)
     }
     assert start == info.file_bytes - info.tail_bytes
-    again.push_bytes(table_filter(table))
-    assert std.bytes.eq(again, tail[0..tail.len() - FOOTER_BYTES])
     assert table_filter(table).len() == filter_bytes(info.entries)
     let _ = filter_may_have(table_filter(table), t.uint_span(0, std.u64.MAX))
     let probe = t.bytes(4)

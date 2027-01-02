@@ -1,6 +1,6 @@
 # `xf`: design note
 
-This is the design of 0.0.7. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
+This is the design of 0.0.8. Style: [STYLE.md](STYLE.md). Tools: [TOOLCHAIN.md](TOOLCHAIN.md). The
 engine (M1), its files (M2) and exports to a directory are built. So is a [Rust
 binding](#from-rust), with transactions. Object storage is not built.
 
@@ -1636,7 +1636,11 @@ filters, `XFM8` with [where the first cycle starts](#stores-that-take-turns), sh
 locks, lock-free `Reader` clones, chunked compaction reads, `Scan::peek`, and `Store::config`.
 0.0.7 moves the toolchain to Blood 0.0.30, adds `Store::read_config` to read verified manifest
 configs without opening the store, simplifies `RunReader` chunk state, splits `disk/turn` and
-`disk/open`, and records AWS Graviton5 local NVMe benchmarks while keeping `XFM8` and `XFT5`. Step 7
+`disk/open`, and records AWS Graviton5 local NVMe benchmarks while keeping `XFM8` and `XFT5`.
+0.0.8 adds `XFM9` and `XFT6`: tombstone-heavy compaction priority within the existing proved
+level work budget (`proof/budget.lean`), dynamically anchored prefix compression for `Table.tail`
+block indexes, bidirectional read-ahead coalescing, and an in-memory performance nemesis
+(`trial/nemesis.sh`). Step 7
 is optional: see
 [STATIC_MEMORY.md](STATIC_MEMORY.md#10-remaining-plan-step-7). Target 5 is not started.
 

@@ -263,10 +263,14 @@ priv struct Group {
     priv entry_bytes: u64,
     /// The bytes of all tables below that they overlap, each counted once.
     priv overlap_bytes: u64,
+    priv entries: u64,
+    priv deletes: u64,
 }
 
 /// A group that starts at table `low`, and has none yet.
-priv fn group_from(low: u64) -> Group { Group { low, high: low, entry_bytes: 0, overlap_bytes: 0 } }
+priv fn group_from(low: u64) -> Group {
+    Group { low, high: low, entry_bytes: 0, overlap_bytes: 0, entries: 0, deletes: 0 }
+}
 
 /// Divides a level into groups of at least half the size of the largest table, except for the last.
 ///
@@ -284,8 +288,11 @@ priv fn groups_of(
     // The tables below that come before this one are counted already, or belong to other groups.
     let target: u64 = 0
     for i in 0..level_run_len(sources) {
+        let row = level_run_row(sources, i)
         g.high = i + 1
-        g.entry_bytes += level_run_row(sources, i).entry_bytes
+        g.entry_bytes += row.entry_bytes
+        g.entries += row.entries
+        g.deletes += row.deletes
         for t in std.num.max(target, overlaps[i].low)..overlaps[i].high {
             g.overlap_bytes += level_run_row(targets, t).entry_bytes
         }
@@ -347,7 +354,34 @@ priv fn choose(
         count -= b.high - b.low
         for i in b.low..b.high { chosen[i] = true }
     }
+    // With byte and table limits met, spend spare budget pushing tombstone-heavy groups (>= 50%
+    // deletes) down so deletes cancel older entries instead of piling up across range scans.
+    choose_tombstones(c, groups, mut chosen, work)
     chosen
+}
+
+/// Picks remaining groups whose entries are at least half deletes, cheapest overlap per byte
+/// first, within the remaining level work budget.
+priv fn choose_tombstones(c: Config, groups: Vec<Group>, mut chosen: Vec<bool>, work: u64) {
+    let spent = work
+    for _ in 0..groups.len() {
+        let best: Option<Group> = .None
+        for g in groups {
+            if chosen[g.low] || g.deletes * 2 < g.entries { continue }
+            let .Some(b) = best else {
+                best = .Some(g)
+                continue
+            }
+            if is_ratio_less(g.overlap_bytes, g.entry_bytes, b.overlap_bytes, b.entry_bytes) {
+                best = .Some(g)
+            }
+        }
+        let .Some(b) = best else { break }
+        let cost = b.entry_bytes + b.overlap_bytes
+        if spent + cost > config_level_work_max(c) { break }
+        spent += cost
+        for i in b.low..b.high { chosen[i] = true }
+    }
 }
 
 /// Moves tables from `level` into the next one. Chosen tables that share a target form one part.
