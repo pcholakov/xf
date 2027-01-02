@@ -390,6 +390,9 @@ priv fn Table.lower(t: Table, block: u64) -> [u8] {
     t.tail[at + INDEX_ENTRY_BYTES..at + INDEX_ENTRY_BYTES + len]
 }
 
+/// Package-visible `Table.lower`, without copying the key.
+priv fn table_lower(t: Table, block: u64) -> [u8] { t.lower(block) }
+
 /// Tells which keys the table does not have: see filter.blood.
 priv fn table_filter(t: Table) -> [u8] {
     let end = t.row.tail_bytes - FOOTER_BYTES

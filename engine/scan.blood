@@ -92,7 +92,7 @@ priv fn Scan.load_memtable(mut s: Scan, index: u64, bytes_max: u64)
 }
 
 /// How many blocks of each run a scan asks for at once.
-priv const EXPECTED_BLOCKS: u64 = 2
+priv const EXPECTED_BLOCKS: u64 = 8
 
 /// Asks the disk for the first blocks of a scan, and returns without waiting for them. For a caller
 /// that has something else to do before it reads the scan, such as starting another one.
@@ -152,7 +152,10 @@ priv fn Scan.expect_blocks(mut s: Scan, missing_min: u64) needs { TableFiles } f
     for i in 0..s.runs.len() {
         s.runs[i].next_blocks(s.state, mut s.shares[i], EXPECTED_BLOCKS, mut next)?
     }
-    read_handle_expect(s.state, next, missing_min)
+    if next.len() >= missing_min {
+        read_handle_expect(s.state, next, missing_min)
+        for i in 0..s.runs.len() { run_reader_mark_advised(mut s.runs[i], EXPECTED_BLOCKS) }
+    }
 }
 
 /// Reads what is missing to know the next entry of every source.

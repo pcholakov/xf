@@ -808,6 +808,81 @@ test "a scan asks for blocks of several runs at once, and for none that it does 
     }
 }
 
+test "a scan never advises the same block twice and coalesces forward windows" {
+    provide { MemoryTables, Tail } {
+        let options = local()
+        options.cache_bytes_max = 0
+        let s = Store.create(tiny(), options)?
+        defer Store.close(move s)
+        for record in log_of(7, .Uniform, 400) { apply(mut s, record.0, record.1)? }
+        let snapshot = s.snapshot()?
+        defer Snapshot.release(move snapshot)
+        let nothing = Asked { expected: [], read: [] }
+        let shared = std.sync.Shared.new_mutex(nothing.clone())
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { WatchedTables(shared) } {
+            let scan = snapshot.scan(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move scan)
+            // Calling expect twice before reading must not re-advise the first window.
+            scan.expect()?
+            let after_first = std.sync.Shared.with_mutex(shared) { mut a => a.expected.len() }
+            scan.expect()?
+            let after_second = std.sync.Shared.with_mutex(shared) { mut a => a.expected.len() }
+            assert after_first > 0
+            assert after_second == after_first
+            while scan.next(1000)?.len() > 0 {}
+        }
+        let fwd = std.sync.Shared.with_mutex(shared) { mut a =>
+            std.mem.replace(mut a, nothing.clone())
+        }
+        assert fwd.read.len() >= 10
+        assert fwd.expected.len() > 0
+        // Coalescing adjacent forward blocks keeps expect calls strictly below blocks read.
+        assert fwd.expected.len() * 2 <= fwd.read.len()
+        for i in 0..fwd.expected.len() {
+            assert fwd.read.contains(fwd.expected[i])
+            for j in i + 1..fwd.expected.len() {
+                assert fwd.expected[i] != fwd.expected[j]
+            }
+        }
+        // Backward scans also never advise any block twice.
+        provide { WatchedTables(shared) } {
+            let scan = snapshot.scan_back(key_of(0), key_of(KEY_SPACE))?
+            defer Scan.close(move scan)
+            while scan.next(1000)?.len() > 0 {}
+        }
+        let back = std.sync.Shared.with_mutex(shared) { mut a => a.clone() }
+        assert back.read.len() >= 10
+        assert back.expected.len() > 0
+        for i in 0..back.expected.len() {
+            assert back.read.contains(back.expected[i])
+            for j in i + 1..back.expected.len() {
+                assert back.expected[i] != back.expected[j]
+            }
+        }
+        // Adjacent byte offsets in different tables must never be coalesced into one expect call.
+        let t1 = ContentId.of([1u8])
+        let t2 = ContentId.of([2u8])
+        let b1 = ContentId.of([3u8])
+        let b2 = ContentId.of([4u8])
+        let _ = std.sync.Shared.with_mutex(shared) { mut a =>
+            std.mem.replace(mut a, nothing.clone())
+        }
+        provide { WatchedTables(shared) } {
+            read_handle_expect(
+                s.state,
+                [
+                    BlockBytes { table: t1, block: b1, start: 0, end: 100 },
+                    BlockBytes { table: t2, block: b2, start: 100, end: 200 },
+                ],
+                1,
+            )
+        }
+        let split = std.sync.Shared.with_mutex(shared) { mut a => a.expected.clone() }
+        assert split == [(t1, 0), (t2, 100)]
+    }
+}
+
 /// How a scan and a thread that holds the lock wait for each other.
 priv struct Turns {
     priv may_lock: std.sync.Semaphore,

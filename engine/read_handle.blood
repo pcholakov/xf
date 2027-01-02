@@ -156,17 +156,16 @@ priv fn tenancy_store(t: Tenancy) -> StoreId { StoreId { raw: t.store.load(.Acqu
 /// The part of a block that has its entries in `from..to`: see `Block.between`. From memory if it
 /// is there. A block that is read is kept for the next reader, but only once it is known to be
 /// sound.
-priv fn read_handle_block_between(h: ReadHandle, place: BlockPlace, from: [u8], to: [u8]) -> Block
+priv fn read_handle_block_between(h: ReadHandle, b: BlockBytes, from: [u8], to: [u8]) -> Block
     needs { TableFiles } fails { std.sys.IoError, Corrupt }
 {
-    let id = place.block.id
-    if h.cached(id) is .Some(held) {
+    if h.cached(b.block) is .Some(held) {
         defer std.sync.Shared.release(move held)
         return held.with { block => block.between(from, to) }
     }
-    let block = block_place_read(place)?
+    let block = Block.unpack(block_bytes_read_packed(b)?)?
     let part = block.between(from, to)
-    h.keep(id, move block)
+    h.keep(b.block, move block)
     part
 }
 
@@ -188,7 +187,7 @@ priv fn ReadHandle.keep(h: ReadHandle, id: ContentId, move block: Block) {
 }
 
 /// Asks the disk for those of these blocks that are not in memory, if there are at least
-/// `missing_min`.
+/// `missing_min`, coalescing adjacent forward ranges in the same table.
 priv fn read_handle_expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64)
     needs { TableFiles }
 {
@@ -198,7 +197,21 @@ priv fn read_handle_expect(h: ReadHandle, blocks: [BlockBytes], missing_min: u64
         for b in blocks { if !sharded_cache_contains(cache, b.block) { missing.push(b.clone()) } }
     }
     if missing.len() < missing_min { return }
-    for b in missing { TableFiles.expect(b.table, b.start, b.end) }
+    let i: u64 = 0
+    while i < missing.len() {
+        let table = missing[i].table
+        let start = missing[i].start
+        let end = missing[i].end
+        while i + 1 < missing.len()
+            && missing[i + 1].table == table
+            && missing[i + 1].start == end
+        {
+            i += 1
+            end = missing[i].end
+        }
+        TableFiles.expect(table, start, end)
+        i += 1
+    }
 }
 
 /// The entry for `key` in a block that is in memory, if it has one. The outer `None` says that the
